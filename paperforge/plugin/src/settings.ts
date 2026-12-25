@@ -168,7 +168,7 @@ import type {
 } from "./client/paperforge-client";
 import {
   mapLegacyTabToV21Tab,
-  renderKernelStateStrip,
+  renderKernelDegradedBanner,
   renderV21FetchTab,
   renderV21KernelStorageTab,
   renderV21OcrEmbedTab,
@@ -1014,7 +1014,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       authSetSecret: (kind, value) => this._authSetSecret(kind, value),
       renderOverviewBody: (el) => this._renderOverviewTab(el),
       renderAppearanceBody: (el) => this._renderAppearanceTab(el),
-      renderStorageBody: (el) => this._renderStorageTab(el),
+      renderStorageBody: (el) => this._renderStorageTab(el, true),
       renderHelpBody: (el) => this._renderHelpTab(el),
       copyDiagnostic: () => {
         this._buildAndCopyDiagnostic(this.containerEl);
@@ -1219,8 +1219,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       this._applyControlCenterQuickFilter(containerEl);
     });
 
-    // --- 1-line kernel.state Health Strip ---
-    renderKernelStateStrip(containerEl, v21Host);
+    // --- Calm degraded-only kernel alert (healthy telemetry lives in Tab 6 diagnostics) ---
+    renderKernelDegradedBanner(containerEl, v21Host);
 
     // --- Active Tab Content Container ---
     const contentEl = containerEl.createDiv({
@@ -1643,30 +1643,6 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     const firstLine = raw.split(/\r?\n/).find((line) => line.trim()) ?? raw;
     const bounded = firstLine.trim();
     return bounded.length > 220 ? `${bounded.slice(0, 220)}…` : bounded;
-  }
-
-  /** #257: classified next step; do not echo command lines or raw stderr. */
-  private _formatSetupFailureWithHint(failure: ErrorClassification): string {
-    const hints: Record<string, string> = {
-      network: "setup_fail_hint_network",
-      disk_full: "setup_fail_hint_disk_full",
-      permission_denied: "setup_fail_hint_permission_denied",
-      process_busy: "setup_fail_hint_process_busy",
-      artifact_unavailable: "setup_fail_hint_artifact_unavailable",
-      wheel_unavailable: "setup_fail_hint_wheel_unavailable",
-      import_failed: "setup_fail_hint_import_failed",
-      version_mismatch: "setup_fail_hint_version_mismatch",
-      no_python: "setup_fail_hint_no_python",
-      python_missing: "setup_fail_hint_no_python",
-    };
-    const hintKey = hints[failure.type] ?? "setup_fail_hint_generic";
-    return t(hintKey);
-  }
-
-  /** #257: bounded stage breadcrumbs (oldest first) for the diagnostic. */
-  private _recordSetupStage(label: string): void {
-    this._setupStageLog.push(`${new Date().toISOString()} ${label}`);
-    if (this._setupStageLog.length > 16) this._setupStageLog.shift();
   }
 
   /** #257: public location class; never return a raw or home-relative path. */
@@ -3057,6 +3033,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     containerEl: HTMLElement,
     opts?: InlineRenderOpts
   ): void {
+    if (process.env.PF_INCLUDE_GALLERY === "0") return;
     // The shell renders the header first, so a stale "ready" envelope must be
     // corrected before it runs: the pointer is the fact, the envelope a cache.
     const pointer = readRuntimePointer();
@@ -3357,7 +3334,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   }
 
   /** Dedicated top-level Storage tab: disk usage, cache/DB cleanup, Trash, and migration maintenance. */
-  _renderStorageTab(containerEl: HTMLElement): void {
+  _renderStorageTab(containerEl: HTMLElement, embeddedInV21 = false): void {
     const wrap = containerEl.createDiv({ cls: "pf-storage-tab" });
     this._renderStorageSection(wrap);
 
@@ -3423,6 +3400,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     const reconcileClient =
       typeof this.plugin.getClient === "function" ? this.getClient() : null;
     if (
+      !embeddedInV21 &&
       reconcileClient &&
       typeof reconcileClient.reconcileVault === "function"
     ) {
@@ -3483,6 +3461,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
 
   /** Render the Skills inventory for the selected agent platform. */
   private _renderSkillsList(containerEl: HTMLElement): void {
+    if (process.env.PF_INCLUDE_GALLERY === "0") return;
     const vaultPath = this._getVaultBasePath();
     const selectedPlatform: string =
       this.plugin.settings.agent_platform || "opencode";
@@ -3706,6 +3685,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     containerEl: HTMLElement,
     opts?: InlineRenderOpts
   ): void {
+    if (process.env.PF_INCLUDE_GALLERY === "0") return;
     if (!opts?.inline) {
       this._renderModuleDetailShell(containerEl, "library");
     }
@@ -4068,6 +4048,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
 
   /** Render the OCR detail view (Issue #96: 3-state UX). */
   _renderOcrDetail(containerEl: HTMLElement, opts?: InlineRenderOpts): void {
+    if (process.env.PF_INCLUDE_GALLERY === "0") return;
     const env = this._capabilityState?.ocr ?? createUnknownEnvelope("ocr");
     const isIncompleteOnly =
       env.user_state === "action_required" &&
@@ -5308,51 +5289,6 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     return { targetRel, snippet, text: JSON.stringify(snippet, null, 2) };
   }
 
-  private _installLocalMcpFallback(
-    vaultBase: string,
-    platform: string,
-    binPath: string
-  ): string {
-    const p = (platform || "claude").toLowerCase();
-    const { targetRel, snippet } = this._buildLocalMcpConfig(
-      vaultBase,
-      p,
-      binPath
-    );
-    const targetFile = path.join(vaultBase, targetRel);
-    let root: Record<string, unknown> = {};
-    if (fs.existsSync(targetFile)) {
-      const raw = fs.readFileSync(targetFile, "utf-8").trim();
-      if (raw) {
-        const parsed = JSON.parse(raw) as unknown;
-        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-          throw new Error(`${targetRel} is not a JSON object`);
-        }
-        root = parsed as Record<string, unknown>;
-      }
-    }
-    const topKey = p === "opencode" ? "mcp" : "mcpServers";
-    const existingSection = root[topKey];
-    if (
-      existingSection !== undefined &&
-      (!existingSection ||
-        typeof existingSection !== "object" ||
-        Array.isArray(existingSection))
-    ) {
-      throw new Error(`Key '${topKey}' in ${targetRel} is not a JSON object`);
-    }
-    const mergedSection = {
-      ...((existingSection as Record<string, unknown>) ?? {}),
-      ...((snippet[topKey] as Record<string, unknown>) ?? {}),
-    };
-    root[topKey] = mergedSection;
-    fs.mkdirSync(path.dirname(targetFile), { recursive: true });
-    const tmp = `${targetFile}.${process.pid}.${Date.now()}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(root, null, 2) + "\n", "utf-8");
-    fs.renameSync(tmp, targetFile);
-    return targetRel;
-  }
-
   private _readSkillHubAndInstallCount(): {
     hubReady: boolean;
     hubDir: string;
@@ -5501,6 +5437,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     return `${s.vector_db_provider_type || ""}|${s.vector_db_api_base || ""}|${s.vector_db_api_model || ""}`;
   }
   private _renderLocalEmbeddingCard(host: HTMLElement, isZh: boolean): void {
+    if (process.env.PF_INCLUDE_GALLERY === "0") return;
     // A new card supersedes any previous card: its in-flight replies and
     // poller become obsolete.
     const cardGen = ++this._localEmbedCardGen;
@@ -6352,6 +6289,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     currentPlatform: string,
     isZh: boolean
   ): void {
+    if (process.env.PF_INCLUDE_GALLERY === "0") return;
     const binPath = this._resolvePreferredDaemonBin(vaultBase);
     const hubInfo = this._readSkillHubAndInstallCount();
     const fallbackPrompt = this._buildLocalOnboardingPrompt(
@@ -6502,6 +6440,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   }
 
   _renderAgentDetail(containerEl: HTMLElement, opts?: InlineRenderOpts): void {
+    if (process.env.PF_INCLUDE_GALLERY === "0") return;
     if (!opts?.inline) {
       this._renderModuleDetailShell(containerEl, "agent");
     }
@@ -6801,6 +6740,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
 
   /** Render the Memory detail view matching prototype layout. */
   _renderMemoryDetail(containerEl: HTMLElement, opts?: InlineRenderOpts): void {
+    if (process.env.PF_INCLUDE_GALLERY === "0") return;
     if (!opts?.inline) {
       this._renderModuleDetailShell(containerEl, "memory", false);
     }
@@ -8161,6 +8101,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     mod: CapabilityModule | "agent",
     showPrimary = true
   ): void {
+    if (process.env.PF_INCLUDE_GALLERY === "0") return;
     containerEl.classList.add("pf-module-detail");
 
     const topNav = containerEl.createDiv({ cls: "pf-module-detail-nav" });
@@ -8889,106 +8830,6 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     }, 500);
   }
 
-  _renderReleaseNotesTab(containerEl: HTMLElement) {
-    new Setting(containerEl)
-      .setName(t("tab_help") || "Help & Changelog")
-      .setHeading();
-
-    new Setting(containerEl)
-      .setName(t("settings_changelog_heading"))
-      .setHeading();
-
-    const versions = (releaseNotesData as any).versions || [];
-    for (const ver of versions) {
-      const card = containerEl.createEl("div", {
-        cls: "paperforge-release-card",
-      });
-
-      const header = card.createEl("div", { cls: "paperforge-release-header" });
-      header.createEl("strong", {
-        text: `v${ver.version} \u2014 ${ver.title}`,
-      });
-      header.createEl("span", {
-        cls: "paperforge-release-date",
-        text: `  (${ver.date})`,
-      });
-
-      if (ver.breaking_or_migration && ver.breaking_or_migration.length > 0) {
-        const section = card.createEl("div", {
-          cls: "paperforge-release-section",
-        });
-        section.createEl("div", {
-          cls: "paperforge-release-label",
-          text: t("main_release_recommended"),
-        });
-        for (const item of ver.breaking_or_migration) {
-          section.createEl("div", {
-            cls: "paperforge-release-item",
-            text: `\u2022 ${item}`,
-          });
-        }
-      }
-
-      if (ver.new_features && ver.new_features.length > 0) {
-        const section = card.createEl("div", {
-          cls: "paperforge-release-section",
-        });
-        section.createEl("div", {
-          cls: "paperforge-release-label",
-          text: t("main_release_new_features"),
-        });
-        for (const item of ver.new_features) {
-          section.createEl("div", {
-            cls: "paperforge-release-item",
-            text: `\u2022 ${item}`,
-          });
-        }
-      }
-
-      if (ver.fixes && ver.fixes.length > 0) {
-        const section = card.createEl("div", {
-          cls: "paperforge-release-section",
-        });
-        section.createEl("div", {
-          cls: "paperforge-release-label",
-          text: t("main_release_fixes"),
-        });
-        for (const item of ver.fixes) {
-          section.createEl("div", {
-            cls: "paperforge-release-item",
-            text: `\u2022 ${item}`,
-          });
-        }
-      }
-
-      if (ver.recommended_actions && ver.recommended_actions.length > 0) {
-        const section = card.createEl("div", {
-          cls: "paperforge-release-section paperforge-release-recommended",
-        });
-        section.createEl("div", {
-          cls: "paperforge-release-label",
-          text: t("main_release_recommended"),
-        });
-        for (const item of ver.recommended_actions) {
-          section.createEl("div", {
-            cls: "paperforge-release-item paperforge-release-item-bold",
-            text: `\u2022 ${item}`,
-          });
-        }
-      }
-    }
-
-    new Setting(containerEl).setName(t("settings_manual_heading")).setHeading();
-    const manualSection = containerEl.createEl("div", {
-      cls: "paperforge-manual-links",
-    });
-    const manualLink = manualSection.createEl("a", {
-      text: t("settings_manual_link"),
-      href: "https://github.com/LLLin000/PaperForge/blob/master/docs/user-manual.md",
-    });
-    manualLink.setAttr("target", "_blank");
-  }
-
   // ── Capability state management (Issue #76) ──
 
   /**
@@ -9284,9 +9125,12 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       ...(details ? { details } : {}),
     });
 
+    const hasPapers = snapCount !== null && snapCount > 0;
+    const cfgStatus = String(state?.config_state?.status ?? "").toLowerCase();
+    const isNoVault = cfgStatus === "no_vault" || cfgStatus === "uninitialized";
     const libReady =
-      Boolean(caps.zotero?.available) ||
-      (Boolean(zoteroDir) && snapCount !== null && snapCount > 0);
+      !isNoVault &&
+      (hasPapers || (Boolean(zoteroDir) && Boolean(caps.zotero?.available)));
     const ocrReady =
       Boolean(caps.ocr_rs?.available) ||
       this.plugin.settings.ocr_provider === "native_pdf";
@@ -9480,6 +9324,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     mod: CapabilityModule,
     envelope: ProbeEnvelope
   ): void {
+    if (process.env.PF_INCLUDE_GALLERY === "0") return;
     const env = envelope;
     const sevClass = this._sevClass(env.severity, env.activity_state);
     const isReal = PaperForgeSettingTab._REAL_PROBE.has(mod);
@@ -9632,6 +9477,16 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   /** Navigate from overview card to module detail or another tab. */
   /** Navigate from a card to its detail/maintenance/help destination. */
   _handleCardNavigation(mod: string): void {
+    if (process.env.PF_INCLUDE_GALLERY === "0") {
+      this.activeTab =
+        mod === "help"
+          ? "overview"
+          : mapLegacyTabToV21Tab("module-detail", mod);
+      this._selectedDetailModule = "";
+      this._persistNavMemory();
+      this.display();
+      return;
+    }
     if (mod === "help") {
       this.activeTab = "help";
       this._attemptedProbes.delete("help");
@@ -10779,15 +10634,6 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     });
   }
 
-  /** Legacy entry point (prototypes/tests): the control-center filter is
-   *  the one implementation — same aliases, same empty state. */
-  private _applyOverviewQuickFilter(
-    containerEl: HTMLElement,
-    rawQuery: string
-  ): void {
-    this._applyControlCenterQuickFilter(containerEl, rawQuery);
-  }
-
   /** Derive Agent availability from live MCP session presence (never fake-green). */
   _getAgentPlaceholderEnvelope(): ProbeEnvelope {
     const presence = this._getEffectiveAgentPresence();
@@ -10832,63 +10678,6 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     };
   }
 
-  /** #86: Render a navigation-only overview card for one operational module. */
-  _renderOverviewCard(
-    grid: HTMLElement,
-    mod: string,
-    label: string,
-    env: ProbeEnvelope,
-    num: number
-  ): void {
-    const card = grid.createEl("div", {
-      cls: "pf-cc-module-card pf-open-module-btn pf-cursor-pointer",
-      attr: {
-        "data-module": mod,
-        "aria-label": label + " — " + this._getUserStateLabel(env.user_state),
-        role: "button",
-        tabindex: "0",
-      },
-    });
-    // Number
-    card.createEl("span", {
-      cls: "pf-cc-num",
-      text: String(num).padStart(2, "0"),
-    });
-    // Name
-    card.createEl("span", {
-      cls: "pf-cc-card-name",
-      text: label,
-    });
-    // Badge
-    renderStatusBadge(
-      card,
-      env.user_state,
-      this._getUserStateLabel(env.user_state)
-    );
-    // Sentence (one-line status)
-    card.createEl("span", {
-      cls: "pf-cc-card-sentence",
-      text: this._getModuleConsequence(mod, env),
-    });
-    // Metric (version / papers info)
-    const metricText =
-      env.user_state === "ready" &&
-      env.action?.primary?.scope_count &&
-      env.action.primary.scope_count > 1
-        ? (t("cc_metric_papers") || "Papers: ") + env.action.primary.scope_count
-        : env.updated_at && env.updated_at !== new Date(0).toISOString()
-          ? (t("cc_last_checked") || "") +
-            new Date(env.updated_at).toLocaleString()
-          : "";
-    card.createEl("span", {
-      cls: "pf-cc-card-metric",
-      text: metricText,
-    });
-    // Chevron
-    card.createEl("span", { cls: "pf-cc-card-arrow", text: "\u203A" });
-    card.addEventListener("click", () => this._handleCardNavigation(mod));
-  }
-
   /** #86: Plain-language consequence based on module state. */
   _getUserStateLabel(state: string): string {
     return t("cc_badge_" + state);
@@ -10920,20 +10709,6 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     const fallbackKey = "cc_consequence_" + state;
     const fallback = t(fallbackKey);
     return fallback !== fallbackKey ? fallback : t("cc_consequence_default");
-  }
-
-  /** Apply stale-tolerance: if an envelope is stale, replace with unknown+probe. */
-  _applyStaleTolerance(): void {
-    if (!this._capabilityState) return;
-    let changed = false;
-    for (const mod of CAPABILITY_MODULES) {
-      const env = this._capabilityState[mod];
-      if (env && isEnvelopeStale(env)) {
-        this._capabilityState[mod] = createStaleEnvelope(mod);
-        changed = true;
-      }
-    }
-    if (changed) this._persistCapabilityState();
   }
 
   /** #85: Refresh all operational modules. */
@@ -11723,15 +11498,17 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         ? "只读访问原库，绝不修改 Zotero；选择集合后即可浏览文献总表并批注 PDF。"
         : "Read-only on Zotero — never modified. Pick collections to browse the table and annotate PDFs.",
     });
-    const switchStep = head.createEl("button", {
-      cls: "pf-btn pf-btn-ghost",
-      text: isZh ? "分步详情" : "Step-by-step",
-      attr: { type: "button", "data-pf-testid": "express-to-step-btn" },
-    });
-    switchStep.addEventListener("click", () => {
-      this._setupExpressMode = false;
-      this.display();
-    });
+    if (process.env.PF_INCLUDE_GALLERY !== "0") {
+      const switchStep = head.createEl("button", {
+        cls: "pf-btn pf-btn-ghost",
+        text: isZh ? "分步详情" : "Step-by-step",
+        attr: { type: "button", "data-pf-testid": "express-to-step-btn" },
+      });
+      switchStep.addEventListener("click", () => {
+        this._setupExpressMode = false;
+        this.display();
+      });
+    }
 
     // ── Section A: 10-Second Capability Map (Immediate Free vs Unlock When Needed) ──
     const capMap = wrapper.createDiv({
@@ -11997,14 +11774,19 @@ export class PaperForgeSettingTab extends PluginSettingTab {
             : `Read-only import (${tail}) → ${targetDir}/ · Free features ready right away`;
         }
       }
-      if (
-        primaryBtnEl &&
-        !daemonUpdating &&
-        !rtChecking &&
-        !expressRuntimeInProgress &&
-        !isImporting
-      ) {
-        primaryBtnEl.textContent = formatScopeCtaLabel(sc);
+      if (primaryBtnEl) {
+        const ctaMuted = ctaBusy || !zoteroReady || sc.requiresFolderChoice;
+        primaryBtnEl.classList.toggle("mod-cta", !ctaMuted);
+        primaryBtnEl.classList.toggle("is-muted-cta", ctaMuted);
+        (primaryBtnEl as HTMLButtonElement).disabled = ctaBusy || !zoteroReady;
+        if (
+          !daemonUpdating &&
+          !rtChecking &&
+          !expressRuntimeInProgress &&
+          !isImporting
+        ) {
+          primaryBtnEl.textContent = formatScopeCtaLabel(sc);
+        }
       }
     };
     updateReadySummary();
@@ -13121,6 +12903,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   }
 
   _renderSetupStageFoundation(containerEl: HTMLElement): void {
+    if (process.env.PF_INCLUDE_GALLERY === "0") return;
     this._refreshRuntimeStatus();
     const pointer = readRuntimePointer();
     const runtime = this._runtimeStatus;
@@ -13322,6 +13105,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
    *   with live interactive preview -> 3 One-click Save & Sync (hidden default dirs).
    */
   _renderSetupStageLibrary(containerEl: HTMLElement): void {
+    if (process.env.PF_INCLUDE_GALLERY === "0") return;
     const env =
       this._capabilityState?.library ?? createUnknownEnvelope("library");
     const needsProbe =
@@ -14181,6 +13965,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   }
 
   _renderSetupStageOptionals(containerEl: HTMLElement): void {
+    if (process.env.PF_INCLUDE_GALLERY === "0") return;
     new Setting(containerEl).setName(t("setup_optionals_title")).setHeading();
     containerEl.createEl("p", { text: t("setup_optionals_desc") });
     const optionals = [
@@ -14637,6 +14422,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   }
 
   _renderSetupStageReview(containerEl: HTMLElement): void {
+    if (process.env.PF_INCLUDE_GALLERY === "0") return;
     new Setting(containerEl).setName(t("setup_review_title")).setHeading();
     const foundation = this._capabilityState?.installation;
     const library = this._capabilityState?.library;

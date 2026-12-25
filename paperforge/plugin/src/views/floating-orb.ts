@@ -24,6 +24,7 @@ import {
   type ActivityTaskEntry,
 } from "./activity-popover";
 import { setPfIcon, type PfIconName } from "./icons";
+import type { LayerStack } from "../uikit/layer-stack";
 import {
   LIVE_TRANS_MODES,
   type LiveTransMode,
@@ -208,6 +209,7 @@ export interface FloatingOrbState {
 
 export interface FloatingOrbOptions {
   container: HTMLElement;
+  layerStack?: LayerStack;
   isZh?: boolean | (() => boolean);
   getPaperCount?: () => number | null;
   getTasks?: () => ActivityTaskEntry[];
@@ -372,7 +374,18 @@ function summarizeActiveProgress(tasks: ActivityTaskEntry[]): {
   };
 }
 
-function classifyFetchOutcome(res: NativeFetchRunDto | null): {
+const FETCH_SUCCESS_STATUSES = new Set([
+  "OK",
+  "SUCCESS",
+  "DOWNLOADED",
+  "SAVED",
+  "FETCHED",
+  "CACHED",
+  "COMPLETED",
+  "WRITTEN",
+]);
+
+export function classifyFetchOutcome(res: NativeFetchRunDto | null): {
   stage: OrbFetchQueueItem["stage"];
   source: string;
   statusTextZh: string;
@@ -390,7 +403,9 @@ function classifyFetchOutcome(res: NativeFetchRunDto | null): {
   const fetchObj = res.fetch ?? {};
   const rawStatus = String(
     fetchObj.status ?? fetchObj.outcome ?? fetchObj.code ?? ""
-  ).toUpperCase();
+  )
+    .trim()
+    .toUpperCase();
   const rawSource = String(
     fetchObj.source ?? fetchObj.provider ?? fetchObj.channel ?? ""
   ).trim();
@@ -400,11 +415,48 @@ function classifyFetchOutcome(res: NativeFetchRunDto | null): {
     typeof fetchObj.title === "string" && fetchObj.title.trim()
       ? fetchObj.title.trim()
       : undefined;
+  const errText =
+    typeof fetchObj.error === "string" && fetchObj.error.trim()
+      ? fetchObj.error.trim()
+      : typeof fetchObj.message === "string" && fetchObj.message.trim()
+        ? fetchObj.message.trim()
+        : "";
+
+  if (rawStatus === "WEBVPN_EXPIRED" || fetchObj.webvpn_expired === true) {
+    return {
+      stage: "needs_login",
+      source: rawSource || "WebVPN",
+      statusTextZh: "WebVPN 已过期 · 请重新登录",
+      statusTextEn: "WebVPN expired · Sign in again",
+      title,
+    };
+  }
+
+  if (rawStatus === "BLOCKED_BY_HOST") {
+    return {
+      stage: "needs_login",
+      source: rawSource || "Chrome 机构",
+      statusTextZh: "目标站点拦截 · 请在 Chrome 打开",
+      statusTextEn: "Blocked by host · Open in Chrome",
+      title,
+    };
+  }
+
+  if (rawStatus === "MANUAL_REQUIRED") {
+    return {
+      stage: "needs_login",
+      source: rawSource || "Chrome 机构",
+      statusTextZh: "需手动下载 · 打开 Chrome",
+      statusTextEn: "Manual download · Open Chrome",
+      title,
+    };
+  }
 
   if (
     rawStatus === "NEEDS_LOGIN" ||
     rawStatus === "LOGIN_REQUIRED" ||
-    rawStatus === "BLOCKED_BY_HOST" ||
+    rawStatus === "CAPTCHA_REQUIRED" ||
+    rawStatus === "CHALLENGE_REQUIRED" ||
     fetchObj.needs_login === true
   ) {
     return {
@@ -417,21 +469,58 @@ function classifyFetchOutcome(res: NativeFetchRunDto | null): {
   }
 
   if (
-    rawStatus === "FAILED" ||
-    rawStatus === "ERROR" ||
-    rawStatus === "PAYWALL" ||
-    rawStatus === "NOT_FOUND" ||
-    fetchObj.ok === false
+    rawStatus === "NOT_ENTITLED" ||
+    rawStatus === "PAYWALLED" ||
+    rawStatus === "PAYWALL"
   ) {
-    const errText =
-      typeof fetchObj.error === "string" && fetchObj.error.trim()
-        ? fetchObj.error.trim()
-        : "";
     return {
       stage: "failed",
       source: sourceLabel,
-      statusTextZh: errText || "抓取未通过",
-      statusTextEn: errText || "Fetch failed",
+      statusTextZh: "无机构订阅权限 / 付费墙",
+      statusTextEn: "Not entitled / Paywalled",
+      title,
+    };
+  }
+
+  if (rawStatus === "RATE_LIMITED" || rawStatus === "TOO_MANY_REQUESTS") {
+    return {
+      stage: "failed",
+      source: sourceLabel,
+      statusTextZh: "请求受限 · 请稍后重试",
+      statusTextEn: "Rate limited · Retry shortly",
+      title,
+    };
+  }
+
+  if (
+    rawStatus === "NOT_FOUND" ||
+    rawStatus === "NO_PDF" ||
+    rawStatus === "UNAVAILABLE"
+  ) {
+    return {
+      stage: "failed",
+      source: sourceLabel,
+      statusTextZh: "未找到可下载全文",
+      statusTextEn: "Full text not found",
+      title,
+    };
+  }
+
+  if (
+    rawStatus === "FAILED" ||
+    rawStatus === "ERROR" ||
+    rawStatus === "TIMEOUT" ||
+    rawStatus === "NETWORK_ERROR" ||
+    fetchObj.ok === false ||
+    (rawStatus.length > 0 && !FETCH_SUCCESS_STATUSES.has(rawStatus))
+  ) {
+    return {
+      stage: "failed",
+      source: sourceLabel,
+      statusTextZh:
+        errText || (rawStatus ? `抓取未通过 (${rawStatus})` : "抓取未通过"),
+      statusTextEn:
+        errText || (rawStatus ? `Fetch failed (${rawStatus})` : "Fetch failed"),
       title,
     };
   }
@@ -468,6 +557,8 @@ export class PaperForgeFloatingOrb {
   private _popoverEl: HTMLElement;
   private _gradIdLight: string;
   private _gradIdDark: string;
+  private _layerPrefix: string;
+  private _previouslyFocusedEl: HTMLElement | null = null;
 
   private _state: FloatingOrbState = {};
   private _isOpen = false;
@@ -491,6 +582,8 @@ export class PaperForgeFloatingOrb {
   private _fetchSelectedCollection = "";
   private _chromeSessionReady: boolean | null = null;
   private _fetchAvailable: boolean | null = null;
+  private _webvpnExpired = false;
+  private _webvpnBase = "";
   private _fetchMetaLoaded = false;
   private _fetchMetaInFlight = false;
   private _fetchInputEl: HTMLTextAreaElement | null = null;
@@ -563,6 +656,7 @@ export class PaperForgeFloatingOrb {
     orbInstanceSeq += 1;
     this._gradIdLight = `pf-orb-grad-light-${orbInstanceSeq}`;
     this._gradIdDark = `pf-orb-grad-dark-${orbInstanceSeq}`;
+    this._layerPrefix = `pf-orb-${orbInstanceSeq}`;
 
     this._rootEl = this._el(
       opts.container,
@@ -632,10 +726,10 @@ export class PaperForgeFloatingOrb {
 
     const defs = this._sv("defs", {}, this._svgEl);
     defs.appendChild(
-      this._createGradient(this._gradIdLight, "#7c5cff", "#a78bfa")
+      this._createGradient(this._gradIdLight, "#18181b", "#52525b")
     );
     defs.appendChild(
-      this._createGradient(this._gradIdDark, "#9378ff", "#c4b5fd")
+      this._createGradient(this._gradIdDark, "#f4f4f5", "#a1a1aa")
     );
 
     const ringBase = {
@@ -729,25 +823,24 @@ export class PaperForgeFloatingOrb {
     this._onDocKeyDown = (ev: KeyboardEvent) => {
       if (this._destroyed || ev.isComposing || ev.keyCode === 229) return;
       if (ev.key === "Escape") {
+        // When a shared LayerStack is wired, it owns strict LIFO Escape ordering.
+        if (this._opts.layerStack) return;
         if (this._isMorphSearch) {
           ev.preventDefault();
           ev.stopPropagation();
-          this.closeMorphSearch();
-          this._orbBtnEl.focus();
+          this.closeMorphSearch({ restoreFocus: true });
           return;
         }
         if (this._activePopover) {
           ev.preventDefault();
           ev.stopPropagation();
-          this.closePopover();
-          this._orbBtnEl.focus();
+          this.closePopover({ restoreFocus: true });
           return;
         }
         if (this._isOpen) {
           ev.preventDefault();
           ev.stopPropagation();
-          this.closeMenu();
-          this._orbBtnEl.focus();
+          this.closeMenu({ restoreFocus: true });
         }
       } else if (
         this._isOpen &&
@@ -926,8 +1019,32 @@ export class PaperForgeFloatingOrb {
     else this.openMorphSearch();
   }
 
+  private _capturePreviousFocus(): void {
+    const active = this._doc.activeElement;
+    if (
+      active instanceof HTMLElement &&
+      active !== this._doc.body &&
+      !this._rootEl.contains(active)
+    ) {
+      this._previouslyFocusedEl = active;
+    }
+  }
+
+  private _restorePreviousFocus(): void {
+    const prev = this._previouslyFocusedEl;
+    this._previouslyFocusedEl = null;
+    if (prev && prev.isConnected && typeof prev.focus === "function") {
+      try {
+        prev.focus({ preventScroll: true });
+      } catch {
+        prev.focus();
+      }
+    }
+  }
+
   openMorphSearch(initialQuery?: string): void {
     if (this._destroyed) return;
+    this._capturePreviousFocus();
     if (this._morphCloseTimer) {
       clearTimeout(this._morphCloseTimer);
       this._morphCloseTimer = null;
@@ -936,6 +1053,8 @@ export class PaperForgeFloatingOrb {
     this._isOpen = false;
     this._isPeeking = false;
     this._activePopover = null;
+    this._opts.layerStack?.unregister(`${this._layerPrefix}:popover`);
+    this._opts.layerStack?.unregister(`${this._layerPrefix}:fanout`);
     this._rootEl.classList.remove("has-popover");
     this._fanoutEl.setAttribute("aria-hidden", "true");
     if (this._closeTimer) {
@@ -954,6 +1073,9 @@ export class PaperForgeFloatingOrb {
 
     this._ensureMorphDom();
     this._isMorphSearch = true;
+    this._opts.layerStack?.register(`${this._layerPrefix}:morph`, () => {
+      this.closeMorphSearch({ restoreFocus: true });
+    });
     this._attachMorphCaptureKeyDown();
     this._morphSelectedIdx = 0;
     this._rootEl.classList.add("is-morph-search");
@@ -967,16 +1089,20 @@ export class PaperForgeFloatingOrb {
       if (typeof initialQuery === "string") {
         this._morphInputEl.value = initialQuery;
       }
+      this._morphWrapEl
+        ?.querySelector(".pf-orb-morph-clear")
+        ?.classList.toggle("pf-is-hidden", !this._morphInputEl.value);
       this._morphInputEl.focus();
       if (this._morphInputEl.value) this._morphInputEl.select?.();
       void this._runMorphSearch(this._morphInputEl.value.trim());
     }
   }
 
-  closeMorphSearch(): void {
+  closeMorphSearch(opts?: { restoreFocus?: boolean }): void {
     if (this._destroyed) return;
     const wasOpen = this._isMorphSearch;
     this._isMorphSearch = false;
+    this._opts.layerStack?.unregister(`${this._layerPrefix}:morph`);
     this._detachMorphCaptureKeyDown();
     if (this._searchTimer) {
       clearTimeout(this._searchTimer);
@@ -986,6 +1112,11 @@ export class PaperForgeFloatingOrb {
     if (this._morphCloseTimer) {
       clearTimeout(this._morphCloseTimer);
       this._morphCloseTimer = null;
+    }
+    if (opts?.restoreFocus) {
+      this._restorePreviousFocus();
+    } else if (wasOpen) {
+      this._previouslyFocusedEl = null;
     }
     const finalize = () => {
       this._morphCloseTimer = null;
@@ -1002,7 +1133,7 @@ export class PaperForgeFloatingOrb {
       return;
     }
     this._rootEl.classList.add("is-morph-closing");
-    this._morphCloseTimer = setTimeout(finalize, 180);
+    this._morphCloseTimer = setTimeout(finalize, 75);
   }
 
   getActivePopover(): OrbPopoverId | null {
@@ -1209,16 +1340,24 @@ export class PaperForgeFloatingOrb {
 
   openMenu(): void {
     if (this._destroyed) return;
+    this._capturePreviousFocus();
     this._isOpen = true;
     this._isPeeking = false;
     this._fanoutEl.setAttribute("aria-hidden", "false");
+    this._opts.layerStack?.register(`${this._layerPrefix}:fanout`, () => {
+      this.closeMenu({ restoreFocus: true });
+    });
     this.update();
   }
 
-  closeMenu(): void {
+  closeMenu(opts?: { restoreFocus?: boolean }): void {
     if (this._destroyed) return;
     this._isOpen = false;
+    this._opts.layerStack?.unregister(`${this._layerPrefix}:fanout`);
     this._fanoutEl.setAttribute("aria-hidden", "true");
+    if (opts?.restoreFocus) {
+      this._restorePreviousFocus();
+    }
     this.update();
   }
 
@@ -1237,8 +1376,10 @@ export class PaperForgeFloatingOrb {
       this.openMorphSearch();
       return;
     }
+    this._capturePreviousFocus();
     if (this._isMorphSearch) {
       this._isMorphSearch = false;
+      this._opts.layerStack?.unregister(`${this._layerPrefix}:morph`);
       this._rootEl.classList.remove("is-morph-search", "is-morph-closing");
       if (this._morphWrapEl) this._morphWrapEl.hidden = true;
     }
@@ -1249,6 +1390,12 @@ export class PaperForgeFloatingOrb {
     this._isOpen = true;
     this._isPeeking = false;
     this._activePopover = id;
+    this._opts.layerStack?.register(`${this._layerPrefix}:fanout`, () => {
+      this.closeMenu({ restoreFocus: true });
+    });
+    this._opts.layerStack?.register(`${this._layerPrefix}:popover`, () => {
+      this.closePopover({ restoreFocus: true });
+    });
     this._lastPopoverSignature = "";
     this._fanoutEl.setAttribute("aria-hidden", "false");
     this._popoverEl.hidden = false;
@@ -1311,10 +1458,11 @@ export class PaperForgeFloatingOrb {
     }
   }
 
-  closePopover(): void {
+  closePopover(opts?: { restoreFocus?: boolean }): void {
     if (this._destroyed) return;
     const hadPopover = this._activePopover !== null;
     this._activePopover = null;
+    this._opts.layerStack?.unregister(`${this._layerPrefix}:popover`);
     this._lastPopoverSignature = "";
     this._transHighlightAction = false;
     this._transPendingMode = null;
@@ -1327,6 +1475,9 @@ export class PaperForgeFloatingOrb {
     this._citeResultsEl = null;
     this._syncFanoutState();
     this._syncPeekVisibility();
+    if (opts?.restoreFocus && !this._isOpen) {
+      this._restorePreviousFocus();
+    }
 
     if (this._closeTimer) {
       clearTimeout(this._closeTimer);
@@ -1561,12 +1712,18 @@ export class PaperForgeFloatingOrb {
     this._fetchMetaInFlight = true;
     try {
       const zoteroDir = this._opts.getZoteroDataDir?.()?.trim() || undefined;
-      const [status, cols] = await Promise.all([
+      const clientAny = client as unknown as {
+        nativeFetchDiagnostics?: () => Promise<Record<string, unknown> | null>;
+      };
+      const [status, cols, diag] = await Promise.all([
         typeof client.nativeFetchStatus === "function"
           ? client.nativeFetchStatus()
           : Promise.resolve(null),
         typeof client.nativeZoteroCollections === "function"
           ? client.nativeZoteroCollections(zoteroDir)
+          : Promise.resolve(null),
+        typeof clientAny.nativeFetchDiagnostics === "function"
+          ? clientAny.nativeFetchDiagnostics().catch(() => null)
           : Promise.resolve(null),
       ]);
       if (this._destroyed) return;
@@ -1574,9 +1731,33 @@ export class PaperForgeFloatingOrb {
       if (status) {
         this._fetchAvailable = status.available;
         this._chromeSessionReady = status.chrome_session_ready === true;
+        const stRec = status as Record<string, unknown>;
+        const diagDetails =
+          diag && typeof diag.details === "object" && diag.details !== null
+            ? (diag.details as Record<string, unknown>)
+            : null;
+        const webvpnBase = String(
+          stRec.webvpn_base ?? diag?.webvpn_base ?? ""
+        ).trim();
+        this._webvpnBase = webvpnBase;
+        const webvpnState = String(
+          stRec.webvpn_state ??
+            diag?.webvpn_state ??
+            diagDetails?.webvpn_state ??
+            ""
+        )
+          .trim()
+          .toLowerCase();
+        this._webvpnExpired =
+          webvpnState === "expired" ||
+          stRec.webvpn_expired === true ||
+          diag?.webvpn_expired === true ||
+          (Boolean(webvpnBase) &&
+            (stRec.webvpn_valid === false || diag?.webvpn_valid === false));
       } else {
         this._fetchAvailable = false;
         this._chromeSessionReady = false;
+        this._webvpnExpired = false;
       }
 
       if (cols && Array.isArray(cols.collections)) {
@@ -1605,20 +1786,68 @@ export class PaperForgeFloatingOrb {
     const zh = this._isZh();
     if (this._fetchChromeMetaEl) {
       this._fetchChromeMetaEl.textContent = "";
-      const [tone, lz, le] =
-        this._fetchAvailable === false
-          ? ["warning", "抓取组件未安装", "Fetch not installed"]
-          : this._chromeSessionReady
-            ? ["ready", "Chrome 会话就绪", "Chrome ready"]
-            : this._chromeSessionReady === false
-              ? ["warning", "Chrome 需登录", "Chrome sign-in"]
-              : ["idle", "检测 Chrome…", "Checking Chrome…"];
-      this._el(
-        this._fetchChromeMetaEl,
-        "span",
-        "pf-orb-chrome-dot"
-      ).setAttribute("data-tone", tone);
-      this._el(this._fetchChromeMetaEl, "span", "", zh ? lz : le);
+      if (this._webvpnExpired) {
+        const badge = this._el(
+          this._fetchChromeMetaEl,
+          "span",
+          "pf-orb-webvpn-badge is-warning",
+          undefined,
+          "floating-orb-webvpn-expired"
+        );
+        this._el(badge, "span", "pf-orb-chrome-dot").setAttribute(
+          "data-tone",
+          "warning"
+        );
+        this._el(badge, "span", "", zh ? "WebVPN 已过期" : "WebVPN expired");
+        const loginBtn = this._el(
+          badge,
+          "button",
+          "pf-orb-inline-link pf-orb-webvpn-login-btn",
+          zh ? "一键登录" : "Sign in",
+          "floating-orb-webvpn-login"
+        );
+        loginBtn.type = "button";
+        loginBtn.title = this._webvpnBase
+          ? zh
+            ? `打开 WebVPN 重新登录 (${this._webvpnBase})`
+            : `Sign in to WebVPN (${this._webvpnBase})`
+          : zh
+            ? "打开 WebVPN 重新登录"
+            : "Sign in to WebVPN";
+        loginBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          const c = this._opts.getClient?.() as
+            | (PaperForgeClient & {
+                nativeFetchLogin?: (
+                  kind?: "webvpn" | "publisher"
+                ) => Promise<unknown>;
+              })
+            | null
+            | undefined;
+          if (typeof c?.nativeFetchLogin === "function") {
+            void c.nativeFetchLogin("webvpn");
+          } else if (this._opts.onOpenChrome) {
+            this._opts.onOpenChrome();
+          } else {
+            this._opts.onOpenSettings?.("fetch");
+          }
+        });
+      } else {
+        const [tone, lz, le] =
+          this._fetchAvailable === false
+            ? ["warning", "抓取组件未安装", "Fetch not installed"]
+            : this._chromeSessionReady
+              ? ["ready", "Chrome 会话就绪", "Chrome ready"]
+              : this._chromeSessionReady === false
+                ? ["warning", "Chrome 需登录", "Chrome sign-in"]
+                : ["idle", "检测 Chrome…", "Checking Chrome…"];
+        this._el(
+          this._fetchChromeMetaEl,
+          "span",
+          "pf-orb-chrome-dot"
+        ).setAttribute("data-tone", tone);
+        this._el(this._fetchChromeMetaEl, "span", "", zh ? lz : le);
+      }
     }
 
     const sel = this._fetchCollectionSelectEl;
@@ -2020,8 +2249,7 @@ export class PaperForgeFloatingOrb {
       this._handledMorphKeyEvents.add(ev);
       ev.preventDefault();
       ev.stopImmediatePropagation?.();
-      this.closeMorphSearch();
-      this._orbBtnEl.focus();
+      this.closeMorphSearch({ restoreFocus: true });
       return true;
     }
     return false;
@@ -2162,7 +2390,7 @@ export class PaperForgeFloatingOrb {
       undefined,
       "floating-orb-morph-input"
     );
-    input.type = "search";
+    input.type = "text";
     input.setAttribute("autocomplete", "off");
     input.setAttribute("spellcheck", "false");
     this._morphInputEl = input;
@@ -2172,6 +2400,28 @@ export class PaperForgeFloatingOrb {
       "span",
       "pf-orb-morph-latency pf-tnum"
     );
+
+    const clearBtn = this._el(
+      bar,
+      "button",
+      "pf-orb-morph-clear pf-is-hidden",
+      this._isZh() ? "清空" : "Clear",
+      "floating-orb-morph-clear"
+    );
+    clearBtn.type = "button";
+    clearBtn.setAttribute(
+      "aria-label",
+      this._isZh() ? "清空搜索" : "Clear search"
+    );
+    clearBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      input.value = "";
+      clearBtn.classList.add("pf-is-hidden");
+      this._morphSelectedIdx = 0;
+      this._syncMorphEngineUi();
+      void this._runMorphSearch("");
+      input.focus();
+    });
 
     const closeBtn = this._el(
       bar,
@@ -2183,25 +2433,19 @@ export class PaperForgeFloatingOrb {
     closeBtn.type = "button";
     closeBtn.setAttribute(
       "aria-label",
-      this._isZh() ? "清空 / 收起 (Esc)" : "Clear / Close (Esc)"
+      this._isZh() ? "关闭搜索 (Esc)" : "Close search (Esc)"
     );
+    closeBtn.title = this._isZh() ? "关闭 (Esc)" : "Close (Esc)";
     setPfIcon(closeBtn, "x", 13);
     closeBtn.addEventListener("click", (ev) => {
       ev.stopPropagation();
-      if (input.value.trim()) {
-        input.value = "";
-        this._morphSelectedIdx = 0;
-        void this._runMorphSearch("");
-        input.focus();
-      } else {
-        this.closeMorphSearch();
-        this._orbBtnEl.focus();
-      }
+      this.closeMorphSearch({ restoreFocus: true });
     });
 
     input.addEventListener("input", () => {
       if (this._searchTimer) clearTimeout(this._searchTimer);
       const q = input.value.trim();
+      clearBtn.classList.toggle("pf-is-hidden", !input.value);
       this._syncMorphEngineUi();
       this._morphSelectedIdx = 0;
       if (!q) {
@@ -2433,8 +2677,8 @@ export class PaperForgeFloatingOrb {
               ? "输入正文关键词，直接语义检索证据片段与页码"
               : "Type keywords to search full-text evidence snippets & pages"
             : zh
-              ? "未找到匹配的正文片段"
-              : "No matching text snippets"
+              ? "未找到匹配的正文片段（如刚导入文献，请先运行解析与向量索引）"
+              : "No matching text snippets (run OCR & vector indexing if not yet indexed)"
           : query
             ? zh
               ? "无匹配结果"
@@ -3391,6 +3635,10 @@ export class PaperForgeFloatingOrb {
     }
     for (const t of this._copyFeedbackTimers) clearTimeout(t);
     this._copyFeedbackTimers = [];
+    this._opts.layerStack?.unregister(`${this._layerPrefix}:morph`);
+    this._opts.layerStack?.unregister(`${this._layerPrefix}:popover`);
+    this._opts.layerStack?.unregister(`${this._layerPrefix}:fanout`);
+    this._previouslyFocusedEl = null;
     this._detachMorphCaptureKeyDown();
     this._doc.removeEventListener("keydown", this._onDocKeyDown);
     this._doc.removeEventListener("pointerdown", this._onDocPointerDown);

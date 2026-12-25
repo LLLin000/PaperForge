@@ -966,6 +966,48 @@ function mapNativeEmbedHitToEvidence(
   };
 }
 
+export interface OrgFolderDto {
+  id: string;
+  parent_id: string | null;
+  name: string;
+  color: string;
+  sort_order: number;
+  path: string;
+  count: number;
+}
+
+export interface OrgTreeCountsDto {
+  total: number;
+  uncategorized: number;
+  missing_pdf: number;
+}
+
+export interface OrgTreeDto {
+  folders: OrgFolderDto[];
+  memberships: Record<string, string[]>;
+  counts: OrgTreeCountsDto;
+}
+
+export interface OrgFolderMutationDto {
+  folder: OrgFolderDto;
+  updated_notes?: number;
+  tree?: OrgTreeDto;
+}
+
+export interface OrgFolderDeleteDto {
+  deleted_ids: string[];
+  updated_notes?: number;
+  tree?: OrgTreeDto;
+}
+
+export interface OrgAssignResultDto {
+  folder_id: string;
+  added: number;
+  removed: number;
+  updated_notes?: number;
+  tree?: OrgTreeDto;
+}
+
 export interface BasePaperRowDto {
   zotero_key: string;
   citation_key?: string;
@@ -978,6 +1020,10 @@ export interface BasePaperRowDto {
   journal_partition?: string;
   domain: string;
   collections?: string[];
+  projects?: string[];
+  org_folder_ids?: string[];
+  abstract?: string;
+  doi?: string;
   has_pdf: boolean;
   do_ocr: boolean;
   analyze: boolean;
@@ -995,6 +1041,7 @@ export interface BasePaperRowDto {
   valid_vector_count?: number;
   main_note_path: string;
   pdf_path?: string;
+  pdf_paths?: string[];
   user_ann_count: number;
   agent_ann_count: number;
   memory_facet_count: number;
@@ -6716,6 +6763,162 @@ export class PaperForgeClient {
     return {
       launched: d.launched,
       kind: typeof d.kind === "string" ? d.kind : kind,
+    };
+  }
+
+  private _orgVaultParam(vault?: string): string | undefined {
+    const v =
+      vault?.trim() ||
+      this._vaultPath ||
+      (typeof this._transport.getVaultPath === "function"
+        ? String(this._transport.getVaultPath() ?? "").trim()
+        : "");
+    return v || undefined;
+  }
+
+  private _parseOrgTree(raw: unknown): OrgTreeDto | null {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const d = raw as Record<string, unknown>;
+    if (!Array.isArray(d.folders)) return null;
+    const rawCounts =
+      d.counts && typeof d.counts === "object"
+        ? (d.counts as Record<string, unknown>)
+        : {};
+    const rawMembers =
+      d.memberships &&
+      typeof d.memberships === "object" &&
+      !Array.isArray(d.memberships)
+        ? (d.memberships as Record<string, unknown>)
+        : {};
+    const memberships: Record<string, string[]> = {};
+    for (const [k, v] of Object.entries(rawMembers)) {
+      if (Array.isArray(v)) memberships[k] = v.map(String);
+    }
+    return {
+      folders: d.folders as OrgFolderDto[],
+      memberships,
+      counts: {
+        total: Number(rawCounts.total ?? 0),
+        uncategorized: Number(rawCounts.uncategorized ?? 0),
+        missing_pdf: Number(rawCounts.missing_pdf ?? 0),
+      },
+    };
+  }
+
+  /** Fetch Literature Organizer folder hierarchy, memberships & smart counts (`org.tree`). */
+  async orgTree(vault?: string): Promise<OrgTreeDto | null> {
+    const d = await this._rpcData(
+      "org.tree",
+      { vault: this._orgVaultParam(vault) },
+      10000
+    );
+    return this._parseOrgTree(d);
+  }
+
+  /** Create a project folder or subfolder in `paperforge.db` (`org.folder.create`). */
+  async orgFolderCreate(opts: {
+    name: string;
+    parent_id?: string | null;
+    color?: string;
+    vault?: string;
+  }): Promise<OrgFolderMutationDto | null> {
+    const d = await this._rpcData(
+      "org.folder.create",
+      {
+        vault: this._orgVaultParam(opts.vault),
+        name: opts.name.trim(),
+        parent_id: opts.parent_id ?? null,
+        color: opts.color ?? "",
+      },
+      10000
+    );
+    if (!d) return null;
+    const folder = (
+      d.folder && typeof d.folder === "object" ? d.folder : d
+    ) as OrgFolderDto;
+    if (!folder || typeof folder.id !== "string") return null;
+    return {
+      folder,
+      tree: this._parseOrgTree(d.tree) ?? undefined,
+    };
+  }
+
+  /** Rename or recolor a project folder and re-project Frontmatter `projects:` (`org.folder.rename`). */
+  async orgFolderRename(opts: {
+    id: string;
+    name: string;
+    color?: string;
+    vault?: string;
+  }): Promise<OrgFolderMutationDto | null> {
+    const d = await this._rpcData(
+      "org.folder.rename",
+      {
+        vault: this._orgVaultParam(opts.vault),
+        id: opts.id,
+        name: opts.name.trim(),
+        color: opts.color,
+      },
+      10000
+    );
+    if (!d) return null;
+    const folder = (
+      d.folder && typeof d.folder === "object" ? d.folder : d
+    ) as OrgFolderDto;
+    if (!folder || typeof folder.id !== "string") return null;
+    return {
+      folder,
+      updated_notes:
+        typeof d.updated_notes === "number" ? d.updated_notes : undefined,
+      tree: this._parseOrgTree(d.tree) ?? undefined,
+    };
+  }
+
+  /** Delete a project folder (cascades memberships only; never deletes papers) (`org.folder.delete`). */
+  async orgFolderDelete(
+    id: string,
+    vault?: string
+  ): Promise<OrgFolderDeleteDto | null> {
+    const d = await this._rpcData(
+      "org.folder.delete",
+      { vault: this._orgVaultParam(vault), id },
+      10000
+    );
+    if (!d) return null;
+    return {
+      deleted_ids: Array.isArray(d.deleted_ids)
+        ? d.deleted_ids.map(String)
+        : [id],
+      updated_notes:
+        typeof d.updated_notes === "number" ? d.updated_notes : undefined,
+      tree: this._parseOrgTree(d.tree) ?? undefined,
+    };
+  }
+
+  /** Batch-assign or remove papers in a project folder and sync Frontmatter `projects:` (`org.assign`). */
+  async orgAssign(opts: {
+    folder_id: string;
+    add_keys?: string[];
+    remove_keys?: string[];
+    vault?: string;
+  }): Promise<OrgAssignResultDto | null> {
+    const d = await this._rpcData(
+      "org.assign",
+      {
+        vault: this._orgVaultParam(opts.vault),
+        folder_id: opts.folder_id,
+        add_keys: opts.add_keys ?? [],
+        remove_keys: opts.remove_keys ?? [],
+      },
+      15000
+    );
+    if (!d) return null;
+    return {
+      folder_id: typeof d.folder_id === "string" ? d.folder_id : opts.folder_id,
+      added: Number(d.added ?? 0),
+      removed: Number(d.removed ?? 0),
+      updated_notes:
+        typeof d.updated_notes === "number" ? d.updated_notes : undefined,
+      tree: this._parseOrgTree(d.tree) ?? undefined,
     };
   }
 

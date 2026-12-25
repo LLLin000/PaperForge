@@ -45,53 +45,23 @@ const LANG: Record<string, Record<string, string>> = {
     api_key_missing: "Missing",
     api_key_set: "Entered",
     btn_install: "Open Setup Wizard",
-    btn_install_desc:
-      "Check whether the environment is ready, then open the step-by-step setup wizard",
-    btn_reconfig_desc:
-      "Open the setup wizard again to change directories, platform, or API keys",
-    complete_step1_desc:
-      'Press Ctrl+P and run "PaperForge: Open Main Panel", or click the PaperForge icon in the left sidebar.',
-    complete_step2_desc:
-      "In the main panel, click Sync Library to bring papers from Zotero into Obsidian and generate notes.",
-    complete_step3_desc:
-      "In the Obsidian Base view, mark do_ocr:true on papers, then run OCR in the main panel.",
-    complete_step4_desc:
-      'In Zotero, right-click the library or collection you want to sync -> Export -> Better BibTeX JSON -> enable "Keep updated".',
     copied: "Copied!",
-    copy_pf_deep_cmd: "Copy /pf-deep Command",
     desc: "Obsidian + Zotero literature pipeline. Sync papers, generate notes, run OCR, and read deeply in one place.",
     dir_base: "Paper table folder",
     dir_notes: "Literature notes folder",
     dir_resources: "Resources folder",
     dir_system: "System folder",
-    feat_agent_platform_desc:
-      "Select which agent platform to manage skills for.",
     feat_api_base_url: "API Base URL",
-    feat_api_base_url_desc:
-      "Custom OpenAI-compatible API endpoint. Leave empty for default.",
     feat_api_model: "API Model",
-    feat_api_model_desc: "Embedding model name for this endpoint.",
     feat_build_btn: "Build",
 
-    feat_memory_desc:
-      "The Memory Layer is the core data engine of PaperForge, powered by SQLite. It integrates literature metadata (papers, assets, aliases, reading events), provides FTS5 metadata search across titles, abstracts, authors, domains, and collections, and powers agent-context and paper-status. Always active — no toggle needed.",
     feat_memory_rebuild_done: "Memory DB rebuilt.",
     feat_openai_key: "OpenAI API Key",
-    feat_openai_key_desc:
-      "Used for API embedding calls. Model is defined below.",
-    feat_rebuild_vectors_desc:
-      "Rebuild all OCR fulltext vectors. Required after model or mode change.",
     feat_skills_desc: "Enable or disable individual research skills.",
     feat_skills_system:
       "System Skills ship with PaperForge and are updated alongside PaperForge.",
     field_paddleocr: "PaddleOCR API Key",
-    guide_ocr_desc:
-      "In the main panel, click Run OCR to extract full text and figures from PDFs for later reading and analysis.",
     guide_open: "Open Main Panel",
-    guide_open_desc:
-      "Open the main PaperForge panel to manage your literature.",
-    guide_sync_desc:
-      "After Better BibTeX JSON export is configured, click Sync Library to import papers from Zotero into Obsidian and generate notes automatically.",
     install_btn: "Start Install",
     install_complete: "Installation complete!",
     install_failed: "Installation failed: ",
@@ -107,19 +77,8 @@ const LANG: Record<string, Record<string, string>> = {
     orphan_none_selected: "No papers selected for deletion",
     orphan_select_all: "Select all",
     orphan_title: "Found {count} orphan paper(s)",
-    prep_bbt_desc: "In Zotero: Tools -> Add-ons -> install Better BibTeX.",
-    prep_export_desc:
-      'In Zotero, right-click the collection you want to sync -> Export Collection -> BetterBibTeX JSON -> enable "Keep updated" -> save the JSON file into the exports folder shown below. Obsidian Base views will use the JSON filename as the Base name:',
-    prep_key_desc: "Get your API key from https://aistudio.baidu.com/paddleocr",
-    prep_python_desc:
-      "Automatically provisioned on demand inside Obsidian — no manual installation or command line needed.",
-    prep_zotero_desc: "Install Zotero from https://www.zotero.org",
     run_in_agent: "Run in {0}",
-    runtime_health_desc:
-      "Check whether the installed paperforge Python package matches the plugin version and whether the deployed skill contract is current.",
     section_config: "Current Configuration",
-    section_prep_desc:
-      "Before first use, finish these 4 preparation items. Better BibTeX auto-export is configured after setup:",
     tab_overview: "Overview",
     tab_modules: "Modules",
     tab_storage: "Storage",
@@ -131,8 +90,6 @@ const LANG: Record<string, Record<string, string>> = {
     cc_appearance_lede:
       "Adjust theme palette, translucent surfaces, and motion preferences.",
     tab_maintenance: "Maintenance",
-    wizard_skip_ocr_desc:
-      "OCR will not be available until you configure a valid PaddleOCR API key. You can continue setup now and configure it later in Settings.",
     version_panel_title: "Version History",
     version_filter_placeholder: "Filter papers...",
     version_papers_count: "{n} papers",
@@ -452,15 +409,14 @@ const LANG: Record<string, Record<string, string>> = {
     dash_vectors_pending: "Semantic vectors pending",
     dash_build_vectors_btn: "Build vectors",
     index_need_ocr_service:
-      "Configure the Document Parsing (OCR) service in Settings first.",
+      "Configure Document Parsing (OCR) in Settings → OCR & Search first.",
     dash_config_missing:
-      "This vault is not configured yet. Run Setup (Settings → Foundation → Vault setup).",
+      "This vault is not configured yet. Open Settings → Zotero to connect your library.",
     dash_cli_unreachable:
-      "PaperForge Core did not answer. Finish Setup (Settings → Foundation) and retry.",
+      "PaperForge Core did not answer. Open Settings → Overview to check engine status and retry.",
     modal_pdf_badge: "PDF",
     modal_no_pdf_badge: "no PDF",
     modal_deselect_all: "Deselect all",
-    modal_delete_selected: "Delete {n} selected",
     modal_keep_all: "Keep all",
     modal_issue_title_label: "Title",
     modal_issue_body_label: "Body",
@@ -468,7 +424,7 @@ const LANG: Record<string, Record<string, string>> = {
       "Credentials, vault/Zotero paths, paper titles and paper content are excluded",
     backend_missing_title: "PaperForge Core not detected",
     backend_missing_body:
-      "Open Settings → Foundation and press “Install runtime”. PaperForge installs itself in the background; come back here when it is ready.",
+      "Open Settings → Overview to check or repair the local PaperForge Core engine, then return here.",
     backend_missing_btn: "Open Setup",
     mode_global: "Workspace",
     mode_paper: "Paper",
@@ -640,8 +596,6 @@ const LANG: Record<string, Record<string, string>> = {
     agent_fact_sessions_label: "Online sessions",
     agent_fact_sessions_value: "{count} online",
     agent_fact_vault_label: "This vault",
-    agent_auto_update_desc:
-      "Enabled — MCP binary and registered Agent Skills sync automatically across updates",
     agent_onboarding_copied:
       "Copied setup prompt. Paste it into your AI assistant — this panel shows 'Connected' only after the first handshake succeeds.",
     skills_system: "System Skills",
@@ -660,8 +614,6 @@ const LANG: Record<string, Record<string, string>> = {
     md_module_switcher: "Module",
     advanced_diagnostics: "Advanced Diagnostics",
     foundation_version: "PaperForge version",
-    md_foundation_legacy_migrate:
-      "Legacy API Keys (SecretStorage → OS Keyring)",
     foundation_migrate_btn: "Migrate API Keys",
     foundation_migrate_hint:
       "One-time move of Obsidian SecretStorage values into the system keyring.",
@@ -673,7 +625,6 @@ const LANG: Record<string, Record<string, string>> = {
     foundation_setup_btn: "Open Setup",
     runtime_next_step_hint:
       "Vault setup starts once the runtime is ready — install it first.",
-    ocr_configure_credential: "Configure OCR credential",
     setup_welcome: "Set up PaperForge",
     setup_desc:
       "Complete the required stages, then choose any optional capabilities you want to enable.",
@@ -744,19 +695,15 @@ const LANG: Record<string, Record<string, string>> = {
       "PaperForge reads this folder; it never modifies Zotero's database.",
     setup_library_save_sync: "Save and sync",
     setup_step_zotero: "Choose your Zotero data directory",
-    setup_step_bbt: "Export the library as Better BibTeX JSON",
     setup_step_done: "Done",
     setup_step_todo: "Current step",
     setup_step_edit: "Edit",
-    setup_step_zotero_desc: "The folder Zotero stores its database in.",
     setup_step_zotero_placeholder: "Zotero data directory path",
     setup_zotero_browse: "Browse folder…",
     setup_zotero_use_default: "Fill default (~/Zotero)",
     setup_zotero_progfiles_warn:
       "Warning: this looks like the Zotero program install folder, not your Zotero Data Directory (which contains zotero.sqlite and storage/). Check Zotero → Settings → Advanced → Files and Folders → Data Directory Location.",
-    setup_step_bbt_desc: "Export into the folder below and keep it updated.",
     setup_step_verify_title: "Configure folders",
-    setup_step_verify_desc: "Check the folders, then save.",
     folder_help_system: "Indexes and logs.",
     folder_help_resources: "PDF and image copies PaperForge keeps.",
     folder_help_notes: "The literature notes it writes.",
@@ -806,13 +753,7 @@ const LANG: Record<string, Record<string, string>> = {
     help_support_desc:
       "Copies module states and version identifiers without secrets, content, identity, absolute paths, or raw logs.",
     help_copy: "Copy Support Diagnostic",
-    help_documentation_desc:
-      "Open the project guide for setup, workflows, and troubleshooting.",
     help_open_documentation: "Open PaperForge Documentation",
-    help_release_notes_desc:
-      "Installed version: {version}. See GitHub for the complete change history.",
-    help_load_error:
-      "Failed to load help content. Check your internet connection.",
     help_section_load_failed:
       "This section could not be loaded. The other sections and Copy Support Diagnostic above remain available.",
     help_retry_section: "Retry loading this section",
@@ -821,9 +762,7 @@ const LANG: Record<string, Record<string, string>> = {
     foundation_python_packages: "Runtime Dependencies",
 
     foundation_paddle_key: "PaddleOCR API Key",
-    foundation_paddle_missing: "Not configured — required for OCR extraction",
     foundation_openai_key: "OpenAI API Key",
-    foundation_openai_missing: "Not configured — required for Smart Retrieval",
     foundation_python: "Managed Python Runtime",
     foundation_vault_structure: "Vault folders",
     foundation_vault_missing: "Missing — create the vault folders",
@@ -858,15 +797,7 @@ const LANG: Record<string, Record<string, string>> = {
     cc_state_missing_input: "Missing Input",
     cc_state_needs_action: "Needs Action",
     cc_action_setup: "Open Setup Wizard",
-    setup_bbt_desc:
-      "Export your Zotero library as Better BibTeX JSON (File → Export Library → Better BibTeX JSON), then drop the file below or click to select it.",
     setup_bbt_open_folder: "Open folder",
-    setup_bbt_step1_desc:
-      "In Zotero, go to Tools → Add-ons, search for Better BibTeX and install it. If you cannot find it, download from: https://github.com/retorquere/zotero-better-bibtex/releases/tag/v9.0.50",
-    setup_bbt_step2_desc:
-      "Right-click your library or collection → Export Library… → choose 'Better BibTeX JSON' format. Check 'Keep updated'.",
-    setup_bbt_step3_desc:
-      "Point the export destination to the folder shown above. Once saved, click 'Detect'.",
     cc_action_probe: "Check",
     cc_action_set_config: "Set Config",
     cc_action_update: "Update",
@@ -1069,14 +1000,10 @@ const LANG: Record<string, Record<string, string>> = {
     ocr_ws_status_queued: "Queued (saved state)",
     ocr_ws_detail_restore_done: "Restored backup {label}",
     next_action_done: "Follow-up completed",
-    next_action_cancel: "Later",
     ocr_ws_restore_unavailable: "No backup versions available",
-    ocr_ws_restore_confirm_title: "Restore displayed fulltext",
     ocr_ws_restore_confirm_body:
       "This overwrites render/fulltext.md with the selected version. OCR structure, indexes, memory units, and vectors are NOT affected. Continue?",
     ocr_ws_restore_confirm_btn: "Restore displayed fulltext",
-    ocr_ws_restore_desc:
-      "Select a version to restore for this paper. The current fulltext will be replaced.",
     ocr_ws_restore_current: "current",
     ocr_ws_restore_btn: "Restore",
     ocr_ws_restore_versions: "Versions",
@@ -1248,8 +1175,6 @@ const LANG: Record<string, Record<string, string>> = {
       "Skip spring transitions and tactile press micro-scales.",
     // ── Parity backfill (previously ZH-only or missing keys) ──
     feat_build_complete: "Vector build complete.",
-    feat_install_deps_desc:
-      "Install dependencies required for Smart Retrieval.",
     error_versions_load_failed: "Failed to load version history",
     migrate_done: "Vector backend migrated to sqlite-vec",
     migrate_failed: "Migration failed",
@@ -1268,6 +1193,13 @@ const LANG: Record<string, Record<string, string>> = {
     err_human_config_migration_required:
       "Legacy PaperForge 1.x configuration detected. Upgrade configuration before switching providers.",
     err_secret_save_failed: "Failed to save API key: {reason}",
+    err_config_save_failed: "Failed to save setting: {reason}",
+    err_human_api_key_missing:
+      "API key is not configured. Enter your key above and save first.",
+    err_human_local_conn_refused:
+      "Local service port refused connection (service not listening). Start Ollama or verify the Base URL.",
+    err_human_model_not_found_named:
+      "Model “{model}” was not found on this provider. Click Fetch to pick an available model.",
     config_migration_banner_title: "Legacy configuration detected (1.x → 2.0)",
     config_migration_banner_desc:
       "Your existing PaperForge 1.x configuration needs a one-click upgrade before changing providers or saving new settings. Your notes and PDFs remain untouched.",
@@ -1327,12 +1259,6 @@ const LANG: Record<string, Record<string, string>> = {
       "PaperForge is auto-repairing the engine. If this repeats, add the folder below to your Windows Security exclusion list:",
     main_defender_copy_path: "Copy Folder Path",
     main_defender_path_copied: "Exclusion folder path copied to clipboard.",
-    main_first_open_engine_missing:
-      "PaperForge plugin is enabled — the local compute engine still needs installing. Open Settings → PaperForge to install it and connect Zotero.",
-    main_first_open_open_setup: "Set up now",
-    main_first_open_open_settings: "Open settings",
-    main_new_vault_connect_zotero:
-      "The local compute engine is available — open Settings → PaperForge to connect this vault's Zotero library (nothing synced yet).",
     main_activity_heal: "Organizing legacy library structure in background",
     main_autosync_failed_title: "Background Zotero sync paused due to an error",
     main_autosync_retry: "Retry Sync",
@@ -1629,7 +1555,6 @@ const LANG: Record<string, Record<string, string>> = {
       "{count} orphan paper workspace(s) found (removed from Zotero)",
     orphan_banner_btn: "Review & Clean Up",
     // ── OCR Workspace ──
-    ocr_ws_reset_canonical: "Reset to Latest Canonical Fulltext",
     ocr_ws_reset_done: "Reset to latest canonical fulltext.",
     ocr_ws_reset_failed: "Failed to reset fulltext: {detail}",
     ocr_ws_restore_failed: "Failed to restore version: {detail}",
@@ -1852,8 +1777,6 @@ const LANG: Record<string, Record<string, string>> = {
     embed_confirm_title: "Build vector retrieval index",
     embed_confirm_body:
       "Generate or update vector embeddings for all OCR-completed papers in the library.",
-    help_offline_manual_note:
-      "Online documentation could not be loaded. Use Copy Support Diagnostic above or open the user manual directly.",
     agent_state_unconnected: "Not Connected",
     agent_state_configured_idle: "Configured · Waiting",
     agent_state_standby: "Connected ({client}) · Standby",
@@ -1970,45 +1893,23 @@ const LANG: Record<string, Record<string, string>> = {
     api_key_missing: "未配置",
     api_key_set: "已配置",
     btn_install: "打开安装向导",
-    btn_install_desc: "自动检测 Python + 前置环境，通过后打开分步安装向导",
-    btn_reconfig_desc: "重新运行安装向导，修改目录或密钥配置",
-    complete_step1_desc:
-      "Ctrl+P → 输入 PaperForge: Open Dashboard，或点左侧书本图标",
-    complete_step2_desc:
-      "Dashboard 中点 Sync Library，从 Zotero 拉取文献生成笔记",
-    complete_step3_desc: "Dashboard 中点 Run OCR，提取 PDF 全文与图表",
-    complete_step4_desc:
-      '在 Zotero 中，右键要同步的文献库/分类 → 导出 → Better BibTeX JSON → 启用"保持更新"。',
     copied: "已复制！",
-    copy_pf_deep_cmd: "复制 /pf-deep 命令",
     desc: "Obsidian + Zotero 文献管理流水线。自动同步文献、生成笔记、OCR 提取全文，一站式文献精读工作流。",
     dir_base: "文献表格目录",
     dir_notes: "文献笔记目录",
     dir_resources: "资源目录",
     dir_system: "系统目录",
-    feat_agent_platform_desc: "选择要管理的 Agent 平台。",
     feat_api_base_url: "API 地址",
-    feat_api_base_url_desc: "自定义 OpenAI 兼容 API 端点。留空使用默认地址。",
     feat_api_model: "API 模型",
-    feat_api_model_desc: "该端点使用的嵌入模型名称。",
     feat_build_btn: "构建",
     feat_build_complete: "向量构建完成。",
-    feat_memory_desc:
-      "记忆层是 PaperForge 的核心数据引擎，基于 SQLite 构建。它整合了文献元数据（论文、资源文件、别名、阅读事件），支持 FTS5 元数据检索（标题、摘要、作者、domain、collection），并为 agent-context 和 paper-status 命令提供数据支撑。始终运行，无需手动开启。",
     feat_memory_rebuild_done: "记忆数据库重建完成。",
     feat_openai_key: "OpenAI API Key",
-    feat_openai_key_desc: "用于 API 嵌入调用，模型在下方定义。",
-    feat_rebuild_vectors_desc:
-      "重建所有 OCR 全文向量。更换模型或模式后需要重建。",
     feat_skills_desc: "按需开启或关闭单条研究技能。",
     feat_skills_system:
       "系统技能随 PaperForge 一同发布，会跟随 PaperForge 版本更新。",
     field_paddleocr: "PaddleOCR API 密钥",
-    guide_ocr_desc: "Dashboard 中点 Run OCR，提取 PDF 全文与图表",
     guide_open: "打开 Dashboard",
-    guide_open_desc:
-      "Ctrl+P → 输入 PaperForge: Open Dashboard，或点左侧书本图标",
-    guide_sync_desc: "Dashboard 中点 Sync Library，从 Zotero 拉取文献生成笔记",
     install_btn: "开始安装",
     install_complete: "安装完成",
     install_failed: "安装失败：",
@@ -2024,18 +1925,8 @@ const LANG: Record<string, Record<string, string>> = {
     orphan_none_selected: "未选择任何文献",
     orphan_select_all: "全选",
     orphan_title: "发现 {count} 篇残留文献",
-    prep_bbt_desc: "Zotero → 工具 → 插件 → 安装 Better BibTeX",
-    prep_export_desc:
-      "右键文献子分类 → 导出分类 → BetterBibTeX JSON → 勾选保持更新 → 导出到（JSON 文件名即为 Base 名）：",
-    prep_key_desc: "从 https://aistudio.baidu.com/paddleocr 获取 API 密钥",
-    prep_python_desc:
-      "无需手动安装 Python 或打开终端，在设置页点击「安装」即可自动就绪。",
-    prep_zotero_desc: "安装 Zotero (https://www.zotero.org)",
     run_in_agent: "在 {0} 中运行",
-    runtime_health_desc:
-      "检查插件与 Python 运行时版本的匹配情况，并确认已部署的 skill contract 是否为当前版本。",
     section_config: "当前配置",
-    section_prep_desc: "首次使用前，请依次完成以下准备：",
     tab_overview: "概览",
     tab_modules: "模块配置",
     tab_storage: "存储空间",
@@ -2046,8 +1937,6 @@ const LANG: Record<string, Record<string, string>> = {
     cc_appearance_heading: "外观与体验",
     cc_appearance_lede: "按个人偏好调整配色风格、磨砂质感与动画效果。",
     tab_maintenance: "维护",
-    wizard_skip_ocr_desc:
-      "OCR 功能在配置有效的 PaddleOCR API 密钥之前不可用。您可以继续完成设置，稍后在设置中配置。",
     version_panel_title: "版本历史",
     version_filter_placeholder: "搜索论文...",
     version_papers_count: "{n} 篇论文",
@@ -2154,23 +2043,21 @@ const LANG: Record<string, Record<string, string>> = {
     dash_vectors_building: "正在后台补全语义向量…",
     dash_vectors_pending: "待补全语义向量",
     dash_build_vectors_btn: "补全向量",
-    index_need_ocr_service:
-      "请先在 设置 → 科研计算服务 中配置文献解析服务 (OCR)",
+    index_need_ocr_service: "请先在 设置 → 解析与检索 中配置文献解析服务 (OCR)",
     dash_config_missing:
-      "当前文献库尚未配置。请完成设置（设置 → 基础环境 → 库配置）。",
+      "当前文献库尚未配置。请打开「设置 → Zotero」连接文献库。",
     dash_cli_unreachable:
-      "PaperForge Core 未响应。请先完成设置（设置 → 基础环境）后重试。",
+      "PaperForge 内核暂未响应。请打开「设置 → 概览」检查内核状态后重试。",
     modal_pdf_badge: "PDF",
     modal_no_pdf_badge: "无 PDF",
     modal_deselect_all: "全部取消选择",
-    modal_delete_selected: "删除选中的 {n} 项",
     modal_keep_all: "全部保留",
     modal_issue_title_label: "标题",
     modal_issue_body_label: "正文",
     modal_redaction_scope: "已排除凭据、库/Zotero 路径、论文标题与正文",
-    backend_missing_title: "未检测到 PaperForge Core",
+    backend_missing_title: "未检测到 PaperForge 内核",
     backend_missing_body:
-      "打开 设置 → 基础环境，点「安装运行环境」。PaperForge 会在后台自行安装，就绪后回到这里继续。",
+      "请打开「设置 → 概览」检查或修复本地内核，就绪后回到这里继续。",
     backend_missing_btn: "打开设置",
     mode_global: "全局",
     mode_paper: "单篇",
@@ -2471,8 +2358,6 @@ const LANG: Record<string, Record<string, string>> = {
     agent_fact_sessions_label: "在线会话",
     agent_fact_sessions_value: "{count} 个在线",
     agent_fact_vault_label: "当前文献库",
-    agent_auto_update_desc:
-      "已开启 — 插件升级时自动更新 MCP 二进制，并同步未魔改的 Agent Skill 副本",
     agent_onboarding_copied:
       "已复制接入指令。粘贴到你的 AI 助手后，只有首次握手成功才会显示已连接。",
     skills_system: "系统 Skills",
@@ -2490,7 +2375,6 @@ const LANG: Record<string, Record<string, string>> = {
     md_module_switcher: "模块",
     advanced_diagnostics: "高级诊断",
     foundation_version: "PaperForge 版本",
-    md_foundation_legacy_migrate: "旧版 API 密钥（SecretStorage → 系统凭据库）",
     foundation_migrate_btn: "迁移旧版密钥",
     foundation_migrate_hint:
       "把 Obsidian SecretStorage 里的旧值一次性搬进系统钥匙串。",
@@ -2501,8 +2385,6 @@ const LANG: Record<string, Record<string, string>> = {
     foundation_setup_btn: "打开配置向导",
     runtime_next_step_hint:
       "运行环境就绪后才会出现库配置这一步——请先安装运行环境。",
-    ocr_configure_credential: "配置 OCR 凭据",
-    feat_install_deps_desc: "安装智能检索所需的依赖项。",
     setup_welcome: "设置 PaperForge",
     setup_desc: "完成必需阶段，然后选择需要启用的可选功能。",
     setup_stage_1: "了解 PaperForge",
@@ -2566,19 +2448,15 @@ const LANG: Record<string, Record<string, string>> = {
       "在 Zotero 里找：编辑 → 设置 → 高级 → 文件和文件夹 → 数据目录。PaperForge 只读取它。",
     setup_library_save_sync: "保存并同步",
     setup_step_zotero: "选择 Zotero 数据目录",
-    setup_step_bbt: "导出 Better BibTeX JSON",
     setup_step_done: "已完成",
     setup_step_todo: "当前步骤",
     setup_step_edit: "修改",
-    setup_step_zotero_desc: "Zotero 存放数据库的文件夹。",
     setup_step_zotero_placeholder: "Zotero 数据目录路径",
     setup_zotero_browse: "选择文件夹…",
     setup_zotero_use_default: "填入默认 (~/Zotero)",
     setup_zotero_progfiles_warn:
       "提示：当前路径看起来像是 Zotero 软件安装目录，而不是「数据目录」（正常数据目录通常在用户目录下，里面有 zotero.sqlite 和 storage 文件夹）。请在 Zotero 的 编辑 → 设置 → 高级 → 文件和文件夹 → 数据目录位置 中查看正确路径。",
-    setup_step_bbt_desc: "导出到下面的文件夹，并保持更新。",
     setup_step_verify_title: "配置文件夹",
-    setup_step_verify_desc: "确认文件夹后保存。",
     folder_help_system: "索引与日志。",
     folder_help_resources: "PaperForge 保存的 PDF 与图片副本。",
     folder_help_notes: "它生成的文献笔记。",
@@ -2622,10 +2500,7 @@ const LANG: Record<string, Record<string, string>> = {
     help_support_desc:
       "仅复制模块状态和版本标识，不包含密钥、内容、身份、绝对路径或原始日志。",
     help_copy: "复制支持诊断",
-    help_documentation_desc: "打开项目指南，查看设置、工作流程和故障排除说明。",
     help_open_documentation: "打开 PaperForge 文档",
-    help_release_notes_desc:
-      "当前安装版本：{version}。完整变更记录请查看 GitHub。",
     support_diagnostic_copied: "支持诊断已复制。",
     support_diagnostic_copy_failed:
       "剪贴板访问被拒绝。请在下方选择并复制诊断文本。",
@@ -2669,7 +2544,6 @@ const LANG: Record<string, Record<string, string>> = {
     help_section_faq: "常见问题",
     help_section_support: "支持",
     migration_banner_title: "凭据迁移通知",
-    help_load_error: "无法加载帮助内容。请检查网络连接。",
     help_section_load_failed:
       "此章节加载失败。其他章节与上方“复制支持诊断”仍可使用。",
     help_retry_section: "重试加载此章节",
@@ -2677,9 +2551,7 @@ const LANG: Record<string, Record<string, string>> = {
     retrieval_internal_error: "发生内部错误",
     foundation_python_packages: "运行时依赖",
     foundation_paddle_key: "PaddleOCR API 密钥",
-    foundation_paddle_missing: "未配置 — OCR 提取需要此密钥",
     foundation_openai_key: "OpenAI API 密钥",
-    foundation_openai_missing: "未配置 — 智能检索需要此密钥",
     foundation_python: "受管 Python 运行环境",
     foundation_vault_structure: "库内文件夹",
     foundation_vault_missing: "缺少 — 请创建库内文件夹",
@@ -2723,15 +2595,7 @@ const LANG: Record<string, Record<string, string>> = {
     action_foundation_update: "更新 PaperForge",
     action_foundation_repair: "修复运行环境",
     action_help_restore: "恢复帮助内容",
-    setup_bbt_desc:
-      "从 Zotero 导出 Better BibTeX JSON（文件 → 导出文献库 → Better BibTeX JSON），然后把文件拖到下方或点击选择。",
     setup_bbt_open_folder: "打开文件夹",
-    setup_bbt_step1_desc:
-      "在 Zotero 中打开 工具 → 插件，搜索 Better BibTeX 并安装。如果搜索不到，请从以下地址下载：https://github.com/retorquere/zotero-better-bibtex/releases/tag/v9.0.50",
-    setup_bbt_step2_desc:
-      "右键文献库或分类 → 导出文献库… → 选择「Better BibTeX JSON」格式。勾选「Keep updated」，以后 Zotero 有变化时会自动重新导出。",
-    setup_bbt_step3_desc:
-      "将导出目标指向上方显示的文件夹。保存后点击「检测」。",
     cc_reason_installation_ready: "PaperForge 环境已正确配置。",
     cc_reason_action_available: "可以继续",
     cc_reason_credential_missing: "缺少凭据，请先配置 API 密钥。",
@@ -2893,14 +2757,11 @@ const LANG: Record<string, Record<string, string>> = {
     ocr_ws_restore_diff_title: "当前 vs {v} 的变化",
     ocr_ws_restore_no_diff: "无差异",
     ocr_ws_restore_back: "返回预览",
-    ocr_ws_restore_desc: "选择要恢复的版本。当前的全文将被替换。",
     ocr_ws_restore_current: "当前",
     ocr_ws_restore_btn: "恢复",
     ocr_ws_detail_restore_done: "已恢复备份 {label}",
     next_action_done: "后续动作已完成",
-    next_action_cancel: "稍后",
     ocr_ws_restore_unavailable: "没有可用的备份版本",
-    ocr_ws_restore_confirm_title: "恢复展示全文文本",
     ocr_ws_restore_confirm_body:
       "将用所选版本的 fulltext.md 覆盖 render/fulltext.md。OCR 结构、索引、记忆与向量均不受影响。继续？",
     ocr_ws_restore_confirm_btn: "恢复展示全文",
@@ -3079,6 +2940,13 @@ const LANG: Record<string, Record<string, string>> = {
     err_human_config_migration_required:
       "检测到旧版 PaperForge 配置（1.x），请先一键升级配置后再修改服务商。",
     err_secret_save_failed: "保存密钥失败：{reason}",
+    err_config_save_failed: "保存配置失败：{reason}",
+    err_human_api_key_missing:
+      "尚未配置 API 密钥，请先在上方填写并保存密钥后再测试。",
+    err_human_local_conn_refused:
+      "本地服务端口未启动（连接被拒绝）。请先启动 Ollama 或检查自定义 Base URL。",
+    err_human_model_not_found_named:
+      "当前服务商未找到模型「{model}」，请点击「↻ 拉取模型」选择可用模型。",
     config_migration_banner_title: "检测到旧版配置（1.x → 2.0）",
     config_migration_banner_desc:
       "您当前的 PaperForge 1.x 配置需要一键升级为 2.0 格式后，才能修改服务商或保存新设置。您的笔记与 PDF 不会受到任何影响。",
@@ -3128,12 +2996,6 @@ const LANG: Record<string, Record<string, string>> = {
       "PaperForge 正在尝试自动修复。如反复出现，请将下方目录加入 Windows 安全中心排除项：",
     main_defender_copy_path: "复制目录路径",
     main_defender_path_copied: "已复制排除目录路径到剪贴板。",
-    main_first_open_engine_missing:
-      "插件已启用，还需安装本地引擎 — 打开「设置 → PaperForge」即可安装并连接 Zotero。",
-    main_first_open_open_setup: "立即设置",
-    main_first_open_open_settings: "打开设置",
-    main_new_vault_connect_zotero:
-      "本地计算引擎已可用 — 打开「设置 → PaperForge」即可连接当前库的 Zotero 文献库（尚未同步）。",
     main_activity_heal: "正在后台整理历史文献结构",
     main_autosync_failed_title: "后台自动同步 Zotero 暂时受阻",
     main_autosync_retry: "立即重试同步",
@@ -3408,7 +3270,6 @@ const LANG: Record<string, Record<string, string>> = {
     orphan_banner_title: "发现 {count} 个已从 Zotero 移除的本地残留文献目录",
     orphan_banner_btn: "查看并清理",
     // ── OCR Workspace ──
-    ocr_ws_reset_canonical: "切回最新规范全文",
     ocr_ws_reset_done: "已切回最新规范全文。",
     ocr_ws_reset_failed: "重置全文失败：{detail}",
     ocr_ws_restore_failed: "版本恢复失败：{detail}",
@@ -3623,8 +3484,6 @@ const LANG: Record<string, Record<string, string>> = {
     cmd_cat_maintenance: "维护",
     embed_confirm_title: "构建向量检索索引",
     embed_confirm_body: "为文献库中已完成 OCR 的论文生成或更新向量检索索引。",
-    help_offline_manual_note:
-      "无法加载在线帮助文档。请使用下方的“复制支持诊断”按钮或直接打开离线/在线使用手册。",
     agent_state_unconnected: "未接入 AI 助手",
     agent_state_configured_idle: "已配置 · 等待首次握手",
     agent_state_standby: "已接入（{client}）· 待机中",
@@ -3706,6 +3565,7 @@ export type LanguagePreference = "auto" | "en" | "zh";
 const LANG_PREF_STORAGE_KEY = "paperforge:language-preference";
 
 let T: Record<string, string> | null = null;
+let _autoT: Record<string, string> | null = null;
 let _languagePreference: LanguagePreference | null = null;
 let _boundApp: App | null = null;
 
@@ -3754,15 +3614,15 @@ export function langFromApp(app?: App | null): "zh" | "en" {
   try {
     const vault = app?.vault as unknown as Record<string, unknown> | undefined;
     if (vault && typeof vault.getConfig === "function") {
-      const l = vault.getConfig("language") as string;
-      if (l && String(l).startsWith("zh")) return "zh";
+      const l = String(vault.getConfig("language") ?? "").trim();
+      if (l) return l.startsWith("zh") ? "zh" : "en";
     }
   } catch {}
   try {
     const gl = (obsidian as unknown as Record<string, unknown>)["getLanguage"];
     if (typeof gl === "function") {
-      const l = (gl as () => unknown)();
-      if (typeof l === "string" && l.startsWith("zh")) return "zh";
+      const l = String((gl as () => unknown)() ?? "").trim();
+      if (l) return l.startsWith("zh") ? "zh" : "en";
     }
   } catch {}
   try {
@@ -3770,12 +3630,14 @@ export function langFromApp(app?: App | null): "zh" | "en" {
       loadLocalStorage?: (key: string) => unknown;
     } | null;
     if (typeof appAny?.loadLocalStorage === "function") {
-      const l = appAny.loadLocalStorage("language");
-      if (typeof l === "string" && l.startsWith("zh")) return "zh";
+      const l = String(appAny.loadLocalStorage("language") ?? "").trim();
+      if (l) return l.startsWith("zh") ? "zh" : "en";
     }
   } catch {}
   try {
-    const language = document.documentElement.lang || navigator.language;
+    const language = String(
+      document.documentElement.lang || navigator.language || ""
+    ).trim();
     if (language && language.startsWith("zh")) return "zh";
   } catch {}
   return "en";
@@ -3803,12 +3665,14 @@ export function setLanguagePreference(
   writePersistedLanguagePreference(normalized);
   const resolved: "en" | "zh" =
     normalized === "auto" ? langFromApp(app ?? _boundApp) : normalized;
+  _autoT = null;
   T = resolved === "zh" ? LANG.zh : LANG.en;
   return resolved;
 }
 
 export function setLanguage(app: App, override = ""): void {
   _boundApp = app;
+  _autoT = null;
   const trimmed = String(override || "").trim();
   if (trimmed && trimmed.toLowerCase() !== "auto") {
     const pref = normalizeLanguagePreference(trimmed);
@@ -3836,5 +3700,6 @@ export function getLanguage(app?: App): "en" | "zh" {
 }
 
 export function t(key: string): string {
-  return (T && T[key]) || LANG.en[key] || key;
+  const dict = T ?? (_autoT ??= getActiveLang() === "zh" ? LANG.zh : LANG.en);
+  return dict[key] || LANG.en[key] || key;
 }

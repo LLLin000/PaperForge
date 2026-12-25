@@ -284,6 +284,7 @@ interface RawRun {
   b: number;
   fontH: number;
   hasEOL: boolean;
+  isRotated?: boolean;
 }
 
 interface StreamLine {
@@ -295,6 +296,7 @@ interface StreamLine {
   medH: number;
   runs: RawRun[];
   flowClass: SelectionFlowClass;
+  isRotated?: boolean;
 }
 
 interface ColumnBucket {
@@ -347,13 +349,15 @@ function groupStreamLines(
     r: number;
     b: number;
     medH: number;
+    isRotated: boolean;
   }> = [];
 
   for (const r of rawRuns) {
     const rH = r.b - r.t;
     const rCy = (r.t + r.b) / 2;
+    const rRot = Boolean(r.isRotated);
     const cur = rawLines[rawLines.length - 1];
-    if (cur) {
+    if (cur && cur.isRotated === rRot && !rRot) {
       const maxH = Math.max(cur.refH, rH);
       const yTol = Math.max(0.004, maxH * 0.55);
       const refFontX = cur.refH * aspect;
@@ -389,6 +393,7 @@ function groupStreamLines(
       r: r.r,
       b: r.b,
       medH: rH,
+      isRotated: rRot,
     });
   }
 
@@ -398,6 +403,7 @@ function groupStreamLines(
       rl.runs.map((x) => x.b - x.t),
       rl.medH || 0.015
     );
+    const isEdgeStrip = rl.r <= 0.065 || rl.l >= 0.935;
     return {
       l: rl.l,
       t: rl.t,
@@ -406,21 +412,24 @@ function groupStreamLines(
       cy: (rl.t + rl.b) / 2,
       medH,
       runs: rl.runs,
-      flowClass: "body",
+      flowClass: rl.isRotated || isEdgeStrip ? "header_footer" : "body",
+      isRotated: rl.isRotated,
     };
   });
 
   // Tag isolated top/bottom running headers & page numbers (`selection-flow.mjs` principle)
   for (let i = 0; i < lines.length; i++) {
     const f = lines[i];
-    const nearMargin = f.b <= 0.065 || f.t >= 0.935;
-    if (!nearMargin || f.b - f.t > 0.035) continue;
+    if (f.flowClass === "header_footer") continue;
+    const nearMargin = f.b <= 0.085 || f.t >= 0.92;
+    if (!nearMargin || f.b - f.t > 0.04) continue;
     const hasCloseBodyNeighbor = lines.some(
       (other, j) =>
         j !== i &&
-        !(other.b <= 0.065 || other.t >= 0.935) &&
-        ((f.b <= 0.065 && other.t - f.b <= f.medH * 1.2) ||
-          (f.t >= 0.935 && f.t - other.b <= f.medH * 1.2))
+        other.flowClass !== "header_footer" &&
+        !(other.b <= 0.085 || other.t >= 0.92) &&
+        ((f.b <= 0.085 && other.t - f.b <= f.medH * 1.2) ||
+          (f.t >= 0.92 && f.t - other.b <= f.medH * 1.2))
     );
     if (!hasCloseBodyNeighbor) {
       f.flowClass = "header_footer";
@@ -428,6 +437,82 @@ function groupStreamLines(
   }
 
   return lines;
+}
+
+function isStreamSpatiallyScrambled(streamLines: StreamLine[]): boolean {
+  let backJumps = 0;
+  let prev: StreamLine | null = null;
+  for (const ln of streamLines) {
+    if (ln.flowClass === "header_footer") continue;
+    if (prev) {
+      const sameCorridor =
+        Math.min(ln.r, prev.r) - Math.max(ln.l, prev.l) > 0.04;
+      if (sameCorridor && ln.t < prev.t - 0.12) {
+        backJumps++;
+        if (backJumps >= 2) return true;
+      }
+    }
+    prev = ln;
+  }
+  return false;
+}
+
+function sortLinesSpatially(streamLines: StreamLine[]): StreamLine[][] {
+  const cmpY = (a: StreamLine, b: StreamLine) =>
+    Math.abs(a.t - b.t) <= Math.min(a.medH, b.medH) * 0.4
+      ? a.l - b.l
+      : a.t - b.t;
+  const body = streamLines.filter((l) => l.flowClass !== "header_footer");
+  const hf = streamLines
+    .filter((l) => l.flowClass === "header_footer")
+    .sort(cmpY);
+
+  let nLeft = 0;
+  let nRight = 0;
+  for (const l of body) {
+    if (l.r <= 0.52 && l.r - l.l < 0.48) nLeft++;
+    else if (l.l >= 0.48 && l.r - l.l < 0.48) nRight++;
+  }
+  const twoCol = nLeft >= 3 && nRight >= 3;
+  const groups: StreamLine[][] = [];
+  if (!twoCol) {
+    if (body.length > 0) groups.push([...body].sort(cmpY));
+  } else {
+    const sorted = [...body].sort(cmpY);
+    let bandL: StreamLine[] = [];
+    let bandR: StreamLine[] = [];
+    let fullBand: StreamLine[] = [];
+    const flushCols = () => {
+      if (bandL.length > 0) {
+        groups.push(bandL.sort(cmpY));
+        bandL = [];
+      }
+      if (bandR.length > 0) {
+        groups.push(bandR.sort(cmpY));
+        bandR = [];
+      }
+    };
+    const flushFull = () => {
+      if (fullBand.length > 0) {
+        groups.push(fullBand.sort(cmpY));
+        fullBand = [];
+      }
+    };
+    for (const ln of sorted) {
+      if (ln.l < 0.4 && ln.r > 0.6) {
+        flushCols();
+        fullBand.push(ln);
+      } else {
+        flushFull();
+        if ((ln.l + ln.r) * 0.5 < 0.5) bandL.push(ln);
+        else bandR.push(ln);
+      }
+    }
+    flushFull();
+    flushCols();
+  }
+  if (hf.length > 0) groups.push(hf);
+  return groups;
 }
 
 /**
@@ -638,7 +723,8 @@ function joinRunsText(runs: TextRun[]): string {
  */
 export function buildPageTextModel(
   textContent: PdfTextContentLike,
-  viewport: PdfViewportLike
+  viewport: PdfViewportLike,
+  opts?: { spatialSort?: boolean }
 ): PageTextModel {
   const pageWidth = Math.max(1, viewport.width);
   const pageHeight = Math.max(1, viewport.height);
@@ -707,6 +793,12 @@ export function buildPageTextModel(
 
     if (rightPx <= leftPx || botPx <= topPx) continue;
 
+    const isRotated = Boolean(
+      (tx && tx.length >= 4 && Math.abs(tx[1]) > Math.abs(tx[0]) * 1.5) ||
+      item.dir === "ttb" ||
+      styleMeta?.vertical
+    );
+
     rawRuns.push({
       str,
       l: clamp01(leftPx / pageWidth),
@@ -715,6 +807,7 @@ export function buildPageTextModel(
       b: clamp01(botPx / pageHeight),
       fontH: fontHPx / pageHeight,
       hasEOL: Boolean(item.hasEOL),
+      ...(isRotated ? { isRotated: true } : {}),
     });
   }
 
@@ -722,10 +815,13 @@ export function buildPageTextModel(
     return { pageWidth, pageHeight, runs: [], lines: [], plainText: "" };
   }
 
-  // Stage B-D: Preserve native PDF.js stream order, only de-interleaving
-  // contiguous same-baseline multi-column rows.
+  // Stage B-D: Preserve native PDF.js stream order unless translated/scrambled,
+  // in which case spatially sort body columns & isolate header/footer/margins.
   const streamLines = groupStreamLines(rawRuns, pageWidth, pageHeight);
-  const columnGroups = orderStreamLinesSurgically(streamLines);
+  const columnGroups =
+    opts?.spatialSort || isStreamSpatiallyScrambled(streamLines)
+      ? sortLinesSpatially(streamLines)
+      : orderStreamLinesSurgically(streamLines);
 
   const runs: TextRun[] = [];
   const lines: TextLine[] = [];
@@ -1557,4 +1653,67 @@ export function resolveTranslatedHeadingRect(
     Math.min(1, rr + 0.006),
     Math.min(1, rb + 0.003),
   ];
+}
+
+/** Locate a heading line on a page by TOC title when native PDF outline has no bbox. */
+export function findHeadingRectByTitle(
+  model: PageTextModel,
+  title: string,
+  titleZh?: string
+): number[] | null {
+  if (!model?.lines?.length) return null;
+  const targets = [title, titleZh]
+    .map((s) => normHeadingKey(String(s ?? "")))
+    .filter((s) => s.length >= 2);
+  if (targets.length === 0) return null;
+  const numM = String(title ?? "").match(/^\s*(\d+(?:\.\d+)+)\b/);
+  const numTok = numM ? numM[1].replace(/\./g, "") : "";
+  const lineText = (ln: TextLine) =>
+    ln.runIndices.map((idx) => model.runs[idx]?.str ?? "").join(" ");
+  let bestScore = 0;
+  let bestRect: number[] | null = null;
+  const evalLine = (
+    text: string,
+    l: number,
+    t: number,
+    r: number,
+    b: number
+  ) => {
+    const key = normHeadingKey(text);
+    if (!key) return;
+    let sc = 0;
+    for (const tg of targets) {
+      if (key === tg) sc = Math.max(sc, 14);
+      else if (key.startsWith(tg) || (tg.length >= 4 && key.includes(tg)))
+        sc = Math.max(sc, key.length <= tg.length + 10 ? 11 : 7);
+      else if (key.length >= 5 && tg.startsWith(key)) sc = Math.max(sc, 8);
+    }
+    if (sc === 0 && numTok && key.startsWith(numTok)) sc = 6;
+    if (sc > bestScore) {
+      bestScore = sc;
+      bestRect = [
+        Math.max(0, l - 0.004),
+        Math.max(0, t - 0.003),
+        Math.min(1, r + 0.006),
+        Math.min(1, b + 0.003),
+      ];
+    }
+  };
+  for (let i = 0; i < model.lines.length; i++) {
+    const ln = model.lines[i];
+    if (ln.flowClass === "header_footer") continue;
+    const txt = lineText(ln);
+    evalLine(txt, ln.l, ln.t, ln.r, ln.b);
+    const nxt = model.lines[i + 1];
+    if (nxt && nxt.columnId === ln.columnId && nxt.t - ln.b <= 0.03) {
+      evalLine(
+        `${txt} ${lineText(nxt)}`,
+        Math.min(ln.l, nxt.l),
+        Math.min(ln.t, nxt.t),
+        Math.max(ln.r, nxt.r),
+        Math.max(ln.b, nxt.b)
+      );
+    }
+  }
+  return bestScore >= 6 ? bestRect : null;
 }

@@ -74,6 +74,10 @@ export interface RenderFilterBarOptions {
   savedViews?: SavedFilterView[];
   searchPlaceholder?: string;
   layerStack?: LayerStack;
+  layerId?: string;
+  hideSearch?: boolean;
+  hidePills?: boolean;
+  addButtonLabel?: string;
   onChange?: () => void;
 }
 
@@ -97,6 +101,7 @@ export function renderFilterBar(
   const doc = parent.ownerDocument || document;
   const st = opts.state;
   const savedViews = opts.savedViews ?? [];
+  const layerId = opts.layerId || "pf-kit-filterbar-picker";
 
   const root = doc.createElement("div");
   root.className = "pf-kit-filterbar";
@@ -105,41 +110,45 @@ export function renderFilterBar(
   mainRow.className = "pf-kit-filterbar-main";
   applyElevation(mainRow, "surface");
 
-  const searchWrap = doc.createElement("div");
-  searchWrap.className = "pf-kit-filterbar-search";
-  const searchIco = doc.createElement("span");
-  searchIco.className = "pf-kit-filterbar-search-icon";
-  setPfIcon(searchIco, "search", 14);
-  searchWrap.appendChild(searchIco);
+  if (!opts.hideSearch) {
+    const searchWrap = doc.createElement("div");
+    searchWrap.className = "pf-kit-filterbar-search";
+    const searchIco = doc.createElement("span");
+    searchIco.className = "pf-kit-filterbar-search-icon";
+    setPfIcon(searchIco, "search", 14);
+    searchWrap.appendChild(searchIco);
 
-  const searchInput = doc.createElement("input");
-  searchInput.type = "search";
-  searchInput.className = "pf-kit-filterbar-input";
-  searchInput.value = st.query;
-  searchInput.placeholder =
-    opts.searchPlaceholder ?? t("uikit_filter_search_placeholder");
-  searchInput.addEventListener("input", () => {
-    st.query = searchInput.value;
-    opts.onChange?.();
-  });
-  searchInput.addEventListener("keydown", (ev) => {
-    if (
-      ev.key === "Backspace" &&
-      searchInput.value === "" &&
-      st.active.length > 0
-    ) {
-      st.active.pop();
-      st.savedViewId = "";
+    const searchInput = doc.createElement("input");
+    searchInput.type = "search";
+    searchInput.className = "pf-kit-filterbar-input";
+    searchInput.value = st.query;
+    searchInput.placeholder =
+      opts.searchPlaceholder ?? t("uikit_filter_search_placeholder");
+    searchInput.addEventListener("input", () => {
+      st.query = searchInput.value;
       opts.onChange?.();
-    }
-  });
-  searchWrap.appendChild(searchInput);
-  mainRow.appendChild(searchWrap);
+    });
+    searchInput.addEventListener("keydown", (ev) => {
+      if (
+        ev.key === "Backspace" &&
+        searchInput.value === "" &&
+        st.active.length > 0
+      ) {
+        st.active.pop();
+        st.savedViewId = "";
+        opts.onChange?.();
+      }
+    });
+    searchWrap.appendChild(searchInput);
+    mainRow.appendChild(searchWrap);
+  }
 
   if (savedViews.length > 0) {
-    const sep = doc.createElement("span");
-    sep.className = "pf-kit-filterbar-sep";
-    mainRow.appendChild(sep);
+    if (!opts.hideSearch) {
+      const sep = doc.createElement("span");
+      sep.className = "pf-kit-filterbar-sep";
+      mainRow.appendChild(sep);
+    }
 
     const viewsRow = doc.createElement("div");
     viewsRow.className = "pf-kit-filterbar-views";
@@ -153,7 +162,10 @@ export function renderFilterBar(
       btn.textContent = sv.label;
       btn.addEventListener("click", () => {
         st.applySavedView(sv);
-        st.pickerOpen = false;
+        if (st.pickerOpen) {
+          st.pickerOpen = false;
+          opts.layerStack?.unregister(layerId);
+        }
         opts.onChange?.();
       });
       viewsRow.appendChild(btn);
@@ -165,11 +177,19 @@ export function renderFilterBar(
     const pickerWrap = doc.createElement("div");
     pickerWrap.className = "pf-kit-filterbar-picker-wrap";
 
+    const dismissPicker = () => {
+      if (!st.pickerOpen) return;
+      st.pickerOpen = false;
+      opts.layerStack?.unregister(layerId);
+      opts.onChange?.();
+    };
+
     const addBtn = doc.createElement("button");
     addBtn.type = "button";
     addBtn.className = "pf-kit-btn pf-kit-btn--secondary";
-    addBtn.textContent = t("uikit_filter_add");
+    addBtn.textContent = opts.addButtonLabel ?? t("uikit_filter_add");
     addBtn.setAttribute("aria-expanded", String(st.pickerOpen));
+    addBtn.setAttribute("data-pf-testid", "base-filter-add");
     addBtn.addEventListener("click", (ev) => {
       ev.stopPropagation();
       st.pickerOpen = !st.pickerOpen;
@@ -177,12 +197,9 @@ export function renderFilterBar(
         st.pickerField = opts.fields[0].key;
       }
       if (st.pickerOpen) {
-        opts.layerStack?.register("pf-kit-filterbar-picker", () => {
-          st.pickerOpen = false;
-          opts.onChange?.();
-        });
+        opts.layerStack?.register(layerId, dismissPicker);
       } else {
-        opts.layerStack?.unregister("pf-kit-filterbar-picker");
+        opts.layerStack?.unregister(layerId);
       }
       opts.onChange?.();
     });
@@ -191,7 +208,9 @@ export function renderFilterBar(
     if (st.pickerOpen) {
       const popover = doc.createElement("div");
       popover.className = "pf-kit-filterbar-popover";
+      popover.setAttribute("data-pf-testid", "filterbar-popover");
       applyElevation(popover, "floating");
+      popover.addEventListener("click", (ev) => ev.stopPropagation());
 
       const popTitle = doc.createElement("div");
       popTitle.className = "pf-kit-filterbar-pop-title";
@@ -206,6 +225,7 @@ export function renderFilterBar(
         const on = st.pickerField === fd.key;
         ftBtn.className = `pf-kit-btn ${on ? "pf-kit-btn--toolbar is-active" : "pf-kit-btn--ghost"}`;
         ftBtn.textContent = fd.label;
+        ftBtn.setAttribute("data-pf-filter-tab", fd.key);
         ftBtn.addEventListener("click", (ev) => {
           ev.stopPropagation();
           st.pickerField = fd.key;
@@ -254,6 +274,8 @@ export function renderFilterBar(
       } else {
         checkFlip();
       }
+    } else {
+      opts.layerStack?.unregister(layerId);
     }
 
     mainRow.appendChild(pickerWrap);
@@ -261,7 +283,7 @@ export function renderFilterBar(
 
   root.appendChild(mainRow);
 
-  if (st.active.length > 0 || st.query.trim()) {
+  if (!opts.hidePills && (st.active.length > 0 || st.query.trim())) {
     const pillsRow = doc.createElement("div");
     pillsRow.className = "pf-kit-filterbar-pills";
     for (const f of st.active) {
@@ -294,6 +316,10 @@ export function renderFilterBar(
     clearBtn.addEventListener("click", () => {
       st.query = "";
       st.clearFilters();
+      if (st.pickerOpen) {
+        st.pickerOpen = false;
+        opts.layerStack?.unregister(layerId);
+      }
       opts.onChange?.();
     });
     pillsRow.appendChild(clearBtn);

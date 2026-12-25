@@ -279,7 +279,7 @@ describe("PaperForge 2.1.0 Settings UI & SDK Canonical Alignment", () => {
     document.body.innerHTML = "";
   });
 
-  it("renders exactly 6 flat top tabs, removes legacy activity button, and shows kernel.state strip", async () => {
+  it("renders exactly 6 flat top tabs, hides healthy kernel telemetry from top bar, and places kernel.state strip in Tab 6 diagnostics", async () => {
     const { tab, root } = makeHarness();
     tab.display();
 
@@ -291,6 +291,23 @@ describe("PaperForge 2.1.0 Settings UI & SDK Canonical Alignment", () => {
       V21_SETTINGS_TABS.map((t) => t.id)
     );
     expect(root.querySelector(".pf-cc-topbar-activity")).toBeNull();
+    // Healthy kernel telemetry strip is moved out of top of all 6 tabs
+    expect(
+      root.querySelector('[data-pf-testid="v21-kernel-state-strip"]')
+    ).toBeNull();
+    const alertBanner = root.querySelector<HTMLElement>(
+      '[data-pf-testid="v21-kernel-degraded-banner"]'
+    );
+    expect(alertBanner?.hidden).toBe(true);
+
+    // Tab 6 ("存储与维护") houses the full kernel.state strip inside collapsed Advanced diagnostics
+    tab.activeTab = "kernel_storage";
+    tab.display();
+    const advDisc = root.querySelector<HTMLDetailsElement>(
+      '[data-pf-testid="v21-advanced-dev-disclosure"]'
+    );
+    expect(advDisc).not.toBeNull();
+    expect(advDisc?.open).toBe(false);
     expect(
       root.querySelector('[data-pf-testid="v21-kernel-state-strip"]')
     ).not.toBeNull();

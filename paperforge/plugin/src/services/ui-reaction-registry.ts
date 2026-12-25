@@ -86,7 +86,8 @@ export function resolveUiReaction(input: UiReactionInput): UiReactionOutput {
   } else if (
     code.startsWith("auth.") ||
     code.startsWith("keyring.") ||
-    code.startsWith("credential.")
+    code.startsWith("credential.") ||
+    code.startsWith("secret.")
   ) {
     severity = "error";
     const reason =
@@ -102,10 +103,17 @@ export function resolveUiReaction(input: UiReactionInput): UiReactionOutput {
     humanMessage = t("err_human_zotero_locked");
   } else if (stage === "save") {
     severity = "error";
+    const rawStr = typeof rawMessage === "string" ? rawMessage : "";
     const reason = stripTestPrefix(
       formatHumanError(rawMessage ?? (code || "save failed"))
     );
-    humanMessage = t("err_secret_save_failed").replace("{reason}", reason);
+    const isSecretSave = /keyring|keychain|credential|密钥|api\s*key/i.test(
+      `${code} ${rawStr}`
+    );
+    const tpl = isSecretSave
+      ? t("err_secret_save_failed")
+      : t("err_config_save_failed");
+    humanMessage = tpl.replace("{reason}", reason);
   } else {
     severity = "error";
     humanMessage = formatHumanError(rawMessage ?? code);

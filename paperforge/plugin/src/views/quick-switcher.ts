@@ -74,8 +74,12 @@ export function formatQuickSwitcherStatusBadge(
 }
 
 function isFuzzySubsequenceMatch(haystack: string, needle: string): boolean {
-  if (needle.length < 4 || needle.length > haystack.length) return false;
+  // Short <=4-char tokens (e.g. acronyms like "PEMF", "VEGF", "IL1B") must match
+  // verbatim as substrings rather than loose scattered subsequences across words.
+  if (needle.length < 5 || needle.length > haystack.length) return false;
   let hi = 0;
+  let firstIdx = -1;
+  let lastIdx = -1;
   let misses = 0;
   for (let ni = 0; ni < needle.length; ni++) {
     const ch = needle[ni];
@@ -84,11 +88,14 @@ function isFuzzySubsequenceMatch(haystack: string, needle: string): boolean {
       misses++;
       if (misses > 1) return false;
     } else {
+      if (firstIdx < 0) firstIdx = found;
+      lastIdx = found;
       hi = found + 1;
     }
   }
-  // Must match at least 75% of characters in order within a tight window
-  return misses <= 1 && hi <= needle.length * 2.5 + 12;
+  return (
+    misses <= 1 && firstIdx >= 0 && lastIdx - firstIdx <= needle.length + 3
+  );
 }
 
 export interface PaperForgeQuickSwitcherHost {
@@ -315,6 +322,7 @@ export class PaperForgeQuickSwitcherModal extends BaseSuggestModal<QuickSwitcher
   mode: QuickSwitcherMode;
   private _refreshRequested = false;
   private _lastQuery = "";
+  private _instructionsIsCmd: boolean | null = null;
 
   constructor(
     app: obsidian.App,
@@ -333,11 +341,28 @@ export class PaperForgeQuickSwitcherModal extends BaseSuggestModal<QuickSwitcher
             "Type a PaperForge command or switch to paper search..."
           : t("qs_placeholder_open")
     );
+    this._syncInstructionsForMode(mode === "command");
+  }
+
+  private _syncInstructionsForMode(isCmd: boolean): void {
+    if (this._instructionsIsCmd === isCmd) return;
+    this._instructionsIsCmd = isCmd;
+    const isZh = getActiveLang(this.app) === "zh";
+    if (isCmd) {
+      this.setInstructions([
+        { command: "↵", purpose: isZh ? "执行命令" : "Run command" },
+        { command: "↑↓", purpose: isZh ? "选择命令" : "Navigate" },
+        { command: "Esc", purpose: isZh ? "关闭" : "Close" },
+      ]);
+      return;
+    }
     this.setInstructions([
       {
         command: "↵",
         purpose:
-          mode === "cite" ? t("qs_inst_insert_cite") : t("qs_inst_open_note"),
+          this.mode === "cite"
+            ? t("qs_inst_insert_cite")
+            : t("qs_inst_open_note"),
       },
       { command: "Ctrl/⌘ ↵", purpose: t("qs_inst_open_pdf") },
       { command: "Alt ↵", purpose: t("qs_inst_split_reading") },
@@ -353,6 +378,7 @@ export class PaperForgeQuickSwitcherModal extends BaseSuggestModal<QuickSwitcher
     super.onOpen?.();
     this.modalEl?.classList?.add("pf-qs-modal");
     if (this.mode === "command" && this.inputEl) {
+      this._syncInstructionsForMode(true);
       this.inputEl.value = "> ";
       this.inputEl.dispatchEvent(new Event("input"));
     }
@@ -369,7 +395,9 @@ export class PaperForgeQuickSwitcherModal extends BaseSuggestModal<QuickSwitcher
   getSuggestions(query: string): QuickSwitcherSuggestion[] {
     this._lastQuery = query;
     const trimmed = query.trimStart();
-    if (this.mode === "command" || trimmed.startsWith(">")) {
+    const isCmd = this.mode === "command" || trimmed.startsWith(">");
+    this._syncInstructionsForMode(isCmd);
+    if (isCmd) {
       const reg = this.plugin.getCommandRegistry?.();
       if (!reg) return [];
       const cmdQuery = trimmed.startsWith(">")
@@ -413,12 +441,12 @@ export class PaperForgeQuickSwitcherModal extends BaseSuggestModal<QuickSwitcher
       renderHighlightedText(titleEl, cmd.title, this._lastQuery);
       main.appendChild(titleEl);
 
-      const metaEl = document.createElement("div");
-      metaEl.className = "pf-qs-meta pf-tnum";
-      metaEl.textContent = cmd.subtitle
-        ? `${cmd.category} · ${cmd.subtitle}`
-        : cmd.category || t("qs_cmd_badge") || "Command";
-      main.appendChild(metaEl);
+      if (cmd.subtitle) {
+        const metaEl = document.createElement("div");
+        metaEl.className = "pf-qs-meta pf-tnum";
+        metaEl.textContent = cmd.subtitle;
+        main.appendChild(metaEl);
+      }
 
       const badges = document.createElement("div");
       badges.className = "pf-qs-badges";
@@ -495,7 +523,7 @@ export class PaperForgeQuickSwitcherModal extends BaseSuggestModal<QuickSwitcher
       stBadge.textContent = statusBadge.text;
       badges.appendChild(stBadge);
     }
-    if (row.has_pdf) {
+    if (row.has_pdf && statusBadge?.variant !== "pending") {
       const pdfBadge = document.createElement("span");
       pdfBadge.className = "pf-qs-badge pf-qs-badge-pdf";
       pdfBadge.textContent = "PDF";

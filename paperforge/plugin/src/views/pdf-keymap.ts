@@ -24,6 +24,13 @@ export type PdfKeyActionId =
   | "zoom_in"
   | "zoom_out"
   | "zoom_reset"
+  | "fit_width"
+  | "column_zoom"
+  | "toggle_sidebar"
+  | "scroll_down"
+  | "scroll_up"
+  | "first_page"
+  | "last_page"
   | "next_page"
   | "prev_page";
 
@@ -189,6 +196,62 @@ export const PDF_KEYMAP_ENTRIES: readonly PdfKeymapEntry[] = [
     hint: "Ctrl/⌘+0",
     labelEn: "Reset zoom to 100%",
     labelZh: "重置为 100%",
+  },
+  {
+    id: "fit_width",
+    scope: "document",
+    keys: [{ key: "w" }],
+    hint: "W",
+    labelEn: "Fit page width",
+    labelZh: "适合页宽",
+  },
+  {
+    id: "column_zoom",
+    scope: "document",
+    keys: [{ key: "z", shift: false }],
+    hint: "Z",
+    labelEn: "Smart column focus",
+    labelZh: "智能适栏聚焦",
+  },
+  {
+    id: "toggle_sidebar",
+    scope: "document",
+    keys: [{ key: "t", shift: false }],
+    hint: "T",
+    labelEn: "Toggle sidebar",
+    labelZh: "显示/隐藏侧栏",
+  },
+  {
+    id: "scroll_down",
+    scope: "document",
+    keys: [{ key: "j", shift: false }],
+    hint: "J",
+    labelEn: "Smooth scroll down",
+    labelZh: "向下平滑滚动",
+  },
+  {
+    id: "scroll_up",
+    scope: "document",
+    keys: [{ key: "k", shift: false }],
+    hint: "K",
+    labelEn: "Smooth scroll up",
+    labelZh: "向上平滑滚动",
+  },
+  {
+    id: "first_page",
+    scope: "document",
+    keys: [{ key: "g", shift: false }],
+    hint: "g",
+    labelEn: "First page",
+    labelZh: "跳转到首页",
+  },
+  {
+    id: "last_page",
+    scope: "document",
+    keys: [{ key: "g", shift: true }],
+    hint: "G",
+    labelEn: "Last page",
+    labelZh: "跳转到末页",
   },
   {
     id: "next_page",

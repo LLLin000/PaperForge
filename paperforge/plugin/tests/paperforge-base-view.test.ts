@@ -347,7 +347,7 @@ describe("PaperForgeBasesView (AsterLab native Base + multi-select header)", () 
     setLanguage({} as any, "en");
   });
 
-  it("provides sticky multi-condition filter bar (domain -> cascading collection, IF threshold, status, openalex_2yr marker)", () => {
+  it("provides merged single-row filter bar (Zotero collection tree, +Filter popover domain/IF, openalex_2yr marker)", () => {
     snapshot.rows.K_DONE.collections = ["BoneRegen/Hydrogels"];
     snapshot.rows.K_WAIT.collections = ["SportsMed/Meniscus"];
     snapshot.rows.K_WAIT.impact_factor_source = "openalex_2yr";
@@ -365,21 +365,42 @@ describe("PaperForgeBasesView (AsterLab native Base + multi-select header)", () 
     // OpenAlex fallback metric displays ≈ provenance mark
     expect(container.textContent).toContain("9.4≈");
 
-    // 1. Filter by Domain = Ortho -> cascades collections list and filters rows
-    const domSel = container.querySelector<HTMLSelectElement>(
-      '[data-pf-testid="base-filter-domain"]'
+    // 1. Zotero read-only collection hierarchy in left sidebar filters cleanly
+    const zotCol = container.querySelector<HTMLElement>(
+      '[data-pf-zotero-col="BoneRegen/Hydrogels"]'
     )!;
-    domSel.value = "Ortho";
-    domSel.dispatchEvent(new dom.window.Event("change"));
+    expect(zotCol).not.toBeNull();
+    zotCol.click();
+    expect(container.querySelectorAll("tr.pf-base-row")).toHaveLength(1);
+    expect(savedFilters.collection).toBe("BoneRegen/Hydrogels");
+    zotCol.click(); // toggle off
+    expect(container.querySelectorAll("tr.pf-base-row")).toHaveLength(3);
+
+    // 2. Open +Filter popover -> select Domain = Ortho, then stack IF >= 10
+    container
+      .querySelector<HTMLButtonElement>('[data-pf-testid="base-filter-add"]')!
+      .click();
+    container
+      .querySelector<HTMLButtonElement>('[data-pf-filter-tab="domain"]')!
+      .click();
+    const orthoItem = Array.from(
+      container.querySelectorAll<HTMLElement>(
+        ".pf-kit-filterbar-opt-list .pf-kit-list-item"
+      )
+    ).find((el) => el.textContent?.includes("Ortho"))!;
+    orthoItem.click();
     expect(container.querySelectorAll("tr.pf-base-row")).toHaveLength(2);
     expect(savedFilters.domain).toBe("Ortho");
 
-    // 2. Stack IF >= 10 -> narrows Ortho down to K_DONE (IF 12.8)
-    const ifSel = container.querySelector<HTMLSelectElement>(
-      '[data-pf-testid="base-filter-if"]'
-    )!;
-    ifSel.value = "10";
-    ifSel.dispatchEvent(new dom.window.Event("change"));
+    container
+      .querySelector<HTMLButtonElement>('[data-pf-filter-tab="minIf"]')!
+      .click();
+    const if10Item = Array.from(
+      container.querySelectorAll<HTMLElement>(
+        ".pf-kit-filterbar-opt-list .pf-kit-list-item"
+      )
+    ).find((el) => el.textContent?.includes("IF ≥ 10"))!;
+    if10Item.click();
     expect(container.querySelectorAll("tr.pf-base-row")).toHaveLength(1);
     expect(container.textContent).toContain("Electrospun Scaffold Trial");
 

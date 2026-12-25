@@ -318,6 +318,21 @@ export class PaperForgeStatusView extends ItemView {
       embedWikilink?: string;
     }>
   >();
+  private _paperBoardInflight = new Map<string, Promise<unknown>>();
+  private _fetchPaperBoardDedup(
+    client: { paperBoard?: (k: string) => Promise<unknown> },
+    key: string
+  ): Promise<unknown> {
+    const existing = this._paperBoardInflight.get(key);
+    if (existing) return existing;
+    const req = Promise.resolve(client.paperBoard?.(key)).finally(() => {
+      if (this._paperBoardInflight.get(key) === req) {
+        this._paperBoardInflight.delete(key);
+      }
+    });
+    this._paperBoardInflight.set(key, req);
+    return req;
+  }
   _activeCompanionLens: "outline" | "memory" | "figures" | "annotations" =
     "memory";
   _companionProgressPct = 0;
@@ -1197,172 +1212,6 @@ export class PaperForgeStatusView extends ItemView {
     return this._getCachedIndex().filter((item: any) => item.domain === domain);
   }
 
-  /* ── Metric Cards (Enhanced D-04, D-05, D-06) ── */
-  /* ── OCR Pipeline ── */
-  /* ── Lifecycle Stepper (D-07 through D-11) ── */
-  _renderLifecycleStepper(
-    container: HTMLElement,
-    lifecycle: any,
-    currentStage: string
-  ) {
-    if (!lifecycle || !currentStage) {
-      this._renderSkeleton(container);
-      return;
-    }
-    const stages = [
-      { key: "indexed", label: "Indexed" },
-      { key: "pdf_ready", label: "PDF Ready" },
-      { key: "fulltext_ready", label: "Fulltext Ready" },
-      { key: "deep_read_done", label: "Deep Read" },
-    ];
-    const stepper = container.createEl("div", {
-      cls: "paperforge-lifecycle-stepper",
-    });
-    let foundCurrent = false;
-    for (const stage of stages) {
-      const step = stepper.createEl("div", { cls: "step" });
-      step.createEl("div", { cls: "step-indicator" });
-      step.createEl("div", { cls: "step-label", text: stage.label });
-      if (stage.key === currentStage) {
-        step.addClass("current");
-        foundCurrent = true;
-      } else if (!foundCurrent) {
-        step.addClass("completed");
-      } else {
-        step.addClass("pending");
-      }
-    }
-  }
-
-  /* ── Health Matrix (D-12 through D-16) ── */
-  _renderHealthMatrix(container: HTMLElement, health: any) {
-    if (!health) {
-      this._renderSkeleton(container);
-      return;
-    }
-    const dimensions: Array<{ key: string; label: string }> = [
-      { key: "pdf_health", label: t("dash_health_pdf") },
-      { key: "ocr_health", label: t("dash_health_ocr") },
-      { key: "note_health", label: t("dash_health_note") },
-      { key: "asset_health", label: t("dash_health_asset") },
-    ];
-    const matrix = container.createEl("div", {
-      cls: "paperforge-health-matrix",
-    });
-    for (const dim of dimensions) {
-      const status = health[dim.key] || "healthy";
-      const cell = matrix.createEl("div", { cls: "paperforge-health-cell" });
-      let iconName: PfIconName, statusClass: string, tooltip: string;
-      if (status === "healthy" || status === "ok") {
-        iconName = "check";
-        statusClass = "ok";
-        tooltip = t("dash_health_ok").replace("{label}", dim.label);
-      } else if (
-        status === "warn" ||
-        status === "warning" ||
-        status === "degraded"
-      ) {
-        iconName = "alert-triangle";
-        statusClass = "warn";
-        tooltip = t("dash_health_warn").replace("{label}", dim.label);
-      } else {
-        iconName = "x";
-        statusClass = "fail";
-        tooltip = t("dash_health_fail").replace("{label}", dim.label);
-      }
-      cell.addClass(statusClass);
-      cell.setAttribute("title", tooltip);
-      const iconEl = cell.createEl("div", {
-        cls: "paperforge-health-cell-icon",
-      });
-      setPfIcon(iconEl, iconName, 14);
-      cell.createEl("div", {
-        cls: "paperforge-health-cell-label",
-        text: dim.label,
-      });
-    }
-  }
-
-  /* ── Maturity Gauge (D-17 through D-20) ── */
-  _renderMaturityGauge(
-    container: HTMLElement,
-    maturityLevel: number | null,
-    blockingChecks: any
-  ) {
-    if (maturityLevel == null || maturityLevel === undefined) {
-      this._renderSkeleton(container);
-      return;
-    }
-    const gauge = container.createEl("div", {
-      cls: "paperforge-maturity-gauge",
-    });
-    const track = gauge.createEl("div", { cls: "gauge-track" });
-    const maxLevel = 4;
-    const currentLevel = Math.max(
-      1,
-      Math.min(maxLevel, Math.round(maturityLevel))
-    );
-    for (let i = 1; i <= maxLevel; i++) {
-      const seg = track.createEl("div", { cls: "gauge-segment" });
-      if (i <= currentLevel) {
-        seg.addClass("filled");
-        seg.addClass(`level-${i}`);
-      }
-    }
-    gauge.createEl("div", {
-      cls: "gauge-level",
-      text: `Level ${currentLevel} / ${maxLevel}`,
-    });
-    if (currentLevel < maxLevel && blockingChecks) {
-      const blockers =
-        typeof blockingChecks === "string" ? [blockingChecks] : blockingChecks;
-      if (blockers.length > 0) {
-        const list = gauge.createEl("ul", { cls: "gauge-blockers" });
-        for (const check of blockers) {
-          list.createEl("li", { text: check });
-        }
-      }
-    }
-  }
-
-  /* ── Bar Chart (D-21 through D-23) ── */
-  _renderBarChart(
-    container: HTMLElement,
-    lifecycleCounts: Record<string, number>
-  ) {
-    if (!lifecycleCounts || Object.keys(lifecycleCounts).length === 0) {
-      this._renderEmptyState(container, "No lifecycle data");
-      return;
-    }
-    const stages = [
-      { key: "indexed", label: "Indexed", cls: "stage-indexed" },
-      { key: "pdf_ready", label: "PDF Ready", cls: "stage-pdf-ready" },
-      {
-        key: "fulltext_ready",
-        label: "Fulltext Ready",
-        cls: "stage-fulltext-ready",
-      },
-      { key: "deep_read_done", label: "Deep Read", cls: "stage-deep-read" },
-    ];
-    const chart = container.createEl("div", { cls: "paperforge-bar-chart" });
-    const maxCount = Math.max(
-      1,
-      ...stages.map((s) => lifecycleCounts[s.key] || 0)
-    );
-    for (const stage of stages) {
-      const count = lifecycleCounts[stage.key] || 0;
-      const pct = (count / maxCount) * 100;
-      const row = chart.createEl("div", { cls: "bar-row" });
-      row.createEl("div", { cls: "bar-label", text: stage.label });
-      const track = row.createEl("div", { cls: "bar-track" });
-      track.createEl("div", {
-        cls: `bar-fill ${stage.cls}`,
-        attr: { style: `width:${pct.toFixed(1)}%` },
-      });
-      row.createEl("div", { cls: "bar-count", text: count.toString() });
-    }
-  }
-
   /* ── Invalidate cached index (D-14) ── */
   async _invalidateIndex() {
     // The canonical list is a client payload now — invalidation is a quiet
@@ -1907,13 +1756,15 @@ export class PaperForgeStatusView extends ItemView {
           const rawPct = Number(
             rec.reading_progress ?? rec.progress_pct ?? NaN
           );
-          const pct = Number.isFinite(rawPct)
-            ? Math.max(0, Math.min(100, Math.round(rawPct)))
-            : it.deep_reading_status === "done"
-              ? 100
-              : it.ocr_status === "done"
-                ? 40
-                : 10;
+          const hasRealProgress =
+            (Number.isFinite(rawPct) && rawPct > 0) ||
+            it.deep_reading_status === "done";
+          const pct =
+            Number.isFinite(rawPct) && rawPct > 0
+              ? Math.max(1, Math.min(100, Math.round(rawPct)))
+              : it.deep_reading_status === "done"
+                ? 100
+                : 0;
           const btn = recentGroup.createEl("button", {
             cls: "pf-lib-recent-row",
             attr: {
@@ -1928,15 +1779,24 @@ export class PaperForgeStatusView extends ItemView {
             cls: "pf-lib-recent-title",
             text: String(it.title || itemKey || "Untitled"),
           });
-          const track = main.createEl("div", { cls: "pf-lib-micro-progress" });
-          const fill = track.createEl("div", {
-            cls: "pf-lib-micro-progress-fill",
-          });
-          fill.style.width = `${pct}%`;
-          btn.createEl("span", {
-            cls: "pf-lib-row-count pf-tnum",
-            text: `${pct}%`,
-          });
+          if (hasRealProgress) {
+            const track = main.createEl("div", {
+              cls: "pf-lib-micro-progress",
+            });
+            const fill = track.createEl("div", {
+              cls: "pf-lib-micro-progress-fill",
+            });
+            fill.style.width = `${pct}%`;
+            btn.createEl("span", {
+              cls: "pf-lib-row-count pf-tnum",
+              text: `${pct}%`,
+            });
+          } else {
+            btn.createEl("span", {
+              cls: "pf-lib-row-count pf-lib-row-unread",
+              text: isZh ? "未读" : "Unread",
+            });
+          }
           btn.addEventListener("click", () => {
             const pf = (
               this.app as unknown as {
@@ -2491,10 +2351,13 @@ export class PaperForgeStatusView extends ItemView {
     ) {
       view.classList.add("is-auto-yield");
     }
-    const header = view.createEl("div", { cls: "paperforge-paper-header" });
+    const header = view.createEl("div", {
+      cls: "paperforge-paper-header is-compact",
+    });
     const titleEl = header.createEl("div", {
       cls: "paperforge-paper-title pf-copy",
       text: entry.title || "Untitled",
+      attr: { title: entry.title || "" },
     });
     titleEl.addEventListener("click", () => {
       navigator.clipboard.writeText(entry.title || "");
@@ -2757,36 +2620,19 @@ export class PaperForgeStatusView extends ItemView {
         }
       });
       if (noteLink) {
-        const noteBtn = stripRight.createEl("button", {
-          cls: "paperforge-contextual-btn",
-          attr: { "data-pf-testid": "open-paper-note" },
-        });
-        const noteIcon = noteBtn.createEl("span", {
-          cls: "paperforge-contextual-btn-icon",
-        });
-        setPfIcon(noteIcon, "book-open", 14);
-        noteBtn.createEl("span", {
-          text: t("base_open_note") || "打开笔记",
-        });
-        noteBtn.addEventListener("click", () => {
-          void openVaultFileSafely(this.app, {
-            filePath: noteLink,
-            zoteroKey: key,
-            preferRootLeaf: true,
-          });
-        });
-
         const splitBtn = stripRight.createEl("button", {
-          cls: `paperforge-contextual-btn${isReadingPdf ? " primary" : ""}`,
-          attr: { "data-pf-testid": "open-split-reading" },
+          cls: "paperforge-contextual-btn is-icon-only",
+          attr: {
+            type: "button",
+            "data-pf-testid": "open-split-reading",
+            "aria-label": t("dash_btn_split_read"),
+            title: t("dash_btn_split_read"),
+          },
         });
         const splitIcon = splitBtn.createEl("span", {
           cls: "paperforge-contextual-btn-icon",
         });
         setPfIcon(splitIcon, "columns-2", 14);
-        splitBtn.createEl("span", {
-          text: t("dash_btn_split_read"),
-        });
         splitBtn.addEventListener("click", () => {
           const pfPlugin = ((this.app as any).plugins?.plugins as any)?.[
             "paperforge"
@@ -2797,12 +2643,45 @@ export class PaperForgeStatusView extends ItemView {
         });
       }
     }
+    if (noteLink) {
+      const isPrimaryNote = !entry.pdf_path;
+      const noteBtn = stripRight.createEl("button", {
+        cls: isPrimaryNote
+          ? "paperforge-contextual-btn primary"
+          : "paperforge-contextual-btn is-icon-only",
+        attr: {
+          type: "button",
+          "data-pf-testid": "open-paper-note",
+          "aria-label": t("base_open_note") || "打开笔记",
+          title: t("base_open_note") || "打开笔记",
+        },
+      });
+      const noteIcon = noteBtn.createEl("span", {
+        cls: "paperforge-contextual-btn-icon",
+      });
+      setPfIcon(noteIcon, "book-open", 14);
+      if (isPrimaryNote) {
+        noteBtn.createEl("span", {
+          text: t("base_open_note") || "打开笔记",
+        });
+      }
+      noteBtn.addEventListener("click", () => {
+        void openVaultFileSafely(this.app, {
+          filePath: noteLink,
+          zoteroKey: key,
+          preferRootLeaf: true,
+        });
+      });
+    }
     if (key) {
       const aiHandoffBtn = stripRight.createEl("button", {
-        cls: "paperforge-contextual-btn pf-ai-handoff-btn",
+        cls: "paperforge-contextual-btn is-icon-only pf-ai-handoff-btn",
         attr: {
           type: "button",
           "data-pf-testid": "paper-ai-handoff-btn",
+          "aria-label": isZh
+            ? "复制 MCP AI 精读指令"
+            : "Copy MCP AI deep-read prompt",
           title: isZh ? "复制 MCP AI 精读指令" : "Copy MCP AI deep-read prompt",
         },
       });
@@ -2810,16 +2689,12 @@ export class PaperForgeStatusView extends ItemView {
         cls: "paperforge-contextual-btn-icon",
       });
       setPfIcon(aiIcon, "sparkles", 14);
-      const aiLabel = aiHandoffBtn.createEl("span", {
-        text: isZh ? "AI 精读" : "Ask AI",
-      });
       aiHandoffBtn.addEventListener("click", () => {
         const prompt = buildMcpDeepReadPrompt(key, entry.title);
         navigator.clipboard
           ?.writeText(prompt)
           .then(() => {
             setPfIcon(aiIcon, "check", 14);
-            aiLabel.setText(t("copied") || (isZh ? "已复制" : "Copied"));
             new Notice(
               isZh
                 ? "已复制 MCP 精读指令，直接粘贴到你的 AI 助手"
@@ -2831,15 +2706,20 @@ export class PaperForgeStatusView extends ItemView {
           });
       });
     }
-    if (derivedStatus === "pdf_only") {
-      const idxCtaRow = view.createEl("div", { cls: "pf-sb-index-summary" });
-      const idxBtn = idxCtaRow.createEl("button", {
-        cls: "paperforge-contextual-btn primary",
-        attr: { "data-pf-testid": "sidebar-index-paper" },
+    if (derivedStatus === "pdf_only" && key) {
+      const idxBtn = stripRight.createEl("button", {
+        cls: "paperforge-contextual-btn is-icon-only",
+        attr: {
+          type: "button",
+          "data-pf-testid": "sidebar-index-paper",
+          "aria-label": t("dash_index_this_paper") || "为本篇建立索引",
+          title: t("dash_index_this_paper") || "为本篇建立索引",
+        },
       });
-      idxBtn.createEl("span", {
-        text: t("dash_index_this_paper") || "为本篇建立索引",
+      const idxIcon = idxBtn.createEl("span", {
+        cls: "paperforge-contextual-btn-icon",
       });
+      setPfIcon(idxIcon, "database", 14);
       idxBtn.addEventListener("click", () => {
         const pfPlugin = (this.app as any).plugins?.plugins?.["paperforge"];
         if (typeof pfPlugin?.requestIndexRun === "function") {
@@ -3063,7 +2943,11 @@ export class PaperForgeStatusView extends ItemView {
       const checkEl = complete.createEl("span", { cls: "pf-complete-icon" });
       setPfIcon(checkEl, "check", 14);
       complete.createEl("span", { text: t("dash_ready_to_use") });
-    } else if (entry.next_step) {
+    } else if (
+      entry.has_pdf === false ||
+      entry.index_status === "no_pdf" ||
+      (entry.next_step && entry.next_step !== "ocr")
+    ) {
       this._renderNextStepCard(memoryPanel, entry, key);
     }
     this._renderRecentDiscussionCard(memoryPanel, entry);
@@ -3285,8 +3169,11 @@ export class PaperForgeStatusView extends ItemView {
       walk(nodes, fallbackDepth);
       return out;
     };
-    void client
-      .paperBoard(key)
+    void (
+      this._fetchPaperBoardDedup(client, key) as Promise<{
+        tier1_inventory?: { structure_tree?: { nodes?: unknown[] } };
+      } | null>
+    )
       .then((board) => {
         // Canonical Rust daemon PaperBoardDto path: tier1_inventory.structure_tree.nodes
         const rawNodes = board?.tier1_inventory?.structure_tree?.nodes as
@@ -3342,6 +3229,14 @@ export class PaperForgeStatusView extends ItemView {
       if (!panel.isConnected) return;
       panel.empty();
       this._updateCompanionLensCount("annotations", anns.length);
+
+      if (anns.length === 0) {
+        panel.createEl("div", {
+          cls: "paperforge-content-placeholder",
+          text: isZh ? "暂无批注" : "No annotations yet",
+        });
+        return;
+      }
 
       const filterBar = panel.createEl("div", {
         cls: "pf-companion-ann-filter",
@@ -3417,7 +3312,10 @@ export class PaperForgeStatusView extends ItemView {
           item.createEl("div", { cls: "pf-companion-ann-quote", text: quote });
         }
         if (note) {
-          item.createEl("div", { cls: "pf-companion-ann-note", text: note });
+          const noteEl = item.createEl("div", {
+            cls: "pf-companion-ann-note",
+          });
+          this._renderLivingMemoryTextWithDeepLinks(noteEl, note, key);
         }
         const meta = item.createEl("div", { cls: "pf-companion-ann-meta" });
         meta.createEl("span", {
@@ -3907,12 +3805,12 @@ export class PaperForgeStatusView extends ItemView {
         text: f.label || f.facet,
       });
       const metaWrap = fHead.createEl("div", {
-        cls: "pf-living-memory-facet-meta",
+        cls: "pf-living-memory-facet-meta pf-hover-end-slot",
       });
       const dateLabel = f.updated_at ? f.updated_at.slice(5, 10) : "";
       if (dateLabel) {
         metaWrap.createEl("span", {
-          cls: "pf-living-memory-facet-date pf-tnum",
+          cls: "pf-living-memory-facet-date pf-hover-end-rest pf-tnum",
           text: dateLabel,
           attr: { title: `r${f.revision || 1}` },
         });
@@ -3923,28 +3821,32 @@ export class PaperForgeStatusView extends ItemView {
       this._renderLivingMemoryTextWithDeepLinks(fBody, f.content, activeKey);
       if (canEdit) {
         const actions = metaWrap.createEl("div", {
-          cls: "pf-living-memory-actions",
+          cls: "pf-living-memory-actions pf-hover-end-actions",
         });
         const editBtn = actions.createEl("button", {
-          cls: "pf-living-memory-action-btn",
+          cls: "pf-living-memory-action-btn is-icon",
           attr: {
             type: "button",
             "data-pf-testid": `memory-facet-edit-${f.facet}`,
+            "aria-label": t("dash_btn_edit"),
+            title: t("dash_btn_edit"),
           },
-          text: t("dash_btn_edit"),
         });
+        setPfIcon(editBtn, "pencil", 13);
         editBtn.addEventListener("click", () => {
           openInlineEditor(fBody, f.facet, f.label || f.facet, f.content);
         });
         if (typeof client?.getMemoryCardHistory === "function") {
           const histBtn = actions.createEl("button", {
-            cls: "pf-living-memory-action-btn",
+            cls: "pf-living-memory-action-btn is-icon",
             attr: {
               type: "button",
               "data-pf-testid": `memory-facet-history-${f.facet}`,
+              "aria-label": t("dash_btn_history"),
+              title: t("dash_btn_history"),
             },
-            text: t("dash_btn_history"),
           });
+          setPfIcon(histBtn, "list", 13);
           histBtn.addEventListener("click", () => {
             new MemoryFacetHistoryModal(
               this.app,
@@ -3965,13 +3867,15 @@ export class PaperForgeStatusView extends ItemView {
         }
         if (typeof client?.clearMemoryFacet === "function") {
           const clearBtn = actions.createEl("button", {
-            cls: "pf-living-memory-action-btn pf-living-memory-action-btn--danger",
+            cls: "pf-living-memory-action-btn is-icon pf-living-memory-action-btn--danger",
             attr: {
               type: "button",
               "data-pf-testid": `memory-facet-clear-${f.facet}`,
+              "aria-label": t("dash_btn_clear"),
+              title: t("dash_btn_clear"),
             },
-            text: t("dash_btn_clear"),
           });
+          setPfIcon(clearBtn, "trash-2", 13);
           clearBtn.addEventListener("click", () => {
             const previousContent = f.content;
             const facetId = f.facet;
@@ -4382,7 +4286,11 @@ export class PaperForgeStatusView extends ItemView {
       section.empty();
       if (objs.length === 0) {
         this._updateCompanionLensCount("figures", 0);
-        section.classList.add("pf-is-hidden");
+        section.classList.remove("pf-is-hidden");
+        section.createEl("div", {
+          cls: "paperforge-content-placeholder",
+          text: isZh ? "暂无已提取图表" : "No extracted figures yet",
+        });
         return;
       }
       this._updateCompanionLensCount("figures", objs.length);
@@ -4541,8 +4449,23 @@ export class PaperForgeStatusView extends ItemView {
       return;
     }
 
-    void client
-      .paperBoard(key)
+    void (
+      this._fetchPaperBoardDedup(client, key) as Promise<{
+        tier1_inventory?: {
+          objects?: Array<{
+            id?: string;
+            kind?: string;
+            page?: number;
+            caption?: string;
+            bbox_norm?: number[];
+            image_path?: string;
+            asset_path?: string;
+            crop_path?: string;
+            embed_wikilink?: string;
+          }>;
+        };
+      } | null>
+    )
       .then((board) => {
         const rawObjs = board?.tier1_inventory?.objects;
         const parsed = Array.isArray(rawObjs)
@@ -4626,9 +4549,9 @@ export class PaperForgeStatusView extends ItemView {
     };
 
     const appendInlineWithLinks = (targetEl: HTMLElement, seg: string) => {
-      // Inline Markdown tokens (**bold**, `code`) + DeepLinks (p.N, 第 N 页, Fig. N, Table N, 图 N, 表 N)
+      // Inline Markdown (**bold**, `code`), Obsidian [[Key]]/[[Key|Alias]] wikilinks, and PDF DeepLinks (p.N, Fig. N, Table N)
       const tokenRe =
-        /(\*\*[^*\n]+?\*\*|`[^`\n]+?`|\[[^\]]*?\bp\.\s*(\d+)[^\]]*\]|\bp\.\s*(\d+)\b|第\s*(\d+)\s*页|\b(?:Fig(?:ure)?\.?|图)\s*(S?\d+)\b|\b(?:Tab(?:le)?\.?|表)\s*(S?\d+)\b)/gi;
+        /(\[\[([^\]|\n]+?)(?:\|([^\]\n]+?))?\]\]|\*\*[^*\n]+?\*\*|`[^`\n]+?`|\[[^\]]*?\bp\.\s*(\d+)[^\]]*\]|\bp\.\s*(\d+)\b|第\s*(\d+)\s*页|\b(?:Fig(?:ure)?\.?|图)\s*(S?\d+)\b|\b(?:Tab(?:le)?\.?|表)\s*(S?\d+)\b)/gi;
       let cursor = 0;
       let match: RegExpExecArray | null;
       while ((match = tokenRe.exec(seg)) !== null) {
@@ -4638,7 +4561,65 @@ export class PaperForgeStatusView extends ItemView {
           );
         }
         const full = match[1];
-        if (full.startsWith("**") && full.endsWith("**") && full.length > 4) {
+        if (match[2]) {
+          const linkTarget = match[2].trim();
+          const linkLabel = (match[3] || match[2]).trim();
+          const pill = targetEl.createEl("button", {
+            cls: "pf-wikilink-pill",
+            type: "button",
+            text: linkLabel,
+            attr: {
+              "data-pf-testid": "wikilink-pill",
+              "data-wikilink-target": linkTarget,
+              title: linkTarget,
+            },
+          });
+          pill.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            const ws = this.app?.workspace as unknown as {
+              openLinkText?: (
+                linktext: string,
+                sourcePath: string,
+                newLeaf?: boolean
+              ) => Promise<void> | void;
+            };
+            const snapRows = (
+              (this.app as any)?.plugins?.plugins?.["paperforge"] as {
+                _baseSnapshotCache?: {
+                  rows?: Record<
+                    string,
+                    { main_note_path?: string; citation_key?: string }
+                  >;
+                };
+              }
+            )?._baseSnapshotCache?.rows;
+            const matchedRow =
+              snapRows?.[linkTarget] ??
+              Object.values(snapRows ?? {}).find(
+                (r) =>
+                  r?.citation_key?.toLowerCase() === linkTarget.toLowerCase()
+              );
+            if (matchedRow?.main_note_path) {
+              void openVaultFileSafely(this.app, {
+                filePath: matchedRow.main_note_path,
+                zoteroKey: linkTarget,
+                preferRootLeaf: true,
+              });
+            } else if (typeof ws?.openLinkText === "function") {
+              void ws.openLinkText(linkTarget, "", false);
+            } else {
+              void openVaultFileSafely(this.app, {
+                filePath: linkTarget,
+                zoteroKey: linkTarget,
+                preferRootLeaf: true,
+              });
+            }
+          });
+        } else if (
+          full.startsWith("**") &&
+          full.endsWith("**") &&
+          full.length > 4
+        ) {
           const strong = targetEl.createEl("strong");
           appendInlineWithLinks(strong, full.slice(2, -2));
         } else if (
@@ -4650,8 +4631,8 @@ export class PaperForgeStatusView extends ItemView {
             cls: "pf-memory-inline-code",
             text: full.slice(1, -1),
           });
-        } else if (match[2] || match[3] || match[4]) {
-          const pageNum = Number(match[2] || match[3] || match[4] || 0);
+        } else if (match[4] || match[5] || match[6]) {
+          const pageNum = Number(match[4] || match[5] || match[6] || 0);
           if (pageNum > 0 && paperKey) {
             const chip = targetEl.createEl("button", {
               cls: "pf-memory-deeplink pf-tnum",
@@ -4672,9 +4653,9 @@ export class PaperForgeStatusView extends ItemView {
           } else {
             targetEl.appendChild(doc.createTextNode(full));
           }
-        } else if (match[5] || match[6]) {
-          const isTable = Boolean(match[6]);
-          const numTok = (match[5] || match[6] || "").trim();
+        } else if (match[7] || match[8]) {
+          const isTable = Boolean(match[8]);
+          const numTok = (match[7] || match[8] || "").trim();
           const objKind: "figure" | "table" = isTable ? "table" : "figure";
           const chip = targetEl.createEl("button", {
             cls: "pf-memory-deeplink pf-memory-deeplink--object pf-tnum",
@@ -5440,6 +5421,84 @@ export class PaperForgeStatusView extends ItemView {
 
   /* ── Next-Step Recommendation Card (D-08, D-09) ── */
   _renderNextStepCard(container: HTMLElement, entry: any, key: string) {
+    const isZh = getActiveLang(this.app) === "zh";
+    const isMissingPdf =
+      !entry.pdf_path &&
+      (entry.has_pdf === false || entry.index_status === "no_pdf");
+    if (isMissingPdf) {
+      const card = container.createEl("div", {
+        cls: "paperforge-next-step-card is-missing-pdf",
+        attr: { "data-pf-testid": "companion-missing-pdf-card" },
+      });
+      card.createEl("div", {
+        cls: "paperforge-next-step-label",
+        text: isZh ? "缺少 PDF 全文" : "Missing PDF",
+      });
+      card.createEl("div", {
+        cls: "paperforge-next-step-text",
+        text: isZh
+          ? "当前文献暂无本地 PDF 附件，可直接联网抓取并自动同步。"
+          : "No local PDF attached yet. Fetch full text online and sync automatically.",
+      });
+      const trigger = card.createEl("button", {
+        cls: "paperforge-next-step-trigger is-primary",
+        attr: { type: "button", "data-pf-testid": "companion-fetch-pdf" },
+      });
+      const iconSpan = trigger.createEl("span", {
+        cls: "paperforge-contextual-btn-icon",
+      });
+      setPfIcon(iconSpan, "external-link", 14);
+      const labelEl = trigger.createEl("span", {
+        text: isZh ? "抓取 PDF" : "Fetch PDF",
+      });
+      trigger.addEventListener("click", () => {
+        const client = this._getClient();
+        const query = String(entry.doi || entry.title || key || "").trim();
+        if (!client || typeof client.nativeFetchRun !== "function" || !query) {
+          new Notice(
+            isZh
+              ? "抓取服务暂不可用，请前往「设置 → 抓取」检查 PaperForge-fetch"
+              : "Fetch service unavailable — check Settings → Fetch"
+          );
+          return;
+        }
+        trigger.disabled = true;
+        labelEl.setText(isZh ? "抓取中…" : "Fetching…");
+        void client
+          .nativeFetchRun(query, { autoSync: true })
+          .then((res) => {
+            if (
+              res?.fetch?.pdf_downloaded ||
+              res?.fetch?.status === "downloaded"
+            ) {
+              labelEl.setText(isZh ? "已获取 PDF" : "PDF fetched");
+              new Notice(
+                isZh
+                  ? "PDF 抓取成功并已触发同步"
+                  : "PDF fetched and queued for sync"
+              );
+              void this._loadDashboardData(true);
+            } else {
+              trigger.disabled = false;
+              labelEl.setText(isZh ? "抓取 PDF" : "Fetch PDF");
+              const errMsg =
+                typeof res?.fetch?.error === "string" && res.fetch.error.trim()
+                  ? res.fetch.error.trim()
+                  : isZh
+                    ? "未能自动获取 PDF，可尝试通过机构/WebVPN 登录或手动下载"
+                    : "Could not auto-fetch PDF — try campus/WebVPN login or manual download";
+              new Notice(errMsg, 6000);
+            }
+          })
+          .catch((err) => {
+            trigger.disabled = false;
+            labelEl.setText(isZh ? "抓取 PDF" : "Fetch PDF");
+            new Notice(formatHumanError(err), 6000);
+          });
+      });
+      return;
+    }
+
     const nextStep = entry.next_step || "ready";
     const stepInfo: Record<
       string,
@@ -5572,47 +5631,6 @@ export class PaperForgeStatusView extends ItemView {
       });
       setPfIcon(iconSpan, "check", 14);
       completeRow.createEl("span", { text: info.label });
-    }
-  }
-
-  /* ── Open Fulltext File in Obsidian (D-12) ── */
-  _openFulltext(fulltextPath: string) {
-    if (!fulltextPath) {
-      this._setRecoveryError(
-        t("dash_fulltext_missing") || "未找到全文文件",
-        t("dash_next_ocr") || "",
-        [
-          {
-            label: t("dash_action_ocr") || "解析全文",
-            primary: true,
-            run: () => {
-              const action = ACTIONS.find((a) => a.id === "paperforge-ocr");
-              if (action) this._runAction(action, this._contentEl);
-            },
-          },
-        ]
-      );
-      return;
-    }
-    const file = this.app.vault.getAbstractFileByPath(fulltextPath);
-    if (file) {
-      this._clearRecoveryError();
-      void openVaultFileSafely(this.app, {
-        filePath: file.path,
-        preferRootLeaf: true,
-      });
-    } else {
-      this._setRecoveryError(
-        t("dash_fulltext_missing") || "未找到全文文件",
-        fulltextPath,
-        [
-          {
-            label: t("dash_sync_library"),
-            primary: true,
-            run: () => void this._runLibrarySync(),
-          },
-        ]
-      );
     }
   }
 
@@ -8217,17 +8235,6 @@ export class PaperForgeStatusView extends ItemView {
     }
   }
 
-  _renderSearchError(msg: string) {
-    if (!this._searchResultsEl) return;
-    if (this._searchResultsHeadingEl) {
-      this._searchResultsHeadingEl.removeClass("is-empty");
-    }
-    this._searchResultsEl.empty();
-    this._searchResultsEl.createEl("div", {
-      cls: "paperforge-search-error",
-      text: msg,
-    });
-  }
   /* ── Library Sync (Ticket 06 corrective A): every manual sync CTA routes
      through the shared client — sync must never re-enter _runAction/spawn ── */
   private _librarySyncRunning = false;

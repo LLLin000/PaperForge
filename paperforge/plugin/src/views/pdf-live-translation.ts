@@ -76,12 +76,19 @@ export interface TransPdfRenderTaskLike {
 }
 
 export interface TransPdfPageLike {
-  getViewport: (opts: { scale: number }) => TransPdfViewportLike;
+  getViewport: (opts: {
+    scale: number;
+  }) => TransPdfViewportLike & { transform?: number[] };
   render: (opts: {
     canvasContext: CanvasRenderingContext2D;
     viewport: TransPdfViewportLike;
+    transform?: number[];
   }) => TransPdfRenderTaskLike;
   getTextContent?: () => Promise<unknown>;
+  getOperatorList?: () => Promise<{
+    fnArray: ArrayLike<number>;
+    argsArray: ArrayLike<unknown>;
+  }>;
 }
 
 export interface TransPdfDocumentLike {
@@ -184,6 +191,7 @@ export interface PdfLiveTranslationOptions {
   maxCanvasPixels?: number;
   onModeChange?: (mode: LiveTransMode, prevMode: LiveTransMode) => void;
   onCanvasRendered?: (canvas: HTMLCanvasElement, pageNumber: number) => void;
+  onScrollPage?: (pageNumber: number) => void;
   onStatusChange?: (status: {
     state: "idle" | "loading" | "ready" | "error";
     message?: string;
@@ -480,6 +488,7 @@ export class PdfLiveTranslationController {
 
   private _onM?: (mode: LiveTransMode, prevMode: LiveTransMode) => void;
   private _onR?: (canvas: HTMLCanvasElement, pageNumber: number) => void;
+  private _onSp?: (pageNumber: number) => void;
   private _onS?: (status: {
     state: "idle" | "loading" | "ready" | "error";
     message?: string;
@@ -492,6 +501,7 @@ export class PdfLiveTranslationController {
     this._maxPx = opts.maxCanvasPixels ?? DEFAULT_MAX_CANVAS_PIXELS;
     this._onM = opts.onModeChange;
     this._onR = opts.onCanvasRendered;
+    this._onSp = opts.onScrollPage;
     this._onS = opts.onStatusChange;
   }
 
@@ -655,8 +665,17 @@ export class PdfLiveTranslationController {
     const next = normalizeLiveTransMode(mode);
     const prev = this._mode;
     this._mode = next;
-    if (next !== "translated" && this._alt) {
-      this._alt = false;
+    if (next !== "translated") {
+      if (this._alt) this._alt = false;
+      if (this._nbT) {
+        clearTimeout(this._nbT);
+        this._nbT = null;
+      }
+      for (const task of this._ovT.values()) task?.cancel?.();
+      this._ovT.clear();
+      if (next === "side_by_side") {
+        this._cOv();
+      }
     }
     this._syncR();
     this._syncV();
@@ -930,12 +949,14 @@ export class PdfLiveTranslationController {
   private _syncV(): void {
     const show = this._mode === "translated";
     for (const pageEl of this._pageEls.values()) {
-      const canvas = pageEl.querySelector<HTMLCanvasElement>(
-        ".pf-trans-pdf-canvas"
-      );
-      if (!canvas) continue;
-      canvas.classList.toggle("is-active", show);
-      canvas.classList.toggle("pf-is-hidden", !show);
+      pageEl
+        .querySelectorAll<HTMLCanvasElement>(".pf-trans-pdf-canvas")
+        .forEach((canvas) => {
+          canvas.classList.toggle("is-active", show);
+          canvas.classList.toggle("pf-is-hidden", !show);
+          canvas.hidden = !show;
+          canvas.style.display = show ? "" : "none";
+        });
     }
   }
 
@@ -1037,7 +1058,9 @@ export class PdfLiveTranslationController {
     canvas.style.width = cssW;
     canvas.style.height = cssH;
     const baseCap =
-      scale >= 1.85 ? Math.min(this._maxPx, 1_600_000) : this._maxPx;
+      scale >= 1.85 && mode !== "side_by_side"
+        ? Math.min(this._maxPx, 1_600_000)
+        : this._maxPx;
     const { dpr, pxW, pxH } = computeCanvasBacking(
       viewport,
       getDevicePixelRatio(hostEl),
@@ -1053,8 +1076,14 @@ export class PdfLiveTranslationController {
       willReadFrequently: isDark,
     });
     if (ctx) {
-      ctx.setTransform?.(dpr, 0, 0, dpr, 0, 0);
-      const task = page.render({ canvasContext: ctx, viewport });
+      ctx.setTransform?.(1, 0, 0, 1, 0, 0);
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect?.(0, 0, pxW, pxH);
+      const task = page.render({
+        canvasContext: ctx,
+        viewport,
+        transform: dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : undefined,
+      });
       tasks.set(pageNumber, task);
       try {
         await task.promise;
@@ -1102,6 +1131,8 @@ export class PdfLiveTranslationController {
     if (existing && (this._ov.get(pageNumber) === sig || reuseSharp)) {
       existing.classList.add("is-active");
       existing.classList.remove("pf-is-hidden");
+      existing.hidden = false;
+      existing.style.display = "";
       return;
     }
     this._ovT.get(pageNumber)?.cancel?.();
@@ -1291,13 +1322,15 @@ export class PdfLiveTranslationController {
     this._sb.set(pageNumber, sig);
   }
 
-  private _sRat(from: HTMLElement, to: HTMLElement): void {
+  private _sRat(from: HTMLElement, to: HTMLElement): number {
     const fm = Math.max(0, from.scrollHeight - from.clientHeight);
     const tm = Math.max(0, to.scrollHeight - to.clientHeight);
-    if (!fm || !tm) return;
     const fromIsSrc = from === this._srcS;
     const fromPages = fromIsSrc ? this._pageEls : this._sbW;
     const toPages = fromIsSrc ? this._sbW : this._pageEls;
+    const maxToPage = toPages.size > 0 ? Math.max(...toPages.keys()) : 1;
+    let resolvedSrcPage = 1;
+    if (!fm || !tm) return resolvedSrcPage;
 
     let targetTop: number | null = null;
     if (fromPages.size > 0 && toPages.size > 0) {
@@ -1341,7 +1374,10 @@ export class PdfLiveTranslationController {
           anchorFrac = 1;
         }
         if (found || anchorPage >= 1) {
-          const dstEl = toPages.get(anchorPage);
+          const clampedPage = Math.min(anchorPage, maxToPage);
+          const clampedFrac = anchorPage > maxToPage ? 1 : anchorFrac;
+          resolvedSrcPage = fromIsSrc ? anchorPage : clampedPage;
+          const dstEl = toPages.get(clampedPage);
           if (dstEl) {
             const toRect = to.getBoundingClientRect();
             const dstTop =
@@ -1352,7 +1388,7 @@ export class PdfLiveTranslationController {
               dstEl.offsetHeight || dstEl.getBoundingClientRect().height || 1;
             targetTop = Math.max(
               0,
-              Math.min(tm, Math.round(dstTop + anchorFrac * dstH))
+              Math.min(tm, Math.round(dstTop + clampedFrac * dstH))
             );
           }
         }
@@ -1360,8 +1396,14 @@ export class PdfLiveTranslationController {
     }
 
     if (targetTop === null) {
-      targetTop = Math.round(
-        Math.max(0, Math.min(1, from.scrollTop / fm)) * tm
+      const ratio = Math.max(0, Math.min(1, from.scrollTop / fm));
+      targetTop = Math.round(ratio * tm);
+      resolvedSrcPage = Math.max(
+        1,
+        Math.min(
+          this._pageEls.size || 1,
+          Math.round(ratio * Math.max(0, (this._pageEls.size || 1) - 1)) + 1
+        )
       );
     }
     this._sync = true;
@@ -1370,6 +1412,7 @@ export class PdfLiveTranslationController {
     } finally {
       this._sync = false;
     }
+    return resolvedSrcPage;
   }
 
   private _sOn(): void {
@@ -1378,7 +1421,8 @@ export class PdfLiveTranslationController {
     if (!src) return;
     this._sH = () => {
       if (this._sync || this._mode !== "side_by_side" || !this._sbS) return;
-      this._sRat(src, this._sbS);
+      const srcPage = this._sRat(src, this._sbS);
+      this._onSp?.(srcPage);
       const entry = this._dc.get(this._cacheKey());
       if (entry)
         void this._sbP(entry.doc, [this._est(this._sbS, entry.doc.numPages)]);
@@ -1398,7 +1442,10 @@ export class PdfLiveTranslationController {
     if (!dst) return;
     this._bH = () => {
       if (this._sync || this._mode !== "side_by_side") return;
-      if (this._srcS) this._sRat(dst, this._srcS);
+      if (this._srcS) {
+        const srcPage = this._sRat(dst, this._srcS);
+        this._onSp?.(srcPage);
+      }
       void this._sbP(pdfDoc, [this._est(dst, pdfDoc.numPages)]);
     };
     dst.addEventListener("scroll", this._bH, { passive: true });

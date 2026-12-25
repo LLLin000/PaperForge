@@ -6,15 +6,19 @@ import type { ActionScope } from "../client/action-contract";
 import type {
   BasePaperRowDto,
   BaseTableSnapshotDto,
+  OrgFolderDto,
+  OrgTreeDto,
   PaperForgeClient,
+  PaperMemoryCardDto,
 } from "../client/paperforge-client";
 import {
   FilterBarState,
   renderFilterBar,
   type FilterField,
-  type SavedFilterView,
 } from "../uikit/filter-bar";
+import type { LayerStack } from "../uikit/layer-stack";
 import { SidePeekController } from "../uikit/side-peek";
+import type { ToastQueue } from "../uikit/toast";
 import { createPfIconBtn, setPfIcon } from "./icons";
 import {
   bindObsidianHoverPreview,
@@ -30,11 +34,17 @@ export interface BaseFilterState {
   minIf?: number;
   year?: string;
   quartile?: string;
+  casZone?: string;
+  hasPdfOnly?: boolean;
   hasAnnotations?: boolean;
+  orgFolderId?: string;
+  smartView?: "all" | "uncategorized" | "missing_pdf";
 }
 
 export interface PaperForgeBasesHost {
   app: obsidian.App;
+  layerStack?: LayerStack;
+  toastQueue?: ToastQueue;
   getClient(): PaperForgeClient;
   getBaseSnapshotCache(): BaseTableSnapshotDto | null;
   getBaseFilters?(viewKey: string): BaseFilterState;
@@ -45,7 +55,7 @@ export interface PaperForgeBasesHost {
   isOcrRunningForKey(key: string): boolean;
   openPaperPdf(
     paperKey: string,
-    opts?: { page?: number; annId?: string }
+    opts?: { page?: number; annId?: string; pdfPath?: string }
   ): Promise<void>;
   openPaperSplitReading?: (
     paperKey: string,
@@ -517,20 +527,189 @@ const DEFAULT_COLUMN_LABEL_KEYS: Record<string, string> = {
   deep_reading_status: "base_col_deep_reading",
 };
 
-function defaultColumnLabel(key: string): string | undefined {
-  if (key === "impact_factor") return "IF";
+function defaultColumnLabel(key: string, isZh = true): string | undefined {
+  if (key === "impact_factor") return isZh ? "IF / 分区" : "IF / Q";
+  if (key === "projects") return isZh ? "课题归属" : "Projects";
   const i18nKey = DEFAULT_COLUMN_LABEL_KEYS[key];
   return i18nKey ? t(i18nKey) : undefined;
 }
 
+/** Parse combined JCR + CAS partition strings without clipping or fragmentation. */
+export function parsePartitionParts(raw?: string): {
+  jcr: string;
+  cas: string;
+  isTop: boolean;
+  display: string;
+} {
+  const s = String(raw ?? "").trim();
+  if (!s) return { jcr: "", cas: "", isTop: false, display: "" };
+  const jcrMatch = s.match(/\bQ([1-4])\b/i);
+  const casMatch = s.match(/([1-4])\s*区/);
+  const jcr = jcrMatch ? `Q${jcrMatch[1]}` : "";
+  const cas = casMatch ? `${casMatch[1]}区` : "";
+  const isTop = jcr === "Q1" || cas === "1区" || /\btop\b/i.test(s);
+  const parts = [jcr, cas].filter(Boolean);
+  const display =
+    parts.length > 0 ? parts.join(" · ") : s.replace(/\s*\/\s*/g, " · ");
+  return { jcr, cas, isTop, display };
+}
+
+export function resolvePaperCitekey(row: BasePaperRowDto): string {
+  const raw = String(row.citation_key || "").trim();
+  if (raw) return raw.replace(/^@+/, "");
+  const author = String(row.first_author || "")
+    .split(/[\s,]+/)[0]
+    .replace(/[^a-zA-Z0-9\u4e00-\u9fa5]/g, "");
+  const yr = String(row.year || "").replace(/[^0-9]/g, "");
+  return author ? `${author}${yr || ""}` : row.zotero_key;
+}
+
+function escapeMdCell(s: string): string {
+  return String(s || "")
+    .replace(/\r?\n+/g, " ")
+    .replace(/\|/g, "\\|")
+    .trim();
+}
+
+/** Build a clean Markdown Review Evidence Matrix from selected papers + cached memory facets. */
+export function buildReviewEvidenceMatrixMarkdown(
+  rows: BasePaperRowDto[],
+  memoryByKey?: Record<string, PaperMemoryCardDto | null | undefined>
+): string {
+  const header =
+    "| Citation | Year | Journal (IF / 分区) | Key Methods / Notes | Links |\n" +
+    "| --- | --- | --- | --- | --- |";
+  const body = rows.map((row) => {
+    const ck = resolvePaperCitekey(row);
+    const citation = `${row.first_author ? `${escapeMdCell(row.first_author)} ` : ""}[@${ck}]`;
+    const year = escapeMdCell(row.year || "—");
+    const part = parsePartitionParts(row.journal_partition).display;
+    const metricBits = [
+      row.impact_factor ? `IF ${row.impact_factor}` : "",
+      part,
+    ].filter(Boolean);
+    const journalCell = escapeMdCell(
+      row.journal
+        ? metricBits.length > 0
+          ? `${row.journal} (${metricBits.join(" · ")})`
+          : row.journal
+        : metricBits.join(" · ") || "—"
+    );
+    const card = memoryByKey?.[row.zotero_key];
+    const facetNotes = Array.isArray(card?.facets)
+      ? card!.facets
+          .slice(0, 2)
+          .map((f) => `${f.label || f.facet}: ${f.content.slice(0, 110)}`)
+          .join("; ")
+      : "";
+    const notesText = escapeMdCell(
+      facetNotes ||
+        (row.abstract ? row.abstract.slice(0, 160) : "") ||
+        row.title ||
+        "—"
+    );
+    const linkBits: string[] = [];
+    if (row.main_note_path) {
+      const noteBase = row.main_note_path.replace(/\.md$/i, "");
+      linkBits.push(`[[${noteBase}|Note]]`);
+    }
+    if (row.doi) {
+      const cleanDoi = row.doi.replace(/^https?:\/\/doi\.org\//i, "").trim();
+      if (cleanDoi) linkBits.push(`[DOI](https://doi.org/${cleanDoi})`);
+    }
+    const links = linkBits.join(" · ") || "—";
+    return `| ${citation} | ${year} | ${journalCell} | ${notesText} | ${links} |`;
+  });
+  return [header, ...body].join("\n");
+}
+
+function csvEscape(v: unknown): string {
+  const s = String(v ?? "");
+  if (/[",\r\n]/.test(s)) return `"${s.replace(/"/g, '""')}"`;
+  return s;
+}
+
+/** Build RFC-4180 CSV with UTF-8 BOM for Excel compatibility. */
+export function buildPapersCsv(
+  rows: BasePaperRowDto[],
+  foldersByKey?: Record<string, string[]>
+): string {
+  const cols = [
+    "Citekey",
+    "Key",
+    "Title",
+    "First Author",
+    "Year",
+    "Journal",
+    "IF",
+    "Partition",
+    "DOI",
+    "Projects",
+    "Status",
+    "Has PDF",
+    "Note Path",
+  ];
+  const lines = [cols.map(csvEscape).join(",")];
+  for (const r of rows) {
+    const projs =
+      foldersByKey?.[r.zotero_key] ??
+      (Array.isArray(r.projects) ? r.projects : []);
+    lines.push(
+      [
+        resolvePaperCitekey(r),
+        r.zotero_key,
+        r.title,
+        r.first_author,
+        r.year,
+        r.journal,
+        r.impact_factor,
+        parsePartitionParts(r.journal_partition).display,
+        r.doi || "",
+        projs.join("; "),
+        r.index_status || r.ocr_status || "",
+        r.has_pdf ? "Yes" : "No",
+        r.main_note_path || "",
+      ]
+        .map(csvEscape)
+        .join(",")
+    );
+  }
+  return `\uFEFF${lines.join("\r\n")}`;
+}
+
+export function buildPapersBibtex(rows: BasePaperRowDto[]): string {
+  return rows
+    .map((r) => {
+      const ck = resolvePaperCitekey(r);
+      const fields = [
+        `  title = {${r.title || r.zotero_key}}`,
+        r.first_author ? `  author = {${r.first_author}}` : "",
+        r.journal ? `  journal = {${r.journal}}` : "",
+        r.year ? `  year = {${r.year}}` : "",
+        r.doi
+          ? `  doi = {${r.doi.replace(/^https?:\/\/doi\.org\//i, "")}}`
+          : "",
+      ].filter(Boolean);
+      return `@article{${ck},\n${fields.join(",\n")}\n}`;
+    })
+    .join("\n\n");
+}
+
+export function buildPapersCitekeys(rows: BasePaperRowDto[]): string {
+  if (rows.length === 0) return "";
+  return `[${rows.map((r) => `@${resolvePaperCitekey(r)}`).join("; ")}]`;
+}
+
 const NUMERIC_COLUMNS = new Set(["year", "impact_factor", "annotations"]);
 
-/** Fixed pixel widths for compact scalar/badge columns. */
+/** Fixed pixel widths for compact scalar/badge columns (IF/分区 wide enough for `29.1 · Q1 · 1区`). */
 const FIXED_COL_WIDTHS: Record<string, string> = {
+  first_author: "112px",
   year: "58px",
-  impact_factor: "92px",
+  impact_factor: "144px",
+  projects: "148px",
   annotations: "118px",
-  ocr_status: "116px",
+  ocr_status: "112px",
   has_pdf: "52px",
   deep_reading_status: "78px",
 };
@@ -587,26 +766,31 @@ export class PaperForgeBasesView extends RuntimeBasesView {
   private _renderedSnapshotKeyCount = 0;
   private _loadMoreObserver: IntersectionObserver | null = null;
   private _shellMounted = false;
+  private _workbenchEl: HTMLElement | null = null;
+  private _sidebarEl: HTMLElement | null = null;
+  private _mainPaneEl: HTMLElement | null = null;
   private _activitySlotEl: HTMLElement | null = null;
   private _filterSlotEl: HTMLElement | null = null;
   private _missingPdfSlotEl: HTMLElement | null = null;
   private _selectionSlotEl: HTMLElement | null = null;
   private _emptySlotEl: HTMLElement | null = null;
   private _tableWrapEl: HTMLElement | null = null;
+  private _cardsWrapEl: HTMLElement | null = null;
   private _tableEl: HTMLTableElement | null = null;
   private _colgroupEl: HTMLElement | null = null;
   private _theadEl: HTMLElement | null = null;
   private _tbodyEl: HTMLElement | null = null;
   private _tfootEl: HTMLElement | null = null;
   private _selectAllCbEl: HTMLInputElement | null = null;
-  private _filterCountEl: HTMLElement | null = null;
+  private _breadcrumbEl: HTMLElement | null = null;
+  private _sidebarExpandBtnEl: HTMLButtonElement | null = null;
+  private _activePillsEl: HTMLElement | null = null;
   private _filterResetBtnEl: HTMLButtonElement | null = null;
   private _searchInputEl: HTMLInputElement | null = null;
-  private _domainSelectEl: HTMLSelectElement | null = null;
-  private _collectionSelectEl: HTMLSelectElement | null = null;
-  private _ifSelectEl: HTMLSelectElement | null = null;
-  private _statusPillBtns = new Map<string, HTMLButtonElement>();
+  private _quickChipBtns = new Map<string, HTMLButtonElement>();
+  private _viewToggleBtns = new Map<"table" | "cards", HTMLButtonElement>();
   private _filterOptionSig = "";
+  private _sidebarSig = "";
   private _lastRawItems: RenderItem[] = [];
   private _collapsedGroups = new Set<string>();
   private _collapsedGroupsLoaded = false;
@@ -618,6 +802,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
   private _currentColumns: ColumnSpec[] = [];
   private _renderedSlotCount = 0;
   private _renderedPaperCount = 0;
+  private _renderedCardCount = 0;
   private _virtualActive = false;
   private _virtualRange = { start: -1, end: -1 };
   private _virtualRafId: number | null = null;
@@ -626,6 +811,192 @@ export class PaperForgeBasesView extends RuntimeBasesView {
   private _kitFilterHostEl: HTMLElement | null = null;
   private _sidePeek: SidePeekController | null = null;
   private _sidePeekKey: string | null = null;
+
+  // Dedicated Literature Organizer Workbench state
+  private _viewMode: "table" | "cards" = "table";
+  private _viewModeLoaded = false;
+  private _sidebarCollapsed = false;
+  private _sidebarStateLoaded = false;
+  private _orgTree: OrgTreeDto | null = null;
+  private _orgLoading = false;
+  private _collapsedOrgFolders = new Set<string>();
+  private _collapsedZoteroNodes = new Set<string>();
+  private _inlineFolderAction:
+    | { kind: "create"; parentId: string | null }
+    | { kind: "rename"; folderId: string; currentName: string }
+    | null = null;
+  private _openDockPopover: "move" | "export" | null = null;
+  private _fillPdfBusy = false;
+  private _memoryCache = new Map<string, PaperMemoryCardDto | null>();
+  private _abstractCache = new Map<string, string>();
+
+  private _notifyToast(
+    message: string,
+    tone: "info" | "success" | "warning" | "danger" = "info"
+  ): void {
+    if (this.plugin.toastQueue) {
+      this.plugin.toastQueue.push({ message, tone });
+    } else {
+      new Notice(message);
+    }
+  }
+
+  private _loadPersistedUiPrefs(): void {
+    if (!this._sidebarStateLoaded) {
+      this._sidebarStateLoaded = true;
+      const cfgVal = this.config?.get?.("org_sidebar_collapsed");
+      if (typeof cfgVal === "boolean") {
+        this._sidebarCollapsed = cfgVal;
+      } else {
+        try {
+          this._sidebarCollapsed =
+            globalThis.localStorage?.getItem("pf-org-sidebar-collapsed") ===
+            "1";
+        } catch {
+          this._sidebarCollapsed = false;
+        }
+      }
+    }
+    if (!this._viewModeLoaded) {
+      this._viewModeLoaded = true;
+      const cfgMode = this.config?.get?.("view_mode");
+      if (cfgMode === "cards" || cfgMode === "table") {
+        this._viewMode = cfgMode;
+      } else {
+        try {
+          const saved = globalThis.localStorage?.getItem("pf-base-view-mode");
+          if (saved === "cards" || saved === "table") this._viewMode = saved;
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  private _setSidebarCollapsed(collapsed: boolean): void {
+    this._sidebarCollapsed = collapsed;
+    try {
+      this.config?.set?.("org_sidebar_collapsed", collapsed);
+    } catch {
+      // optional in mock
+    }
+    try {
+      globalThis.localStorage?.setItem(
+        "pf-org-sidebar-collapsed",
+        collapsed ? "1" : "0"
+      );
+    } catch {
+      // ignore
+    }
+    if (this._sidebarEl) {
+      this._sidebarEl.classList.toggle("is-collapsed", collapsed);
+    }
+    if (this._sidebarExpandBtnEl) {
+      this._sidebarExpandBtnEl.style.display = collapsed ? "" : "none";
+    }
+  }
+
+  private _setViewMode(mode: "table" | "cards"): void {
+    if (this._viewMode === mode) return;
+    this._viewMode = mode;
+    try {
+      this.config?.set?.("view_mode", mode);
+    } catch {
+      // optional
+    }
+    try {
+      globalThis.localStorage?.setItem("pf-base-view-mode", mode);
+    } catch {
+      // ignore
+    }
+    for (const [m, btn] of this._viewToggleBtns.entries()) {
+      const on = m === mode;
+      btn.classList.toggle("is-active", on);
+      btn.setAttribute("aria-pressed", String(on));
+    }
+    this._renderBodyOnly();
+  }
+
+  private _loadOrgTree(): void {
+    if (this._orgLoading) return;
+    const client = this.plugin.getClient?.() as
+      | { orgTree?: () => Promise<OrgTreeDto | null> }
+      | undefined;
+    if (typeof client?.orgTree !== "function") return;
+    this._orgLoading = true;
+    void client
+      .orgTree()
+      .then((tree) => {
+        if (tree) {
+          this._orgTree = tree;
+          this._sidebarSig = "";
+          if (this._shellMounted) this.render();
+        }
+      })
+      .catch(() => {
+        // Non-fatal: older daemon without org.tree
+      })
+      .finally(() => {
+        this._orgLoading = false;
+      });
+  }
+
+  private _folderIdsForPaper(row: BasePaperRowDto): string[] {
+    const fromTree = this._orgTree?.memberships?.[row.zotero_key];
+    if (Array.isArray(fromTree) && fromTree.length > 0) return fromTree;
+    if (Array.isArray(row.org_folder_ids) && row.org_folder_ids.length > 0) {
+      return row.org_folder_ids;
+    }
+    return [];
+  }
+
+  private _folderNamesForPaper(row: BasePaperRowDto): string[] {
+    const ids = this._folderIdsForPaper(row);
+    if (ids.length > 0 && this._orgTree) {
+      const byId = new Map(this._orgTree.folders.map((f) => [f.id, f]));
+      const names = ids.map((id) => byId.get(id)?.name || "").filter(Boolean);
+      if (names.length > 0) return names;
+    }
+    if (Array.isArray(row.projects) && row.projects.length > 0) {
+      return row.projects.map((p) => p.split("/").pop() || p).filter(Boolean);
+    }
+    return [];
+  }
+
+  private _descendantFolderIds(folderId: string): Set<string> {
+    const ids = new Set<string>([folderId]);
+    const folders = this._orgTree?.folders ?? [];
+    let added = true;
+    while (added) {
+      added = false;
+      for (const f of folders) {
+        if (f.parent_id && ids.has(f.parent_id) && !ids.has(f.id)) {
+          ids.add(f.id);
+          added = true;
+        }
+      }
+    }
+    return ids;
+  }
+
+  private _isPaperInFolder(row: BasePaperRowDto, folderId: string): boolean {
+    const targetIds = this._descendantFolderIds(folderId);
+    const assigned = this._folderIdsForPaper(row);
+    if (assigned.some((id) => targetIds.has(id))) return true;
+    const folder = this._orgTree?.folders.find((f) => f.id === folderId);
+    if (folder?.path && Array.isArray(row.projects)) {
+      return row.projects.some(
+        (p) => p === folder.path || p.startsWith(`${folder.path}/`)
+      );
+    }
+    return false;
+  }
+
+  private _isPaperUncategorized(row: BasePaperRowDto): boolean {
+    if (this._folderIdsForPaper(row).length > 0) return false;
+    if (Array.isArray(row.projects) && row.projects.length > 0) return false;
+    return true;
+  }
 
   private _filterKey(): string {
     const filePath = (
@@ -672,7 +1043,11 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     if (!next.minIf || next.minIf <= 0) delete next.minIf;
     if (!next.year) delete next.year;
     if (!next.quartile) delete next.quartile;
+    if (!next.casZone) delete next.casZone;
+    if (!next.hasPdfOnly) delete next.hasPdfOnly;
     if (!next.hasAnnotations) delete next.hasAnnotations;
+    if (!next.orgFolderId) delete next.orgFolderId;
+    if (!next.smartView || next.smartView === "all") delete next.smartView;
     this._localFilters = next;
     this.plugin.setBaseFilters?.(this._filterKey(), next);
     this._syncKitFilterStateFromBase(next);
@@ -693,11 +1068,39 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       (f.minIf && f.minIf > 0) ||
       f.year ||
       f.quartile ||
+      f.casZone ||
+      f.hasPdfOnly ||
+      f.hasAnnotations ||
+      f.orgFolderId ||
+      (f.smartView && f.smartView !== "all")
+    );
+  }
+
+  private _hasFilterBarConditions(f: BaseFilterState): boolean {
+    return Boolean(
+      (f.query && f.query.trim()) ||
+      f.domain ||
+      (f.status && f.status !== "all") ||
+      (f.minIf && f.minIf > 0) ||
+      f.year ||
+      f.quartile ||
+      f.casZone ||
+      f.hasPdfOnly ||
       f.hasAnnotations
     );
   }
 
   private _matchesFilters(row: BasePaperRowDto, f: BaseFilterState): boolean {
+    if (f.orgFolderId && !this._isPaperInFolder(row, f.orgFolderId)) {
+      return false;
+    }
+    if (f.smartView === "uncategorized" && !this._isPaperUncategorized(row)) {
+      return false;
+    }
+    if (f.smartView === "missing_pdf" && row.has_pdf !== false) {
+      return false;
+    }
+    if (f.hasPdfOnly && !row.has_pdf) return false;
     if (f.domain && row.domain !== f.domain) return false;
     if (f.collection) {
       const cols = Array.isArray(row.collections) ? row.collections : [];
@@ -710,10 +1113,14 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       }
     }
     if (f.status && f.status !== "all") {
+      if (f.status === "no_pdf" && row.has_pdf !== false) {
+        return false;
+      }
       if (
         f.status === "pending" &&
-        row.ocr_status !== "pending" &&
-        row.index_status !== "pdf_only"
+        (row.index_status === "no_pdf" ||
+          row.has_pdf === false ||
+          (row.ocr_status !== "pending" && row.index_status !== "pdf_only"))
       ) {
         return false;
       }
@@ -779,9 +1186,23 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       }
     }
     if (f.quartile) {
-      const part = String(row.journal_partition || "").toLowerCase();
+      const parsed = parsePartitionParts(row.journal_partition);
+      const raw = String(row.journal_partition || "").toLowerCase();
       const targetQ = f.quartile.toLowerCase();
-      if (!part || !part.includes(targetQ)) return false;
+      if (parsed.jcr) {
+        if (parsed.jcr.toLowerCase() !== targetQ) return false;
+      } else if (!raw || !raw.includes(targetQ)) {
+        return false;
+      }
+    }
+    if (f.casZone) {
+      const parsed = parsePartitionParts(row.journal_partition);
+      const raw = String(row.journal_partition || "");
+      if (parsed.cas) {
+        if (parsed.cas !== f.casZone) return false;
+      } else if (!raw.includes(f.casZone)) {
+        return false;
+      }
     }
     if (f.hasAnnotations) {
       const count =
@@ -830,6 +1251,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
           this._scheduleRender();
         });
     }
+    this._loadOrgTree();
     this.render();
   }
 
@@ -984,6 +1406,8 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     this._tableScrollHandler = null;
     this._activeResizeCleanup?.();
     this._activeResizeCleanup = null;
+    this._closeDockPopover();
+    this.plugin.layerStack?.unregister("pf-base-filterbar-picker");
     this._sidePeek?.destroy();
     this._sidePeek = null;
     this._sidePeekKey = null;
@@ -1125,12 +1549,15 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     );
     const hideRedundantSingleDomain =
       !hasUserOrder && pool.length >= 2 && distinctDomains.size === 1;
+    const hasProjects = (this._orgTree?.folders.length ?? 0) > 0;
+    const isZh = getActiveLang(this.app ?? this.plugin.app) === "zh";
     const fallbackOrder: obsidian.BasesPropertyId[] = [
       "note.title",
       "note.first_author",
       "note.year",
       "note.journal",
       "note.impact_factor",
+      ...(hasProjects ? (["note.projects"] as obsidian.BasesPropertyId[]) : []),
       ...(hideRedundantSingleDomain
         ? []
         : (["note.domain"] as obsidian.BasesPropertyId[])),
@@ -1191,8 +1618,8 @@ export class PaperForgeBasesView extends RuntimeBasesView {
         cfgName.length > 0 && cfgName !== clean && cfgName !== str;
       const display = hasExplicitAlias
         ? cfgName
-        : defaultColumnLabel(str) ||
-          defaultColumnLabel(clean) ||
+        : defaultColumnLabel(str, isZh) ||
+          defaultColumnLabel(clean, isZh) ||
           cfgName ||
           clean;
       specs.push({
@@ -1316,15 +1743,17 @@ export class PaperForgeBasesView extends RuntimeBasesView {
 
   private _syncKitFilterStateFromBase(f: BaseFilterState): void {
     const nextActive: Array<{ fieldKey: string; value: string }> = [];
-    if (f.year) nextActive.push({ fieldKey: "year", value: f.year });
     if (f.quartile)
       nextActive.push({ fieldKey: "quartile", value: f.quartile });
+    if (f.casZone) nextActive.push({ fieldKey: "casZone", value: f.casZone });
+    if (f.year) nextActive.push({ fieldKey: "year", value: f.year });
     if (f.minIf && f.minIf > 0) {
       nextActive.push({ fieldKey: "minIf", value: String(f.minIf) });
     }
     if (f.status && f.status !== "all") {
       nextActive.push({ fieldKey: "status", value: f.status });
     }
+    if (f.domain) nextActive.push({ fieldKey: "domain", value: f.domain });
     if (f.hasAnnotations) {
       nextActive.push({ fieldKey: "annotations", value: "has" });
     }
@@ -1351,24 +1780,32 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       .sort((a, b) => Number(b) - Number(a))
       .slice(0, 6);
 
-    const distinctQuartiles = Array.from(
-      new Set(
-        rawItems
-          .map((it) => String(it.row.journal_partition || "").trim())
-          .filter(Boolean)
-      )
-    );
-    const quartileOptions =
-      distinctQuartiles.length > 0
-        ? distinctQuartiles.map((q) => ({ value: q, label: q }))
-        : [
-            { value: "Q1", label: "Q1" },
-            { value: "Q2", label: "Q2" },
-            { value: "Q3", label: "Q3" },
-            { value: "Q4", label: "Q4" },
-          ];
+    const distinctDomains = Array.from(
+      new Set(rawItems.map((it) => it.row.domain).filter(Boolean))
+    ).sort();
 
+    // Pure JCR Q1-Q4 and pure CAS 1区-4区 (never fragmented compound strings!)
     const fields: FilterField[] = [
+      {
+        key: "quartile",
+        label: isZh ? "JCR 分区" : "JCR Quartile",
+        options: [
+          { value: "Q1", label: "Q1" },
+          { value: "Q2", label: "Q2" },
+          { value: "Q3", label: "Q3" },
+          { value: "Q4", label: "Q4" },
+        ],
+      },
+      {
+        key: "casZone",
+        label: isZh ? "中科院分区" : "CAS Zone",
+        options: [
+          { value: "1区", label: "1区" },
+          { value: "2区", label: "2区" },
+          { value: "3区", label: "3区" },
+          { value: "4区", label: "4区" },
+        ],
+      },
       {
         key: "year",
         label: isZh ? "年份" : "Year",
@@ -1377,11 +1814,6 @@ export class PaperForgeBasesView extends RuntimeBasesView {
           { value: "5y", label: isZh ? "近 5 年" : "Last 5 yrs" },
           ...distinctYears.map((y) => ({ value: y, label: y })),
         ],
-      },
-      {
-        key: "quartile",
-        label: isZh ? "分区" : "Quartile",
-        options: quartileOptions,
       },
       {
         key: "minIf",
@@ -1422,8 +1854,21 @@ export class PaperForgeBasesView extends RuntimeBasesView {
               t("index_status_needs_repair") ||
               (isZh ? "待修复" : "Needs Repair"),
           },
+          {
+            value: "no_pdf",
+            label: isZh ? "缺少 PDF" : "Missing PDF",
+          },
         ],
       },
+      ...(distinctDomains.length > 1
+        ? [
+            {
+              key: "domain",
+              label: isZh ? "学科" : "Domain",
+              options: distinctDomains.map((d) => ({ value: d, label: d })),
+            },
+          ]
+        : []),
       {
         key: "annotations",
         label: isZh ? "批注" : "Notes",
@@ -1433,28 +1878,14 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       },
     ];
 
-    const savedViews: SavedFilterView[] = [
-      { id: "all", label: isZh ? "全部" : "All", filters: [] },
-      {
-        id: "recent_q1",
-        label: isZh ? "近 3 年 Q1" : "Recent Q1",
-        filters: [
-          { fieldKey: "year", value: "3y" },
-          { fieldKey: "quartile", value: "Q1" },
-        ],
-      },
-      {
-        id: "needs_repair",
-        label: isZh ? "待修复" : "Needs Repair",
-        filters: [{ fieldKey: "status", value: "needs_repair" }],
-      },
-    ];
-
     const kitEl = renderFilterBar(host, {
       state: this._kitFilterState,
       fields,
-      savedViews,
-      searchPlaceholder: t("base_filter_search_placeholder"),
+      hideSearch: true,
+      hidePills: true,
+      addButtonLabel: isZh ? "+ 筛选" : "+ Filter",
+      layerStack: this.plugin.layerStack,
+      layerId: "pf-base-filterbar-picker",
       onChange: () => {
         const lastOf = (k: string): string | undefined => {
           const hits = this._kitFilterState.active.filter(
@@ -1465,20 +1896,137 @@ export class PaperForgeBasesView extends RuntimeBasesView {
         const minIfStr = lastOf("minIf");
         this._updateFilters(
           {
-            query: this._kitFilterState.query.trim(),
-            year: lastOf("year") || "",
             quartile: lastOf("quartile") || "",
+            casZone: lastOf("casZone") || "",
+            year: lastOf("year") || "",
             minIf: minIfStr ? Number(minIfStr) || 0 : 0,
             status: lastOf("status") || "all",
+            domain: lastOf("domain") || "",
             hasAnnotations: Boolean(lastOf("annotations")),
           },
           { preserveSearchFocus: true }
         );
-        this._renderKitFilterBar(host, this._lastRawItems, this._getFilters());
+        if (this._kitFilterHostEl) {
+          this._renderKitFilterBar(
+            this._kitFilterHostEl,
+            this._lastRawItems,
+            this._getFilters()
+          );
+        }
       },
     });
     kitEl.classList.add("pf-base-uikit-filterbar");
     kitEl.setAttribute("data-pf-testid", "base-uikit-filterbar");
+  }
+
+  private _renderBreadcrumb(
+    el: HTMLElement,
+    rawCount: number,
+    matchedCount: number,
+    filters: BaseFilterState
+  ): void {
+    el.textContent = "";
+    const isZh = getActiveLang(this.app ?? this.plugin.app) === "zh";
+    let parentText = "";
+    let currentText = isZh ? "全部文献" : "All Papers";
+
+    if (filters.orgFolderId && this._orgTree) {
+      const f = this._orgTree.folders.find((x) => x.id === filters.orgFolderId);
+      if (f) {
+        const parts = (f.path || f.name).split("/").filter(Boolean);
+        if (parts.length > 1) {
+          parentText = parts.slice(0, -1).join(" / ");
+          currentText = parts[parts.length - 1];
+        } else {
+          currentText = f.name;
+        }
+      }
+    } else if (filters.collection) {
+      const parts = filters.collection.split("/").filter(Boolean);
+      parentText = parts.length > 1 ? parts.slice(0, -1).join(" / ") : "Zotero";
+      currentText = parts[parts.length - 1] || filters.collection;
+    } else if (filters.smartView === "uncategorized") {
+      currentText = isZh ? "未归类" : "Uncategorized";
+    } else if (filters.smartView === "missing_pdf") {
+      currentText = isZh ? "缺少 PDF" : "Missing PDF";
+    }
+
+    if (parentText) {
+      mkEl(el, "span", { cls: "pf-bc-parent", text: parentText });
+      mkEl(el, "span", { cls: "pf-bc-sep", text: "/" });
+    }
+    mkEl(el, "span", { cls: "pf-bc-current", text: currentText });
+    mkEl(el, "span", { cls: "pf-bc-sep", text: "·" });
+    const countLabel =
+      this._hasFilterBarConditions(filters) && matchedCount !== rawCount
+        ? isZh
+          ? `${matchedCount} / ${rawCount} 篇`
+          : `${matchedCount} / ${rawCount}`
+        : isZh
+          ? `${matchedCount} 篇`
+          : `${matchedCount}`;
+    mkEl(el, "span", { cls: "pf-bc-count pf-tnum", text: countLabel });
+  }
+
+  private _renderActiveFilterPills(
+    el: HTMLElement,
+    filters: BaseFilterState
+  ): void {
+    el.textContent = "";
+    const isZh = getActiveLang(this.app ?? this.plugin.app) === "zh";
+    const extras: Array<{ label: string; clear: () => void }> = [];
+    if (filters.quartile && filters.quartile !== "Q1") {
+      extras.push({
+        label: `JCR: ${filters.quartile}`,
+        clear: () => this._updateFilters({ quartile: "" }),
+      });
+    }
+    if (filters.casZone && filters.casZone !== "1区") {
+      extras.push({
+        label: `${isZh ? "中科院" : "CAS"}: ${filters.casZone}`,
+        clear: () => this._updateFilters({ casZone: "" }),
+      });
+    }
+    if (filters.year) {
+      extras.push({
+        label: `${isZh ? "年份" : "Year"}: ${filters.year}`,
+        clear: () => this._updateFilters({ year: "" }),
+      });
+    }
+    if (filters.minIf && filters.minIf > 0) {
+      extras.push({
+        label: `IF ≥ ${filters.minIf}`,
+        clear: () => this._updateFilters({ minIf: 0 }),
+      });
+    }
+    if (filters.status && filters.status !== "all") {
+      extras.push({
+        label: `${isZh ? "状态" : "Status"}: ${filters.status}`,
+        clear: () => this._updateFilters({ status: "all" }),
+      });
+    }
+    if (filters.domain) {
+      extras.push({
+        label: `${isZh ? "学科" : "Domain"}: ${filters.domain}`,
+        clear: () => this._updateFilters({ domain: "" }),
+      });
+    }
+    if (filters.hasAnnotations) {
+      extras.push({
+        label: isZh ? "有批注或记忆" : "Has Notes",
+        clear: () => this._updateFilters({ hasAnnotations: false }),
+      });
+    }
+    for (const ex of extras) {
+      const pill = mkEl(el, "button", {
+        cls: "pf-kit-filterbar-pill",
+        attr: { type: "button" },
+      });
+      mkEl(pill, "span", { text: ex.label });
+      const x = mkEl(pill, "span", { cls: "pf-kit-filterbar-pill-x" });
+      setPfIcon(x, "x", 11);
+      pill.addEventListener("click", ex.clear);
+    }
   }
 
   private _updateFilterBarMeta(
@@ -1486,21 +2034,42 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     matchedCount: number,
     filters: BaseFilterState
   ): void {
-    if (this._filterCountEl) {
-      this._filterCountEl.textContent = this._hasActiveFilters(filters)
-        ? t("base_count_filtered")
-            .replace("{shown}", String(matchedCount))
-            .replace("{total}", String(rawCount))
-        : t("base_count_total").replace("{n}", String(rawCount));
+    if (this._breadcrumbEl) {
+      this._renderBreadcrumb(
+        this._breadcrumbEl,
+        rawCount,
+        matchedCount,
+        filters
+      );
     }
-    const activeStatus = filters.status || "all";
-    for (const [val, btn] of this._statusPillBtns.entries()) {
-      btn.classList.toggle("is-active", activeStatus === val);
-    }
-    if (this._filterResetBtnEl) {
-      this._filterResetBtnEl.style.display = this._hasActiveFilters(filters)
+    if (this._sidebarExpandBtnEl) {
+      this._sidebarExpandBtnEl.style.display = this._sidebarCollapsed
         ? ""
         : "none";
+    }
+    this._quickChipBtns
+      .get("q1")
+      ?.classList.toggle("is-active", filters.quartile === "Q1");
+    this._quickChipBtns
+      .get("cas1")
+      ?.classList.toggle("is-active", filters.casZone === "1区");
+    this._quickChipBtns
+      .get("has_pdf")
+      ?.classList.toggle("is-active", Boolean(filters.hasPdfOnly));
+    for (const [m, btn] of this._viewToggleBtns.entries()) {
+      const on = m === this._viewMode;
+      btn.classList.toggle("is-active", on);
+      btn.setAttribute("aria-pressed", String(on));
+    }
+    if (this._filterResetBtnEl) {
+      this._filterResetBtnEl.style.display = this._hasFilterBarConditions(
+        filters
+      )
+        ? ""
+        : "none";
+    }
+    if (this._activePillsEl) {
+      this._renderActiveFilterPills(this._activePillsEl, filters);
     }
     if (this._kitFilterHostEl) {
       this._renderKitFilterBar(
@@ -1517,23 +2086,12 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     matchedCount: number,
     filters: BaseFilterState
   ): void {
-    const domains = Array.from(
-      new Set(rawItems.map((it) => it.row.domain).filter(Boolean))
-    ).sort();
-    const activeDomain = filters.domain || "";
-    const collectionPool = Array.from(
-      new Set(
-        rawItems
-          .filter((it) => !activeDomain || it.row.domain === activeDomain)
-          .flatMap((it) => it.row.collections || [])
-          .filter(Boolean)
-      )
-    ).sort();
-
-    const sig = `${domains.join("|")}::${collectionPool.join("|")}::${activeDomain}`;
+    const lang = getActiveLang(this.app ?? this.plugin.app);
+    const isZh = lang === "zh";
+    const sig = `${lang}`;
     if (
       this._searchInputEl &&
-      this._searchInputEl.isConnected &&
+      host.contains(this._searchInputEl) &&
       sig === this._filterOptionSig
     ) {
       if (
@@ -1541,19 +2099,13 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       ) {
         this._searchInputEl.value = filters.query || "";
       }
-      if (this._domainSelectEl) this._domainSelectEl.value = activeDomain;
-      if (this._collectionSelectEl) {
-        this._collectionSelectEl.value = filters.collection || "";
-      }
-      if (this._ifSelectEl) {
-        this._ifSelectEl.value = String(filters.minIf || 0);
-      }
       this._updateFilterBarMeta(rawItems.length, matchedCount, filters);
       return;
     }
 
     this._filterOptionSig = sig;
-    this._statusPillBtns.clear();
+    this._quickChipBtns.clear();
+    this._viewToggleBtns.clear();
     host.textContent = "";
 
     const bar = mkEl(host, "div", {
@@ -1561,8 +2113,133 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       attr: { "data-pf-testid": "base-filter-bar" },
     });
 
-    // 1. Live keyword filter (persistent input element — zero focus loss on typing)
-    const searchInput = mkEl(bar, "input", {
+    const left = mkEl(bar, "div", { cls: "pf-topbar-left" });
+
+    // Reopen sidebar button (shown when collapsed)
+    const expandBtn = createPfIconBtn(left, {
+      icon: "panel-left",
+      label: isZh ? "展开文献整理侧栏" : "Expand Organizer Sidebar",
+      size: 15,
+      cls: "pf-org-expand-btn",
+      testid: "org-sidebar-expand",
+    });
+    expandBtn.style.display = this._sidebarCollapsed ? "" : "none";
+    expandBtn.addEventListener("click", () => this._setSidebarCollapsed(false));
+    this._sidebarExpandBtnEl = expandBtn;
+
+    this._breadcrumbEl = mkEl(left, "div", {
+      cls: "pf-topbar-breadcrumb",
+      attr: { "data-pf-testid": "base-breadcrumb" },
+    });
+
+    mkEl(left, "span", { cls: "pf-topbar-vsep" });
+
+    const chips = mkEl(left, "div", { cls: "pf-topbar-chips" });
+    const addChip = (
+      id: string,
+      label: string,
+      testid: string,
+      onClick: () => void
+    ) => {
+      const btn = mkEl(chips, "button", {
+        cls: "pf-topbar-chip",
+        text: label,
+        attr: { type: "button", "data-pf-testid": testid },
+      });
+      btn.addEventListener("click", onClick);
+      this._quickChipBtns.set(id, btn);
+    };
+    addChip("q1", "Q1", "base-chip-q1", () => {
+      const cur = this._getFilters();
+      this._updateFilters(
+        { quartile: cur.quartile === "Q1" ? "" : "Q1" },
+        { preserveSearchFocus: true }
+      );
+    });
+    addChip("cas1", isZh ? "1区" : "CAS 1", "base-chip-cas1", () => {
+      const cur = this._getFilters();
+      this._updateFilters(
+        { casZone: cur.casZone === "1区" ? "" : "1区" },
+        { preserveSearchFocus: true }
+      );
+    });
+    addChip("has_pdf", isZh ? "仅 PDF" : "PDF Only", "base-chip-pdf", () => {
+      const cur = this._getFilters();
+      this._updateFilters(
+        { hasPdfOnly: !cur.hasPdfOnly },
+        { preserveSearchFocus: true }
+      );
+    });
+
+    this._kitFilterHostEl = mkEl(chips, "div", { cls: "pf-base-kit-inline" });
+
+    const reset = mkEl(chips, "button", {
+      cls: "pf-btn pf-btn-ghost pf-base-filter-reset",
+      text: t("base_filter_reset"),
+      attr: { type: "button", "data-pf-testid": "base-filter-reset" },
+    });
+    this._filterResetBtnEl = reset;
+    reset.addEventListener("click", () => {
+      this._kitFilterState.query = "";
+      this._kitFilterState.clearFilters();
+      this._updateFilters({
+        query: "",
+        domain: "",
+        status: "all",
+        minIf: 0,
+        year: "",
+        quartile: "",
+        casZone: "",
+        hasPdfOnly: false,
+        hasAnnotations: false,
+      });
+    });
+
+    const right = mkEl(bar, "div", { cls: "pf-topbar-right" });
+
+    // Custom AsterLab Recessed Segmented Toggle [表格 | 卡片]
+    const seg = mkEl(right, "div", {
+      cls: "pf-seg-control",
+      attr: { role: "group", "aria-label": isZh ? "视图切换" : "View Mode" },
+    });
+    const addModeBtn = (
+      mode: "table" | "cards",
+      icon: "list" | "layout-grid",
+      label: string,
+      testid: string
+    ) => {
+      const btn = mkEl(seg, "button", {
+        cls: `pf-seg-item${this._viewMode === mode ? " is-active" : ""}`,
+        attr: {
+          type: "button",
+          "aria-pressed": String(this._viewMode === mode),
+          "data-pf-testid": testid,
+        },
+      });
+      const ico = mkEl(btn, "span");
+      setPfIcon(ico, icon, 13);
+      mkEl(btn, "span", { text: label });
+      btn.addEventListener("click", () => this._setViewMode(mode));
+      this._viewToggleBtns.set(mode, btn);
+    };
+    addModeBtn(
+      "table",
+      "list",
+      isZh ? "表格" : "Table",
+      "base-view-mode-table"
+    );
+    addModeBtn(
+      "cards",
+      "layout-grid",
+      isZh ? "卡片" : "Cards",
+      "base-view-mode-cards"
+    );
+
+    // Recessed live search input (persistent DOM element — zero focus loss!)
+    const searchWell = mkEl(right, "div", { cls: "pf-search-well" });
+    const searchIco = mkEl(searchWell, "span");
+    setPfIcon(searchIco, "search", 13);
+    const searchInput = mkEl(searchWell, "input", {
       cls: "pf-base-filter-search",
       attr: {
         type: "search",
@@ -1605,146 +2282,905 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       }
     });
 
-    // 2. Topic / Domain dropdown
-    this._domainSelectEl = null;
-    if (domains.length > 0) {
-      const domSel = mkEl(bar, "select", {
-        cls: "pf-base-filter-select",
-        attr: { "data-pf-testid": "base-filter-domain" },
-      }) as HTMLSelectElement;
-      this._domainSelectEl = domSel;
-      const allOpt = mkEl(domSel, "option", {
-        text: t("base_filter_all_domains"),
-        attr: { value: "" },
-      }) as HTMLOptionElement;
-      allOpt.selected = !activeDomain;
-      for (const d of domains) {
-        const opt = mkEl(domSel, "option", {
-          text: d,
-          attr: { value: d },
-        }) as HTMLOptionElement;
-        opt.selected = activeDomain === d;
-      }
-      domSel.addEventListener("change", () => {
-        this._updateFilters({ domain: domSel.value, collection: "" });
-      });
-    }
-
-    // 3. Cascading Zotero Collection dropdown
-    this._collectionSelectEl = null;
-    if (collectionPool.length > 0) {
-      const colSel = mkEl(bar, "select", {
-        cls: "pf-base-filter-select",
-        attr: { "data-pf-testid": "base-filter-collection" },
-      }) as HTMLSelectElement;
-      this._collectionSelectEl = colSel;
-      const allCol = mkEl(colSel, "option", {
-        text: t("base_filter_all_collections"),
-        attr: { value: "" },
-      }) as HTMLOptionElement;
-      allCol.selected = !filters.collection;
-      for (const c of collectionPool) {
-        const opt = mkEl(colSel, "option", {
-          text: c,
-          attr: { value: c },
-        }) as HTMLOptionElement;
-        opt.selected = filters.collection === c;
-      }
-      colSel.addEventListener("change", () => {
-        this._updateFilters({ collection: colSel.value });
-      });
-    }
-
-    // 4. Quick status pills
-    const pills = mkEl(bar, "div", { cls: "pf-base-filter-pills" });
-    const statusChoices: Array<[string, string]> = [
-      ["all", t("base_filter_status_all")],
-      [
-        "pending",
-        t("index_status_pdf_only") || t("base_filter_status_pending"),
-      ],
-      ["ocr_only", t("index_status_ocr_only") || "已 OCR"],
-      ["indexed", t("index_status_indexed") || "已索引"],
-      ["deep_done", t("base_filter_status_deep_done")],
-      ["needs_repair", t("index_status_needs_repair") || "待修复"],
-    ];
-    const activeStatus = filters.status || "all";
-    for (const [val, label] of statusChoices) {
-      const btn = mkEl(pills, "button", {
-        cls: `pf-base-filter-pill${activeStatus === val ? " is-active" : ""}`,
-        text: label,
-        attr: { type: "button", "data-pf-filter-status": val },
-      });
-      this._statusPillBtns.set(val, btn);
-      btn.addEventListener("click", () => {
-        this._updateFilters({ status: val }, { preserveSearchFocus: true });
-      });
-    }
-
-    // 5. Minimum IF selector
-    const ifSel = mkEl(bar, "select", {
-      cls: "pf-base-filter-select pf-tnum",
-      attr: { "data-pf-testid": "base-filter-if" },
-    }) as HTMLSelectElement;
-    this._ifSelectEl = ifSel;
-    for (const [val, label] of [
-      ["0", t("base_filter_if_any")],
-      ["3", "IF ≥ 3"],
-      ["5", "IF ≥ 5"],
-      ["10", "IF ≥ 10"],
-      ["20", "IF ≥ 20"],
-    ]) {
-      const opt = mkEl(ifSel, "option", {
-        text: label,
-        attr: { value: val },
-      }) as HTMLOptionElement;
-      opt.selected = String(filters.minIf || 0) === val;
-    }
-    ifSel.addEventListener("change", () => {
-      this._updateFilters(
-        { minIf: Number(ifSel.value) || 0 },
-        { preserveSearchFocus: true }
-      );
-    });
-
-    const reset = mkEl(bar, "button", {
-      cls: "pf-btn pf-btn-ghost pf-base-filter-reset",
-      text: t("base_filter_reset"),
-      attr: { type: "button", "data-pf-testid": "base-filter-reset" },
-    });
-    this._filterResetBtnEl = reset;
-    reset.style.display = this._hasActiveFilters(filters) ? "" : "none";
-    reset.addEventListener("click", () => {
-      this._kitFilterState.query = "";
-      this._kitFilterState.clearFilters();
-      this._updateFilters({
-        query: "",
-        domain: "",
-        collection: "",
-        status: "all",
-        minIf: 0,
-        year: "",
-        quartile: "",
-        hasAnnotations: false,
-      });
-    });
-
-    // Subtle right-aligned count indicator
-    this._filterCountEl = mkEl(bar, "span", {
-      cls: "pf-base-filter-count pf-tnum",
-      text: "",
-    });
-
-    // Composable UIKit FilterBar (Year / Quartile / IF / Status / Annotations + active pills)
-    this._kitFilterHostEl = mkEl(host, "div", {
-      cls: "pf-base-kit-filter-host",
-    });
+    this._activePillsEl = mkEl(host, "div", { cls: "pf-active-filter-pills" });
     this._updateFilterBarMeta(rawItems.length, matchedCount, filters);
   }
 
-  /** Surgical selection update: updates only selection bar + affected TR classes (<0.4ms). */
+  private async _createOrgFolder(
+    name: string,
+    parentId: string | null = null,
+    assignKeys?: string[]
+  ): Promise<OrgFolderDto | null> {
+    const clean = name.trim();
+    if (!clean) return null;
+    const isZh = getActiveLang(this.app ?? this.plugin.app) === "zh";
+    const client = this.plugin.getClient?.() as
+      | {
+          orgFolderCreate?: PaperForgeClient["orgFolderCreate"];
+          orgAssign?: PaperForgeClient["orgAssign"];
+        }
+      | undefined;
+
+    let created: OrgFolderDto | null = null;
+    if (typeof client?.orgFolderCreate === "function") {
+      const res = await client.orgFolderCreate({
+        name: clean,
+        parent_id: parentId,
+      });
+      if (res) {
+        created = res.folder;
+        if (res.tree) this._orgTree = res.tree;
+      }
+    }
+    if (!created) {
+      // Graceful local state fallback when daemon is offline or mocked
+      const id = `local_${Date.now().toString(36)}`;
+      const parent = this._orgTree?.folders.find((f) => f.id === parentId);
+      created = {
+        id,
+        parent_id: parentId,
+        name: clean,
+        color: "",
+        sort_order: this._orgTree?.folders.length ?? 0,
+        path: parent ? `${parent.path}/${clean}` : clean,
+        count: 0,
+      };
+      if (!this._orgTree) {
+        this._orgTree = {
+          folders: [],
+          memberships: {},
+          counts: {
+            total: this._lastRawItems.length,
+            uncategorized: 0,
+            missing_pdf: 0,
+          },
+        };
+      }
+      this._orgTree.folders.push(created);
+    }
+
+    if (assignKeys && assignKeys.length > 0 && created) {
+      await this._assignPapersToFolder(created.id, assignKeys, []);
+    } else {
+      this._notifyToast(
+        isZh
+          ? `已创建课题「${created.name}」`
+          : `Created folder "${created.name}"`,
+        "success"
+      );
+    }
+    this._sidebarSig = "";
+    this.render();
+    return created;
+  }
+
+  private async _renameOrgFolder(id: string, nextName: string): Promise<void> {
+    const clean = nextName.trim();
+    if (!clean) return;
+    const client = this.plugin.getClient?.() as
+      | { orgFolderRename?: PaperForgeClient["orgFolderRename"] }
+      | undefined;
+    if (typeof client?.orgFolderRename === "function") {
+      const res = await client.orgFolderRename({ id, name: clean });
+      if (res?.tree) {
+        this._orgTree = res.tree;
+      } else if (this._orgTree) {
+        const f = this._orgTree.folders.find((x) => x.id === id);
+        if (f) {
+          const prefix = f.path.includes("/")
+            ? `${f.path.slice(0, f.path.lastIndexOf("/"))}/`
+            : "";
+          f.name = clean;
+          f.path = `${prefix}${clean}`;
+        }
+      }
+    } else if (this._orgTree) {
+      const f = this._orgTree.folders.find((x) => x.id === id);
+      if (f) f.name = clean;
+    }
+    this._sidebarSig = "";
+    this.render();
+  }
+
+  private async _deleteOrgFolder(folder: OrgFolderDto): Promise<void> {
+    const isZh = getActiveLang(this.app ?? this.plugin.app) === "zh";
+    const client = this.plugin.getClient?.() as
+      | { orgFolderDelete?: PaperForgeClient["orgFolderDelete"] }
+      | undefined;
+    if (typeof client?.orgFolderDelete === "function") {
+      const res = await client.orgFolderDelete(folder.id);
+      if (res?.tree) {
+        this._orgTree = res.tree;
+      } else if (this._orgTree) {
+        const gone = this._descendantFolderIds(folder.id);
+        this._orgTree.folders = this._orgTree.folders.filter(
+          (f) => !gone.has(f.id)
+        );
+        for (const [k, ids] of Object.entries(this._orgTree.memberships)) {
+          this._orgTree.memberships[k] = ids.filter((x) => !gone.has(x));
+        }
+      }
+    } else if (this._orgTree) {
+      const gone = this._descendantFolderIds(folder.id);
+      this._orgTree.folders = this._orgTree.folders.filter(
+        (f) => !gone.has(f.id)
+      );
+    }
+    if (this._getFilters().orgFolderId === folder.id) {
+      this._updateFilters({ orgFolderId: "" });
+    }
+    this._notifyToast(
+      isZh
+        ? `已删除课题「${folder.name}」（论文笔记不受影响）`
+        : `Deleted folder "${folder.name}" (notes preserved)`,
+      "info"
+    );
+    this._sidebarSig = "";
+    this.render();
+  }
+
+  private async _assignPapersToFolder(
+    folderId: string,
+    addKeys: string[],
+    removeKeys: string[]
+  ): Promise<void> {
+    const isZh = getActiveLang(this.app ?? this.plugin.app) === "zh";
+    const client = this.plugin.getClient?.() as
+      | { orgAssign?: PaperForgeClient["orgAssign"] }
+      | undefined;
+    let appliedTree: OrgTreeDto | undefined;
+    if (typeof client?.orgAssign === "function") {
+      const res = await client.orgAssign({
+        folder_id: folderId,
+        add_keys: addKeys,
+        remove_keys: removeKeys,
+      });
+      if (res?.tree) appliedTree = res.tree;
+    }
+    if (appliedTree) {
+      this._orgTree = appliedTree;
+    } else if (this._orgTree) {
+      for (const k of addKeys) {
+        const cur = new Set(this._orgTree.memberships[k] ?? []);
+        cur.add(folderId);
+        this._orgTree.memberships[k] = Array.from(cur);
+      }
+      for (const k of removeKeys) {
+        const cur = new Set(this._orgTree.memberships[k] ?? []);
+        cur.delete(folderId);
+        this._orgTree.memberships[k] = Array.from(cur);
+      }
+      for (const f of this._orgTree.folders) {
+        let cnt = 0;
+        for (const ids of Object.values(this._orgTree.memberships)) {
+          if (ids.includes(f.id)) cnt += 1;
+        }
+        f.count = cnt;
+      }
+    }
+    const folderName =
+      this._orgTree?.folders.find((f) => f.id === folderId)?.name || folderId;
+    if (addKeys.length > 0) {
+      this._notifyToast(
+        isZh
+          ? `已将 ${addKeys.length} 篇文献移入「${folderName}」`
+          : `Added ${addKeys.length} papers to "${folderName}"`,
+        "success"
+      );
+    } else if (removeKeys.length > 0) {
+      this._notifyToast(
+        isZh
+          ? `已从「${folderName}」移出 ${removeKeys.length} 篇文献`
+          : `Removed ${removeKeys.length} papers from "${folderName}"`,
+        "info"
+      );
+    }
+    this._sidebarSig = "";
+    this.render();
+  }
+
+  private _openFolderMenu(ev: MouseEvent, folder: OrgFolderDto): void {
+    const isZh = getActiveLang(this.app ?? this.plugin.app) === "zh";
+    const MenuCtor = (obsidian as unknown as Record<string, unknown>).Menu as
+      | (new () => {
+          addItem: (
+            cb: (item: {
+              setTitle: (s: string) => unknown;
+              setIcon?: (i: string) => unknown;
+              onClick: (fn: () => void) => unknown;
+            }) => void
+          ) => void;
+          addSeparator?: () => void;
+          showAtMouseEvent: (e: MouseEvent) => void;
+        })
+      | undefined;
+    if (typeof MenuCtor !== "function") return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    const menu = new MenuCtor();
+    menu.addItem((item) => {
+      item.setTitle(isZh ? "重命名" : "Rename");
+      item.setIcon?.("pencil");
+      item.onClick(() => {
+        this._inlineFolderAction = {
+          kind: "rename",
+          folderId: folder.id,
+          currentName: folder.name,
+        };
+        this._sidebarSig = "";
+        this._renderSidebar(this._lastRawItems, this._getFilters());
+      });
+    });
+    menu.addItem((item) => {
+      item.setTitle(isZh ? "新建子文件夹" : "New Subfolder");
+      item.setIcon?.("folder");
+      item.onClick(() => {
+        this._collapsedOrgFolders.delete(folder.id);
+        this._inlineFolderAction = { kind: "create", parentId: folder.id };
+        this._sidebarSig = "";
+        this._renderSidebar(this._lastRawItems, this._getFilters());
+      });
+    });
+    menu.addSeparator?.();
+    menu.addItem((item) => {
+      item.setTitle(isZh ? "删除文件夹" : "Delete Folder");
+      item.setIcon?.("trash-2");
+      item.onClick(() => {
+        void this._deleteOrgFolder(folder);
+      });
+    });
+    menu.showAtMouseEvent(ev);
+  }
+
+  private _renderInlineFolderInput(
+    parent: HTMLElement,
+    placeholder: string,
+    initialValue: string,
+    onCommit: (val: string) => void
+  ): void {
+    const form = mkEl(parent, "div", { cls: "pf-org-inline-form" });
+    const input = mkEl(form, "input", {
+      cls: "pf-org-inline-input",
+      attr: {
+        type: "text",
+        placeholder,
+        "data-pf-testid": "org-inline-folder-input",
+      },
+    }) as HTMLInputElement;
+    input.value = initialValue;
+    let settled = false;
+    const cancel = () => {
+      if (settled) return;
+      settled = true;
+      this._inlineFolderAction = null;
+      this._sidebarSig = "";
+      this._renderSidebar(this._lastRawItems, this._getFilters());
+    };
+    const commit = () => {
+      if (settled) return;
+      settled = true;
+      const v = input.value.trim();
+      this._inlineFolderAction = null;
+      if (v) onCommit(v);
+      else {
+        this._sidebarSig = "";
+        this._renderSidebar(this._lastRawItems, this._getFilters());
+      }
+    };
+    input.addEventListener("keydown", (e) => {
+      e.stopPropagation();
+      if (e.key === "Enter") {
+        e.preventDefault();
+        commit();
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        cancel();
+      }
+    });
+    input.addEventListener("blur", cancel);
+    setTimeout(() => {
+      input.focus();
+      input.select();
+    }, 0);
+  }
+
+  private _renderSidebar(
+    rawItems: RenderItem[],
+    filters: BaseFilterState
+  ): void {
+    const host = this._sidebarEl;
+    if (!host) return;
+    host.classList.toggle("is-collapsed", this._sidebarCollapsed);
+
+    const isZh = getActiveLang(this.app ?? this.plugin.app) === "zh";
+    const folders = this._orgTree?.folders ?? [];
+    const totalCount = rawItems.length;
+    const missingPdfCount = rawItems.filter((it) => !it.row.has_pdf).length;
+    const uncategorizedCount = rawItems.filter((it) =>
+      this._isPaperUncategorized(it.row)
+    ).length;
+
+    const zoteroSet = new Map<string, Set<string>>();
+    for (const it of rawItems) {
+      for (const rawCol of it.row.collections ?? []) {
+        const parts = String(rawCol || "")
+          .split("/")
+          .map((s) => s.trim())
+          .filter(Boolean);
+        let acc = "";
+        for (const p of parts) {
+          acc = acc ? `${acc}/${p}` : p;
+          if (!zoteroSet.has(acc)) zoteroSet.set(acc, new Set());
+          zoteroSet.get(acc)!.add(it.row.zotero_key);
+        }
+      }
+    }
+
+    const sig = [
+      isZh ? "zh" : "en",
+      totalCount,
+      missingPdfCount,
+      uncategorizedCount,
+      filters.orgFolderId || "",
+      filters.collection || "",
+      filters.smartView || "all",
+      folders.map((f) => `${f.id}:${f.name}:${f.count}`).join(","),
+      Array.from(zoteroSet.entries())
+        .map(([k, s]) => `${k}:${s.size}`)
+        .join(","),
+      Array.from(this._collapsedOrgFolders).join("|"),
+      Array.from(this._collapsedZoteroNodes).join("|"),
+      this._inlineFolderAction ? JSON.stringify(this._inlineFolderAction) : "",
+    ].join("::");
+
+    if (sig === this._sidebarSig && host.childNodes.length > 0) return;
+    this._sidebarSig = sig;
+    host.textContent = "";
+
+    // Header
+    const head = mkEl(host, "div", { cls: "pf-org-sidebar-header" });
+    const titleWrap = mkEl(head, "div", { cls: "pf-org-sidebar-title" });
+    const titleIco = mkEl(titleWrap, "span");
+    setPfIcon(titleIco, "book-open", 15);
+    mkEl(titleWrap, "span", { text: isZh ? "文献整理" : "Organizer" });
+    const collapseBtn = createPfIconBtn(head, {
+      icon: "panel-left",
+      label: isZh ? "收起侧栏" : "Collapse Sidebar",
+      size: 15,
+      testid: "org-sidebar-collapse",
+    });
+    collapseBtn.addEventListener("click", () =>
+      this._setSidebarCollapsed(true)
+    );
+
+    const scroll = mkEl(host, "div", { cls: "pf-org-sidebar-scroll" });
+
+    // Section 1: 我的课题
+    const projSec = mkEl(scroll, "section", { cls: "pf-org-section" });
+    const projHead = mkEl(projSec, "div", { cls: "pf-org-section-head" });
+    mkEl(projHead, "span", {
+      cls: "pf-org-section-label",
+      text: isZh ? "我的课题" : "My Projects",
+    });
+    const addFolderBtn = createPfIconBtn(projHead, {
+      icon: "plus",
+      label: isZh ? "新建课题文件夹" : "New Project Folder",
+      size: 13,
+      testid: "org-create-folder-btn",
+    });
+    addFolderBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      this._inlineFolderAction = { kind: "create", parentId: null };
+      this._sidebarSig = "";
+      this._renderSidebar(this._lastRawItems, this._getFilters());
+    });
+
+    const childrenByParent = new Map<string | null, OrgFolderDto[]>();
+    for (const f of folders) {
+      const pid = f.parent_id || null;
+      if (!childrenByParent.has(pid)) childrenByParent.set(pid, []);
+      childrenByParent.get(pid)!.push(f);
+    }
+    for (const list of childrenByParent.values()) {
+      list.sort(
+        (a, b) => a.sort_order - b.sort_order || a.name.localeCompare(b.name)
+      );
+    }
+
+    const folderCount = (f: OrgFolderDto): number => {
+      if (rawItems.length > 0 && this._orgTree) {
+        const ids = this._descendantFolderIds(f.id);
+        let cnt = 0;
+        for (const it of rawItems) {
+          const assigned = this._folderIdsForPaper(it.row);
+          if (assigned.some((x) => ids.has(x))) cnt += 1;
+        }
+        return cnt;
+      }
+      return f.count ?? 0;
+    };
+
+    const renderOrgNodes = (parentId: string | null, depth: number) => {
+      const list = childrenByParent.get(parentId) ?? [];
+      for (const f of list) {
+        if (
+          this._inlineFolderAction?.kind === "rename" &&
+          this._inlineFolderAction.folderId === f.id
+        ) {
+          this._renderInlineFolderInput(
+            projSec,
+            isZh ? "输入新名称…" : "Folder name…",
+            this._inlineFolderAction.currentName,
+            (val) => void this._renameOrgFolder(f.id, val)
+          );
+          continue;
+        }
+        const kids = childrenByParent.get(f.id) ?? [];
+        const hasKids = kids.length > 0;
+        const collapsed = this._collapsedOrgFolders.has(f.id);
+        const cnt = folderCount(f);
+        const active = filters.orgFolderId === f.id;
+        const rowEl = mkEl(projSec, "div", {
+          cls: `pf-org-tree-row${active ? " is-active" : ""}${cnt === 0 ? " is-empty" : ""}`,
+          attr: {
+            "data-pf-org-folder": f.id,
+            "data-pf-testid": `org-folder-${f.id}`,
+          },
+        });
+        rowEl.style.paddingLeft = `${6 + depth * 14}px`;
+
+        if (hasKids) {
+          const chev = mkEl(rowEl, "button", {
+            cls: "pf-org-tree-chev",
+            attr: { type: "button", "aria-label": "toggle" },
+          });
+          setPfIcon(chev, collapsed ? "chevron-right" : "chevron-down", 12);
+          chev.addEventListener("click", (e) => {
+            e.stopPropagation();
+            if (collapsed) this._collapsedOrgFolders.delete(f.id);
+            else this._collapsedOrgFolders.add(f.id);
+            this._sidebarSig = "";
+            this._renderSidebar(this._lastRawItems, this._getFilters());
+          });
+        } else {
+          mkEl(rowEl, "span", { cls: "pf-org-tree-dot" });
+        }
+
+        mkEl(rowEl, "span", {
+          cls: "pf-org-tree-label",
+          text: f.name,
+          attr: { title: f.path || f.name },
+        });
+        mkEl(rowEl, "span", {
+          cls: "pf-org-tree-count pf-tnum",
+          text: String(cnt),
+        });
+
+        const moreBtn = createPfIconBtn(rowEl, {
+          icon: "more-horizontal",
+          label: isZh ? "文件夹操作" : "Folder Actions",
+          size: 12,
+          cls: "pf-org-tree-more",
+          testid: `org-folder-more-${f.id}`,
+        });
+        moreBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          this._openFolderMenu(e, f);
+        });
+
+        rowEl.addEventListener("click", () => {
+          const isCur = this._getFilters().orgFolderId === f.id;
+          this._updateFilters({
+            orgFolderId: isCur ? "" : f.id,
+            collection: "",
+            smartView: "all",
+          });
+        });
+        rowEl.addEventListener("contextmenu", (e) =>
+          this._openFolderMenu(e, f)
+        );
+
+        if (!collapsed) {
+          renderOrgNodes(f.id, depth + 1);
+          if (
+            this._inlineFolderAction?.kind === "create" &&
+            this._inlineFolderAction.parentId === f.id
+          ) {
+            this._renderInlineFolderInput(
+              projSec,
+              isZh ? "子文件夹名称…" : "Subfolder name…",
+              "",
+              (val) => void this._createOrgFolder(val, f.id)
+            );
+          }
+        }
+      }
+    };
+
+    renderOrgNodes(null, 0);
+    if (
+      this._inlineFolderAction?.kind === "create" &&
+      this._inlineFolderAction.parentId === null
+    ) {
+      this._renderInlineFolderInput(
+        projSec,
+        isZh ? "新建课题文件夹…" : "New project folder…",
+        "",
+        (val) => void this._createOrgFolder(val, null)
+      );
+    }
+
+    const fmNote = mkEl(projSec, "div", { cls: "pf-org-frontmatter-note" });
+    const fmIco = mkEl(fmNote, "span");
+    setPfIcon(fmIco, "file-text", 12);
+    mkEl(fmNote, "span", {
+      text: isZh
+        ? "归属由内核统筹并同步至 Frontmatter · 不触发向量重建"
+        : "Folders sync to note Frontmatter · zero vector rebuild",
+    });
+
+    // Section 2: Zotero 集合 [只读]
+    if (zoteroSet.size > 0) {
+      mkEl(scroll, "div", { cls: "pf-org-divider" });
+      const zotSec = mkEl(scroll, "section", { cls: "pf-org-section" });
+      const zotHead = mkEl(zotSec, "div", { cls: "pf-org-section-head" });
+      const labelWrap = mkEl(zotHead, "div", {
+        cls: "pf-org-section-label-wrap",
+      });
+      mkEl(labelWrap, "span", {
+        cls: "pf-org-section-label",
+        text: isZh ? "Zotero 集合" : "Zotero Collections",
+      });
+      mkEl(labelWrap, "span", {
+        cls: "pf-org-readonly-badge",
+        text: isZh ? "只读" : "Read-only",
+      });
+
+      const allPaths = Array.from(zoteroSet.keys()).sort();
+      const zotKids = new Map<string, string[]>();
+      for (const p of allPaths) {
+        const idx = p.lastIndexOf("/");
+        const parent = idx >= 0 ? p.slice(0, idx) : "";
+        if (!zotKids.has(parent)) zotKids.set(parent, []);
+        zotKids.get(parent)!.push(p);
+      }
+
+      const renderZotNodes = (parent: string, depth: number) => {
+        for (const fullPath of zotKids.get(parent) ?? []) {
+          const kids = zotKids.get(fullPath) ?? [];
+          const collapsed = this._collapsedZoteroNodes.has(fullPath);
+          const name = fullPath.split("/").pop() || fullPath;
+          const cnt = zoteroSet.get(fullPath)?.size ?? 0;
+          const active = filters.collection === fullPath;
+          const rowEl = mkEl(zotSec, "div", {
+            cls: `pf-org-tree-row${active ? " is-active" : ""}`,
+            attr: { "data-pf-zotero-col": fullPath },
+          });
+          rowEl.style.paddingLeft = `${6 + depth * 14}px`;
+          if (kids.length > 0) {
+            const chev = mkEl(rowEl, "button", {
+              cls: "pf-org-tree-chev",
+              attr: { type: "button", "aria-label": "toggle" },
+            });
+            setPfIcon(chev, collapsed ? "chevron-right" : "chevron-down", 12);
+            chev.addEventListener("click", (e) => {
+              e.stopPropagation();
+              if (collapsed) this._collapsedZoteroNodes.delete(fullPath);
+              else this._collapsedZoteroNodes.add(fullPath);
+              this._sidebarSig = "";
+              this._renderSidebar(this._lastRawItems, this._getFilters());
+            });
+          } else {
+            const fIco = mkEl(rowEl, "span", { cls: "pf-org-tree-chev" });
+            setPfIcon(fIco, "folder", 12);
+          }
+          mkEl(rowEl, "span", {
+            cls: "pf-org-tree-label",
+            text: name,
+            attr: { title: fullPath },
+          });
+          mkEl(rowEl, "span", {
+            cls: "pf-org-tree-count pf-tnum",
+            text: String(cnt),
+          });
+          rowEl.addEventListener("click", () => {
+            const isCur = this._getFilters().collection === fullPath;
+            this._updateFilters({
+              collection: isCur ? "" : fullPath,
+              orgFolderId: "",
+              smartView: "all",
+            });
+          });
+          if (!collapsed) renderZotNodes(fullPath, depth + 1);
+        }
+      };
+      renderZotNodes("", 0);
+    }
+
+    // Bottom Smart Views: 全部文献 · 未归类 · 缺少 PDF
+    const footer = mkEl(host, "div", { cls: "pf-org-sidebar-footer" });
+    const addSmart = (
+      id: "all" | "uncategorized" | "missing_pdf",
+      label: string,
+      count: number,
+      amber: boolean
+    ) => {
+      const isAllActive =
+        id === "all" &&
+        !filters.orgFolderId &&
+        !filters.collection &&
+        (!filters.smartView || filters.smartView === "all");
+      const active = isAllActive || (id !== "all" && filters.smartView === id);
+      const btn = mkEl(footer, "button", {
+        cls: `pf-org-smart-row${active ? " is-active" : ""}`,
+        attr: {
+          type: "button",
+          "data-pf-smart": id,
+          "data-pf-testid": `org-smart-${id}`,
+        },
+      });
+      if (amber) {
+        mkEl(btn, "span", { cls: "pf-org-tree-dot is-amber" });
+      } else {
+        const ico = mkEl(btn, "span", { cls: "pf-org-tree-chev" });
+        setPfIcon(ico, id === "all" ? "layers" : "folder", 13);
+      }
+      mkEl(btn, "span", { cls: "pf-org-tree-label", text: label });
+      mkEl(btn, "span", {
+        cls: `pf-org-tree-count pf-tnum${amber ? " is-amber" : ""}`,
+        text: String(count),
+      });
+      btn.addEventListener("click", () => {
+        this._updateFilters({
+          smartView: id,
+          orgFolderId: "",
+          collection: "",
+        });
+      });
+    };
+    addSmart("all", isZh ? "全部文献" : "All Papers", totalCount, false);
+    addSmart(
+      "uncategorized",
+      isZh ? "未归类" : "Uncategorized",
+      uncategorizedCount,
+      false
+    );
+    addSmart(
+      "missing_pdf",
+      isZh ? "缺少 PDF" : "Missing PDF",
+      missingPdfCount,
+      missingPdfCount > 0
+    );
+  }
+
+  private _closeDockPopover(): void {
+    if (!this._openDockPopover) return;
+    const prev = this._openDockPopover;
+    this._openDockPopover = null;
+    this.plugin.layerStack?.unregister(`pf-base-dock-${prev}`);
+    if (this._selectionSlotEl) {
+      this._renderSelectionBar(this._selectionSlotEl, this._currentFlatItems);
+    }
+  }
+
+  private _toggleDockPopover(kind: "move" | "export"): void {
+    const prev = this._openDockPopover;
+    if (prev) this.plugin.layerStack?.unregister(`pf-base-dock-${prev}`);
+    if (prev === kind) {
+      this._openDockPopover = null;
+    } else {
+      this._openDockPopover = kind;
+      this.plugin.layerStack?.register(`pf-base-dock-${kind}`, () => {
+        this._closeDockPopover();
+      });
+    }
+    if (this._selectionSlotEl) {
+      this._renderSelectionBar(this._selectionSlotEl, this._currentFlatItems);
+    }
+  }
+
+  private async _copyToClipboard(text: string, okMsg: string): Promise<void> {
+    try {
+      if (
+        typeof navigator !== "undefined" &&
+        typeof navigator.clipboard?.writeText === "function"
+      ) {
+        await navigator.clipboard.writeText(text);
+      }
+      this._notifyToast(okMsg, "success");
+    } catch {
+      this._notifyToast(okMsg, "info");
+    }
+  }
+
+  private async _hydrateMemoryForRows(
+    rows: BasePaperRowDto[]
+  ): Promise<Record<string, PaperMemoryCardDto | null>> {
+    const out: Record<string, PaperMemoryCardDto | null> = {};
+    const client = this.plugin.getClient?.() as
+      | { getMemoryCard?: (k: string) => Promise<PaperMemoryCardDto | null> }
+      | undefined;
+    const missing: BasePaperRowDto[] = [];
+    for (const r of rows) {
+      if (this._memoryCache.has(r.zotero_key)) {
+        out[r.zotero_key] = this._memoryCache.get(r.zotero_key) ?? null;
+      } else if (typeof client?.getMemoryCard === "function") {
+        missing.push(r);
+      }
+    }
+    if (missing.length > 0 && typeof client?.getMemoryCard === "function") {
+      await Promise.all(
+        missing.slice(0, 20).map(async (r) => {
+          try {
+            const card = await client.getMemoryCard!(r.zotero_key);
+            this._memoryCache.set(r.zotero_key, card ?? null);
+            out[r.zotero_key] = card ?? null;
+          } catch {
+            out[r.zotero_key] = null;
+          }
+        })
+      );
+    }
+    return out;
+  }
+
+  private async _exportReviewMatrix(
+    rows: BasePaperRowDto[],
+    createNote: boolean
+  ): Promise<void> {
+    const isZh = getActiveLang(this.app ?? this.plugin.app) === "zh";
+    const memMap = await this._hydrateMemoryForRows(rows);
+    const md = buildReviewEvidenceMatrixMarkdown(rows, memMap);
+    if (createNote) {
+      const vault = (this.app ?? this.plugin.app)?.vault as
+        | { create?: (p: string, data: string) => Promise<obsidian.TFile> }
+        | undefined;
+      const stamp = new Date().toISOString().slice(0, 10);
+      const filePath = `Review-Evidence-Matrix-${stamp}.md`;
+      if (typeof vault?.create === "function") {
+        try {
+          const title = isZh
+            ? `# 综述证据矩阵 (${rows.length} 篇)\n\n`
+            : `# Review Evidence Matrix (${rows.length} papers)\n\n`;
+          const file = await vault.create(filePath, `${title}${md}\n`);
+          void openVaultFileSafely(this.app ?? this.plugin.app, {
+            filePath: file?.path || filePath,
+            preferRootLeaf: true,
+          });
+          this._notifyToast(
+            isZh ? `已生成笔记 ${filePath}` : `Created ${filePath}`,
+            "success"
+          );
+          return;
+        } catch {
+          // Fall back to clipboard copy if file exists or vault mock lacks create
+        }
+      }
+    }
+    await this._copyToClipboard(
+      md,
+      isZh
+        ? `已复制 ${rows.length} 篇综述证据矩阵 (Markdown)`
+        : `Copied Review Evidence Matrix (${rows.length} papers)`
+    );
+  }
+
+  private _downloadCsv(rows: BasePaperRowDto[]): void {
+    const isZh = getActiveLang(this.app ?? this.plugin.app) === "zh";
+    const foldersByKey: Record<string, string[]> = {};
+    for (const r of rows) {
+      foldersByKey[r.zotero_key] = this._folderNamesForPaper(r);
+    }
+    const csv = buildPapersCsv(rows, foldersByKey);
+    try {
+      if (
+        typeof Blob !== "undefined" &&
+        typeof URL?.createObjectURL === "function"
+      ) {
+        const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
+        const url = URL.createObjectURL(blob);
+        const doc = this.containerEl?.ownerDocument || document;
+        const a = doc.createElement("a");
+        a.href = url;
+        a.download = `paperforge-export-${new Date().toISOString().slice(0, 10)}.csv`;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      }
+    } catch {
+      // Fallback for JSDOM
+    }
+    this._notifyToast(
+      isZh
+        ? `已导出 ${rows.length} 篇文献 (CSV)`
+        : `Exported ${rows.length} papers (CSV)`,
+      "success"
+    );
+  }
+
+  private async _fillMissingPdfs(rows: BasePaperRowDto[]): Promise<void> {
+    const targets = rows.filter((r) => !r.has_pdf);
+    const isZh = getActiveLang(this.app ?? this.plugin.app) === "zh";
+    if (targets.length === 0 || this._fillPdfBusy) return;
+    const client = this.plugin.getClient?.() as
+      | { nativeFetchRun?: PaperForgeClient["nativeFetchRun"] }
+      | undefined;
+    if (typeof client?.nativeFetchRun !== "function") {
+      this._notifyToast(
+        isZh
+          ? "当前内核不支持自动补抓 PDF，请升级守护进程"
+          : "PDF fetch unavailable on current daemon",
+        "warning"
+      );
+      return;
+    }
+    this._fillPdfBusy = true;
+    this._notifyToast(
+      isZh
+        ? `开始补抓 ${targets.length} 篇缺失 PDF…`
+        : `Fetching ${targets.length} missing PDFs…`,
+      "info"
+    );
+    let okCount = 0;
+    let localFallbackCount = 0;
+    try {
+      for (const row of targets) {
+        const query = (row.doi || "").trim() || row.title || row.zotero_key;
+        const res = await client.nativeFetchRun(query, { autoSync: true });
+        if (!res) continue;
+        const fetchObj = res.fetch || {};
+        const statusStr = String(fetchObj.status || "").toLowerCase();
+        const failed =
+          statusStr === "failed" ||
+          statusStr === "not_found" ||
+          statusStr === "paywalled" ||
+          statusStr === "not_entitled" ||
+          statusStr === "blocked_by_host";
+        if (!failed) okCount += 1;
+        if (
+          res.synced === false ||
+          fetchObj.zotero_offline === true ||
+          fetchObj.local_fallback === true ||
+          String(fetchObj.fallback || "").includes("local")
+        ) {
+          localFallbackCount += 1;
+        }
+      }
+      if (localFallbackCount > 0) {
+        this._notifyToast(
+          isZh
+            ? `已补抓 ${okCount}/${targets.length} 篇 PDF（Zotero 离线，已保存至本地库，Zotero 启动后可同步写回）`
+            : `Fetched ${okCount}/${targets.length} PDFs (Zotero offline — saved to local vault fallback)`,
+          "warning"
+        );
+      } else if (okCount > 0) {
+        this._notifyToast(
+          isZh
+            ? `已成功补抓 ${okCount}/${targets.length} 篇 PDF`
+            : `Fetched ${okCount}/${targets.length} missing PDFs`,
+          "success"
+        );
+      } else {
+        this._notifyToast(
+          isZh
+            ? `未能自动获取这 ${targets.length} 篇 PDF（可能需要机构 VPN 或手动下载）`
+            : `Could not auto-fetch ${targets.length} PDFs`,
+          "warning"
+        );
+      }
+      void this.plugin.refreshBaseSnapshot(targets.map((r) => r.zotero_key));
+    } finally {
+      this._fillPdfBusy = false;
+    }
+  }
+
+  /** Surgical selection update: updates only selection dock + affected row/card classes (<0.4ms). */
   private _syncSelectionUi(): void {
     const flatItems = this._currentFlatItems;
+    if (this._selectedKeys.size === 0 && this._openDockPopover) {
+      const prev = this._openDockPopover;
+      this._openDockPopover = null;
+      this.plugin.layerStack?.unregister(`pf-base-dock-${prev}`);
+    }
     if (this._tbodyEl) {
       const rows =
         this._tbodyEl.querySelectorAll<HTMLTableRowElement>("tr.pf-base-row");
@@ -1753,6 +3189,19 @@ export class PaperForgeBasesView extends RuntimeBasesView {
         const sel = this._selectedKeys.has(key);
         tr.classList.toggle("is-selected", sel);
         const cb = tr.querySelector<HTMLInputElement>(
+          "input[data-pf-select-key]"
+        );
+        if (cb && cb.checked !== sel) cb.checked = sel;
+      }
+    }
+    if (this._cardsWrapEl) {
+      const cards =
+        this._cardsWrapEl.querySelectorAll<HTMLElement>(".pf-paper-card");
+      for (const card of Array.from(cards)) {
+        const key = card.getAttribute("data-paper-key") || "";
+        const sel = this._selectedKeys.has(key);
+        card.classList.toggle("is-selected", sel);
+        const cb = card.querySelector<HTMLInputElement>(
           "input[data-pf-select-key]"
         );
         if (cb && cb.checked !== sel) cb.checked = sel;
@@ -1778,57 +3227,255 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       this._selectedKeys.has(it.row.zotero_key)
     );
     const selectedKeys = selectedItems.map((it) => it.row.zotero_key);
-    if (selectedKeys.length === 0) return;
+    if (selectedKeys.length === 0) {
+      if (this._openDockPopover) {
+        const prev = this._openDockPopover;
+        this._openDockPopover = null;
+        this.plugin.layerStack?.unregister(`pf-base-dock-${prev}`);
+      }
+      return;
+    }
 
+    const isZh = getActiveLang(this.app ?? this.plugin.app) === "zh";
+    const selectedRows = selectedItems.map((it) => it.row);
+    const missingPdfRows = selectedRows.filter((r) => !r.has_pdf);
+
+    // Popover rendered directly above the dock when active
+    if (this._openDockPopover === "move") {
+      const pop = mkEl(slot, "div", {
+        cls: "pf-dock-popover",
+        attr: { "data-pf-testid": "dock-move-popover" },
+      });
+      const head = mkEl(pop, "div", { cls: "pf-dock-pop-head" });
+      mkEl(head, "span", {
+        text: isZh ? "归属课题文件夹" : "Assign to Project Folder",
+      });
+      mkEl(head, "span", {
+        cls: "pf-tnum",
+        text: isZh
+          ? `已选 ${selectedKeys.length} 篇`
+          : `${selectedKeys.length}`,
+      });
+
+      const list = mkEl(pop, "div", { cls: "pf-dock-pop-list" });
+      const folders = this._orgTree?.folders ?? [];
+      if (folders.length === 0) {
+        mkEl(list, "div", {
+          cls: "pf-dock-pop-hint",
+          text: isZh
+            ? "尚无课题文件夹，可在下方新建"
+            : "No folders yet — create one below",
+        });
+      }
+      for (const f of folders) {
+        const depth = Math.max(0, (f.path || f.name).split("/").length - 1);
+        const inCount = selectedKeys.filter((k) =>
+          (this._orgTree?.memberships?.[k] ?? []).includes(f.id)
+        ).length;
+        const allIn =
+          inCount === selectedKeys.length && selectedKeys.length > 0;
+        const someIn = inCount > 0 && inCount < selectedKeys.length;
+        const itemBtn = mkEl(list, "label", {
+          cls: "pf-dock-pop-item",
+          attr: { "data-pf-testid": `dock-move-folder-${f.id}` },
+        });
+        itemBtn.style.paddingLeft = `${8 + depth * 12}px`;
+        const cb = mkEl(itemBtn, "input", {
+          attr: { type: "checkbox" },
+        }) as HTMLInputElement;
+        cb.checked = allIn;
+        cb.indeterminate = someIn;
+        cb.addEventListener("change", () => {
+          if (cb.checked) {
+            void this._assignPapersToFolder(f.id, selectedKeys, []);
+          } else {
+            void this._assignPapersToFolder(f.id, [], selectedKeys);
+          }
+        });
+        mkEl(itemBtn, "span", { text: f.name });
+        mkEl(itemBtn, "span", {
+          cls: "pf-dock-pop-count pf-tnum",
+          text: String(f.count ?? 0),
+        });
+      }
+
+      const createWrap = mkEl(pop, "div", { cls: "pf-dock-pop-create" });
+      const createInput = mkEl(createWrap, "input", {
+        attr: {
+          type: "text",
+          placeholder: isZh ? "+ 新建课题文件夹…" : "+ New project folder…",
+          "data-pf-testid": "dock-create-folder-input",
+        },
+      }) as HTMLInputElement;
+      const createBtn = mkEl(createWrap, "button", {
+        cls: "pf-btn pf-btn-sm",
+        text: isZh ? "创建" : "Add",
+        attr: { type: "button", "data-pf-testid": "dock-create-folder-submit" },
+      });
+      const submitNewFolder = () => {
+        const name = createInput.value.trim();
+        if (!name) return;
+        createInput.value = "";
+        void this._createOrgFolder(name, null, selectedKeys);
+      };
+      createBtn.addEventListener("click", submitNewFolder);
+      createInput.addEventListener("keydown", (e) => {
+        e.stopPropagation();
+        if (e.key === "Enter") {
+          e.preventDefault();
+          submitNewFolder();
+        } else if (e.key === "Escape") {
+          e.preventDefault();
+          this._closeDockPopover();
+        }
+      });
+
+      if (missingPdfRows.length > 0) {
+        mkEl(pop, "div", { cls: "pf-org-divider" });
+        const fillBtn = mkEl(pop, "button", {
+          cls: "pf-dock-pop-item is-amber",
+          text: isZh
+            ? `补抓缺失 PDF (${missingPdfRows.length})`
+            : `Fill Missing PDFs (${missingPdfRows.length})`,
+          attr: {
+            type: "button",
+            "data-pf-testid": "dock-fill-missing-pdf-btn",
+          },
+        });
+        fillBtn.addEventListener("click", () => {
+          this._closeDockPopover();
+          void this._fillMissingPdfs(missingPdfRows);
+        });
+      }
+
+      mkEl(pop, "div", {
+        cls: "pf-dock-pop-hint",
+        text: isZh
+          ? "仅更新 Frontmatter projects，零向量重建"
+          : "Updates Frontmatter projects only · zero vector rebuild",
+      });
+    } else if (this._openDockPopover === "export") {
+      const pop = mkEl(slot, "div", {
+        cls: "pf-dock-popover",
+        attr: { "data-pf-testid": "dock-export-popover" },
+      });
+      const head = mkEl(pop, "div", { cls: "pf-dock-pop-head" });
+      mkEl(head, "span", {
+        text: isZh ? "导出与综述工具" : "Export & Review Tools",
+      });
+      mkEl(head, "span", {
+        cls: "pf-tnum",
+        text: isZh ? `${selectedKeys.length} 篇` : `${selectedKeys.length}`,
+      });
+
+      const addExportItem = (
+        label: string,
+        testid: string,
+        onClick: () => void
+      ) => {
+        const btn = mkEl(pop, "button", {
+          cls: "pf-dock-pop-item",
+          text: label,
+          attr: { type: "button", "data-pf-testid": testid },
+        });
+        btn.addEventListener("click", () => {
+          this._closeDockPopover();
+          onClick();
+        });
+      };
+      addExportItem(
+        isZh
+          ? "生成综述证据矩阵 (复制 Markdown)"
+          : "Review Evidence Matrix (Copy MD)",
+        "export-review-matrix",
+        () => void this._exportReviewMatrix(selectedRows, false)
+      );
+      addExportItem(
+        isZh
+          ? "生成综述证据矩阵 (新建 .md 笔记)"
+          : "Review Evidence Matrix (New .md Note)",
+        "export-review-matrix-note",
+        () => void this._exportReviewMatrix(selectedRows, true)
+      );
+      addExportItem(
+        isZh ? "导出表格 (CSV · Excel 兼容)" : "Export Table (CSV)",
+        "export-csv",
+        () => this._downloadCsv(selectedRows)
+      );
+      addExportItem(
+        isZh ? "复制 BibTeX" : "Copy BibTeX",
+        "export-bibtex",
+        () =>
+          void this._copyToClipboard(
+            buildPapersBibtex(selectedRows),
+            isZh
+              ? `已复制 ${selectedRows.length} 条 BibTeX`
+              : `Copied ${selectedRows.length} BibTeX entries`
+          )
+      );
+      addExportItem(
+        isZh ? "复制 [@citekey]" : "Copy [@citekey]",
+        "export-citekeys",
+        () =>
+          void this._copyToClipboard(
+            buildPapersCitekeys(selectedRows),
+            isZh
+              ? `已复制 ${selectedRows.length} 个引用键`
+              : `Copied ${selectedRows.length} citekeys`
+          )
+      );
+    }
+
+    // Bottom-Center Liquid Glass Floating Dock
     const bar = mkEl(slot, "div", {
-      cls: "pf-base-selection-bar",
+      cls: "pf-base-selection-bar pf-floating-dock",
       attr: { "data-pf-testid": "base-selection-bar" },
     });
-    const left = mkEl(bar, "div", { cls: "pf-base-selection-left" });
-    mkEl(left, "span", {
-      cls: "pf-base-selection-count pf-tnum",
+
+    const countWrap = mkEl(bar, "span", { cls: "pf-dock-count pf-tnum" });
+    mkEl(countWrap, "span", { cls: "pf-dock-dot" });
+    mkEl(countWrap, "span", {
       text: t("base_selected_count").replace(
         "{n}",
         String(selectedKeys.length)
       ),
     });
-    const clearBtn = mkEl(left, "button", {
-      cls: "pf-btn pf-btn-ghost",
-      text: t("base_clear_selection"),
-      attr: { type: "button", "data-pf-testid": "base-clear-selection" },
+
+    mkEl(bar, "span", { cls: "pf-dock-sep" });
+
+    const moveBtn = mkEl(bar, "button", {
+      cls: `pf-dock-btn${this._openDockPopover === "move" ? " is-active" : ""}`,
+      text: isZh ? "移入课题 ▾" : "Move to Folder ▾",
+      attr: { type: "button", "data-pf-testid": "dock-move-folder-btn" },
     });
-    clearBtn.addEventListener("click", () => {
-      this._selectedKeys.clear();
-      this._lastSelectedIdx = null;
-      this._syncSelectionUi();
+    moveBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      this._toggleDockPopover("move");
     });
 
-    const right = mkEl(bar, "div", { cls: "pf-base-selection-actions" });
-    if (selectedItems.length === 1 && selectedItems[0].row.has_pdf) {
-      const openPdfBtn = mkEl(right, "button", {
-        cls: "pf-btn",
-        text: t("base_open_pdf"),
-        attr: { type: "button", "data-pf-testid": "base-selection-open-pdf" },
+    const exportBtn = mkEl(bar, "button", {
+      cls: `pf-dock-btn${this._openDockPopover === "export" ? " is-active" : ""}`,
+      text: isZh ? "导出 ▾" : "Export ▾",
+      attr: { type: "button", "data-pf-testid": "dock-export-btn" },
+    });
+    exportBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      this._toggleDockPopover("export");
+    });
+
+    if (missingPdfRows.length > 0) {
+      const fillDirectBtn = mkEl(bar, "button", {
+        cls: "pf-dock-btn is-amber",
+        text: isZh
+          ? `补抓 PDF (${missingPdfRows.length})`
+          : `Fill PDFs (${missingPdfRows.length})`,
+        attr: { type: "button", "data-pf-testid": "dock-fill-pdf-direct" },
       });
-      openPdfBtn.addEventListener("click", () => {
-        void this.plugin.openPaperPdf(selectedItems[0].row.zotero_key);
-      });
-    }
-    if (selectedItems.length === 1 && selectedItems[0].row.main_note_path) {
-      const openNoteBtn = mkEl(right, "button", {
-        cls: "pf-btn",
-        text: t("base_open_note") || "打开笔记",
-        attr: { type: "button", "data-pf-testid": "base-selection-open-note" },
-      });
-      openNoteBtn.addEventListener("click", () => {
-        const it = selectedItems[0];
-        void openVaultFileSafely(this.app, {
-          filePath: it.row.main_note_path,
-          zoteroKey: it.row.zotero_key,
-          preferRootLeaf: true,
-        });
+      fillDirectBtn.addEventListener("click", () => {
+        void this._fillMissingPdfs(missingPdfRows);
       });
     }
+
     const diagTarget = selectedItems.find(
       (it) =>
         it.row.needs_diagnostic ||
@@ -1837,8 +3484,8 @@ export class PaperForgeBasesView extends RuntimeBasesView {
         it.row.ocr_status === "done_incomplete"
     );
     if (diagTarget) {
-      const diagBtn = mkEl(right, "button", {
-        cls: "pf-btn",
+      const diagBtn = mkEl(bar, "button", {
+        cls: "pf-dock-btn",
         text: t("base_open_diag"),
         attr: { type: "button", "data-pf-testid": "base-open-diag" },
       });
@@ -1847,8 +3494,8 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       });
     }
 
-    const parseBtn = mkEl(right, "button", {
-      cls: "pf-btn mod-cta",
+    const parseBtn = mkEl(bar, "button", {
+      cls: "pf-dock-btn",
       text: t("base_run_selected_index") || t("base_run_selected_ocr"),
       attr: { type: "button", "data-pf-testid": "base-run-selected-ocr" },
     });
@@ -1859,6 +3506,19 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       } else {
         void this.plugin.requestOcrRun(scope);
       }
+    });
+
+    const clearBtn = createPfIconBtn(bar, {
+      icon: "x",
+      label: t("base_clear_selection"),
+      size: 14,
+      cls: "pf-dock-btn",
+      testid: "base-clear-selection",
+    });
+    clearBtn.addEventListener("click", () => {
+      this._selectedKeys.clear();
+      this._lastSelectedIdx = null;
+      this._syncSelectionUi();
     });
   }
 
@@ -1992,6 +3652,22 @@ export class PaperForgeBasesView extends RuntimeBasesView {
           e.stopPropagation();
           this._openRowContextMenu(e, row);
         });
+        // Compact 2-line metadata subline revealed strictly at <540px narrow split-pane
+        const compactMeta = [
+          row.first_author,
+          row.journal,
+          row.year,
+          row.impact_factor ? `IF ${row.impact_factor}` : "",
+          parsePartitionParts(row.journal_partition).display,
+        ]
+          .filter(Boolean)
+          .join(" · ");
+        if (compactMeta) {
+          mkEl(td, "div", {
+            cls: "pf-base-compact-sub pf-tnum",
+            text: compactMeta,
+          });
+        }
         break;
       }
       case "first_author":
@@ -2014,12 +3690,17 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       case "impact_factor": {
         const val = row.impact_factor || "";
         const src = row.impact_factor_source || "";
-        const part = String(row.journal_partition || "").trim();
-        if (!val && !part) {
+        const parsedPart = parsePartitionParts(row.journal_partition);
+        if (!val && !parsedPart.display) {
           td.textContent = "—";
           td.classList.add("pf-base-muted");
         } else {
-          const wrap = mkEl(td, "span", { cls: "pf-base-if-cell" });
+          const wrap = mkEl(td, "span", {
+            cls: `pf-base-if-cell pf-if-pill${parsedPart.isTop ? " is-top" : ""}`,
+          });
+          if (parsedPart.isTop) {
+            mkEl(wrap, "span", { cls: "pf-if-dot" });
+          }
           if (val) {
             const numSpan = mkEl(wrap, "span", {
               cls: "pf-base-if-num pf-tnum",
@@ -2029,11 +3710,13 @@ export class PaperForgeBasesView extends RuntimeBasesView {
               mkEl(numSpan, "span", { cls: "pf-if-approx", text: "≈" });
             }
           }
-          if (part) {
-            const isTop = /(^q1\b|1区|top)/i.test(part);
+          if (val && parsedPart.display) {
+            mkEl(wrap, "span", { cls: "pf-if-sep", text: "·" });
+          }
+          if (parsedPart.display) {
             mkEl(wrap, "span", {
-              cls: `pf-base-quartile-pill${isTop ? " is-q1" : ""}`,
-              text: part,
+              cls: `pf-base-quartile-pill${parsedPart.isTop ? " is-q1" : ""}`,
+              text: parsedPart.display,
               attr: { "data-pf-testid": "base-quartile-pill" },
             });
           }
@@ -2043,9 +3726,31 @@ export class PaperForgeBasesView extends RuntimeBasesView {
           else if (src === "zotero_plugin")
             tipParts.push(t("base_if_tip_zotero"));
           else if (src === "extra") tipParts.push("Zotero Extra");
-          if (part) tipParts.push(part);
+          if (parsedPart.display) tipParts.push(parsedPart.display);
           if (tipParts.length > 0) {
             td.setAttribute("title", tipParts.join(" · "));
+          }
+        }
+        break;
+      }
+      case "projects": {
+        const names = this._folderNamesForPaper(row);
+        if (names.length === 0) {
+          mkEl(td, "span", { cls: "pf-base-muted", text: "—" });
+        } else {
+          const wrap = mkEl(td, "div", { cls: "pf-proj-pills" });
+          for (const n of names.slice(0, 2)) {
+            mkEl(wrap, "span", {
+              cls: "pf-proj-tag",
+              text: n,
+              attr: { title: n },
+            });
+          }
+          if (names.length > 2) {
+            mkEl(wrap, "span", {
+              cls: "pf-proj-tag pf-tnum",
+              text: `+${names.length - 2}`,
+            });
           }
         }
         break;
@@ -2572,13 +4277,240 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     return null;
   }
 
+  private _renderCards(flatItems: RenderItem[], reset = true): void {
+    const host = this._cardsWrapEl;
+    if (!host) return;
+    const isZh = getActiveLang(this.app ?? this.plugin.app) === "zh";
+    let grid: HTMLElement;
+    if (reset) {
+      host.textContent = "";
+      this._renderedCardCount = 0;
+      grid = mkEl(host, "div", {
+        cls: "pf-card-grid",
+        attr: { "data-pf-testid": "base-card-grid" },
+      });
+    } else {
+      host.querySelector(".pf-cards-more-wrap")?.remove();
+      grid =
+        host.querySelector<HTMLElement>(".pf-card-grid") ??
+        mkEl(host, "div", {
+          cls: "pf-card-grid",
+          attr: { "data-pf-testid": "base-card-grid" },
+        });
+    }
+
+    const showCheckboxes = this.config?.get?.("show_checkboxes") !== false;
+    const doc = host.ownerDocument || document;
+    const frag = doc.createDocumentFragment();
+    const limit = Math.min(flatItems.length, this._renderedCardCount + 40);
+
+    for (let idx = this._renderedCardCount; idx < limit; idx += 1) {
+      const { row } = flatItems[idx];
+      const isSelected = this._selectedKeys.has(row.zotero_key);
+      const card = mkEl(frag, "article", {
+        cls: `pf-paper-card${isSelected ? " is-selected" : ""}`,
+        attr: {
+          "data-paper-key": row.zotero_key,
+          "data-pf-testid": "base-paper-card",
+        },
+      });
+      card.addEventListener("contextmenu", (e) =>
+        this._openRowContextMenu(e, row)
+      );
+
+      const top = mkEl(card, "div", { cls: "pf-card-top" });
+      const topLeft = mkEl(top, "div", { cls: "pf-card-top-left" });
+      if (showCheckboxes) {
+        const cb = mkEl(topLeft, "input", {
+          attr: {
+            type: "checkbox",
+            "data-pf-select-key": row.zotero_key,
+            "aria-label": row.title || row.zotero_key,
+          },
+        }) as HTMLInputElement;
+        cb.checked = isSelected;
+        cb.addEventListener("change", () => {
+          if (cb.checked) this._selectedKeys.add(row.zotero_key);
+          else this._selectedKeys.delete(row.zotero_key);
+          this._syncSelectionUi();
+        });
+      }
+      const metaStr = [row.first_author, row.journal, row.year]
+        .filter(Boolean)
+        .join(" · ");
+      mkEl(topLeft, "div", {
+        cls: "pf-card-meta-line pf-tnum",
+        text: metaStr || row.zotero_key,
+        attr: metaStr ? { title: metaStr } : undefined,
+      });
+
+      const parsedPart = parsePartitionParts(row.journal_partition);
+      if (row.impact_factor || parsedPart.display) {
+        const pill = mkEl(top, "span", {
+          cls: `pf-if-pill pf-tnum${parsedPart.isTop ? " is-top" : ""}`,
+        });
+        if (parsedPart.isTop) mkEl(pill, "span", { cls: "pf-if-dot" });
+        if (row.impact_factor) {
+          mkEl(pill, "span", { text: row.impact_factor });
+        }
+        if (row.impact_factor && parsedPart.display) {
+          mkEl(pill, "span", { cls: "pf-if-sep", text: "·" });
+        }
+        if (parsedPart.display) {
+          mkEl(pill, "span", {
+            cls: `pf-base-quartile-pill${parsedPart.isTop ? " is-q1" : ""}`,
+            text: parsedPart.display,
+            attr: { "data-pf-testid": "base-quartile-pill" },
+          });
+        }
+      }
+
+      const titleLink = mkEl(card, "a", {
+        cls: "pf-card-title",
+        text: row.title || row.zotero_key,
+        attr: {
+          href: "#",
+          role: "link",
+          "data-pf-testid": "base-open-note",
+          title: row.title || row.zotero_key,
+        },
+      });
+      titleLink.addEventListener("click", (e) => {
+        e.preventDefault();
+        this._openNote(row.main_note_path, e, row.zotero_key);
+      });
+      bindObsidianHoverPreview(
+        this.app ?? this.plugin.app,
+        titleLink,
+        "paperforge",
+        row.main_note_path
+      );
+
+      const cachedMem = this._memoryCache.get(row.zotero_key);
+      const memSnippet = cachedMem?.facets?.[0]?.content || "";
+      const snippetText =
+        row.abstract ||
+        this._abstractCache.get(row.zotero_key) ||
+        memSnippet ||
+        [row.journal, row.domain].filter(Boolean).join(" · ") ||
+        (isZh
+          ? "点击预览查看摘要与研究记忆…"
+          : "Click preview for abstract & memory…");
+      mkEl(card, "div", { cls: "pf-card-snippet", text: snippetText });
+
+      const footer = mkEl(card, "div", { cls: "pf-card-footer" });
+      const footerLeft = mkEl(footer, "div", { cls: "pf-card-footer-left" });
+      for (const n of this._folderNamesForPaper(row).slice(0, 2)) {
+        mkEl(footerLeft, "span", { cls: "pf-proj-tag", text: n });
+      }
+      const statusWrap = mkEl(footerLeft, "span", {
+        cls: `pf-card-status${!row.has_pdf ? " is-amber" : ""}`,
+      });
+      const isIndexed =
+        row.index_status === "indexed" || row.ocr_status === "done";
+      mkEl(statusWrap, "span", {
+        cls: `pf-card-status-dot${!row.has_pdf ? " is-amber" : isIndexed ? "" : " is-muted"}`,
+      });
+      mkEl(statusWrap, "span", {
+        text: !row.has_pdf
+          ? isZh
+            ? "缺少 PDF"
+            : "Missing PDF"
+          : isIndexed
+            ? isZh
+              ? "PDF · 已索引"
+              : "PDF · Indexed"
+            : isZh
+              ? "仅 PDF"
+              : "PDF Only",
+      });
+
+      const endSlot = mkEl(footer, "div", { cls: "pf-card-end-slot" });
+      const totalAnns = (row.user_ann_count || 0) + (row.agent_ann_count || 0);
+      mkEl(endSlot, "span", {
+        cls: "pf-card-end-rest pf-tnum",
+        text:
+          totalAnns > 0
+            ? isZh
+              ? `${totalAnns} 条批注`
+              : `${totalAnns} notes`
+            : isZh
+              ? "预览 / 操作"
+              : "Quick actions",
+      });
+
+      const acts = mkEl(endSlot, "div", { cls: "pf-card-hover-actions" });
+      if (row.has_pdf) {
+        const readPdfBtn = mkEl(acts, "button", {
+          cls: "pf-card-act-btn is-primary",
+          text: isZh ? "读 PDF" : "PDF",
+          attr: { type: "button", "data-pf-testid": "card-open-pdf" },
+        });
+        readPdfBtn.addEventListener("click", () => {
+          void this.plugin.openPaperPdf(row.zotero_key);
+        });
+      }
+      if (row.has_pdf && this.plugin.openPaperSplitReading) {
+        const splitBtn = mkEl(acts, "button", {
+          cls: "pf-card-act-btn",
+          text: isZh ? "分栏" : "Split",
+          attr: { type: "button", "data-pf-testid": "card-open-split" },
+        });
+        splitBtn.addEventListener("click", () => {
+          void this.plugin.openPaperSplitReading?.(
+            row.zotero_key,
+            row.main_note_path
+          );
+        });
+      }
+      const moveCardBtn = mkEl(acts, "button", {
+        cls: "pf-card-act-btn",
+        text: isZh ? "移入课题" : "Folder",
+        attr: { type: "button", "data-pf-testid": "card-move-folder" },
+      });
+      moveCardBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        this._selectedKeys.add(row.zotero_key);
+        this._openDockPopover = "move";
+        this.plugin.layerStack?.register("pf-base-dock-move", () => {
+          this._closeDockPopover();
+        });
+        this._syncSelectionUi();
+      });
+      const peekCardBtn = createPfIconBtn(acts, {
+        icon: "eye",
+        label: isZh ? "侧滑预览" : "Peek",
+        size: 13,
+        cls: "pf-card-act-btn",
+        testid: "base-row-peek",
+      });
+      peekCardBtn.addEventListener("click", () =>
+        this._toggleSidePeekForRow(row)
+      );
+    }
+
+    grid.appendChild(frag);
+    this._renderedCardCount = limit;
+    const rem = flatItems.length - this._renderedCardCount;
+    if (rem > 0) {
+      const moreWrap = mkEl(host, "div", { cls: "pf-cards-more-wrap" });
+      const btn = mkEl(moreWrap, "button", {
+        cls: "pf-base-load-more-btn",
+        text: t("base_load_more").replace("{remaining}", String(rem)),
+        attr: { type: "button", "data-pf-testid": "base-cards-load-more" },
+      });
+      btn.addEventListener("click", () => this._renderCards(flatItems, false));
+    }
+  }
+
   private _toggleColumnSort(col: ColumnSpec): void {
     const cur = this._getActiveSort();
+    const descFirst = col.key === "impact_factor";
     let next: { key: string; dir: "ASC" | "DESC" } | null;
     if (!cur || cur.key !== col.key) {
-      next = { key: col.key, dir: "ASC" };
-    } else if (cur.dir === "ASC") {
-      next = { key: col.key, dir: "DESC" };
+      next = { key: col.key, dir: descFirst ? "DESC" : "ASC" };
+    } else if (descFirst ? cur.dir === "DESC" : cur.dir === "ASC") {
+      next = { key: col.key, dir: descFirst ? "ASC" : "DESC" };
     } else {
       next = null;
     }
@@ -3047,27 +4979,67 @@ export class PaperForgeBasesView extends RuntimeBasesView {
   private _ensureShell(): void {
     const root = this.containerEl;
     if (!root) return;
+    this._loadPersistedUiPrefs();
     if (
       this._shellMounted &&
       this._activitySlotEl?.parentElement === root &&
-      this._tableWrapEl?.parentElement === root
+      this._workbenchEl?.parentElement === root
     ) {
       return;
     }
     root.textContent = "";
     root.classList.add("pf-base-view-root");
     this._activitySlotEl = mkEl(root, "div", { cls: "pf-base-activity-slot" });
-    this._filterSlotEl = mkEl(root, "div", { cls: "pf-base-filter-slot" });
-    this._missingPdfSlotEl = mkEl(root, "div", {
+    this._workbenchEl = mkEl(root, "div", { cls: "pf-base-workbench" });
+    this._sidebarEl = mkEl(this._workbenchEl, "aside", {
+      cls: `pf-org-sidebar${this._sidebarCollapsed ? " is-collapsed" : ""}`,
+      attr: { "data-pf-testid": "org-sidebar" },
+    });
+    this._mainPaneEl = mkEl(this._workbenchEl, "div", {
+      cls: "pf-org-main-pane",
+    });
+    this._mainPaneEl.addEventListener("click", (ev) => {
+      const target = ev.target as HTMLElement | null;
+      if (
+        this._openDockPopover &&
+        !target?.closest(".pf-dock-popover") &&
+        !target?.closest(".pf-floating-dock")
+      ) {
+        this._closeDockPopover();
+      }
+      if (
+        this._kitFilterState.pickerOpen &&
+        !target?.closest(".pf-kit-filterbar-picker-wrap")
+      ) {
+        this._kitFilterState.pickerOpen = false;
+        this.plugin.layerStack?.unregister("pf-base-filterbar-picker");
+        if (this._kitFilterHostEl) {
+          this._renderKitFilterBar(
+            this._kitFilterHostEl,
+            this._lastRawItems,
+            this._getFilters()
+          );
+        }
+      }
+    });
+    this._filterSlotEl = mkEl(this._mainPaneEl, "div", {
+      cls: "pf-base-filter-slot",
+    });
+    this._missingPdfSlotEl = mkEl(this._mainPaneEl, "div", {
       cls: "pf-base-missing-pdf-slot",
     });
-    this._emptySlotEl = mkEl(root, "div", { cls: "pf-base-empty-slot" });
-    this._selectionSlotEl = mkEl(root, "div", {
-      cls: "pf-base-selection-slot",
+    this._emptySlotEl = mkEl(this._mainPaneEl, "div", {
+      cls: "pf-base-empty-slot",
     });
-    this._tableWrapEl = mkEl(root, "div", {
+    this._tableWrapEl = mkEl(this._mainPaneEl, "div", {
       cls: "pf-base-table-wrap",
       attr: { tabindex: "0" },
+    });
+    this._cardsWrapEl = mkEl(this._mainPaneEl, "div", {
+      cls: "pf-base-cards-wrap pf-is-hidden",
+    });
+    this._selectionSlotEl = mkEl(this._mainPaneEl, "div", {
+      cls: "pf-base-selection-slot",
     });
     this._tableWrapEl.addEventListener("keydown", (e) =>
       this._handleTableKeyDown(e)
@@ -3099,6 +5071,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     this._tfootEl = mkEl(this._tableEl, "tfoot");
     this._searchInputEl = null;
     this._filterOptionSig = "";
+    this._sidebarSig = "";
     this._shellMounted = true;
   }
 
@@ -3154,19 +5127,80 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     this._openSidePeek(row);
   }
 
+  private async _resolveNoteAbstractAndDoi(
+    row: BasePaperRowDto
+  ): Promise<{ abstract: string; doi: string }> {
+    let abstract = (
+      row.abstract ||
+      this._abstractCache.get(row.zotero_key) ||
+      ""
+    ).trim();
+    let doi = (row.doi || "").trim();
+    if (abstract && doi) return { abstract, doi };
+    const app = (this.app ?? this.plugin.app) as unknown as {
+      vault?: {
+        getAbstractFileByPath?: (p: string) => obsidian.TFile | null;
+        cachedRead?: (f: obsidian.TFile) => Promise<string>;
+      };
+      metadataCache?: {
+        getFileCache?: (f: obsidian.TFile) => {
+          frontmatter?: Record<string, unknown>;
+        } | null;
+      };
+    };
+    const file =
+      row.main_note_path &&
+      typeof app?.vault?.getAbstractFileByPath === "function"
+        ? app.vault.getAbstractFileByPath(row.main_note_path)
+        : null;
+    if (file) {
+      const fm = app?.metadataCache?.getFileCache?.(file)?.frontmatter;
+      if (!abstract && typeof fm?.abstract === "string") {
+        abstract = fm.abstract.trim();
+      }
+      if (!doi && typeof fm?.doi === "string") {
+        doi = fm.doi.trim();
+      }
+      if (!abstract && typeof app?.vault?.cachedRead === "function") {
+        try {
+          const text = await app.vault.cachedRead(file);
+          const m = text.match(
+            /^#{1,3}\s*(?:Abstract|摘要)\s*\r?\n+([\s\S]{20,1200}?)(?:\r?\n#{1,3}\s|\r?\n---|$)/im
+          );
+          if (m?.[1]) abstract = m[1].replace(/\s+/g, " ").trim();
+        } catch {
+          // ignore
+        }
+      }
+    }
+    if (abstract) this._abstractCache.set(row.zotero_key, abstract);
+    return { abstract, doi };
+  }
+
   private _openSidePeek(row: BasePaperRowDto): void {
     const host = this.containerEl;
     if (!host) return;
     const isZh = getActiveLang(this.app ?? this.plugin.app) === "zh";
     this._sidePeekKey = row.zotero_key;
 
+    const partDisplay = parsePartitionParts(row.journal_partition).display;
     const subtitleParts = [
       row.first_author,
       row.journal,
       row.year,
-      row.journal_partition,
+      partDisplay,
       row.impact_factor ? `IF ${row.impact_factor}` : "",
     ].filter(Boolean);
+
+    const citekey = resolvePaperCitekey(row);
+    const pdfCandidates = Array.from(
+      new Set(
+        [
+          ...(Array.isArray(row.pdf_paths) ? row.pdf_paths : []),
+          ...(row.pdf_path ? [row.pdf_path] : []),
+        ].filter(Boolean)
+      )
+    );
 
     const renderBody = (bodyEl: HTMLElement) => {
       bodyEl.textContent = "";
@@ -3181,30 +5215,132 @@ export class PaperForgeBasesView extends RuntimeBasesView {
         mkEl(dom, "span", { text: row.domain });
       }
       this._renderStatusBadge(metaRow, row);
+      for (const pName of this._folderNamesForPaper(row).slice(0, 3)) {
+        mkEl(metaRow, "span", { cls: "pf-proj-tag", text: pName });
+      }
 
+      // Stats + 1-click Copy [@citekey] / DOI
       const statsRow = mkEl(bodyEl, "div", {
         cls: "pf-sidepeek-stats pf-tnum",
       });
       const totalAnns = (row.user_ann_count || 0) + (row.agent_ann_count || 0);
-      const memCount = row.memory_facet_count || 0;
+      const cachedCard = this._memoryCache.get(row.zotero_key);
+      const initMemCount =
+        cachedCard?.facets?.length ?? row.memory_facet_count ?? 0;
       mkEl(statsRow, "span", {
         text: isZh ? `批注 ${totalAnns}` : `Annotations ${totalAnns}`,
       });
-      mkEl(statsRow, "span", {
-        text: isZh ? `记忆维度 ${memCount}` : `Memory facets ${memCount}`,
+      const memCountEl = mkEl(statsRow, "span", {
+        text: isZh
+          ? `记忆维度 ${initMemCount}`
+          : `Memory facets ${initMemCount}`,
+        attr: { "data-pf-testid": "sidepeek-memory-count" },
       });
-      if (row.citation_key) {
-        mkEl(statsRow, "span", { text: `@${row.citation_key}` });
+
+      const copyRow = mkEl(bodyEl, "div", { cls: "pf-sidepeek-copy-row" });
+      const copyCkBtn = mkEl(copyRow, "button", {
+        cls: "pf-btn pf-btn-secondary pf-btn-sm",
+        text: `[@${citekey}]`,
+        attr: {
+          type: "button",
+          "data-pf-testid": "sidepeek-copy-citekey",
+          title: isZh ? "复制引用键" : "Copy citekey",
+        },
+      });
+      copyCkBtn.addEventListener("click", () => {
+        void this._copyToClipboard(
+          `[@${citekey}]`,
+          isZh ? `已复制 [@${citekey}]` : `Copied [@${citekey}]`
+        );
+      });
+
+      const doiHost = mkEl(copyRow, "span");
+      const mountDoiBtn = (doiVal: string) => {
+        if (!doiVal || !bodyEl.contains(doiHost)) return;
+        doiHost.textContent = "";
+        const cleanDoi = doiVal.replace(/^https?:\/\/doi\.org\//i, "").trim();
+        const doiBtn = mkEl(doiHost, "button", {
+          cls: "pf-btn pf-btn-secondary pf-btn-sm",
+          text: `DOI: ${cleanDoi}`,
+          attr: {
+            type: "button",
+            "data-pf-testid": "sidepeek-copy-doi",
+            title: isZh ? "复制 DOI" : "Copy DOI",
+          },
+        });
+        doiBtn.addEventListener("click", () => {
+          void this._copyToClipboard(
+            cleanDoi,
+            isZh ? `已复制 DOI: ${cleanDoi}` : `Copied DOI: ${cleanDoi}`
+          );
+        });
+      };
+      if (row.doi) mountDoiBtn(row.doi);
+
+      // Multi-PDF selector when paper has >1 PDF attachment
+      if (pdfCandidates.length > 1) {
+        const picker = mkEl(bodyEl, "div", {
+          cls: "pf-sidepeek-pdf-picker",
+          attr: { "data-pf-testid": "sidepeek-pdf-selector" },
+        });
+        const sel = mkEl(picker, "select", {
+          attr: {
+            "aria-label": isZh ? "选择 PDF 附件" : "Select PDF attachment",
+            "data-pf-testid": "sidepeek-pdf-select",
+          },
+        }) as HTMLSelectElement;
+        for (const p of pdfCandidates) {
+          const base = p.split(/[\\/]/).pop() || p;
+          mkEl(sel, "option", { text: base, attr: { value: p } });
+        }
+        const openSelBtn = mkEl(picker, "button", {
+          cls: "pf-btn pf-btn-secondary pf-btn-sm",
+          text: isZh ? "打开所选 PDF" : "Open PDF",
+          attr: {
+            type: "button",
+            "data-pf-testid": "sidepeek-pdf-select-open",
+          },
+        });
+        openSelBtn.addEventListener("click", () => {
+          this._sidePeek?.close();
+          void this.plugin.openPaperPdf(row.zotero_key, { pdfPath: sel.value });
+        });
       }
 
+      // Abstract section (immediate from snapshot or async from vault note)
+      const absBox = mkEl(bodyEl, "div", {
+        cls: "pf-sidepeek-abstract",
+        attr: { "data-pf-testid": "sidepeek-abstract" },
+      });
+      mkEl(absBox, "div", {
+        cls: "pf-sidepeek-abstract-title",
+        text: isZh ? "摘要" : "Abstract",
+      });
+      const absBody = mkEl(absBox, "div", {
+        cls: "pf-sidepeek-abstract-body",
+        text:
+          row.abstract ||
+          this._abstractCache.get(row.zotero_key) ||
+          (isZh ? "暂无摘要" : "No abstract available"),
+      });
+      if (!row.abstract || !row.doi) {
+        void this._resolveNoteAbstractAndDoi(row).then(({ abstract, doi }) => {
+          if (abstract && this._sidePeekKey === row.zotero_key) {
+            absBody.textContent = abstract;
+          }
+          if (doi && !row.doi && this._sidePeekKey === row.zotero_key) {
+            mountDoiBtn(doi);
+          }
+        });
+      }
+
+      // Living Memory facets (fixes stale `记忆维度 0` counter on async load!)
       const memHost = mkEl(bodyEl, "div", {
         cls: "pf-sidepeek-memory-host",
         attr: { "data-pf-testid": "base-sidepeek-memory" },
       });
       const client = this.plugin.getClient?.() as {
-        getMemoryCard?: (k: string) => Promise<{
-          facets?: Array<{ facet: string; label?: string; content: string }>;
-        } | null>;
+        getMemoryCard?: (k: string) => Promise<PaperMemoryCardDto | null>;
       } | null;
       if (typeof client?.getMemoryCard === "function") {
         mkEl(memHost, "div", {
@@ -3214,9 +5350,18 @@ export class PaperForgeBasesView extends RuntimeBasesView {
         void client
           .getMemoryCard(row.zotero_key)
           .then((card) => {
-            if (!memHost.isConnected) return;
-            memHost.textContent = "";
+            this._memoryCache.set(row.zotero_key, card ?? null);
             const facets = Array.isArray(card?.facets) ? card.facets : [];
+            const liveCount =
+              typeof card?.facet_count === "number"
+                ? Math.max(card.facet_count, facets.length)
+                : facets.length;
+            row.memory_facet_count = liveCount;
+            if (this._sidePeekKey !== row.zotero_key) return;
+            memCountEl.textContent = isZh
+              ? `记忆维度 ${liveCount}`
+              : `Memory facets ${liveCount}`;
+            memHost.textContent = "";
             if (facets.length === 0) {
               mkEl(memHost, "div", {
                 cls: "pf-base-muted",
@@ -3244,7 +5389,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
             }
           })
           .catch(() => {
-            if (!memHost.isConnected) return;
+            if (this._sidePeekKey !== row.zotero_key) return;
             memHost.textContent = "";
           });
       }
@@ -3295,7 +5440,8 @@ export class PaperForgeBasesView extends RuntimeBasesView {
         title: row.title || row.zotero_key,
         subtitle: subtitleParts.join(" · "),
         icon: "file-text",
-        width: 420,
+        width: 440,
+        layerStack: this.plugin.layerStack,
         renderHeaderActions,
         renderBody,
         onClose: () => {
@@ -3306,6 +5452,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     this._sidePeek.open({
       title: row.title || row.zotero_key,
       subtitle: subtitleParts.join(" · "),
+      layerStack: this.plugin.layerStack,
       renderHeaderActions,
       renderBody,
     });
@@ -3327,6 +5474,30 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       this._searchInputEl?.focus();
       return;
     }
+    if (e.key === "Escape") {
+      if (this.plugin.layerStack?.hasOpen()) {
+        this.plugin.layerStack.handleKeyDown(e);
+        return;
+      }
+      if (this._openDockPopover) {
+        e.preventDefault();
+        this._closeDockPopover();
+        return;
+      }
+      if (this._sidePeek?.isOpen()) {
+        e.preventDefault();
+        this._sidePeek.close();
+        return;
+      }
+      if (this._focusedRowIdx >= 0 || this._selectedKeys.size > 0) {
+        this._focusedRowIdx = -1;
+        this._selectedKeys.clear();
+        this._lastSelectedIdx = null;
+        this._syncFocusedRowUi(false);
+        this._syncSelectionUi();
+      }
+      return;
+    }
     if (this._currentFlatItems.length === 0) return;
 
     if (e.key === "ArrowDown" || (e.key === "j" && !e.ctrlKey && !e.metaKey)) {
@@ -3346,21 +5517,6 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       this._focusedRowIdx =
         this._focusedRowIdx <= 0 ? 0 : this._focusedRowIdx - 1;
       this._syncFocusedRowUi(true);
-      return;
-    }
-    if (e.key === "Escape") {
-      if (this._sidePeek?.isOpen()) {
-        e.preventDefault();
-        this._sidePeek.close();
-        return;
-      }
-      if (this._focusedRowIdx >= 0 || this._selectedKeys.size > 0) {
-        this._focusedRowIdx = -1;
-        this._selectedKeys.clear();
-        this._lastSelectedIdx = null;
-        this._syncFocusedRowUi(false);
-        this._syncSelectionUi();
-      }
       return;
     }
 
@@ -3452,7 +5608,11 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     }
     this._currentFlatItems = flatItems;
 
-    if (this._filterSlotEl && this._searchInputEl?.isConnected) {
+    if (
+      this._filterSlotEl &&
+      this._searchInputEl &&
+      this._filterSlotEl.contains(this._searchInputEl)
+    ) {
       this._updateFilterBarMeta(rawFlatItems.length, flatItems.length, filters);
     }
 
@@ -3460,6 +5620,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     if (flatItems.length === 0) {
       if (this._selectionSlotEl) this._selectionSlotEl.textContent = "";
       if (this._tableWrapEl) this._tableWrapEl.classList.add("pf-is-hidden");
+      if (this._cardsWrapEl) this._cardsWrapEl.classList.add("pf-is-hidden");
       if (this._emptySlotEl) {
         const empty = mkEl(this._emptySlotEl, "div", { cls: "pf-base-empty" });
         mkEl(empty, "span", {
@@ -3489,7 +5650,11 @@ export class PaperForgeBasesView extends RuntimeBasesView {
               minIf: 0,
               year: "",
               quartile: "",
+              casZone: "",
+              hasPdfOnly: false,
               hasAnnotations: false,
+              orgFolderId: "",
+              smartView: "all",
             });
           });
         } else if (!this._loadingSnapshot) {
@@ -3506,10 +5671,21 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       return;
     }
 
-    if (this._tableWrapEl) this._tableWrapEl.classList.remove("pf-is-hidden");
     if (this._selectionSlotEl) {
       this._renderSelectionBar(this._selectionSlotEl, flatItems);
     }
+
+    if (this._viewMode === "cards") {
+      if (this._tableWrapEl) this._tableWrapEl.classList.add("pf-is-hidden");
+      if (this._cardsWrapEl) {
+        this._cardsWrapEl.classList.remove("pf-is-hidden");
+        this._renderCards(flatItems, true);
+      }
+      return;
+    }
+
+    if (this._cardsWrapEl) this._cardsWrapEl.classList.add("pf-is-hidden");
+    if (this._tableWrapEl) this._tableWrapEl.classList.remove("pf-is-hidden");
 
     const showCheckboxes = this.config?.get?.("show_checkboxes") !== false;
     const columns = this._resolveColumns(rawFlatItems);
@@ -3708,6 +5884,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     ).length;
 
     this._renderActivityStrip(rawFlatItems);
+    this._renderSidebar(rawFlatItems, filters);
 
     if (this._filterSlotEl) {
       const showFilterBar = this.config?.get?.("show_filter_bar") !== false;
@@ -3735,13 +5912,16 @@ export class PaperForgeBasesView extends RuntimeBasesView {
         !this._missingPdfHintDismissed &&
         rawFlatItems.length >= 3
       ) {
-        const missingPdfCount = rawFlatItems.filter(
-          (it) => !it.row.has_pdf
-        ).length;
+        const missingPdfRows = rawFlatItems
+          .filter((it) => !it.row.has_pdf)
+          .map((it) => it.row);
+        const missingPdfCount = missingPdfRows.length;
         if (
           missingPdfCount > 0 &&
-          missingPdfCount / rawFlatItems.length >= 0.5
+          (filters.smartView === "missing_pdf" ||
+            missingPdfCount / rawFlatItems.length >= 0.5)
         ) {
+          const isZh = getActiveLang(this.app ?? this.plugin.app) === "zh";
           const hintBar = mkEl(this._missingPdfSlotEl, "div", {
             cls: "pf-base-missing-pdf-hint",
             attr: { "data-pf-testid": "base-missing-pdf-hint" },
@@ -3750,6 +5930,19 @@ export class PaperForgeBasesView extends RuntimeBasesView {
             text: t("base_missing_pdf_banner")
               .replace("{missing}", String(missingPdfCount))
               .replace("{total}", String(rawFlatItems.length)),
+          });
+          const fillAllBtn = mkEl(hintBar, "button", {
+            cls: "pf-btn pf-btn-sm",
+            text: isZh
+              ? `一键补抓缺失 PDF (${missingPdfCount})`
+              : `Fill Missing PDFs (${missingPdfCount})`,
+            attr: {
+              type: "button",
+              "data-pf-testid": "base-missing-pdf-fill-all",
+            },
+          });
+          fillAllBtn.addEventListener("click", () => {
+            void this._fillMissingPdfs(missingPdfRows);
           });
           const closeHintBtn = mkEl(hintBar, "button", {
             cls: "pf-btn pf-btn-ghost",

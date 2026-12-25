@@ -126,6 +126,8 @@ import {
   checkOrphanState,
 } from "./views/modals";
 import { CommandRegistry } from "./uikit/commands";
+import { LayerStack } from "./uikit/layer-stack";
+import { ToastQueue } from "./uikit/toast";
 import { VaultStateStore } from "./state/vault-store";
 import { PaperForgeUpgradeModal } from "./views/upgrade-modal";
 import {
@@ -505,6 +507,12 @@ export default class PaperForgePlugin extends Plugin {
 
   private _client: PaperForgeClient | null = null;
   readonly commandRegistry = new CommandRegistry();
+  public readonly layerStack = new LayerStack();
+  public readonly toastQueue = new ToastQueue();
+  private readonly _onLayerStackKeyDown = (ev: KeyboardEvent): void => {
+    if (ev.key !== "Escape") return;
+    this.layerStack.handleKeyDown(ev);
+  };
 
   getCommandRegistry(): CommandRegistry {
     return this.commandRegistry;
@@ -2346,6 +2354,18 @@ export default class PaperForgePlugin extends Plugin {
       display: "PaperForge",
       defaultMod: true,
     });
+
+    if (typeof document !== "undefined") {
+      if (document.body) {
+        this.toastQueue.mount(document.body);
+      }
+      this.registerDomEvent(
+        document,
+        "keydown",
+        this._onLayerStackKeyDown,
+        true
+      );
+    }
 
     this.registerDomEvent(
       document,
@@ -5222,10 +5242,6 @@ export default class PaperForgePlugin extends Plugin {
     };
   }
 
-  private _toggleStatusPopover(): void {
-    this.toggleActivityCenter();
-  }
-
   private _updateStatusBar(): void {
     const el = this._statusBarEl;
     if (!el) return;
@@ -5716,6 +5732,7 @@ export default class PaperForgePlugin extends Plugin {
     try {
       this._floatingOrb = new PaperForgeFloatingOrb({
         container,
+        layerStack: this.layerStack,
         isZh: () => t("nav_close") === "关闭",
         getClient: () => this.getClient(),
         getPaperCount: () =>
@@ -6126,12 +6143,24 @@ export default class PaperForgePlugin extends Plugin {
             if (win?.document) {
               this._popoutWindows.add(win);
               this._applyThemeClassesToDoc(win.document);
+              win.document.addEventListener(
+                "keydown",
+                this._onLayerStackKeyDown,
+                true
+              );
             }
           })
         );
         this.registerEvent(
           wsAny.on("window-close", (_wsWin, win: Window) => {
-            if (win) this._popoutWindows.delete(win);
+            if (win) {
+              win.document?.removeEventListener(
+                "keydown",
+                this._onLayerStackKeyDown,
+                true
+              );
+              this._popoutWindows.delete(win);
+            }
           })
         );
       }
@@ -7328,8 +7357,15 @@ export default class PaperForgePlugin extends Plugin {
         "pf-reduce-motion"
       );
     };
+    this.layerStack?.clear();
+    this.toastQueue?.destroy();
     if (typeof document !== "undefined") clearClasses(document);
     for (const win of this._popoutWindows) {
+      win.document?.removeEventListener(
+        "keydown",
+        this._onLayerStackKeyDown,
+        true
+      );
       clearClasses(win.document);
     }
     this._popoutWindows.clear();

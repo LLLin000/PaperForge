@@ -1,0 +1,745 @@
+import { describe, it, expect, vi, beforeEach } from "vitest";
+import { JSDOM } from "jsdom";
+
+const dom = new JSDOM("<!doctype html><html><body></body></html>");
+(globalThis as any).document = dom.window.document;
+(globalThis as any).window = dom.window;
+(globalThis as any).HTMLElement = dom.window.HTMLElement;
+(globalThis as any).KeyboardEvent = dom.window.KeyboardEvent;
+(globalThis as any).MouseEvent = dom.window.MouseEvent;
+
+vi.mock("obsidian", () => ({
+  Component: class {
+    load() {}
+    unload() {}
+  },
+  Notice: class {
+    constructor(_msg: string) {}
+  },
+  Menu: class {
+    addItem() {
+      return this;
+    }
+    addSeparator() {
+      return this;
+    }
+    showAtMouseEvent() {}
+  },
+}));
+
+import {
+  PaperForgeBasesView,
+  buildPapersBibtex,
+  buildPapersCitekeys,
+  buildPapersCsv,
+  buildReviewEvidenceMatrixMarkdown,
+  parsePartitionParts,
+  type PaperForgeBasesHost,
+} from "../src/views/paperforge-base-view";
+import {
+  PaperForgeClient,
+  type BaseTableSnapshotDto,
+  type OrgTreeDto,
+} from "../src/client/paperforge-client";
+import type { Transport } from "../src/client/transport";
+import { LayerStack } from "../src/uikit/layer-stack";
+import { ToastQueue } from "../src/uikit/toast";
+import { setLanguage } from "../src/i18n";
+
+describe("PaperForgeClient org.* RPC contract", () => {
+  it("dispatches org.tree, org.folder.create/rename/delete, and org.assign with vault param", async () => {
+    const sent: Array<Record<string, unknown>> = [];
+    const mockTree: OrgTreeDto = {
+      folders: [
+        {
+          id: "f1",
+          parent_id: null,
+          name: "电刺激综述",
+          color: "",
+          sort_order: 0,
+          path: "电刺激综述",
+          count: 2,
+        },
+        {
+          id: "f2",
+          parent_id: "f1",
+          name: "已纳入",
+          color: "",
+          sort_order: 0,
+          path: "电刺激综述/已纳入",
+          count: 1,
+        },
+      ],
+      memberships: { P1: ["f2"] },
+      counts: { total: 3, uncategorized: 2, missing_pdf: 1 },
+    };
+
+    const transport: Transport = {
+      execute: vi.fn(),
+      stream: vi.fn(),
+      getVaultPath: () => "/mock/vault",
+      rpc: vi.fn(async (payload: Record<string, unknown>) => {
+        sent.push(payload);
+        if (payload.op === "org.tree") {
+          return JSON.stringify({ ok: true, data: mockTree });
+        }
+        if (payload.op === "org.folder.create") {
+          return JSON.stringify({
+            ok: true,
+            data: { folder: mockTree.folders[1], tree: mockTree },
+          });
+        }
+        if (payload.op === "org.folder.rename") {
+          return JSON.stringify({
+            ok: true,
+            data: {
+              folder: { ...mockTree.folders[1], name: "精读" },
+              updated_notes: 1,
+              tree: mockTree,
+            },
+          });
+        }
+        if (payload.op === "org.folder.delete") {
+          return JSON.stringify({
+            ok: true,
+            data: { deleted_ids: ["f2"], updated_notes: 1, tree: mockTree },
+          });
+        }
+        if (payload.op === "org.assign") {
+          return JSON.stringify({
+            ok: true,
+            data: {
+              folder_id: "f2",
+              added: 1,
+              removed: 0,
+              updated_notes: 1,
+              tree: mockTree,
+            },
+          });
+        }
+        return JSON.stringify({ ok: false });
+      }),
+    };
+
+    const client = new PaperForgeClient({
+      transport,
+      vaultPath: "/mock/vault",
+    });
+    const tree = await client.orgTree();
+    expect(tree?.folders).toHaveLength(2);
+    expect(tree?.memberships.P1).toEqual(["f2"]);
+
+    const created = await client.orgFolderCreate({
+      name: "已纳入",
+      parent_id: "f1",
+    });
+    expect(created?.folder.id).toBe("f2");
+    expect(created?.tree?.folders).toHaveLength(2);
+
+    const renamed = await client.orgFolderRename({ id: "f2", name: "精读" });
+    expect(renamed?.folder.name).toBe("精读");
+
+    const assigned = await client.orgAssign({
+      folder_id: "f2",
+      add_keys: ["P1"],
+    });
+    expect(assigned?.added).toBe(1);
+
+    const deleted = await client.orgFolderDelete("f2");
+    expect(deleted?.deleted_ids).toEqual(["f2"]);
+
+    expect(sent.map((p) => p.op)).toEqual([
+      "org.tree",
+      "org.folder.create",
+      "org.folder.rename",
+      "org.assign",
+      "org.folder.delete",
+    ]);
+    expect(sent.every((p) => p.vault === "/mock/vault")).toBe(true);
+  });
+});
+
+describe("Literature Organizer Workbench (Tree, Card View, Export, LayerStack, SidePeek, Fill PDF)", () => {
+  let snapshot: BaseTableSnapshotDto;
+  let orgTree: OrgTreeDto;
+  let layerStack: LayerStack;
+  let toastQueue: ToastQueue;
+  let host: PaperForgeBasesHost;
+  let orgAssignSpy: ReturnType<typeof vi.fn>;
+  let orgCreateSpy: ReturnType<typeof vi.fn>;
+  let nativeFetchRunSpy: ReturnType<typeof vi.fn>;
+  let getMemoryCardSpy: ReturnType<typeof vi.fn>;
+  let openPaperPdfSpy: ReturnType<typeof vi.fn>;
+  let clipboardWriteSpy: ReturnType<typeof vi.fn>;
+  let vaultCreateSpy: ReturnType<typeof vi.fn>;
+
+  beforeEach(() => {
+    try {
+      globalThis.localStorage?.clear?.();
+      dom.window.localStorage?.clear?.();
+    } catch {
+      // ignore
+    }
+    setLanguage({} as any, "zh");
+    layerStack = new LayerStack();
+    toastQueue = new ToastQueue();
+    clipboardWriteSpy = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(globalThis, "navigator", {
+      value: { clipboard: { writeText: clipboardWriteSpy } },
+      configurable: true,
+    });
+
+    snapshot = {
+      seq: 10,
+      updated_at: "2026-12-25T00:00:00Z",
+      rows: {
+        P_NAT: {
+          zotero_key: "P_NAT",
+          citation_key: "Zhang2024NatMater",
+          title:
+            "Wireless ultrasound-activated barium titanate piezoelectric hydrogels",
+          first_author: "Zhang Y",
+          year: "2024",
+          journal: "Nat Mater",
+          impact_factor: "29.1",
+          journal_partition: "Q1 / 1区",
+          domain: "Ortho",
+          collections: ["骨科/电刺激软骨修复综述"],
+          projects: ["电刺激综述/已纳入"],
+          org_folder_ids: ["f_inc"],
+          abstract:
+            "Wireless ultrasound activates piezoelectric hydrogels for cartilage regeneration.",
+          doi: "10.1038/s41563-024-0001",
+          has_pdf: true,
+          pdf_path: "Attachments/Zhang2024.pdf",
+          pdf_paths: [
+            "Attachments/Zhang2024.pdf",
+            "Attachments/Zhang2024_SI.pdf",
+          ],
+          do_ocr: false,
+          analyze: false,
+          ocr_status: "done",
+          index_status: "indexed",
+          deep_reading_status: "pending",
+          main_note_path: "Resources/Literature/Ortho/P_NAT.md",
+          user_ann_count: 5,
+          agent_ann_count: 2,
+          memory_facet_count: 0,
+          memory_updated_at: "",
+          needs_diagnostic: false,
+        },
+        P_STM: {
+          zotero_key: "P_STM",
+          citation_key: "Liu2022STM",
+          title:
+            "Biodegradable piezoelectric PLLA nanofibers enable articular cartilage repair",
+          first_author: "Liu Y",
+          year: "2022",
+          journal: "Sci Transl Med",
+          impact_factor: "15.8",
+          journal_partition: "Q1 / 1区",
+          domain: "Ortho",
+          collections: ["骨科/电刺激软骨修复综述"],
+          projects: [],
+          org_folder_ids: [],
+          abstract:
+            "Biodegradable PLLA nanofiber scaffolds generate local electrical cues under load.",
+          doi: "10.1126/scitranslmed.abi7282",
+          has_pdf: true,
+          do_ocr: false,
+          analyze: false,
+          ocr_status: "pending",
+          index_status: "pdf_only",
+          deep_reading_status: "pending",
+          main_note_path: "Resources/Literature/Ortho/P_STM.md",
+          user_ann_count: 1,
+          agent_ann_count: 0,
+          memory_facet_count: 0,
+          memory_updated_at: "",
+          needs_diagnostic: false,
+        },
+        P_NOPDF: {
+          zotero_key: "P_NOPDF",
+          citation_key: "Xu2024ACSNano",
+          title:
+            "Injectable piezoelectric whitlockite hydrogel for osteochondral repair",
+          first_author: "Xu T",
+          year: "2024",
+          journal: "ACS Nano",
+          impact_factor: "23.6",
+          journal_partition: "Q2 / 2区",
+          domain: "Ortho",
+          collections: ["骨科"],
+          projects: [],
+          org_folder_ids: [],
+          doi: "10.1021/acsnano.4c0001",
+          has_pdf: false,
+          do_ocr: false,
+          analyze: false,
+          ocr_status: "nopdf",
+          index_status: "no_pdf",
+          deep_reading_status: "pending",
+          main_note_path: "Resources/Literature/Ortho/P_NOPDF.md",
+          user_ann_count: 0,
+          agent_ann_count: 0,
+          memory_facet_count: 0,
+          memory_updated_at: "",
+          needs_diagnostic: false,
+        },
+      },
+    };
+
+    orgTree = {
+      folders: [
+        {
+          id: "f_root",
+          parent_id: null,
+          name: "电刺激综述",
+          color: "",
+          sort_order: 0,
+          path: "电刺激综述",
+          count: 1,
+        },
+        {
+          id: "f_inc",
+          parent_id: "f_root",
+          name: "已纳入",
+          color: "",
+          sort_order: 0,
+          path: "电刺激综述/已纳入",
+          count: 1,
+        },
+        {
+          id: "f_empty",
+          parent_id: "f_root",
+          name: "动物实验参考",
+          color: "",
+          sort_order: 1,
+          path: "电刺激综述/动物实验参考",
+          count: 0,
+        },
+      ],
+      memberships: { P_NAT: ["f_inc"] },
+      counts: { total: 3, uncategorized: 2, missing_pdf: 1 },
+    };
+
+    orgAssignSpy = vi.fn(
+      async ({ folder_id, add_keys = [], remove_keys = [] }) => {
+        for (const k of add_keys) {
+          orgTree.memberships[k] = Array.from(
+            new Set([...(orgTree.memberships[k] ?? []), folder_id])
+          );
+        }
+        for (const k of remove_keys) {
+          orgTree.memberships[k] = (orgTree.memberships[k] ?? []).filter(
+            (x) => x !== folder_id
+          );
+        }
+        return {
+          folder_id,
+          added: add_keys.length,
+          removed: remove_keys.length,
+          tree: orgTree,
+        };
+      }
+    );
+
+    orgCreateSpy = vi.fn(async ({ name, parent_id = null }) => {
+      const f = {
+        id: "f_new",
+        parent_id,
+        name,
+        color: "",
+        sort_order: 2,
+        path: name,
+        count: 0,
+      };
+      orgTree.folders.push(f);
+      return { folder: f, tree: orgTree };
+    });
+
+    nativeFetchRunSpy = vi.fn(async (query: string) => ({
+      query,
+      auto_sync: true,
+      synced: false,
+      fetch: {
+        status: "succeeded",
+        zotero_offline: true,
+        local_fallback: true,
+      },
+    }));
+
+    getMemoryCardSpy = vi.fn(async (paperId: string) => ({
+      paper_id: paperId,
+      updated_at: "2026-12-25T00:00:00Z",
+      facet_count: 2,
+      facets: [
+        {
+          facet: "method",
+          label: "研究方法",
+          content: "1.0 MHz pulsed ultrasound activates Piezo1/Ca2+ pathway.",
+          revision: 1,
+          updated_at: "2026-12-25T00:00:00Z",
+        },
+        {
+          facet: "finding",
+          label: "核心结论",
+          content: "Suppresses MMP-13 and restores COL-II matrix.",
+          revision: 1,
+          updated_at: "2026-12-25T00:00:00Z",
+        },
+      ],
+    }));
+
+    openPaperPdfSpy = vi.fn().mockResolvedValue(undefined);
+    vaultCreateSpy = vi.fn(async (p: string) => ({ path: p }));
+
+    host = {
+      app: {
+        vault: {
+          create: vaultCreateSpy,
+          getAbstractFileByPath: () => null,
+        },
+        workspace: {
+          on: () => ({}),
+          offref: vi.fn(),
+          openLinkText: vi.fn(),
+        },
+      } as any,
+      layerStack,
+      toastQueue,
+      getClient: () =>
+        ({
+          orgTree: vi.fn(async () => orgTree),
+          orgFolderCreate: orgCreateSpy,
+          orgFolderRename: vi.fn(),
+          orgFolderDelete: vi.fn(),
+          orgAssign: orgAssignSpy,
+          nativeFetchRun: nativeFetchRunSpy,
+          getMemoryCard: getMemoryCardSpy,
+        }) as any,
+      getBaseSnapshotCache: () => snapshot,
+      refreshBaseSnapshot: vi.fn().mockResolvedValue(snapshot),
+      isOcrRunningForKey: () => false,
+      openPaperPdf: openPaperPdfSpy,
+      openPaperSplitReading: vi.fn().mockResolvedValue(undefined),
+      requestOcrRun: vi.fn().mockResolvedValue(undefined),
+      triggerManualSync: vi.fn(),
+      openOcrDiagnostic: vi.fn(),
+    };
+  });
+
+  it("renders collapsible Organizer tree (empty folders, Zotero read-only, Smart Views), splits pure Q1-Q4/1区-4区 chips, and sorts IF descending on 1st click", async () => {
+    const container = dom.window.document.createElement("div");
+    const view = new PaperForgeBasesView({} as any, container, host);
+    view.onload();
+    await vi.waitFor(() => {
+      expect(
+        container.querySelector('[data-pf-testid="org-folder-f_empty"]')
+      ).not.toBeNull();
+    });
+
+    // Empty folder shows 0 count; Missing PDF smart view has Instrument Amber count
+    const emptyFolder = container.querySelector(
+      '[data-pf-testid="org-folder-f_empty"]'
+    )!;
+    expect(emptyFolder.textContent).toContain("动物实验参考");
+    expect(emptyFolder.textContent).toContain("0");
+    const missingSmart = container.querySelector<HTMLButtonElement>(
+      '[data-pf-testid="org-smart-missing_pdf"]'
+    )!;
+    expect(missingSmart.querySelector(".is-amber")).not.toBeNull();
+
+    // Collapse & re-expand sidebar cleanly
+    container
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="org-sidebar-collapse"]'
+      )!
+      .click();
+    expect(
+      container
+        .querySelector('[data-pf-testid="org-sidebar"]')
+        ?.classList.contains("is-collapsed")
+    ).toBe(true);
+    container
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="org-sidebar-expand"]'
+      )!
+      .click();
+    expect(
+      container
+        .querySelector('[data-pf-testid="org-sidebar"]')
+        ?.classList.contains("is-collapsed")
+    ).toBe(false);
+
+    // 1st click on IF header sorts DESCENDING (29.1 -> 23.6 -> 15.8)
+    const ifTh = container.querySelector<HTMLElement>(
+      'th[data-pf-col="impact_factor"]'
+    )!;
+    ifTh.click();
+    expect(
+      container
+        .querySelector('th[data-pf-col="impact_factor"]')
+        ?.getAttribute("aria-sort")
+    ).toBe("descending");
+    const keys = Array.from(container.querySelectorAll("tr.pf-base-row")).map(
+      (tr) => tr.getAttribute("data-paper-key")
+    );
+    expect(keys).toEqual(["P_NAT", "P_NOPDF", "P_STM"]);
+
+    // IF / 分区 cell renders clean unclipped `29.1 · Q1 · 1区`
+    expect(parsePartitionParts("Q1 / 1区").display).toBe("Q1 · 1区");
+    const natRow = container.querySelector(
+      'tr.pf-base-row[data-paper-key="P_NAT"]'
+    )!;
+    expect(natRow.textContent).toContain("29.1");
+    expect(natRow.textContent).toContain("Q1 · 1区");
+
+    // +Filter popover has pure Q1-Q4 & 1区-4区 tabs (no compound strings)
+    container
+      .querySelector<HTMLButtonElement>('[data-pf-testid="base-filter-add"]')!
+      .click();
+    const qOpts = Array.from(
+      container.querySelectorAll(".pf-kit-filterbar-opt-list .pf-kit-list-item")
+    ).map((el) => el.textContent?.trim());
+    expect(qOpts).toEqual(["Q1", "Q2", "Q3", "Q4"]);
+    container
+      .querySelector<HTMLButtonElement>('[data-pf-filter-tab="casZone"]')!
+      .click();
+    const casOpts = Array.from(
+      container.querySelectorAll(".pf-kit-filterbar-opt-list .pf-kit-list-item")
+    ).map((el) => el.textContent?.trim());
+    expect(casOpts).toEqual(["1区", "2区", "3区", "4区"]);
+
+    // Quick [1区] chip filters down to Q1/1区 papers
+    container
+      .querySelector<HTMLButtonElement>('[data-pf-testid="base-chip-cas1"]')!
+      .click();
+    expect(container.querySelectorAll("tr.pf-base-row")).toHaveLength(2);
+    view.onunload();
+  });
+
+  it("toggles serene 2-col Card View with HoverEndSlot actions and handles batch org.assign + Fill Missing PDFs with offline notice", async () => {
+    const container = dom.window.document.createElement("div");
+    const view = new PaperForgeBasesView({} as any, container, host);
+    view.onload();
+    await vi.waitFor(() => {
+      expect(
+        container.querySelector('[data-pf-testid="org-folder-f_inc"]')
+      ).not.toBeNull();
+    });
+
+    // Switch to Card View
+    container
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="base-view-mode-cards"]'
+      )!
+      .click();
+    const cards = container.querySelectorAll(
+      '[data-pf-testid="base-paper-card"]'
+    );
+    expect(cards).toHaveLength(3);
+    expect(cards[0].textContent).toContain(
+      "Wireless ultrasound activates piezoelectric hydrogels"
+    );
+    expect(
+      cards[0].querySelector('[data-pf-testid="card-open-pdf"]')
+    ).not.toBeNull();
+
+    // Select P_STM and P_NOPDF -> floating selection dock appears
+    const cbStm = container.querySelector<HTMLInputElement>(
+      'input[data-pf-select-key="P_STM"]'
+    )!;
+    cbStm.checked = true;
+    cbStm.dispatchEvent(new dom.window.Event("change"));
+    const cbNoPdf = container.querySelector<HTMLInputElement>(
+      'input[data-pf-select-key="P_NOPDF"]'
+    )!;
+    cbNoPdf.checked = true;
+    cbNoPdf.dispatchEvent(new dom.window.Event("change"));
+
+    // Open [移入课题 ▾] popover -> check folder `f_inc` -> invokes orgAssign
+    container
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="dock-move-folder-btn"]'
+      )!
+      .click();
+    expect(
+      container.querySelector('[data-pf-testid="dock-move-popover"]')
+    ).not.toBeNull();
+    const folderCb = container.querySelector<HTMLInputElement>(
+      '[data-pf-testid="dock-move-folder-f_inc"] input[type="checkbox"]'
+    )!;
+    folderCb.checked = true;
+    folderCb.dispatchEvent(new dom.window.Event("change"));
+    await vi.waitFor(() => {
+      expect(orgAssignSpy).toHaveBeenCalledWith({
+        folder_id: "f_inc",
+        add_keys: ["P_STM", "P_NOPDF"],
+        remove_keys: [],
+      });
+    });
+
+    // Click [补抓缺失 PDF (1)] inside popover -> invokes nativeFetchRun & surfaces Zotero offline fallback toast
+    const fillBtn = container.querySelector<HTMLButtonElement>(
+      '[data-pf-testid="dock-fill-missing-pdf-btn"]'
+    )!;
+    fillBtn.click();
+    await vi.waitFor(() => {
+      expect(nativeFetchRunSpy).toHaveBeenCalledWith("10.1021/acsnano.4c0001", {
+        autoSync: true,
+      });
+      expect(
+        toastQueue.items().some((t) => t.message.includes("Zotero 离线"))
+      ).toBe(true);
+    });
+    view.onunload();
+  });
+
+  it("exports Review Evidence Matrix (Markdown & .md note), UTF-8 BOM RFC-4180 CSV, BibTeX, and [@citekey]", async () => {
+    const rows = [snapshot.rows.P_NAT, snapshot.rows.P_NOPDF];
+    const md = buildReviewEvidenceMatrixMarkdown(rows, {
+      P_NAT: {
+        paper_id: "P_NAT",
+        updated_at: "",
+        facet_count: 1,
+        facets: [
+          {
+            facet: "method",
+            label: "方法",
+            content: "Ultrasound Piezo1",
+            revision: 1,
+            updated_at: "",
+          },
+        ],
+      },
+    });
+    expect(md).toContain(
+      "| Citation | Year | Journal (IF / 分区) | Key Methods / Notes | Links |"
+    );
+    expect(md).toContain("[@Zhang2024NatMater]");
+    expect(md).toContain("Nat Mater (IF 29.1 · Q1 · 1区)");
+    expect(md).toContain("Ultrasound Piezo1");
+
+    const csv = buildPapersCsv(rows);
+    expect(csv.startsWith("\uFEFF")).toBe(true);
+    expect(csv).toContain("Zhang2024NatMater");
+    expect(csv).toContain("Q1 · 1区");
+
+    const bib = buildPapersBibtex(rows);
+    expect(bib).toContain("@article{Zhang2024NatMater");
+    expect(bib).toContain("doi = {10.1038/s41563-024-0001}");
+    expect(buildPapersCitekeys(rows)).toBe(
+      "[@Zhang2024NatMater; @Xu2024ACSNano]"
+    );
+
+    // Trigger via Dock [导出 ▾] popover
+    const container = dom.window.document.createElement("div");
+    const view = new PaperForgeBasesView({} as any, container, host);
+    view.onload();
+    const cb = container.querySelector<HTMLInputElement>(
+      'input[data-pf-select-key="P_NAT"]'
+    )!;
+    cb.checked = true;
+    cb.dispatchEvent(new dom.window.Event("change"));
+    container
+      .querySelector<HTMLButtonElement>('[data-pf-testid="dock-export-btn"]')!
+      .click();
+    container
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="export-review-matrix-note"]'
+      )!
+      .click();
+    await vi.waitFor(() => {
+      expect(vaultCreateSpy).toHaveBeenCalledTimes(1);
+    });
+    view.onunload();
+  });
+
+  it("enforces LIFO LayerStack Escape across FilterBar + SidePeek and upgrades SidePeek (Abstract, Multi-PDF, Copy, live memory count)", async () => {
+    const container = dom.window.document.createElement("div");
+    const view = new PaperForgeBasesView({} as any, container, host);
+    view.onload();
+
+    // 1. Open FilterBar popover (layer 1), then open SidePeek (layer 2)
+    container
+      .querySelector<HTMLButtonElement>('[data-pf-testid="base-filter-add"]')!
+      .click();
+    expect(layerStack.topId()).toBe("pf-base-filterbar-picker");
+    expect(
+      container.querySelector('[data-pf-testid="filterbar-popover"]')
+    ).not.toBeNull();
+
+    const peekBtn = container.querySelector<HTMLButtonElement>(
+      'tr.pf-base-row[data-paper-key="P_NAT"] [data-pf-testid="base-row-peek"]'
+    )!;
+    peekBtn.click();
+    expect(layerStack.topId()).toBe("pf-base-sidepeek");
+
+    // Verify Screening-Grade SidePeek: Abstract, Multi-PDF selector, Copy [@citekey] / DOI, and live memory count fix (0 -> 2)
+    expect(
+      container.querySelector('[data-pf-testid="sidepeek-abstract"]')
+        ?.textContent
+    ).toContain("Wireless ultrasound activates piezoelectric hydrogels");
+    const pdfSelect = container.querySelector<HTMLSelectElement>(
+      '[data-pf-testid="sidepeek-pdf-select"]'
+    )!;
+    expect(pdfSelect.options).toHaveLength(2);
+    pdfSelect.value = "Attachments/Zhang2024_SI.pdf";
+    container
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="sidepeek-copy-citekey"]'
+      )!
+      .click();
+    expect(clipboardWriteSpy).toHaveBeenCalledWith("[@Zhang2024NatMater]");
+    container
+      .querySelector<HTMLButtonElement>('[data-pf-testid="sidepeek-copy-doi"]')!
+      .click();
+    expect(clipboardWriteSpy).toHaveBeenCalledWith("10.1038/s41563-024-0001");
+
+    await vi.waitFor(() => {
+      expect(
+        container.querySelector('[data-pf-testid="sidepeek-memory-count"]')
+          ?.textContent
+      ).toContain("记忆维度 2");
+    });
+
+    // 2. First Escape closes strictly SidePeek (topmost layer); FilterBar popover stays open!
+    layerStack.handleKeyDown(
+      new dom.window.KeyboardEvent("keydown", { key: "Escape" })
+    );
+    expect(
+      container.querySelector('[data-pf-testid="base-sidepeek-body"]')
+    ).toBeNull();
+    expect(layerStack.topId()).toBe("pf-base-filterbar-picker");
+    expect(
+      container.querySelector('[data-pf-testid="filterbar-popover"]')
+    ).not.toBeNull();
+
+    // 3. Second Escape closes FilterBar popover cleanly!
+    layerStack.handleKeyDown(
+      new dom.window.KeyboardEvent("keydown", { key: "Escape" })
+    );
+    expect(layerStack.hasOpen()).toBe(false);
+    expect(
+      container.querySelector('[data-pf-testid="filterbar-popover"]')
+    ).toBeNull();
+
+    // Multi-PDF open passes selected pdfPath
+    peekBtn.click();
+    const sel2 = container.querySelector<HTMLSelectElement>(
+      '[data-pf-testid="sidepeek-pdf-select"]'
+    )!;
+    sel2.value = "Attachments/Zhang2024_SI.pdf";
+    container
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="sidepeek-pdf-select-open"]'
+      )!
+      .click();
+    expect(openPaperPdfSpy).toHaveBeenCalledWith("P_NAT", {
+      pdfPath: "Attachments/Zhang2024_SI.pdf",
+    });
+
+    view.onunload();
+  });
+});
