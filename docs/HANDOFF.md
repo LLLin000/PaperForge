@@ -2,18 +2,18 @@
 
 > **Purpose**: Zero-ambiguity engineering handoff so a maintainer or AI coding agent opening this repository in a fresh cloud environment can understand every architectural decision, verify the entire stack, and continue shipping within 5 minutes.
 >
-> **Last updated**: 2026-12-25 · **Base tag**: `v2.1.10` (`0822f847`) · **Next planned release**: `v2.1.11` (Zero-Python Rust Core patch cut, **not yet tagged/released**)
+> **Last updated**: 2026-12-25 · **Release**: `v2.1.11` (Zero-Python Rust Core patch cut)
 
 ---
 
 ## 1. Current Git & Release Snapshot
 
 ### Main Repository (`LLLin000/PaperForge`)
-- **Base commit / tag**: `0822f847` (`v2.1.10: 2-Tier PDF Tile Engine, Panel-Tracked Floating Orb & Incomplete Translation Repair (#512)`).
-- **Working state**: Full **Zero-Python Rust Core Cutover (ADR-024)** on branch `feat/v2.1.11-zero-python-rust-core` — legacy 42.7K-line Python V3 OCR & `paperforge/` Python package retired in favor of native Rust `paperforge-daemon` + `paperforge-reconstruct` + pinned companion Rust binaries (`paperforge-ocr-rs v0.2.1` passing R0–R4 shadow parity `1.7x–2.75x` faster & `20/20` byte-deterministic, `paperforge-embed v0.2.0`, `paperforge-trans v0.4.3`, `paperforge-fetch v0.1.5`). All Wave 1–3 QA fixes, Unified SQLite Literature Organizer, AsterLab C1 UI overhaul, Day-1 `:meta_abstract` local ONNX embedding, TF-IDF `related`, and EasyScholar `.cc` 4-layer anti-IP-ban hardening run natively in Rust.
-- **Release status**: **NOT YET RELEASED / TAGGED as `v2.1.11`** (canonical version held strictly at `2.1.10` pending final review / release cut).
+- **Base commit / tag**: `0822f847` (`v2.1.10`) → merged `7baffd5d` (`#513`, Zero-Python Rust Core Cutover) → release cut `2.1.11`.
+- **Working state**: Full **Zero-Python Rust Core Cutover (ADR-024)** on `master` — legacy 42.7K-line Python V3 OCR & `paperforge/` Python package retired in favor of native Rust `paperforge-daemon` + `paperforge-reconstruct` + pinned companion Rust binaries (`paperforge-ocr-rs v0.2.1` passing R0–R4 shadow parity `1.7x–2.75x` faster & `20/20` byte-deterministic, `paperforge-embed v0.2.0`, `paperforge-trans v0.4.3`, `paperforge-fetch v0.1.5`). All Wave 1–3 QA fixes, Unified SQLite Literature Organizer, AsterLab C1 UI overhaul, Day-1 `:meta_abstract` local ONNX embedding, TF-IDF `related`, and EasyScholar `.cc` 4-layer anti-IP-ban hardening run natively in Rust.
+- **Release status**: Preparing canonical `2.1.11` patch release on `master`.
 - **Version SSOT & hygiene snapshot**:
-  - Canonical version SSOT: `paperforge/plugin/manifest.json` (`2.1.10`), cross-checked via `python3 scripts/check_version_sync.py` against root `manifest.json`, `paperforge/plugin/versions.json`, root `versions.json`, `crates/paperforge-daemon/Cargo.toml`, `paperforge/plugin/package.json`, root `package.json`, and `paperforge/plugin/main.js` fallback strings.
+  - Canonical version SSOT: `paperforge/plugin/manifest.json` (`2.1.11`), cross-checked via `python3 scripts/check_version_sync.py` against root `manifest.json`, `paperforge/plugin/versions.json`, root `versions.json`, `crates/paperforge-daemon/Cargo.toml`, `paperforge/plugin/package.json`, root `package.json`, and `paperforge/plugin/main.js` fallback strings.
   - `paperforge/plugin/main.js`: budget `< 1,500 KB` (further reduced by removing legacy Python runtime installer & bridge code).
   - `paperforge/plugin/styles.css`: budget `< 650 KB` (`0 !important`, `0 bare *`, `0 transition: all`, `0` off-tier `5/7/8/9px` radii).
 

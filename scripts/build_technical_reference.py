@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import difflib
 import hashlib
+import json
 import re
 import sys
 from pathlib import Path
@@ -18,10 +19,9 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 HANDBOOK_DIR = REPO_ROOT / "docs" / "handbook"
 OUTPUT_PATH = REPO_ROOT / "docs" / "PAPERFORGE-TECHNICAL-REFERENCE.md"
-INIT_PATH = REPO_ROOT / "paperforge" / "__init__.py"
+MANIFEST_PATH = REPO_ROOT / "paperforge" / "plugin" / "manifest.json"
 
 _CHAPTER_FILE_RE = re.compile(r"^(\d{2})-.+\.md$")
-_VERSION_RE = re.compile(r'__version__\s*=\s*"([^"]+)"')
 _FENCE_RE = re.compile(r"^\s*(```+|~~~+)")
 _ATX_HEADING_RE = re.compile(r"^(#{1,5})(\s+.*)$")
 _INTRA_HANDBOOK_LINK_RE = re.compile(r"\[([^\]]+)\]\((\d{2}-[^)#]+\.md)(?:#[^)]*)?\)")
@@ -30,13 +30,13 @@ _UP_LINK_RE = re.compile(r"\[([^\]]+)\]\(((?:\.\./)+)([^)]+)\)")
 EXPECTED_CHAPTER_COUNT = 15
 
 
-def read_package_version(init_path: Path = INIT_PATH) -> str:
-    """Parse ``paperforge.__version__`` without importing heavy runtime packages."""
-    text = init_path.read_text(encoding="utf-8")
-    match = _VERSION_RE.search(text)
-    if not match:
-        raise RuntimeError(f"Could not parse __version__ from {init_path}")
-    return match.group(1)
+def read_package_version(manifest_path: Path = MANIFEST_PATH) -> str:
+    """Read canonical version from ``paperforge/plugin/manifest.json``."""
+    data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    ver = data.get("version") if isinstance(data, dict) else None
+    if not isinstance(ver, str) or not ver.strip():
+        raise RuntimeError(f"Could not parse version from {manifest_path}")
+    return ver.strip()
 
 
 def discover_chapters(handbook_dir: Path = HANDBOOK_DIR) -> list[tuple[str, Path]]:
@@ -123,10 +123,10 @@ def _transform_chapter(chapter_num: str, path: Path) -> tuple[str, str]:
 
 def compile_reference(
     handbook_dir: Path = HANDBOOK_DIR,
-    init_path: Path = INIT_PATH,
+    manifest_path: Path = MANIFEST_PATH,
 ) -> str:
     """Build deterministic single-file technical reference markdown."""
-    version = read_package_version(init_path)
+    version = read_package_version(manifest_path)
     chapters = discover_chapters(handbook_dir)
     digest = compute_source_digest(chapters)
 
