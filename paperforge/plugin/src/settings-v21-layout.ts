@@ -1301,7 +1301,7 @@ export function renderKernelStateStrip(
     strip.textContent = "";
     const caps = state?.engine_capabilities;
     const daemonOk = caps?.daemon?.available ?? true;
-    const daemonVer = caps?.daemon?.version || host.version || "2.1.10";
+    const daemonVer = caps?.daemon?.version || host.version || "2.1.11";
     const pyReq = caps?.python_optional?.required === true;
     const ocrOk = caps?.ocr_rs?.available ?? false;
     const embedOk = caps?.embed?.available ?? false;
@@ -3524,8 +3524,7 @@ export function renderV21KernelStorageTab(
           );
         } else {
           const firstErr = results.find((r) => r.status === "rejected") as
-            | PromiseRejectedResult
-            | undefined;
+            PromiseRejectedResult | undefined;
           applyReactionToSlot(mcpStatus, {
             stage: "general",
             hasInlineSlot: true,

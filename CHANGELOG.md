@@ -6,6 +6,15 @@ All notable changes to PaperForge.
 
 ## [Unreleased]
 
+## [2.1.11] - 2026-12-25
+
+### Added
+
+- **Full Zero-Python Rust Core Cutover (ADR-024)**: Retired the legacy `paperforge/` Python runtime package, 42.7K-line Python V3 OCR stack, `runtime_ops.rs` uv/Python installer, `local_query_worker`, and redundant `index` / `index.run` pipeline. All core workflows (Zotero sync, EasyScholar `.cc` 4-layer anti-IP-ban journal metrics, Day-1 `:meta_abstract` local ONNX embedding via `paperforge-embed`, IDF-weighted Title+Abstract TF-IDF + vector `related` scoring, native `ocr --dry-run` / `ocr`, native `skill sync-hub`, and all 16 MCP tools) now run natively in Rust `paperforge-daemon` + companion Rust binaries.
+- **Unified SQLite Literature Organizer Workbench (ADR-020)**: Added `org_folders` and `org_memberships` directly inside `paperforge.db` (Schema v7) with atomic `.paperforge/config/org-snapshot.json` recovery mirror, zero vector rebuilds on folder moves, selective read-only `projects: [...]` frontmatter projection (`org_ops.rs`), collapsible `224px` Organizer Tree (`我的课题` + read-only `Zotero 集合`), and bottom floating selection dock (`[移入课题 ▾]`, `[导出 ▾]`, `[建立索引]`, `补抓缺失 PDF`).
+- **AsterLab C1 UI Refresh & Pro PDF Engine (ADR-023)**: Adopted 90/10 Monochrome Graphite + Instrument Amber aesthetic (`pf-theme-asterlab`), global `LayerStack` LIFO Escape & `ToastQueue`, Zero-Idle Floating Orb, Darkroom `#0b0c0e` Lightbox, exact CTM PDF image XObject dark-mode protection, and L3 zero-jargon copy across primary views while shrinking `main.js` by ~66 KB (`1,435 KiB < 1,500 KB`).
+- **Companion Ecosystem Sync**: Pinned companion binaries in `companion-bins.ts` to `PaperForge-trans v0.4.3`, `paperforge-fetch v0.1.5`, `paperforge-ocr-rs v0.2.1`, and `PaperForge-embed v0.2.0`.
+
 ## [2.1.0] - 2026-12-22
 
 ### Added

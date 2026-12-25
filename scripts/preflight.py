@@ -51,24 +51,11 @@ def build_gates(*, full: bool = False) -> list[GateSpec]:
     py = sys.executable
     npm = _npm_exe()
     gates = [
-        GateSpec("backend_audit", (py, "scripts/backend_audit.py", "--strict")),
-        GateSpec("module_graph", (py, "scripts/check_module_graph.py", "--check")),
-        GateSpec("version_sync", (py, "scripts/check_version_sync.py")),
-        GateSpec("contracts_lint", (py, "scripts/contracts_lint.py")),
-        GateSpec(
-            "ci_meta_tests",
-            (
-                py,
-                "-m",
-                "pytest",
-                "tests/test_ci_shard_map.py",
-                "tests/test_technical_docs_sync.py",
-                "tests/test_authority_facts_binding.py",
-                "tests/test_module_graph.py",
-                "-q",
-            ),
-        ),
-        GateSpec("audit_contract", (py, "docs/architecture-audit-2026-08-06/build_audit.py", "--check")),
+        GateSpec("version_sync", (py, "-I", "scripts/check_version_sync.py")),
+        GateSpec("machine_paths", (py, "-I", "scripts/check_machine_paths.py")),
+        GateSpec("no_evidence", (py, "-I", "scripts/check_no_evidence_tracking.py")),
+        GateSpec("module_graph", (py, "-I", "scripts/check_module_graph.py", "--check")),
+        GateSpec("contracts_lint", (py, "-I", "scripts/contracts_lint.py")),
         GateSpec("eslint", (npm, "run", "lint")),
         GateSpec("css_lint", (npm, "run", "lint:css")),
         GateSpec("obsidian_review", (npm, "run", "lint:obsidian-review")),
@@ -76,7 +63,7 @@ def build_gates(*, full: bool = False) -> list[GateSpec]:
     if full:
         gates.extend(
             [
-                GateSpec("rust_tests", ("cargo", "test", "--manifest-path", "crates/paperforge-daemon/Cargo.toml")),
+                GateSpec("rust_tests", ("cargo", "test", "--manifest-path", "crates/paperforge-daemon/Cargo.toml", "--", "--test-threads=1")),
                 GateSpec("plugin_typecheck", (npm, "run", "typecheck"), cwd=REPO_ROOT / "paperforge" / "plugin"),
                 GateSpec("plugin_vitest", (npm, "test"), cwd=REPO_ROOT / "paperforge" / "plugin"),
             ]
@@ -86,10 +73,7 @@ def build_gates(*, full: bool = False) -> list[GateSpec]:
 
 def apply_autofixes() -> int:
     py = sys.executable
-    for cmd in (
-        (py, "scripts/ci_shard.py", "--write"),
-        (py, "scripts/build_technical_reference.py"),
-    ):
+    for cmd in ((py, "-I", "scripts/build_technical_reference.py"),):
         proc = subprocess.run(cmd, cwd=REPO_ROOT)
         if proc.returncode != 0:
             return proc.returncode

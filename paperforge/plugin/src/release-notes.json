@@ -1,6 +1,25 @@
 {
   "versions": [
     {
+      "version": "2.1.11",
+      "date": "2026-12-25",
+      "title": "零 Python 纯 Rust 内核 · 统一文献整理工作台 · AsterLab C1 工艺 / Zero-Python Rust Core · Literature Organizer · AsterLab C1",
+      "breaking_or_migration": [
+        "彻底退役历史 Python 运行时与 uv 安装器（ADR-024），所有同步、检索、OCR 队列与 MCP 工具均由原生 Rust paperforge-daemon + 伴生 Rust 二进制驱动；无需手动迁移文献库 / Legacy Python runtime & uv installer retired (ADR-024); pure Rust daemon + companion binaries with zero vault migration required"
+      ],
+      "new_features": [
+        "统一 paperforge.db 文献整理工作台：左侧可折叠课题树（我的课题 + 只读 Zotero 集合）、底部悬浮批量操作胶囊、零向量重建移动及受控 projects Frontmatter 投影 / Unified SQLite Literature Organizer with collapsible topic tree, floating selection dock, zero-rebuild moves & selective projects frontmatter projection",
+        "AsterLab C1 工艺升级与 Pro PDF 护图引擎：90/10 石墨单色 + 仪表琥珀色、全局 LayerStack + ToastQueue、暗房灯箱、精确 CTM 图片 XObject 暗色护图及 L3 零黑话文案 / AsterLab C1 craft refresh, global LayerStack/ToastQueue, darkroom lightbox & exact CTM figure protection",
+        "纯 Rust 首日标题+摘要本地 ONNX 向量化、TF-IDF 混合关联推荐、EasyScholar .cc 4 层防封 IP 期刊指标，以及配套组件同步至 PaperForge-trans v0.4.3 / paperforge-fetch v0.1.5 / paperforge-ocr-rs v0.2.1 / paperforge-embed v0.2.0 / Native Rust Day-1 ONNX embedding, TF-IDF related scoring, EasyScholar .cc 4-layer anti-ban & companion binary sync"
+      ],
+      "fixes": [
+        "移除冗余 index.run 管线，将 Base 建立索引直连原生 Rust ocr --dry-run 与流式 ocr 队列；插件主包体积缩减至 ~1.40 MB / Retired redundant index.run in favor of native Rust ocr --dry-run + streaming ocr queue; shrank main.js to ~1.40 MB"
+      ],
+      "recommended_actions": [
+        "重载 Obsidian，插件将自动更新 paperforge-daemon 2.1.11 与配套 Rust 伴生组件 / Reload Obsidian to auto-update paperforge-daemon 2.1.11 and companion binaries"
+      ]
+    },
+    {
       "version": "2.1.10",
       "date": "2026-12-24",
       "title": "PDF 视口高清分块 · 悬浮球跟主面板 · 缺段译文修复 / 2-Tier PDF Tiles · Panel Orb · Incomplete Trans Repair",
