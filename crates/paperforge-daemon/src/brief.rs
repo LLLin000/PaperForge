@@ -1157,6 +1157,7 @@ pub fn query_library_filtered(vault: &Path, args: &Value) -> Value {
     };
     let domain_f = opt_str("domain");
     let col_f = opt_str("collection");
+    let org_folder_f = opt_str("org_folder");
     let ocr_f = opt_str("ocr_status");
     let deep_f = opt_str("deep_reading_status");
     let query_f = opt_str("query");
@@ -1199,6 +1200,32 @@ pub fn query_library_filtered(vault: &Path, args: &Value) -> Value {
                 })
                 .unwrap_or(false);
             if !cols {
+                continue;
+            }
+        }
+        if let Some(ref of) = org_folder_f {
+            let prefix = format!("{of}/");
+            let path_hit = row
+                .get("projects")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter().any(|x| {
+                        let s = x.as_str().unwrap_or("").to_lowercase();
+                        s == *of
+                            || s.starts_with(&prefix)
+                            || s.rsplit('/').next().is_some_and(|leaf| leaf == *of)
+                    })
+                })
+                .unwrap_or(false);
+            let id_hit = row
+                .get("org_folder_ids")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .any(|x| x.as_str().unwrap_or("").to_lowercase() == *of)
+                })
+                .unwrap_or(false);
+            if !path_hit && !id_hit {
                 continue;
             }
         }

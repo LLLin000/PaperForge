@@ -23,6 +23,53 @@ use crate::model::{
     AbstractSection, BilingualText, BodyElement, DocumentIr, FigureNode, SectionNode, TableNode,
 };
 use crate::table::{table_to_csv, table_to_markdown};
+use regex::Regex;
+use std::sync::LazyLock;
+
+static FIG_CAPTION_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^\s*(?:(?:supplementary|extended\s+data)\s+)?(?:fig(?:ure)?\.?|scheme|chart|plate)\s*[A-Za-z]?\d+[A-Za-z]?(?:\s*[:.\-—–])?\s*").unwrap()
+});
+static FIG_CAPTION_PREFIX_ZH_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^\s*(?:附|补充)?(?:图|图示|示意图|流程图)\s*[A-Za-z]?\d+[A-Za-z]?(?:\s*[：:.\-—–])?\s*",
+    )
+    .unwrap()
+});
+
+fn split_leading_fig_label(text: &str) -> Option<(&str, &str)> {
+    if let Some(m) = FIG_CAPTION_PREFIX_RE.find(text) {
+        return Some((m.as_str().trim(), &text[m.end()..]));
+    }
+    if let Some(m) = FIG_CAPTION_PREFIX_ZH_RE.find(text) {
+        return Some((m.as_str().trim(), &text[m.end()..]));
+    }
+    None
+}
+
+fn format_caption_span_with_label(text: &str, fallback_label: &str) -> String {
+    if let Some((prefix, rest)) = split_leading_fig_label(text) {
+        if rest.is_empty() {
+            format!(
+                "<strong class=\"pf-fig-label\">{}</strong>",
+                esc_html(prefix)
+            )
+        } else {
+            format!(
+                "<strong class=\"pf-fig-label\">{}</strong> {}",
+                esc_html(prefix),
+                render_inline_text(rest)
+            )
+        }
+    } else if fallback_label.is_empty() {
+        render_inline_text(text)
+    } else {
+        format!(
+            "<strong class=\"pf-fig-label\">{}</strong> {}",
+            esc_html(fallback_label),
+            render_inline_text(text)
+        )
+    }
+}
 
 /// Reading layout mode (`zen` single-column focus default; `journal` responsive 2-column).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -66,12 +113,261 @@ fn esc_html(s: &str) -> String {
     out
 }
 
+fn to_unicode_subscript(s: &str) -> Option<String> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(s.len() * 3);
+    for ch in s.chars() {
+        let mapped = match ch {
+            '0' => '₀',
+            '1' => '₁',
+            '2' => '₂',
+            '3' => '₃',
+            '4' => '₄',
+            '5' => '₅',
+            '6' => '₆',
+            '7' => '₇',
+            '8' => '₈',
+            '9' => '₉',
+            '+' => '₊',
+            '-' => '₋',
+            '=' => '₌',
+            '(' => '₍',
+            ')' => '₎',
+            _ => return None,
+        };
+        out.push(mapped);
+    }
+    Some(out)
+}
+
+fn to_unicode_superscript(s: &str) -> Option<String> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(s.len() * 3);
+    for ch in s.chars() {
+        let mapped = match ch {
+            '0' => '⁰',
+            '1' => '¹',
+            '2' => '²',
+            '3' => '³',
+            '4' => '⁴',
+            '5' => '⁵',
+            '6' => '⁶',
+            '7' => '⁷',
+            '8' => '⁸',
+            '9' => '⁹',
+            '+' => '⁺',
+            '-' => '⁻',
+            '=' => '⁼',
+            '(' => '⁽',
+            ')' => '⁾',
+            'n' => 'ⁿ',
+            'i' => 'ⁱ',
+            _ => return None,
+        };
+        out.push(mapped);
+    }
+    Some(out)
+}
+
+fn looks_like_citation_range(s: &str) -> bool {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let has_sep = trimmed.contains('-') || trimmed.contains('–') || trimmed.contains(',');
+    let starts_digit = trimmed.chars().next().is_some_and(|c| c.is_ascii_digit());
+    has_sep
+        && starts_digit
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, '-' | '–' | ',' | ' '))
+}
+
+fn looks_like_inline_latex(inner: &str) -> bool {
+    let t = inner.trim();
+    if t.is_empty() {
+        return false;
+    }
+    t.contains('_')
+        || t.contains('^')
+        || t.contains('\\')
+        || t.contains('{')
+        || t.contains('}')
+        || t.contains('=')
+        || t.contains('<')
+        || t.contains('>')
+}
+
+fn format_latex_math_body(inner: &str) -> String {
+    let mut s = inner.trim().to_string();
+    // Unwrap common text/roman wrappers: `\mathrm{Fe}` -> `Fe`, `\text{...}` -> `...`
+    for wrapper in [
+        "\\mathrm{",
+        "\\text{",
+        "\\mathbf{",
+        "\\mathit{",
+        "\\operatorname{",
+    ] {
+        while let Some(pos) = s.find(wrapper) {
+            let after = pos + wrapper.len();
+            if let Some(rel_end) = s[after..].find('}') {
+                let content = s[after..after + rel_end].to_string();
+                s.replace_range(pos..after + rel_end + 1, &content);
+            } else {
+                break;
+            }
+        }
+    }
+    // Replace common LaTeX symbols cleanly
+    for (pat, rep) in [
+        ("^{\\circ}", "°"),
+        ("^\\circ", "°"),
+        ("\\circ", "°"),
+        ("\\pm", "±"),
+        ("\\times", "×"),
+        ("\\cdot", "·"),
+        ("\\leq", "≤"),
+        ("\\le", "≤"),
+        ("\\geq", "≥"),
+        ("\\ge", "≥"),
+        ("\\neq", "≠"),
+        ("\\ne", "≠"),
+        ("\\approx", "≈"),
+        ("\\sim", "~"),
+        ("\\infty", "∞"),
+        ("\\alpha", "α"),
+        ("\\beta", "β"),
+        ("\\gamma", "γ"),
+        ("\\delta", "δ"),
+        ("\\Delta", "Δ"),
+        ("\\lambda", "λ"),
+        ("\\mu", "μ"),
+        ("\\omega", "ω"),
+        ("\\Omega", "Ω"),
+        ("\\sigma", "σ"),
+        ("\\tau", "τ"),
+        ("\\pi", "π"),
+        ("\\,", " "),
+        ("\\;", " "),
+        ("\\:", " "),
+        ("\\ ", " "),
+    ] {
+        if s.contains(pat) {
+            s = s.replace(pat, rep);
+        }
+    }
+
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len() + 16);
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if (ch == '_' || ch == '^') && i + 1 < chars.len() {
+            let is_sup = ch == '^';
+            let has_base = !out.trim().is_empty();
+            let (arg, next_i) = if chars[i + 1] == '{' {
+                let mut depth = 1usize;
+                let mut j = i + 2;
+                while j < chars.len() && depth > 0 {
+                    if chars[j] == '{' {
+                        depth += 1;
+                    } else if chars[j] == '}' {
+                        depth -= 1;
+                    }
+                    j += 1;
+                }
+                if depth == 0 {
+                    let inner_arg: String = chars[i + 2..j - 1].iter().collect();
+                    (inner_arg, j)
+                } else {
+                    (chars[i + 1].to_string(), i + 2)
+                }
+            } else {
+                (chars[i + 1].to_string(), i + 2)
+            };
+            let trimmed_arg = arg.trim();
+            if is_sup {
+                if !has_base || looks_like_citation_range(trimmed_arg) {
+                    out.push_str(&format!("<sup>{}</sup>", esc_html(trimmed_arg)));
+                } else if let Some(uni) = to_unicode_superscript(trimmed_arg) {
+                    out.push_str(&uni);
+                } else {
+                    out.push_str(&format!("<sup>{}</sup>", esc_html(trimmed_arg)));
+                }
+            } else if let Some(uni) = to_unicode_subscript(trimmed_arg) {
+                out.push_str(&uni);
+            } else {
+                out.push_str(&format!("<sub>{}</sub>", esc_html(trimmed_arg)));
+            }
+            i = next_i;
+            continue;
+        }
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Escape HTML while normalizing inline LaTeX `$ ... $` expressions into clean
+/// Unicode sub/superscripts (`$ Fe_{3}O_{4} $` -> `Fe₃O₄`, `$ kg^{-1} $` -> `kg⁻¹`)
+/// or semantic `<sup>`/`<sub>` tags (`$ ^{1-4} $` -> `<sup>1-4</sup>`) (`TC-09`).
+/// Preserves ordinary currency strings like `$50` or `$5 to $10` untouched.
+pub(crate) fn render_inline_text(s: &str) -> String {
+    if !s.contains('$') {
+        return esc_html(s);
+    }
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len() + 16);
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            // Skip `$$` display delimiter pairs or escaped `\$`.
+            if i > 0 && bytes[i - 1] == b'\\' {
+                out.push('$');
+                i += 1;
+                continue;
+            }
+            if let Some(rel_end) = s[i + 1..].find('$') {
+                let end = i + 1 + rel_end;
+                let inner = &s[i + 1..end];
+                if !inner.contains('\n') && looks_like_inline_latex(inner) {
+                    out.push_str(&format_latex_math_body(inner));
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+        i += ch.len_utf8();
+    }
+    out
+}
+
 fn emit_bilingual_inline(bt: &BilingualText) -> String {
-    let en = esc_html(&bt.source);
+    let en = render_inline_text(&bt.source);
     if let Some(zh) = &bt.translated {
         format!(
             "<span class=\"pf-zh\">{}</span><span class=\"pf-en\">{en}</span>",
-            esc_html(zh)
+            render_inline_text(zh)
         )
     } else {
         format!("<span class=\"pf-only-en\">{en}</span>")
@@ -100,7 +396,7 @@ fn emit_abstract_item(out: &mut String, idx: usize, abs: &AbstractSection) {
         })
         .unwrap_or_default();
 
-    let en_body = esc_html(&abs.text.source);
+    let en_body = render_inline_text(&abs.text.source);
     if let Some(zh_body) = &abs.text.translated {
         out.push_str(&format!(
             "      <div class=\"pf-bi-block pf-abs-item\" id=\"{}\" data-page=\"{}\" data-blocks=\"{}\">\n\
@@ -110,7 +406,7 @@ fn emit_abstract_item(out: &mut String, idx: usize, abs: &AbstractSection) {
             esc_html(&id),
             abs.provenance.page,
             esc_html(&bids),
-            esc_html(zh_body),
+            render_inline_text(zh_body),
         ));
     } else {
         out.push_str(&format!(
@@ -136,14 +432,14 @@ fn emit_bilingual_block(
         esc_html(id),
         esc_html(&bids.join(","))
     );
-    let en = esc_html(&bt.source);
+    let en = render_inline_text(&bt.source);
     if let Some(zh) = &bt.translated {
         format!(
             "<div class=\"pf-bi-block {cls}\" {data_attrs}>\
              <p class=\"pf-zh\">{}<button type=\"button\" class=\"pf-peek-btn\" aria-label=\"查看英文原文\" title=\"查看/隐藏原文 (或按住 Alt)\">EN</button></p>\
              <p class=\"pf-en\">{en}</p>\
              </div>\n",
-            esc_html(zh)
+            render_inline_text(zh)
         )
     } else {
         format!(
@@ -288,12 +584,23 @@ fn emit_figure_html(out: &mut String, fig: &FigureNode) {
         ));
     }
     out.push_str("  <figcaption>");
-    out.push_str(&format!(
-        "<strong class=\"pf-fig-label\">{}</strong> ",
-        esc_html(&fig.label)
-    ));
     if let Some(cap) = &fig.caption {
-        out.push_str(&emit_bilingual_inline(cap));
+        let en_html = format_caption_span_with_label(&cap.source, &fig.label);
+        if let Some(zh) = &cap.translated {
+            // Avoid double prefix like `Figure 1 图1.` when the translated caption
+            // already starts with `图1.` / `Figure 1.`.
+            let zh_html = format_caption_span_with_label(zh, &fig.label);
+            out.push_str(&format!(
+                "<span class=\"pf-zh\">{zh_html}</span><span class=\"pf-en\">{en_html}</span>"
+            ));
+        } else {
+            out.push_str(&format!("<span class=\"pf-only-en\">{en_html}</span>"));
+        }
+    } else {
+        out.push_str(&format!(
+            "<strong class=\"pf-fig-label\">{}</strong>",
+            esc_html(&fig.label)
+        ));
     }
     out.push_str("</figcaption>\n</figure>\n");
 }
@@ -421,7 +728,7 @@ pub fn emit_html_with_options(
     out.push_str(">\n<head>\n<meta charset=\"UTF-8\">\n");
     out.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n");
     out.push_str("<meta name=\"color-scheme\" content=\"light dark\">\n");
-    out.push_str("<script>try{var s=localStorage.getItem('pf-color-scheme');if(s==='light'||s==='dark'){document.querySelector('meta[name=\"color-scheme\"]').content=s;}}catch(e){}</script>\n");
+    out.push_str("<script>try{var s=localStorage.getItem('pf-color-scheme');var m=document.querySelector('meta[name=\"color-scheme\"]');if(s==='light'||s==='dark'){m.content=s;document.documentElement.setAttribute('data-theme',s);}else if(window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches){document.documentElement.setAttribute('data-theme','dark');}else{document.documentElement.setAttribute('data-theme','light');}}catch(e){}</script>\n");
     out.push_str(&format!(
         "<title>{}</title>\n",
         esc_html(
@@ -538,7 +845,7 @@ pub fn emit_html_with_options(
                 "        <li id=\"{}\" data-page=\"{}\">{}</li>\n",
                 esc_html(&r.id),
                 r.provenance.page,
-                esc_html(&r.text)
+                render_inline_text(&r.text)
             ));
         }
         out.push_str("      </ol>\n    </section>\n");
@@ -558,9 +865,9 @@ const HTML_CSS: &str = r#"<style>
   --surface-subtle: light-dark(#f3f3ef, #1e2025);
   --abstract-bg: light-dark(#f1f5f4, #182122);
   --ink: light-dark(#1a1b1e, #e4e5e8);
-  --ink-secondary: light-dark(#4e545e, #9ca3af);
-  --ink-muted: light-dark(#767d88, #707784);
-  --hairline: light-dark(#e6e5e0, #282b32);
+  --ink-secondary: light-dark(#4e545e, #b8c0ce);
+  --ink-muted: light-dark(#646b76, #a0a8b6);
+  --hairline: light-dark(#e6e5e0, #343844);
   --rule-strong: light-dark(#24272c, #c8cdd6);
   --accent: light-dark(#0f6d66, #3eb4aa);
   --accent-soft: light-dark(#e6f3f1, #162928);
@@ -830,12 +1137,7 @@ html[data-mode="en"] .pf-sec-title .pf-en {
 }
 
 /* === Publication-Grade Academic Three-Line Tables (三线表, Zero Heavy Cards) === */
-.pf-table-wrap { margin: 30px 0; }
-@container pf-reader (inline-size >= 760px) {
-  html[data-layout="zen"] .pf-table-wrap {
-    margin-inline: -36px;
-  }
-}
+.pf-table-wrap { margin: 30px 0; max-inline-size: 100%; }
 .pf-table-cap {
   display: flex; align-items: baseline; justify-content: space-between; gap: 12px;
   margin-bottom: 8px;
@@ -845,13 +1147,15 @@ html[data-mode="en"] .pf-sec-title .pf-en {
 .pf-table-title .pf-en { display: block; font-size: 11.5px; font-weight: 400; color: var(--ink-muted); margin-top: 2px; }
 .pf-table-tools {
   display: inline-flex; gap: 4px; flex-shrink: 0;
-  opacity: 0.35; transition: opacity 150ms ease;
+  opacity: 0.78; transition: opacity 150ms ease;
 }
 .pf-table-wrap:hover .pf-table-tools,
 .pf-table-wrap:focus-within .pf-table-tools { opacity: 1; }
 .pf-micro-btn {
-  border: 1px solid var(--hairline); background: transparent; color: var(--ink-muted);
-  font-family: var(--sans); font-size: 10.5px; font-weight: 500;
+  border: 1px solid color-mix(in srgb, var(--ink-muted) 45%, var(--hairline));
+  background: var(--surface-subtle);
+  color: var(--ink-secondary);
+  font-family: var(--sans); font-size: 10.5px; font-weight: 600;
   padding: 2px 7px; border-radius: 4px; cursor: pointer;
 }
 .pf-micro-btn:hover { border-color: var(--accent); color: var(--accent); }
@@ -897,9 +1201,35 @@ html[data-mode="en"] .pf-sec-title .pf-en {
 }
 .pf-table-foot .pf-en { display: block; margin-top: 3px; }
 
-/* === Figures & References === */
+/* === Figures & References (AsterLab #8 Darkroom Figure Dimming) === */
 .pf-fig-wrap { margin: 28px 0; }
 .pf-fig-wrap img { max-width: 100%; height: auto; display: block; margin: 0 auto 10px; border-radius: 4px; }
+html[data-theme="dark"] figure img,
+html[data-theme="dark"] .pf-fig-wrap img {
+  opacity: 0.86;
+  transition: opacity 150ms ease;
+  background: #0b0c0e;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  padding: 6px;
+}
+html[data-theme="dark"] figure img:hover,
+html[data-theme="dark"] .pf-fig-wrap img:hover {
+  opacity: 1;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) figure img,
+  :root:not([data-theme="light"]) .pf-fig-wrap img {
+    opacity: 0.86;
+    transition: opacity 150ms ease;
+    background: #0b0c0e;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    padding: 6px;
+  }
+  :root:not([data-theme="light"]) figure img:hover,
+  :root:not([data-theme="light"]) .pf-fig-wrap img:hover {
+    opacity: 1;
+  }
+}
 .pf-fig-wrap figcaption { font-family: var(--sans); font-size: 12.5px; color: var(--ink-secondary); line-height: 1.6; }
 .pf-refs { margin-top: 48px; padding-top: 20px; border-top: 1px solid var(--hairline); }
 .pf-refs h2 { font-family: var(--sans); font-size: 15.5px; font-weight: 700; margin: 0 0 12px; }
@@ -907,6 +1237,7 @@ html[data-mode="en"] .pf-sec-title .pf-en {
 .pf-refs li { margin-bottom: 5px; }
 
 /* === Container-Query Responsive Journal Two-Column (`journal` >= 860px) === */
+/* Section-scoped 2-col flow with `column-fill: auto` avoids 3,000px vertical zig-zag across pages. */
 html[data-layout="journal"] .pf-article { max-width: 1060px; }
 @container pf-reader (inline-size >= 860px) {
   html[data-layout="journal"] .pf-article {
@@ -917,16 +1248,20 @@ html[data-layout="journal"] .pf-article { max-width: 1060px; }
     padding-top: 14px;
   }
   html[data-layout="journal"] .pf-body-flow {
-    column-count: 2;
-    column-gap: 2.4rem;
-    column-rule: 1px solid var(--hairline);
     font-size: 14.8px;
     line-height: 1.72;
   }
-  html[data-layout="journal"] .pf-sec { margin-top: 0; }
+  html[data-layout="journal"] .pf-sec {
+    margin-top: 24px;
+    column-count: 2;
+    column-fill: auto;
+    column-gap: 2.4rem;
+    column-rule: 1px solid var(--hairline);
+  }
+  html[data-layout="journal"] .pf-sec:first-child { margin-top: 0; }
   html[data-layout="journal"] .pf-sec-title {
     column-span: all;
-    margin: 26px 0 12px;
+    margin: 0 0 12px;
     padding-bottom: 5px;
     border-bottom: 1px solid var(--hairline);
     font-size: 16.5px;
@@ -943,7 +1278,7 @@ html[data-layout="journal"] .pf-article { max-width: 1060px; }
     margin-bottom: 12px;
   }
   html[data-layout="journal"] .pf-bi-block.pf-para p.pf-zh { text-indent: 2em; }
-  html[data-layout="journal"] .pf-refs ol { column-count: 2; column-gap: 2.2rem; }
+  html[data-layout="journal"] .pf-refs ol { column-count: 2; column-fill: auto; column-gap: 2.2rem; }
 }
 
 @container pf-reader (inline-size < 540px) {
@@ -1001,11 +1336,20 @@ const HTML_JS: &str = r#"<script>
     if (!meta) return;
     if (theme === 'light' || theme === 'dark') {
       meta.content = theme;
+      root.setAttribute('data-theme', theme);
       try { localStorage.setItem('pf-color-scheme', theme); } catch (_) {}
     } else if (theme === 'system') {
       meta.content = 'light dark';
+      root.setAttribute('data-theme', mqDark.matches ? 'dark' : 'light');
       try { localStorage.removeItem('pf-color-scheme'); } catch (_) {}
     }
+  }
+  if (mqDark && typeof mqDark.addEventListener === 'function') {
+    mqDark.addEventListener('change', (ev) => {
+      if (meta && meta.content === 'light dark') {
+        root.setAttribute('data-theme', ev.matches ? 'dark' : 'light');
+      }
+    });
   }
 
   function clearHighlights() {
@@ -1267,3 +1611,45 @@ const HTML_JS: &str = r#"<script>
 })();
 </script>
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inline_latex_normalizes_sub_and_superscripts_without_touching_currency() {
+        assert_eq!(
+            render_inline_text("$ Fe_{3}O_{4} $ nanoparticles"),
+            "Fe₃O₄ nanoparticles"
+        );
+        assert_eq!(
+            render_inline_text("prior studies$ ^{1-4} $"),
+            "prior studies<sup>1-4</sup>"
+        );
+        assert_eq!(
+            render_inline_text("dose 5 mg $ kg^{-1} $"),
+            "dose 5 mg kg⁻¹"
+        );
+        assert_eq!(
+            render_inline_text("$ Ca^{2+} $ at $ 37^{\\circ}C $"),
+            "Ca²⁺ at 37°C"
+        );
+        assert_eq!(
+            render_inline_text("Costs $50 to $100 per kit"),
+            "Costs $50 to $100 per kit"
+        );
+    }
+
+    #[test]
+    fn zen_table_css_has_no_negative_margin_clipping_and_readable_dark_tools() {
+        assert!(
+            !HTML_CSS.contains("margin-inline: -36px"),
+            "zen table CSS must not use negative -36px margin that clips left edge"
+        );
+        assert!(
+            !HTML_CSS.contains("opacity: 0.35"),
+            "table tools opacity must not be dim 0.35"
+        );
+        assert!(HTML_CSS.contains("--ink-muted: light-dark(#646b76, #a0a8b6);"));
+    }
+}

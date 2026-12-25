@@ -985,6 +985,7 @@ pub fn try_handle_auth_cli(
                 vec![
                     credential_status_json("ocr", Some(DEFAULT_PROFILE)),
                     credential_status_json("embedding", Some(DEFAULT_PROFILE)),
+                    credential_status_json("easyscholar", Some(DEFAULT_PROFILE)),
                 ]
             };
             let out = pf_ok(
@@ -1136,10 +1137,12 @@ mod tests {
         env::set_var(TEST_KEYRING_FILE_ENV, &kr_file);
         env::remove_var("PAPERFORGE_CREDENTIAL_OCR__DEFAULT");
         env::remove_var("PAPERFORGE_CREDENTIAL_EMBEDDING__DEFAULT");
+        env::remove_var("PAPERFORGE_CREDENTIAL_EASYSCHOLAR__DEFAULT");
         f(&dir);
         env::remove_var(TEST_KEYRING_FILE_ENV);
         env::remove_var("PAPERFORGE_CREDENTIAL_OCR__DEFAULT");
         env::remove_var("PAPERFORGE_CREDENTIAL_EMBEDDING__DEFAULT");
+        env::remove_var("PAPERFORGE_CREDENTIAL_EASYSCHOLAR__DEFAULT");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1242,6 +1245,23 @@ mod tests {
             let st = credential_status_json("embedding", None);
             assert_eq!(st["state"], "available");
             assert_eq!(st["source"], "environment");
+
+            // Default `auth status --json` includes ocr, embedding, and easyscholar
+            let (rc_all, out_all, _) = try_handle_auth_cli(
+                vault,
+                &["auth".into(), "status".into(), "--json".into()],
+                None,
+            )
+            .unwrap();
+            assert_eq!(rc_all, 0, "{out_all}");
+            let all_json: Value = serde_json::from_str(&out_all).unwrap();
+            let kinds: Vec<&str> = all_json["data"]["credentials"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|c| c["kind"].as_str())
+                .collect();
+            assert_eq!(kinds, vec!["ocr", "embedding", "easyscholar"]);
 
             let (rc, out, _) = try_handle_auth_cli(
                 vault,

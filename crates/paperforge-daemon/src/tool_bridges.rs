@@ -1162,6 +1162,7 @@ impl TransBridge {
         let keyless = is_trans_provider_keyless(effective_provider, effective_base_url);
         let has_trans_bin = resolve_trans_binary().is_some();
         let has_api_key = keyless || resolve_trans_api_key().is_some();
+        let has_ocr_bundle = crate::ocr_artifact::resolve_trans_bundle_dir(&ocr_dir).is_some();
         let page_count = read_ocr_page_count(&ocr_dir);
         let disk_cache = find_cached_trans_json(&cache_candidates);
         let job_opt = daemon.find_translate_job(vp, paper_key, target_lang);
@@ -1173,6 +1174,7 @@ impl TransBridge {
         let mut progress_pct: Value = Value::Null;
         let mut stage: Value = Value::Null;
         let mut error: Value = Value::Null;
+        let mut ocr_bundle_missing = false;
 
         let mut cache_mtime = 0.0f64;
         if let Some((ref hit_path, bytes, mtime)) = disk_cache {
@@ -1208,23 +1210,32 @@ impl TransBridge {
             stage = job.get("phase").cloned().unwrap_or(Value::Null);
             error = job.get("error").cloned().unwrap_or(Value::Null);
         } else if let Some((ref hit_path, _, _)) = disk_cache {
-            status = "done";
-            let cached_sha = fs::read(hit_path)
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-                .and_then(|v| {
-                    v.get("source_pdf_sha256")
-                        .and_then(Value::as_str)
-                        .map(|s| s.trim().to_string())
-                })
-                .filter(|s| !s.is_empty());
-            if let Some(expected_sha) = cached_sha {
-                let explicit_pdf = params.get("pdf_path").and_then(Value::as_str);
-                if let Some(source_pdf) = resolve_source_pdf_for_trans(vp, paper_key, explicit_pdf)
-                {
-                    if let Some(actual_sha) = crate::board_ops::stream_sha256_hex(&source_pdf) {
-                        if !actual_sha.eq_ignore_ascii_case(&expected_sha) {
-                            status = "stale";
+            if !has_ocr_bundle {
+                // Never report `status = "done"` when `native.trans.render` would fail
+                // with `OCR_BUNDLE_MISSING` (PF-P1-21).
+                status = "stale";
+                ocr_bundle_missing = true;
+                error = json!("OCR bundle missing for cached translation; re-run translation or OCR before rendering.");
+            } else {
+                status = "done";
+                let cached_sha = fs::read(hit_path)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                    .and_then(|v| {
+                        v.get("source_pdf_sha256")
+                            .and_then(Value::as_str)
+                            .map(|s| s.trim().to_string())
+                    })
+                    .filter(|s| !s.is_empty());
+                if let Some(expected_sha) = cached_sha {
+                    let explicit_pdf = params.get("pdf_path").and_then(Value::as_str);
+                    if let Some(source_pdf) =
+                        resolve_source_pdf_for_trans(vp, paper_key, explicit_pdf)
+                    {
+                        if let Some(actual_sha) = crate::board_ops::stream_sha256_hex(&source_pdf) {
+                            if !actual_sha.eq_ignore_ascii_case(&expected_sha) {
+                                status = "stale";
+                            }
                         }
                     }
                 }
@@ -1241,6 +1252,8 @@ impl TransBridge {
                 "cache_bytes": cache_bytes,
                 "has_trans_bin": has_trans_bin,
                 "has_api_key": has_api_key,
+                "has_ocr_bundle": has_ocr_bundle,
+                "ocr_bundle_missing": ocr_bundle_missing,
                 "keyless": keyless,
                 "page_count": page_count,
                 "job_id": job_id,
@@ -1894,6 +1907,10 @@ fn load_raw_school_presets(refresh: bool) -> Result<(Vec<Value>, bool), Value> {
         ));
     };
     let mut cmd = Command::new(&bin);
+    let _iso_cwd = IsolatedTempCwd::new("schools");
+    if let Some(ref iso) = _iso_cwd {
+        cmd.current_dir(iso.path());
+    }
     cmd.arg("schools")
         .arg("--json")
         .stdin(Stdio::null())
@@ -1931,6 +1948,51 @@ fn load_raw_school_presets(refresh: bool) -> Result<(Vec<Value>, bool), Value> {
         *guard = Some(list.clone());
     }
     Ok((list, false))
+}
+
+struct IsolatedTempCwd(PathBuf);
+
+impl IsolatedTempCwd {
+    fn new(tag: &str) -> Option<Self> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = env::temp_dir().join(format!(
+            "pf_fetch_{tag}_{}_{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).ok()?;
+        Some(Self(dir))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for IsolatedTempCwd {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn resolve_fetch_output_dir(vault: Option<&Path>, params: &Value) -> PathBuf {
+    if let Some(explicit) = params
+        .get("output_dir")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return PathBuf::from(explicit);
+    }
+    if let Some(vp) = vault {
+        return crate::query_ops::resolve_engine_dir(vp).join("fetch-out");
+    }
+    if let Some(data_dir) = resolve_fetch_data_dir() {
+        return data_dir.join("out");
+    }
+    env::temp_dir().join("paperforge-fetch-out")
 }
 
 fn spawn_detached_fetch_login(bin: &Path, args: &[String]) -> std::io::Result<u32> {
@@ -2019,8 +2081,15 @@ impl FetchBridge {
             );
         };
 
+        let output_dir = resolve_fetch_output_dir(vault, params);
+        let _ = fs::create_dir_all(&output_dir);
+
         let mut cmd = Command::new(&bin);
-        cmd.arg("fetch").arg(query);
+        cmd.arg("fetch")
+            .arg(query)
+            .arg("--output-dir")
+            .arg(&output_dir)
+            .current_dir(&output_dir);
         if let Some(ref col) = zotero_collection {
             cmd.arg("--zotero-collection").arg(col);
         }
@@ -2099,6 +2168,7 @@ impl FetchBridge {
             "native.fetch.run",
             json!({
                 "query": query,
+                "output_dir": output_dir.to_string_lossy().into_owned(),
                 "zotero_collection": zotero_collection,
                 "auto_sync": auto_sync,
                 "synced": synced,
@@ -2183,7 +2253,13 @@ impl FetchBridge {
         let mut sessions_val: Option<Value> = None;
 
         if let Some(ref exe) = bin {
+            // Isolate CWD so read-only `doctor`/`sessions` never pollute daemon CWD with `./out/`.
+            let _iso_cwd = IsolatedTempCwd::new("diag");
+
             let mut dcmd = Command::new(exe);
+            if let Some(ref iso) = _iso_cwd {
+                dcmd.current_dir(iso.path());
+            }
             dcmd.args(["doctor", "--json"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
@@ -2194,6 +2270,9 @@ impl FetchBridge {
             }
 
             let mut scmd = Command::new(exe);
+            if let Some(ref iso) = _iso_cwd {
+                scmd.current_dir(iso.path());
+            }
             scmd.args(["sessions", "--local", "--json"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
@@ -2284,7 +2363,16 @@ impl FetchBridge {
             })
             .unwrap_or(0) as usize;
 
-        let proxy_url = get_env_map_or_proc(&cfg_map, &["PAPERFORGE_FETCH_NETWORK_PROXY"]);
+        let proxy_url = get_env_map_or_proc(
+            &cfg_map,
+            &[
+                "PAPERFORGE_FETCH_NETWORK_PROXY",
+                "HTTPS_PROXY",
+                "HTTP_PROXY",
+                "https_proxy",
+                "http_proxy",
+            ],
+        );
         let unpaywall_email = get_env_map_or_proc(
             &cfg_map,
             &[
@@ -2309,16 +2397,58 @@ impl FetchBridge {
             .get("institution_effective_mode")
             .and_then(Value::as_str)
             .unwrap_or("");
+        let webvpn_ticket_present = doc
+            .get("webvpn_ticket_present")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let webvpn_state_str = ses
+            .get("webvpn_state")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let webvpn_probe_invalid = doc
+            .get("webvpn_probe")
+            .and_then(|p| p.get("session_valid"))
+            .and_then(Value::as_bool)
+            == Some(false);
+        let campus_direct_verified = ses
+            .get("campus_direct_verified")
+            .and_then(Value::as_bool)
+            == Some(true);
+        // Brand-new / unconfigured institution (`school_id` empty AND `institution_enabled == false`,
+        // or `webvpn_state == "unconfigured"`): NEVER report `webvpn_expired: true` or
+        // `network_mode: "webvpn_expired"` — return calm `direct` (when available) / `oa_only` (when absent).
+        let unconfigured_institution = school_id.is_none() && !institution_enabled;
+        let webvpn_unconfigured =
+            unconfigured_institution || webvpn_state_str.eq_ignore_ascii_case("unconfigured");
+        let webvpn_expired = !webvpn_unconfigured
+            && !webvpn_valid
+            && (ses.get("webvpn_expired").and_then(Value::as_bool) == Some(true)
+                || webvpn_state_str.eq_ignore_ascii_case("expired")
+                || webvpn_ticket_present
+                || webvpn_probe_invalid);
+        // Never report green `campus_direct` when WebVPN is expired without verified
+        // campus direct access (PF-P1-03 / FH-02).
         let network_mode = if proxy_url.is_some() {
             "proxy"
-        } else if webvpn_valid || (institution_enabled && effective_mode == "webvpn") {
+        } else if webvpn_unconfigured {
+            if available {
+                "direct"
+            } else {
+                "oa_only"
+            }
+        } else if webvpn_valid {
             "webvpn"
-        } else if campus_direct_ok == Some(true)
-            || (institution_enabled && effective_mode == "direct")
+        } else if webvpn_expired && !campus_direct_verified {
+            "webvpn_expired"
+        } else if campus_direct_verified
+            || (institution_mode == "direct" && institution_enabled)
+            || (campus_direct_ok == Some(true) && !webvpn_expired && webvpn_base.is_none())
         {
             "campus_direct"
-        } else if institution_enabled && webvpn_base.is_some() {
+        } else if institution_enabled && (effective_mode == "webvpn" || webvpn_base.is_some()) {
             "webvpn"
+        } else if institution_enabled && effective_mode == "direct" && !webvpn_expired {
+            "campus_direct"
         } else {
             "oa_only"
         };
@@ -2334,7 +2464,9 @@ impl FetchBridge {
             "webvpn_kind": doc.get("webvpn_kind").cloned().unwrap_or(Value::Null),
             "webvpn_state": ses.get("webvpn_state").cloned().unwrap_or(Value::Null),
             "webvpn_ticket_present": doc.get("webvpn_ticket_present").cloned().unwrap_or(Value::Null),
-            "campus_direct_ok": campus_direct_ok,
+            "webvpn_expired": webvpn_expired,
+            "campus_direct_ok": if webvpn_expired && !campus_direct_verified { Some(false) } else { campus_direct_ok },
+            "campus_direct_verified": campus_direct_verified,
             "zotero": doc.get("zotero").cloned().unwrap_or(Value::Null),
         });
 
@@ -2348,6 +2480,7 @@ impl FetchBridge {
                 "institution_mode": institution_mode,
                 "webvpn_base": webvpn_base,
                 "webvpn_valid": webvpn_valid,
+                "webvpn_expired": webvpn_expired,
                 "chrome_ready": chrome_ready,
                 "chrome_path": chrome_path,
                 "session_count": session_count,
@@ -2904,6 +3037,10 @@ impl ProviderBridge {
         }
 
         let started = Instant::now();
+        let explicit_empty_key = params
+            .get("api_key")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.trim().is_empty());
         let override_key = params
             .get("api_key")
             .and_then(Value::as_str)
@@ -2969,15 +3106,31 @@ impl ProviderBridge {
                         || (matches!(provider.to_ascii_lowercase().as_str(), "custom" | "")
                             && (is_ollama_like_url(base_url) || is_loopback_base_url(base_url)))
                 };
-                let api_key = override_key.or_else(|| {
-                    if keyless {
-                        None
-                    } else if service == "trans" {
-                        resolve_trans_api_key()
-                    } else {
-                        auth_ops::read_secret(keyring_kind, None)
-                    }
-                });
+                let api_key = if explicit_empty_key {
+                    None
+                } else {
+                    override_key.or_else(|| {
+                        if keyless {
+                            None
+                        } else if service == "trans" {
+                            resolve_trans_api_key()
+                        } else {
+                            auth_ops::read_secret(keyring_kind, None)
+                        }
+                    })
+                };
+                // Reject empty API keys on Cloud providers locally without sending a live 401 HTTP request (CN-08).
+                if !keyless && api_key.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                    return pf_ok(
+                        "native.provider.test",
+                        json!({
+                            "reachable": false,
+                            "latency_ms": 0,
+                            "message": "API key not configured",
+                            "keyless": false,
+                        }),
+                    );
+                }
                 let req_model = params
                     .get("model")
                     .and_then(Value::as_str)
@@ -2988,19 +3141,32 @@ impl ProviderBridge {
                     Ok(models) => {
                         let latency_ms = started.elapsed().as_millis() as u64;
                         let count = models.len();
-                        let message = match req_model {
-                            Some(m) if models.iter().any(|x| x == m) => {
-                                format!("Connected ({count} models; '{m}' available)")
-                            }
-                            Some(m) if count > 0 => {
-                                format!("Connected ({count} models; '{m}' not listed)")
-                            }
-                            _ => format!("Connected ({count} models)"),
+                        let model_found = req_model.map(|m| {
+                            models.iter().any(|x| {
+                                x == m || x.strip_suffix(":latest") == Some(m)
+                            })
+                        });
+                        // Never return green `reachable: true` when the user explicitly
+                        // requested a model that is missing from the endpoint's model list (CN-08).
+                        let missing_requested = matches!(model_found, Some(false));
+                        let (reachable, message) = match (req_model, model_found) {
+                            (Some(m), Some(true)) => (
+                                true,
+                                format!("Connected ({count} models; '{m}' available)"),
+                            ),
+                            (Some(m), Some(false)) => (
+                                false,
+                                format!("Model '{m}' not found on endpoint ({count} models available)"),
+                            ),
+                            _ => (true, format!("Connected ({count} models)")),
                         };
                         pf_ok(
                             "native.provider.test",
                             json!({
-                                "reachable": true,
+                                "reachable": reachable,
+                                "endpoint_reachable": true,
+                                "model_found": model_found,
+                                "missing_model": missing_requested,
                                 "latency_ms": latency_ms,
                                 "message": message,
                                 "model_count": count,
@@ -3012,6 +3178,7 @@ impl ProviderBridge {
                         "native.provider.test",
                         json!({
                             "reachable": false,
+                            "endpoint_reachable": false,
                             "latency_ms": started.elapsed().as_millis() as u64,
                             "message": msg,
                             "keyless": keyless,
@@ -3020,7 +3187,11 @@ impl ProviderBridge {
                 }
             }
             "easyscholar" => {
-                let api_key = override_key.or_else(|| auth_ops::read_secret("easyscholar", None));
+                let api_key = if explicit_empty_key {
+                    None
+                } else {
+                    override_key.or_else(|| auth_ops::read_secret("easyscholar", None))
+                };
                 let Some(key) = api_key else {
                     return pf_ok(
                         "native.provider.test",
@@ -3032,7 +3203,7 @@ impl ProviderBridge {
                     );
                 };
                 let url = format!(
-                    "https://www.easyscholar.cn/open/getPublicationRank?secretKey={}&publicationName=Nature",
+                    "https://www.easyscholar.cc/open/getPublicationRank?secretKey={}&publicationName=Nature",
                     url_encode_query(&key)
                 );
                 let agent = ureq::AgentBuilder::new()
@@ -3047,7 +3218,16 @@ impl ProviderBridge {
                             .as_ref()
                             .and_then(|v| v.get("code"))
                             .and_then(Value::as_i64);
-                        if api_code == Some(200) || api_code.is_none() {
+                        if parsed.is_none() {
+                            pf_ok(
+                                "native.provider.test",
+                                json!({
+                                    "reachable": false,
+                                    "latency_ms": latency_ms,
+                                    "message": "EasyScholar returned non-JSON response",
+                                }),
+                            )
+                        } else if api_code == Some(200) || api_code.is_none() {
                             pf_ok(
                                 "native.provider.test",
                                 json!({
@@ -3132,8 +3312,11 @@ impl ProviderBridge {
                     );
                 }
                 let ocr_profile = resolve_canonical_string(vault, "ocr_profile", "default");
-                let api_key =
-                    override_key.or_else(|| auth_ops::read_secret("ocr", Some(&ocr_profile)));
+                let api_key = if explicit_empty_key {
+                    None
+                } else {
+                    override_key.or_else(|| auth_ops::read_secret("ocr", Some(&ocr_profile)))
+                };
                 let Some(token) = api_key else {
                     return pf_ok(
                         "native.provider.test",
@@ -3600,7 +3783,7 @@ mod tests {
         assert_eq!(s_none["data"]["has_trans_bin"], false);
         assert!(s_none["data"]["has_api_key"].is_boolean());
 
-        // 2. Matching SHA-256 cache -> status == "done"
+        // 2. Cache WITHOUT OCR bundle -> MUST NOT report status == "done" (PF-P1-21)
         let (ocr_dir, _, _) = trans_cache_json_paths(&vault, "STAT01", "zh");
         fs::create_dir_all(ocr_dir.join("derived")).unwrap();
         let cache_path = ocr_dir.join("derived").join("trans-cache.zh.json");
@@ -3613,6 +3796,21 @@ mod tests {
         });
         fs::write(&cache_path, serde_json::to_vec(&cache_ok).unwrap()).unwrap();
 
+        let s_missing_bundle = TransBridge::handle_paper_status(
+            &daemon,
+            Some(&vault),
+            &json!({ "paper_key": "STAT01", "pdf_path": src_pdf.to_string_lossy() }),
+        );
+        assert_eq!(s_missing_bundle["ok"], true, "{s_missing_bundle}");
+        assert_eq!(s_missing_bundle["data"]["status"], "stale");
+        assert_eq!(s_missing_bundle["data"]["has_ocr_bundle"], false);
+        assert_eq!(s_missing_bundle["data"]["ocr_bundle_missing"], true);
+
+        // 2b. Once OCR bundle exists + matching SHA-256 -> status == "done"
+        let bundle_dir = ocr_dir.join(".pfocr-bundle");
+        fs::create_dir_all(&bundle_dir).unwrap();
+        fs::write(bundle_dir.join("bundle.manifest.json"), "{}").unwrap();
+
         let s_done = TransBridge::handle_paper_status(
             &daemon,
             Some(&vault),
@@ -3620,6 +3818,8 @@ mod tests {
         );
         assert_eq!(s_done["ok"], true, "{s_done}");
         assert_eq!(s_done["data"]["status"], "done");
+        assert_eq!(s_done["data"]["has_ocr_bundle"], true);
+        assert_eq!(s_done["data"]["ocr_bundle_missing"], false);
         assert!(s_done["data"]["cache_bytes"].as_u64().unwrap_or(0) > 20);
         assert_eq!(
             PathBuf::from(s_done["data"]["cache_path"].as_str().unwrap()),
@@ -3906,9 +4106,13 @@ mod tests {
         assert!(!test_401.to_string().contains(secret));
 
         // 5. EasyScholar missing key + OCR native_pdf
-        let es_missing = ProviderBridge::handle_test(None, &json!({ "service": "easyscholar" }));
+        let es_missing = ProviderBridge::handle_test(
+            None,
+            &json!({ "service": "easyscholar", "api_key": "" }),
+        );
         assert_eq!(es_missing["ok"], true);
         assert_eq!(es_missing["data"]["reachable"], false);
+        assert_eq!(es_missing["data"]["latency_ms"], 0);
 
         let ocr_native = ProviderBridge::handle_test(
             None,
@@ -3926,6 +4130,16 @@ mod tests {
         let old_fetch = env::var_os("PAPERFORGE_FETCH_BIN");
         let old_data = env::var_os("PAPERFORGE_FETCH_DATA_DIR");
         let old_path = env::var_os("PATH");
+        let old_http_proxy = env::var_os("HTTP_PROXY");
+        let old_https_proxy = env::var_os("HTTPS_PROXY");
+        let old_http_proxy_l = env::var_os("http_proxy");
+        let old_https_proxy_l = env::var_os("https_proxy");
+        let old_fetch_proxy = env::var_os("PAPERFORGE_FETCH_NETWORK_PROXY");
+        env::remove_var("HTTP_PROXY");
+        env::remove_var("HTTPS_PROXY");
+        env::remove_var("http_proxy");
+        env::remove_var("https_proxy");
+        env::remove_var("PAPERFORGE_FETCH_NETWORK_PROXY");
 
         let root = make_temp_dir("fetch_cfg_diag");
         let data_dir = root.join("fetch-data");
@@ -4029,6 +4243,21 @@ mod tests {
         }
         if let Some(v) = old_path {
             env::set_var("PATH", v);
+        }
+        if let Some(v) = old_http_proxy {
+            env::set_var("HTTP_PROXY", v);
+        }
+        if let Some(v) = old_https_proxy {
+            env::set_var("HTTPS_PROXY", v);
+        }
+        if let Some(v) = old_http_proxy_l {
+            env::set_var("http_proxy", v);
+        }
+        if let Some(v) = old_https_proxy_l {
+            env::set_var("https_proxy", v);
+        }
+        if let Some(v) = old_fetch_proxy {
+            env::set_var("PAPERFORGE_FETCH_NETWORK_PROXY", v);
         }
         let _ = fs::remove_dir_all(&root);
     }
@@ -4248,5 +4477,291 @@ mod tests {
         assert!(parsed.3.contains("151 unit(s)"));
 
         assert!(parse_trans_render_cache_miss(b"warning: block p4:1: protected\n").is_none());
+    }
+
+    #[test]
+    fn provider_test_rejects_missing_model_and_empty_cloud_key_locally() {
+        let _g = crate::platform::env_test_lock();
+        let old_pf_key = env::var_os("PAPERFORGE_TRANS_API_KEY");
+        let old_oa_key = env::var_os("OPENAI_API_KEY");
+        env::remove_var("PAPERFORGE_TRANS_API_KEY");
+        env::remove_var("OPENAI_API_KEY");
+
+        // 1. Empty Cloud API key must fail locally (latency_ms == 0) without hitting HTTP.
+        let cloud_no_key = ProviderBridge::handle_test(
+            None,
+            &json!({
+                "service": "trans",
+                "provider": "deepseek",
+                "base_url": "http://127.0.0.1:1/v1",
+                "api_key": "",
+            }),
+        );
+        assert_eq!(cloud_no_key["ok"], true, "{cloud_no_key}");
+        assert_eq!(cloud_no_key["data"]["reachable"], false);
+        assert_eq!(cloud_no_key["data"]["latency_ms"], 0);
+        assert!(cloud_no_key["data"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("API key not configured"));
+
+        // 2. Missing model on live Ollama/OpenAI endpoint -> model_found: false & reachable: false.
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let body = r#"{"data":[{"id":"hy-mt2-translate:latest"}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let base_url = format!("http://{addr}/v1");
+        let missing = ProviderBridge::handle_test(
+            None,
+            &json!({
+                "service": "trans",
+                "provider": "ollama",
+                "base_url": base_url,
+                "model": "no-such-model-xyz",
+            }),
+        );
+        assert_eq!(missing["ok"], true, "{missing}");
+        assert_eq!(missing["data"]["reachable"], false);
+        assert_eq!(missing["data"]["model_found"], false);
+        assert_eq!(missing["data"]["endpoint_reachable"], true);
+        let _ = server.join();
+
+        if let Some(v) = old_pf_key {
+            env::set_var("PAPERFORGE_TRANS_API_KEY", v);
+        }
+        if let Some(v) = old_oa_key {
+            env::set_var("OPENAI_API_KEY", v);
+        }
+    }
+
+    #[test]
+    fn fetch_diagnostics_reports_webvpn_expired_detects_http_proxy_and_isolates_cwd() {
+        let _g = crate::platform::env_test_lock();
+        let old_fetch = env::var_os("PAPERFORGE_FETCH_BIN");
+        let old_data = env::var_os("PAPERFORGE_FETCH_DATA_DIR");
+        let old_proxy = env::var_os("HTTP_PROXY");
+        let old_https_proxy = env::var_os("HTTPS_PROXY");
+        let old_fetch_proxy = env::var_os("PAPERFORGE_FETCH_NETWORK_PROXY");
+        env::remove_var("HTTP_PROXY");
+        env::remove_var("HTTPS_PROXY");
+        env::remove_var("PAPERFORGE_FETCH_NETWORK_PROXY");
+
+        let root = make_temp_dir("fetch_diag_webvpn");
+        let data_dir = root.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        env::set_var("PAPERFORGE_FETCH_DATA_DIR", &data_dir);
+
+        #[cfg(windows)]
+        {
+            // Fake fetch script simulates expired ZJU WebVPN + creates `./out` in its CWD
+            // to prove daemon isolates CWD and never pollutes daemon's working directory.
+            let fake_fetch = root.join("fake_fetch_diag.cmd");
+            let script = "@echo off\r\n\
+                mkdir out 2>nul\r\n\
+                if \"%1\"==\"doctor\" (\r\n\
+                  echo {\"institution_enabled\":true,\"institution_mode\":\"auto\",\"institution_effective_mode\":\"direct\",\"school_id\":\"zju\",\"webvpn_base\":\"https://webvpn.zju.edu.cn\",\"webvpn_ticket_present\":true,\"webvpn_probe\":{\"session_valid\":false}}\r\n\
+                  exit /b 0\r\n\
+                )\r\n\
+                if \"%1\"==\"sessions\" (\r\n\
+                  echo {\"webvpn_valid\":false,\"webvpn_state\":\"expired\",\"campus_direct_ok\":true}\r\n\
+                  exit /b 0\r\n\
+                )\r\n\
+                if \"%1\"==\"fetch\" (\r\n\
+                  if \"%3\"==\"--output-dir\" (\r\n\
+                    echo {\"status\":\"ready\",\"has_output_dir\":true}\r\n\
+                  ) else (\r\n\
+                    echo {\"status\":\"ready\",\"has_output_dir\":false}\r\n\
+                  )\r\n\
+                  exit /b 0\r\n\
+                )\r\n\
+                exit /b 0\r\n";
+            fs::write(&fake_fetch, script).unwrap();
+            env::set_var("PAPERFORGE_FETCH_BIN", &fake_fetch);
+
+            let cwd_before = env::current_dir().unwrap();
+            let had_out_before = cwd_before.join("out").exists();
+
+            let diag = FetchBridge::handle_diagnostics();
+            assert_eq!(diag["ok"], true, "{diag}");
+            assert_eq!(
+                diag["data"]["network_mode"], "webvpn_expired",
+                "must NEVER paint green campus_direct when WebVPN is expired: {diag}"
+            );
+            assert_eq!(diag["data"]["webvpn_valid"], false);
+            assert_eq!(diag["data"]["webvpn_expired"], true);
+            if !had_out_before {
+                assert!(
+                    !cwd_before.join("out").exists(),
+                    "handle_diagnostics must never create ./out in daemon CWD"
+                );
+            }
+
+            // Standard HTTP_PROXY must be detected alongside PAPERFORGE_FETCH_NETWORK_PROXY.
+            env::set_var("HTTP_PROXY", "http://127.0.0.1:8888");
+            let diag_proxy = FetchBridge::handle_diagnostics();
+            assert_eq!(diag_proxy["data"]["network_mode"], "proxy");
+            assert_eq!(diag_proxy["data"]["proxy_url"], "http://127.0.0.1:8888");
+            env::remove_var("HTTP_PROXY");
+
+            // FetchBridge::handle_run passes explicit --output-dir.
+            let vault = root.join("vault");
+            fs::create_dir_all(vault.join(".paperforge")).unwrap();
+            let run_res = FetchBridge::handle_run(
+                Some(&vault),
+                &json!({ "query": "10.1000/test", "auto_sync": false }),
+            );
+            assert_eq!(run_res["ok"], true, "{run_res}");
+            let out_dir = run_res["data"]["output_dir"].as_str().unwrap();
+            assert!(
+                out_dir.contains("fetch-out"),
+                "expected explicit fetch-out output_dir: {out_dir}"
+            );
+            assert_eq!(
+                run_res["data"]["fetch"]["has_output_dir"],
+                json!(true),
+                "handle_run must pass --output-dir: {run_res}"
+            );
+        }
+
+        if let Some(v) = old_fetch {
+            env::set_var("PAPERFORGE_FETCH_BIN", v);
+        } else {
+            env::remove_var("PAPERFORGE_FETCH_BIN");
+        }
+        if let Some(v) = old_data {
+            env::set_var("PAPERFORGE_FETCH_DATA_DIR", v);
+        } else {
+            env::remove_var("PAPERFORGE_FETCH_DATA_DIR");
+        }
+        if let Some(v) = old_proxy {
+            env::set_var("HTTP_PROXY", v);
+        }
+        if let Some(v) = old_https_proxy {
+            env::set_var("HTTPS_PROXY", v);
+        }
+        if let Some(v) = old_fetch_proxy {
+            env::set_var("PAPERFORGE_FETCH_NETWORK_PROXY", v);
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn persist_generated_trans_ocr_bundle_copies_atomically_before_cleanup() {
+        let root = make_temp_dir("persist_ocr_bundle");
+        let work_dir = root.join("work");
+        let ocr_dir = root.join("vault").join(".paperforge").join("ocr").join("KEY01");
+        let generated = work_dir.join("ocr_bundle");
+        fs::create_dir_all(generated.join("derived")).unwrap();
+        fs::write(generated.join("bundle.manifest.json"), r#"{"schema_version":2}"#).unwrap();
+        fs::write(
+            generated.join("derived").join("resolved_document.json"),
+            r#"{"blocks":[]}"#,
+        )
+        .unwrap();
+
+        let persisted =
+            crate::supervisor::persist_generated_trans_ocr_bundle(&work_dir, &ocr_dir, 42)
+                .expect("persist bundle");
+        assert!(persisted);
+        let _ = fs::remove_dir_all(&work_dir);
+
+        let resolved = crate::ocr_artifact::resolve_trans_bundle_dir(&ocr_dir);
+        assert_eq!(resolved, Some(ocr_dir.join(".pfocr-bundle")));
+        assert!(ocr_dir
+            .join(".pfocr-bundle")
+            .join("derived")
+            .join("resolved_document.json")
+            .is_file());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fetch_diagnostics_unconfigured_institution_returns_calm_direct_never_webvpn_expired() {
+        let _g = crate::platform::env_test_lock();
+        let old_fetch = env::var_os("PAPERFORGE_FETCH_BIN");
+        let old_data = env::var_os("PAPERFORGE_FETCH_DATA_DIR");
+        let old_proxy = env::var_os("HTTP_PROXY");
+        let old_https_proxy = env::var_os("HTTPS_PROXY");
+        let old_fetch_proxy = env::var_os("PAPERFORGE_FETCH_NETWORK_PROXY");
+        let old_school = env::var_os("PAPERFORGE_FETCH_SCHOOL_ID");
+        let old_inst = env::var_os("PAPERFORGE_FETCH_INSTITUTION_ENABLED");
+        env::remove_var("HTTP_PROXY");
+        env::remove_var("HTTPS_PROXY");
+        env::remove_var("PAPERFORGE_FETCH_NETWORK_PROXY");
+        env::remove_var("PAPERFORGE_FETCH_SCHOOL_ID");
+        env::remove_var("PAPERFORGE_FETCH_INSTITUTION_ENABLED");
+
+        let root = make_temp_dir("fetch_diag_unconfigured");
+        let data_dir = root.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        env::set_var("PAPERFORGE_FETCH_DATA_DIR", &data_dir);
+
+        #[cfg(windows)]
+        {
+            let fake_fetch = root.join("fake_fetch_unconf.cmd");
+            let script = "@echo off\r\n\
+                if \"%1\"==\"doctor\" (\r\n\
+                  echo {\"institution_enabled\":false,\"institution_mode\":\"auto\",\"school_id\":null,\"webvpn_probe\":{\"session_valid\":false}}\r\n\
+                  exit /b 0\r\n\
+                )\r\n\
+                if \"%1\"==\"sessions\" (\r\n\
+                  echo {\"webvpn_valid\":false,\"webvpn_state\":\"unconfigured\",\"campus_direct_ok\":false}\r\n\
+                  exit /b 0\r\n\
+                )\r\n\
+                exit /b 0\r\n";
+            fs::write(&fake_fetch, script).unwrap();
+            env::set_var("PAPERFORGE_FETCH_BIN", &fake_fetch);
+
+            let diag = FetchBridge::handle_diagnostics();
+            assert_eq!(diag["ok"], true, "{diag}");
+            assert_eq!(diag["data"]["available"], true);
+            assert_eq!(
+                diag["data"]["network_mode"], "direct",
+                "unconfigured user must get calm direct mode, NEVER webvpn_expired: {diag}"
+            );
+            assert_eq!(diag["data"]["webvpn_expired"], false);
+            assert_eq!(diag["data"]["details"]["webvpn_state"], "unconfigured");
+        }
+
+        if let Some(v) = old_fetch {
+            env::set_var("PAPERFORGE_FETCH_BIN", v);
+        } else {
+            env::remove_var("PAPERFORGE_FETCH_BIN");
+        }
+        if let Some(v) = old_data {
+            env::set_var("PAPERFORGE_FETCH_DATA_DIR", v);
+        } else {
+            env::remove_var("PAPERFORGE_FETCH_DATA_DIR");
+        }
+        if let Some(v) = old_proxy {
+            env::set_var("HTTP_PROXY", v);
+        }
+        if let Some(v) = old_https_proxy {
+            env::set_var("HTTPS_PROXY", v);
+        }
+        if let Some(v) = old_fetch_proxy {
+            env::set_var("PAPERFORGE_FETCH_NETWORK_PROXY", v);
+        }
+        if let Some(v) = old_school {
+            env::set_var("PAPERFORGE_FETCH_SCHOOL_ID", v);
+        }
+        if let Some(v) = old_inst {
+            env::set_var("PAPERFORGE_FETCH_INSTITUTION_ENABLED", v);
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 }

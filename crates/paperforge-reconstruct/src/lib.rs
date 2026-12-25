@@ -352,4 +352,334 @@ mod tests {
         assert!(html.contains("rowspan=\"2\""));
         assert!(html.contains("colspan=\"2\""));
     }
+
+    #[test]
+    fn merged_paragraph_translation_and_title_fallback_and_latex_normalize() {
+        use sha2::{Digest, Sha256};
+
+        let tmp = std::env::temp_dir().join(format!("repro_ocr016_hang_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("derived")).unwrap();
+
+        // Simulate a 2-column OCR bundle where:
+        // - Title has `role: "doc_title"` (or prominent page-1 title) and `doc_id` is omitted
+        //   so naive code fell back to folder name `repro_ocr016_hang_...`
+        // - Intro paragraph spans 2 blocks (`b1` -> `b2`, cross-column stitch -> `model_merged_paragraphs == 1`)
+        // - `trans-cache.zh.json` holds SHA-256 cache_version 5 entries for the individual segments
+        //   inside a `<p>...</p>\n<p>...</p>` batch task under section context `"1. Introduction"`.
+        let seg1 = "Magnetic $ Fe_{3}O_{4} $ hydrogels promote osteochondral";
+        let seg2 = "regeneration at 5 mg $ kg^{-1} $ in prior models$ ^{1-4} $.";
+        let resolved = json!({
+            "pages": [{
+                "page": 1,
+                "width": 595.0,
+                "height": 791.0,
+                "blocks": [
+                    {
+                        "block_id": "b0",
+                        "role": "frontmatter_noise",
+                        "text": "ORIGINAL ARTICLE",
+                        "font_size": 9.0,
+                        "bbox": [40.0, 30.0, 200.0, 44.0],
+                        "reading_order": 0
+                    },
+                    {
+                        "block_id": "b_title",
+                        "role": "section_heading",
+                        "text": "Magnetic Hydrogel Scaffolds for Cartilage Regeneration",
+                        "font_size": 18.0,
+                        "bbox": [40.0, 60.0, 550.0, 95.0],
+                        "reading_order": 1
+                    },
+                    {
+                        "block_id": "b_sec",
+                        "role": "section_heading",
+                        "text": "1. Introduction",
+                        "font_size": 12.0,
+                        "bbox": [40.0, 150.0, 260.0, 166.0],
+                        "reading_order": 2
+                    },
+                    {
+                        "block_id": "b1",
+                        "role": "body_paragraph",
+                        "text": seg1,
+                        "font_size": 9.5,
+                        "bbox": [40.0, 180.0, 280.0, 240.0],
+                        "reading_order": 3
+                    },
+                    {
+                        "block_id": "b2",
+                        "role": "body_paragraph",
+                        "text": seg2,
+                        "font_size": 9.5,
+                        "bbox": [310.0, 150.0, 550.0, 210.0],
+                        "reading_order": 4
+                    }
+                ]
+            }]
+        });
+        fs::write(
+            tmp.join("derived").join("resolved_document.json"),
+            serde_json::to_string_pretty(&resolved).unwrap(),
+        )
+        .unwrap();
+
+        let batch_chunk = format!("<p>{seg1}</p>\n<p>{seg2}</p>");
+        let payload = format!(
+            "{{\"cache_version\": 5, \"caption_label\": \"\", \"context\": \"1. Introduction\", \"glossary\": [], \"kind\": \"paragraph\", \"provider\": \"ollama\", \"source_lang\": \"en\", \"target_lang\": \"zh\", \"text\": {}}}",
+            serde_json::to_string(&batch_chunk).unwrap()
+        );
+        let digest = Sha256::digest(payload.as_bytes());
+        let mut hex = String::with_capacity(64);
+        for b in digest {
+            hex.push_str(&format!("{b:02x}"));
+        }
+
+        let cache = json!({
+            "provider": "ollama",
+            "source_lang": "en",
+            "target_lang": "zh",
+            "entries": {
+                hex: "<p>磁性 $ Fe_{3}O_{4} $ 水凝胶可促进骨软骨</p>\n<p>在 5 mg $ kg^{-1} $ 剂量下实现再生$ ^{1-4} $。</p>"
+            }
+        });
+        let cache_path = tmp.join("trans-cache.zh.json");
+        fs::write(&cache_path, serde_json::to_string_pretty(&cache).unwrap()).unwrap();
+
+        let opts = LoadOptions {
+            cache_path: Some(cache_path),
+            pmc_xml_path: None,
+            target_lang: Some("zh".into()),
+            layout: HtmlLayout::Zen,
+            embed_obsidian: false,
+        };
+        let doc = load_and_reconstruct(&tmp, &opts).unwrap();
+
+        // 1. Title must be extracted from OCR page-1 title block, NEVER folder name `repro_ocr016_hang_*`
+        assert_eq!(
+            doc.meta.title.source,
+            "Magnetic Hydrogel Scaffolds for Cartilage Regeneration"
+        );
+        assert!(!doc.meta.title.source.contains("repro_ocr016_hang"));
+
+        // 2. Merged paragraph must be stitched (`model_merged_paragraphs == 1`) AND translated!
+        assert_eq!(doc.stats.model_merged_paragraphs, 1);
+        let intro_sec = doc
+            .sections
+            .iter()
+            .find(|s| s.title.source == "1. Introduction")
+            .expect("Introduction section");
+        let crate::model::BodyElement::Paragraph { text, .. } = &intro_sec.elements[0] else {
+            panic!("expected merged paragraph");
+        };
+        let zh = text
+            .translated
+            .as_deref()
+            .expect("merged paragraph MUST have Chinese translation");
+        assert!(zh.contains("磁性") && zh.contains("实现再生"), "zh={zh}");
+
+        // 3. HTML normalizes inline LaTeX sub/superscripts cleanly
+        let html = emit_html(&doc);
+        assert!(html.contains("Fe₃O₄"), "missing normalized Fe₃O₄");
+        assert!(html.contains("kg⁻¹"), "missing normalized kg⁻¹");
+        assert!(
+            html.contains("<sup>1-4</sup>"),
+            "missing normalized <sup>1-4</sup>"
+        );
+        assert!(!html.contains("$ Fe_{3}O_{4} $"), "raw LaTeX must not leak");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn round2_fixes_title_author_bleed_duplicate_fig_caption_duplicate_intro_and_darkroom_journal_css(
+    ) {
+        let tmp = std::env::temp_dir().join(format!(
+            "paperforge_reconstruct_round2_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("derived")).unwrap();
+
+        let authors_13 = "Wei Zhang 1,2, Li Wang 1, Ming Chen 2, Hao Liu 1, Yan Sun 3, \
+            Jie Zhou 2, Fang Wu 1, Peng Xu 3, Na Ma 2, Lei Gao 1, Hui Lin 3, Qiang He 2, Tao Yang 1*";
+        let resolved = json!({
+            "doc_id": "CARTILAGE_2025",
+            "blocks": [
+                {
+                    "block_id": "b1",
+                    "page": 1,
+                    "role": "paper_title",
+                    "text": "Electrical Stimulation Promotes Articular Cartilage Repair",
+                    "bbox": {"space": "pdf_user", "x0": 54.0, "y0": 68.0, "x1": 540.0, "y1": 100.0},
+                    "reading_order": 1,
+                    "font_size": 17.0
+                },
+                {
+                    "block_id": "b2",
+                    "page": 1,
+                    "role": "paper_title",
+                    "text": authors_13,
+                    "bbox": {"space": "pdf_user", "x0": 54.0, "y0": 106.0, "x1": 540.0, "y1": 134.0},
+                    "reading_order": 2,
+                    "font_size": 10.0
+                },
+                {
+                    "block_id": "b3",
+                    "page": 1,
+                    "role": "section_heading",
+                    "text": "Highlights",
+                    "bbox": {"space": "pdf_user", "x0": 54.0, "y0": 150.0, "x1": 220.0, "y1": 164.0},
+                    "reading_order": 3,
+                    "font_size": 11.0
+                },
+                {
+                    "block_id": "b4",
+                    "page": 1,
+                    "role": "callout_box",
+                    "text": "Piezoelectric scaffolds restore hyaline cartilage matrix.",
+                    "bbox": {"space": "pdf_user", "x0": 54.0, "y0": 168.0, "x1": 540.0, "y1": 190.0},
+                    "reading_order": 4,
+                    "font_size": 9.5
+                },
+                {
+                    "block_id": "b5",
+                    "page": 1,
+                    "role": "section_heading",
+                    "text": "1. Introduction",
+                    "bbox": {"space": "pdf_user", "x0": 54.0, "y0": 210.0, "x1": 220.0, "y1": 226.0},
+                    "reading_order": 5,
+                    "heading_level": 1,
+                    "font_size": 12.0
+                },
+                {
+                    "block_id": "b6",
+                    "page": 1,
+                    "role": "body_paragraph",
+                    "text": "Osteoarthritis leads to progressive cartilage degeneration.",
+                    "bbox": {"space": "pdf_user", "x0": 54.0, "y0": 234.0, "x1": 540.0, "y1": 265.0},
+                    "reading_order": 6,
+                    "font_size": 10.0
+                },
+                {
+                    "block_id": "b7",
+                    "page": 2,
+                    "role": "figure_asset",
+                    "text": "",
+                    "owner_id": "fig_1",
+                    "bbox": {"space": "pdf_user", "x0": 60.0, "y0": 100.0, "x1": 520.0, "y1": 340.0},
+                    "reading_order": 7
+                },
+                {
+                    "block_id": "b8",
+                    "page": 2,
+                    "role": "figure_caption",
+                    "text": "Figure 1. Electrical stimulation bioreactor architecture.",
+                    "owner_id": "fig_1",
+                    "bbox": {"space": "pdf_user", "x0": 60.0, "y0": 350.0, "x1": 520.0, "y1": 376.0},
+                    "reading_order": 8
+                }
+            ]
+        });
+        fs::write(
+            tmp.join("derived").join("resolved_document.json"),
+            serde_json::to_string_pretty(&resolved).unwrap(),
+        )
+        .unwrap();
+
+        let fig_inv = json!([
+            {
+                "figure_id": "fig_1",
+                "page": 2,
+                "label": "Figure 1",
+                "image_path": "figures/fig_1.png",
+                "asset_block_ids": ["b7"],
+                "caption_block_ids": ["b8"]
+            }
+        ]);
+        fs::write(
+            tmp.join("derived").join("figure_inventory.json"),
+            serde_json::to_string_pretty(&fig_inv).unwrap(),
+        )
+        .unwrap();
+
+        let cache = json!({
+            "target_lang": "zh",
+            "entries": {
+                "t1": {"source": "Electrical Stimulation Promotes Articular Cartilage Repair", "target": "电刺激促进关节软骨修复"},
+                "h1": {"source": "1. Introduction", "target": "1. 引言"},
+                "c1": {"source": "Figure 1. Electrical stimulation bioreactor architecture.", "target": "图1. 电刺激生物反应器结构示意图。"}
+            }
+        });
+        let cache_path = tmp.join("trans-cache.zh.json");
+        fs::write(&cache_path, serde_json::to_string_pretty(&cache).unwrap()).unwrap();
+
+        let opts = LoadOptions {
+            cache_path: Some(cache_path),
+            pmc_xml_path: None,
+            target_lang: Some("zh".into()),
+            layout: HtmlLayout::Journal,
+            embed_obsidian: true,
+        };
+        let doc = load_and_reconstruct(&tmp, &opts).unwrap();
+
+        // 1. Title NEVER concatenates author list, and authors are preserved cleanly in `meta.authors`.
+        assert_eq!(
+            doc.meta.title.source,
+            "Electrical Stimulation Promotes Articular Cartilage Repair"
+        );
+        assert!(
+            !doc.meta.title.source.contains("Wei Zhang"),
+            "h1 must not absorb authors: {}",
+            doc.meta.title.source
+        );
+        assert!(
+            doc.meta.authors.len() >= 10,
+            "demoted authors should populate meta.authors: {:?}",
+            doc.meta.authors
+        );
+
+        // 2. Duplicate synthetic `引言` + `1. 引言` collapsed into single section.
+        assert_eq!(
+            doc.sections.len(),
+            1,
+            "sections should not duplicate Introduction + 1. Introduction: {:?}",
+            doc.sections
+                .iter()
+                .map(|s| &s.title.source)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(doc.sections[0].title.source, "1. Introduction");
+
+        // 3. Rendered HTML checks: no `Figure 1 图1.`, AsterLab #8 Darkroom CSS, section-scoped Journal 2-col CSS.
+        let html = emit_html_with_options(&doc, HtmlLayout::Journal, true);
+        assert!(
+            !html.contains(
+                "Figure 1</strong> <span class=\"pf-zh\"><strong class=\"pf-fig-label\">图1."
+            ) && !html.contains("Figure 1 图1."),
+            "figure caption must not double-prefix `Figure 1 图1.`"
+        );
+        assert!(
+            html.contains("<strong class=\"pf-fig-label\">图1.</strong>"),
+            "zh figure caption should cleanly bold single 图1. prefix"
+        );
+        assert!(
+            html.contains("html[data-theme=\"dark\"] figure img")
+                && html.contains("opacity: 0.86")
+                && html.contains("transition: opacity 150ms ease")
+                && html.contains("#0b0c0e"),
+            "missing AsterLab #8 Darkroom figure dimming CSS"
+        );
+        assert!(
+            html.contains("html[data-layout=\"journal\"] .pf-sec")
+                && html.contains("column-fill: auto"),
+            "Journal 2-Col CSS must use section-scoped column-fill: auto"
+        );
+        assert!(
+            !html.contains("html[data-layout=\"journal\"] .pf-body-flow {\n    column-count: 2;"),
+            "Journal 2-Col CSS must NOT span column-count: 2 across entire body-flow"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

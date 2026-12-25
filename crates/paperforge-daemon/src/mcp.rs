@@ -1459,6 +1459,23 @@ fn probe_configured_mcp_binary(cmd_path: &Path, vault: &Path) -> (bool, usize) {
     res
 }
 
+/// Resolve default `agent_platform` from the vault's `paperforge.json` when
+/// `--platform` is not explicitly provided on CLI (`ON-10`). Falls back to `"claude"`.
+pub fn resolve_default_agent_platform(vault: &Path) -> String {
+    if let Ok(cfg) = load_canonical_config(vault) {
+        if let Some(p) = cfg
+            .doc
+            .get("agent_platform")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return normalize_platform(p).to_string();
+        }
+    }
+    "claude".to_string()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn handle_mcp_check_with_options(
     vault: &Path,
@@ -1743,6 +1760,7 @@ pub fn mcp_tools_list() -> Value {
                         "query": { "type": "string" },
                         "vault": { "type": "string" },
                         "domain": { "type": "string" },
+                        "org_folder": { "type": "string", "description": "Optional organizer folder ID, name, or hierarchical path prefix." },
                         "year_from": { "type": "integer" },
                         "year_to": { "type": "integer" },
                         "ocr": { "type": "string", "enum": ["done", "pending", "failed", "processing", "done_incomplete"] },
@@ -1762,6 +1780,7 @@ pub fn mcp_tools_list() -> Value {
                         "vault": { "type": "string" },
                         "domain": { "type": "string" },
                         "collection": { "type": "string", "description": "Collection path substring." },
+                        "org_folder": { "type": "string", "description": "Optional organizer folder ID, name, or hierarchical path prefix." },
                         "ocr_status": { "type": "string" },
                         "deep_reading_status": { "type": "string" },
                         "needs_diagnostic": { "type": "boolean" },
@@ -1873,7 +1892,8 @@ pub fn mcp_tools_list() -> Value {
                         "limit": { "type": "integer", "minimum": 1, "maximum": 50 },
                         "offset": { "type": "integer", "minimum": 0 },
                         "deep": { "type": "boolean" },
-                        "domain": { "type": "string" }
+                        "domain": { "type": "string" },
+                        "org_folder": { "type": "string", "description": "Optional organizer folder ID, name, or hierarchical path prefix." }
                     }
                 }
             }),
@@ -3092,6 +3112,17 @@ fn execute_mcp_tool_with_meta(
                 }
                 argv.push(format!("--domain={dom}"));
             }
+            if let Some(of) = args
+                .get("org_folder")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Err(e) = validate_no_nul(of, "org_folder") {
+                    return (Ok(tool_err(&e)), Some(vault), None);
+                }
+                argv.push(format!("--org-folder={of}"));
+            }
             if let Some(ocr) = args
                 .get("ocr")
                 .and_then(|v| v.as_str())
@@ -3529,6 +3560,16 @@ fn execute_mcp_tool_with_meta(
                     return (Ok(tool_err(&e)), Some(vault), None);
                 }
             }
+            let org_folder_opt = args
+                .get("org_folder")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(of) = org_folder_opt {
+                if let Err(e) = validate_no_nul(of, "org_folder") {
+                    return (Ok(tool_err(&e)), Some(vault), None);
+                }
+            }
             // ponytail: optional `paper` must fail closed when explicitly present but
             // blank/null/non-string/NUL; omitted preserves whole-library behavior.
             let paper_opt = match args.get("paper") {
@@ -3548,9 +3589,19 @@ fn execute_mcp_tool_with_meta(
                 },
             };
             let has_python = NativeControlDaemon::resolve_python_exe().is_some();
-            let force_rust_bm25 = !has_python && deep_flag;
+            let force_rust_bm25 = (!has_python && deep_flag) || org_folder_opt.is_some();
             if let Some(native_res) = (offset == 0)
-                .then(|| try_retrieve_bm25_native(&vault, query, limit, paper_opt.as_deref(), dom_opt, force_rust_bm25))
+                .then(|| {
+                    try_retrieve_bm25_native(
+                        &vault,
+                        query,
+                        limit,
+                        paper_opt.as_deref(),
+                        dom_opt,
+                        org_folder_opt,
+                        force_rust_bm25,
+                    )
+                })
                 .flatten()
             {
                 match native_res {

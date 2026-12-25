@@ -27,6 +27,7 @@ mod ocr_artifact;
 mod ocr_conflicts_ops;
 mod ocr_upgrade_eval;
 mod ops_misc;
+mod org_ops;
 mod pdf_render_ops;
 mod platform;
 mod probe_ops;
@@ -961,6 +962,56 @@ fn dispatch_request(
             let payload = reconstruct_ops::reconstruct_render(req);
             return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
         }
+        "org.tree" => {
+            let Some(vp) = vault_path.as_deref() else {
+                return DispatchOutcome::Immediate(
+                    json_err_resp(id, "org.tree requires 'vault'", 2),
+                    false,
+                );
+            };
+            let payload = org_ops::handle_org_tree(vp);
+            return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
+        }
+        "org.folder.create" => {
+            let Some(vp) = vault_path.as_deref() else {
+                return DispatchOutcome::Immediate(
+                    json_err_resp(id, "org.folder.create requires 'vault'", 2),
+                    false,
+                );
+            };
+            let payload = org_ops::handle_org_folder_create(vp, req);
+            return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
+        }
+        "org.folder.rename" => {
+            let Some(vp) = vault_path.as_deref() else {
+                return DispatchOutcome::Immediate(
+                    json_err_resp(id, "org.folder.rename requires 'vault'", 2),
+                    false,
+                );
+            };
+            let payload = org_ops::handle_org_folder_rename(vp, req);
+            return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
+        }
+        "org.folder.delete" => {
+            let Some(vp) = vault_path.as_deref() else {
+                return DispatchOutcome::Immediate(
+                    json_err_resp(id, "org.folder.delete requires 'vault'", 2),
+                    false,
+                );
+            };
+            let payload = org_ops::handle_org_folder_delete(vp, req);
+            return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
+        }
+        "org.assign" => {
+            let Some(vp) = vault_path.as_deref() else {
+                return DispatchOutcome::Immediate(
+                    json_err_resp(id, "org.assign requires 'vault'", 2),
+                    false,
+                );
+            };
+            let payload = org_ops::handle_org_assign(vp, req);
+            return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
+        }
         "kernel.state" => {
             let payload = pf_ok(
                 "kernel.state",
@@ -1455,17 +1506,20 @@ fn main() {
                 (0, handle_agent_onboarding(&vp, &lang, bin.as_deref()))
             }
             "mcp-config" => {
-                let plat = parse_cli_kv(&args, "--platform").unwrap_or_else(|| "claude".into());
+                let plat = parse_cli_kv(&args, "--platform")
+                    .unwrap_or_else(|| mcp::resolve_default_agent_platform(&vp));
                 let bin = parse_cli_kv(&args, "--binary").map(PathBuf::from);
                 (0, handle_mcp_config(&vp, &plat, bin.as_deref()))
             }
             "mcp-install" => {
-                let plat = parse_cli_kv(&args, "--platform").unwrap_or_else(|| "claude".into());
+                let plat = parse_cli_kv(&args, "--platform")
+                    .unwrap_or_else(|| mcp::resolve_default_agent_platform(&vp));
                 let bin = parse_cli_kv(&args, "--binary").map(PathBuf::from);
                 handle_mcp_install(&vp, &plat, bin.as_deref())
             }
             "mcp-check" => {
-                let plat = parse_cli_kv(&args, "--platform").unwrap_or_else(|| "claude".into());
+                let plat = parse_cli_kv(&args, "--platform")
+                    .unwrap_or_else(|| mcp::resolve_default_agent_platform(&vp));
                 let skill_dir = parse_cli_kv(&args, "--skill-dir").map(PathBuf::from);
                 let mcp_cfg = parse_cli_kv(&args, "--mcp-config").map(PathBuf::from);
                 let probe_mcp = args.iter().any(|a| a == "--probe-mcp");

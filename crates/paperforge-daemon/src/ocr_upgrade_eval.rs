@@ -17,6 +17,11 @@ use std::path::Path;
 const EMBEDDED_OCR_ENGINE_LOCK: &str =
     include_str!("../../../paperforge/integrations/pfocr/ocr-engine.lock.json");
 
+/// Current shipped `paperforge-ocr` engine version floor (`PI-07b`).
+/// Ensures `target_engine_version` stays aligned with the current 0.1.6 engine
+/// even if the embedded lock snapshot lags behind a patch release.
+const CURRENT_OCR_ENGINE_VERSION: &str = "0.1.6";
+
 pub const HAS_SIGNAL_FINGERPRINT: u64 = 1u64 << 52;
 const MAX_HEALTH_JSON_BYTES: u64 = 512 * 1024;
 const MAX_CANDIDATES_IN_PLAN: usize = 100;
@@ -194,6 +199,19 @@ fn remediation_for_error_class(error_class: &str) -> (&'static str, &'static str
     }
 }
 
+fn parse_semver_triple(v: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = v.trim().trim_start_matches(['v', 'V']).split('.');
+    let maj = parts.next()?.parse().ok()?;
+    let min = parts.next()?.parse().ok()?;
+    let pat = parts
+        .next()?
+        .split(|c: char| !c.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()?;
+    Some((maj, min, pat))
+}
+
 pub fn load_engine_upgrade_manifest(vault: Option<&Path>) -> EngineUpgradeManifest {
     if let Some(v) = vault {
         let override_path = v.join(".paperforge").join("ocr-engine-manifest.json");
@@ -207,14 +225,22 @@ pub fn load_engine_upgrade_manifest(vault: Option<&Path>) -> EngineUpgradeManife
             }
         }
     }
-    serde_json::from_str::<EngineUpgradeManifest>(EMBEDDED_OCR_ENGINE_LOCK).unwrap_or(
-        EngineUpgradeManifest {
-            version: "0.1.2".to_string(),
+    let mut manifest = serde_json::from_str::<EngineUpgradeManifest>(EMBEDDED_OCR_ENGINE_LOCK)
+        .unwrap_or(EngineUpgradeManifest {
+            version: CURRENT_OCR_ENGINE_VERSION.to_string(),
             stage_versions: BTreeMap::new(),
             signal_bits: BTreeMap::new(),
             upgrade_rules: Vec::new(),
-        },
-    )
+        });
+    if let (Some(cur), Some(floor)) = (
+        parse_semver_triple(&manifest.version),
+        parse_semver_triple(CURRENT_OCR_ENGINE_VERSION),
+    ) {
+        if cur < floor {
+            manifest.version = CURRENT_OCR_ENGINE_VERSION.to_string();
+        }
+    }
+    manifest
 }
 
 fn bit_mask(manifest: &EngineUpgradeManifest, name: &str, default_bit: u32) -> u64 {
@@ -879,14 +905,23 @@ mod tests {
         db.execute_batch("CREATE TABLE papers(zotero_key TEXT PRIMARY KEY, has_pdf INTEGER, pdf_path TEXT);
             CREATE TABLE ocr_catalog(zotero_key TEXT PRIMARY KEY, salvage_action TEXT, tier0_truth_intact INTEGER,
               ocr_status TEXT, plan_facts_json TEXT, upgrade_error_class TEXT, upgrade_failed_sig TEXT);
-            INSERT INTO papers VALUES ('NO',0,''),('NEW',1,'pdf');
-            INSERT INTO ocr_catalog VALUES('ORPHAN','re_ocr_needed',0,'done','','','');").unwrap();
+            INSERT INTO papers VALUES ('NO',0,''),('NEW',1,'pdf'),('STALE',1,'pdf');
+            INSERT INTO ocr_catalog VALUES('ORPHAN','re_ocr_needed',0,'done','','',''),('STALE','current',1,'done','','','');").unwrap();
         let m = test_manifest();
         let sig = compute_target_upgrade_sig(&m);
         let root = Path::new(".");
         let snapshot = || evaluate_vault_ocr_upgrades(root, Some(&db), &m);
         let incomplete = snapshot();
         assert!(incomplete.catalog_refresh_needed && !incomplete.plan_complete);
+        assert_eq!(incomplete.paper_states["NEW"].state, State::NeedsOcr);
+        assert_eq!(
+            incomplete.paper_states["STALE"].state,
+            State::CatalogRefreshPending
+        );
+        db.execute("DELETE FROM papers WHERE zotero_key='STALE'", [])
+            .unwrap();
+        db.execute("DELETE FROM ocr_catalog WHERE zotero_key='STALE'", [])
+            .unwrap();
         let hash = format!("{:x}", Sha256::digest(b"pdf"));
         let add = |key: &str, status: &str, intact: bool, mut facts: Value, error: &str| {
             db.execute("INSERT OR IGNORE INTO papers VALUES(?1,1,'pdf')", [key])
@@ -1375,5 +1410,39 @@ mod tests {
         assert_eq!(by_key["Q_FM"].as_deref(), Some("Title From Frontmatter"));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn un_ocrd_pdfs_report_needs_ocr_not_catalog_refresh_pending_and_target_version_is_0_1_6() {
+        let manifest = load_engine_upgrade_manifest(None);
+        assert_eq!(manifest.version, "0.1.6");
+
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE papers (zotero_key TEXT PRIMARY KEY, has_pdf INTEGER, pdf_path TEXT, ocr_status TEXT);
+             CREATE TABLE ocr_catalog (zotero_key TEXT PRIMARY KEY, salvage_action TEXT, tier0_truth_intact INTEGER, ocr_status TEXT, plan_facts_json TEXT);
+             INSERT INTO papers VALUES
+               ('UNOCR1', 1, 'a.pdf', 'pending'),
+               ('UNOCR2', 1, 'b.pdf', ''),
+               ('NOPDF1', 0, '', 'pending');",
+        )
+        .unwrap();
+
+        let report = evaluate_vault_ocr_upgrades(Path::new("."), Some(&db), &manifest);
+        assert_eq!(report.target_engine_version, "0.1.6");
+        assert!(!report.catalog_refresh_needed);
+        assert!(report.plan_complete);
+        assert_eq!(report.paper_states["UNOCR1"].state, State::NeedsOcr);
+        assert_eq!(report.paper_states["UNOCR2"].state, State::NeedsOcr);
+        assert_eq!(report.paper_states["NOPDF1"].state, State::NoPdf);
+        assert_eq!(
+            report
+                .state_counts
+                .other
+                .get(&State::CatalogRefreshPending)
+                .copied()
+                .unwrap_or(0),
+            0
+        );
     }
 }

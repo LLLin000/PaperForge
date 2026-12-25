@@ -86,6 +86,8 @@ struct DbPaperRow {
     analyze: Option<bool>,
     collections: Option<Vec<Value>>,
     citation_key: String,
+    abstract_text: String,
+    doi: String,
 }
 
 
@@ -210,6 +212,7 @@ pub fn handle_base_snapshot_with_bg(
     let mut valid_obj_units: HashMap<String, i64> = HashMap::new();
     let mut manifest_ret_id: HashMap<String, String> = HashMap::new();
     let mut lineage_derived: HashMap<String, String> = HashMap::new();
+    let mut org_projects_by_paper: HashMap<String, (Vec<String>, Vec<String>)> = HashMap::new();
     let mut substrate_compatible = true;
 
     let db_path = engine.join("indexes").join("paperforge.db");
@@ -240,7 +243,7 @@ pub fn handle_base_snapshot_with_bg(
                 }
             };
             let sql = format!(
-                "SELECT zotero_key, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {} FROM papers",
+                "SELECT zotero_key, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {} FROM papers",
                 sel("title"),
                 sel("first_author"),
                 sel("year"),
@@ -258,6 +261,8 @@ pub fn handle_base_snapshot_with_bg(
                 sel("paper_root"),
                 sel("pdf_path"),
                 sel("citation_key"),
+                sel("abstract"),
+                sel("doi"),
             );
             if let Ok(mut st) = conn.prepare(&sql) {
                 if let Ok(rows) = st.query_map([], |r| {
@@ -294,6 +299,8 @@ pub fn handle_base_snapshot_with_bg(
                             paper_root: r.get::<_, String>(15).unwrap_or_default(),
                             pdf_path: r.get::<_, String>(16).unwrap_or_default(),
                             citation_key: r.get::<_, String>(17).unwrap_or_default(),
+                            abstract_text: r.get::<_, String>(18).unwrap_or_default(),
+                            doi: r.get::<_, String>(19).unwrap_or_default(),
                         },
                     ))
                 }) {
@@ -530,6 +537,7 @@ pub fn handle_base_snapshot_with_bg(
         }
         let (sub_ok, _) = crate::board_ops::check_substrate_compatible(&conn, &cfg_doc);
         substrate_compatible = sub_ok;
+        org_projects_by_paper = crate::org_ops::read_all_org_project_paths(&conn);
     }
 
     // Prefer standalone `embed.db` (`EmbedDbSnapshot`) as SSOT; fall back to legacy
@@ -986,7 +994,11 @@ pub fn handle_base_snapshot_with_bg(
                 body_sem_ready = false;
                 obj_sem_ready = false;
                 sem_ready = false;
-                if matches!(v.state, "pdf_replaced" | "corrupt" | "stale" | "missing") {
+                let missing_ocr_is_incomplete = v.state == "missing"
+                    && crate::board_ops::is_ocr_claimed_complete(&ocr_status);
+                if matches!(v.state, "pdf_replaced" | "corrupt" | "stale")
+                    || missing_ocr_is_incomplete
+                {
                     eff_ocr_status = "done_incomplete".to_string();
                 } else if v.state == "not_applicable" && !has_pdf {
                     eff_ocr_status = "nopdf".to_string();
@@ -1018,51 +1030,74 @@ pub fn handle_base_snapshot_with_bg(
             has_blocks,
         );
 
-        out_rows.insert(
-            key.clone(),
-            json!({
-                "zotero_key": key,
-                "citation_key": pick_db_first(db_p.map(|p| p.citation_key.as_str()), "citation_key", ""),
-                "title": resolved_title,
-                "first_author": pick_db_first(db_p.map(|p| p.first_author.as_str()), "first_author", ""),
-                "year": pick_db_first(db_p.map(|p| p.year.as_str()), "year", ""),
-                "journal": pick_db_first(db_p.map(|p| p.journal.as_str()), "journal", ""),
-                "impact_factor": pick_db_first(db_p.map(|p| p.impact_factor.as_str()), "impact_factor", ""),
-                "impact_factor_source": json_str("impact_factor_source"),
-                "journal_partition": pick_db_first(db_p.map(|p| p.journal_partition.as_str()), "journal_partition", ""),
-                "domain": resolved_domain,
-                "collections": collections,
-                "has_pdf": has_pdf,
-                "pdf_file_missing": pdf_file_missing,
-                "do_ocr": do_ocr,
-                "analyze": analyze,
-                "ocr_status": ocr_status,
-                "deep_reading_status": dr_status,
-                "index_status": index_status,
-                "ocr_asset_state": ocr_asset_state,
-                "pdf_verification_mode": pdf_verification_mode,
-                "body_units_count": body_cnt,
-                "expected_unit_count": body_cnt,
-                "expected_object_count": obj_cnt,
-                "vector_metadata_count": vec_meta_cnt,
-                "valid_body_units": if has_blocks { val_b } else { 0 },
-                "valid_object_units": if has_blocks { val_o } else { 0 },
-                "valid_vector_count": effective_vec_for_status,
-                "body_semantic_ready": body_sem_ready,
-                "object_semantic_ready": obj_sem_ready,
-                "semantic_ready": sem_ready,
-                "semantic_verified": sem_verified,
-                "semantic_compatibility_mode": sem_compat_mode,
-                "lineage_state": lineage_state,
-                "main_note_path": main_note,
-                "pdf_path": pick_db_first(db_p.map(|p| p.pdf_path.as_str()), "pdf_path", ""),
-                "user_ann_count": u_cnt,
-                "agent_ann_count": a_cnt,
-                "memory_facet_count": m_cnt,
-                "memory_updated_at": m_upd,
-                "needs_diagnostic": needs_diag || (!has_blocks && matches!(ocr_asset_state, "pdf_replaced" | "corrupt" | "stale" | "missing")),
-            }),
-        );
+        let (org_projects, org_folder_ids) = org_projects_by_paper
+            .get(&key)
+            .cloned()
+            .unwrap_or_default();
+        let ocr_asset_broken = !has_blocks
+            && (matches!(ocr_asset_state, "pdf_replaced" | "corrupt" | "stale")
+                || (ocr_asset_state == "missing"
+                    && crate::board_ops::is_ocr_claimed_complete(&ocr_status)));
+
+        let mut row_val = json!({
+            "zotero_key": key,
+            "citation_key": pick_db_first(db_p.map(|p| p.citation_key.as_str()), "citation_key", ""),
+            "title": resolved_title,
+            "first_author": pick_db_first(db_p.map(|p| p.first_author.as_str()), "first_author", ""),
+            "year": pick_db_first(db_p.map(|p| p.year.as_str()), "year", ""),
+            "journal": pick_db_first(db_p.map(|p| p.journal.as_str()), "journal", ""),
+            "impact_factor": pick_db_first(db_p.map(|p| p.impact_factor.as_str()), "impact_factor", ""),
+            "impact_factor_source": json_str("impact_factor_source"),
+            "journal_partition": pick_db_first(db_p.map(|p| p.journal_partition.as_str()), "journal_partition", ""),
+            "domain": resolved_domain,
+            "collections": collections,
+            "has_pdf": has_pdf,
+            "pdf_file_missing": pdf_file_missing,
+            "do_ocr": do_ocr,
+            "analyze": analyze,
+            "ocr_status": ocr_status,
+            "deep_reading_status": dr_status,
+            "index_status": index_status,
+            "ocr_asset_state": ocr_asset_state,
+            "pdf_verification_mode": pdf_verification_mode,
+            "body_units_count": body_cnt,
+            "expected_unit_count": body_cnt,
+            "expected_object_count": obj_cnt,
+            "vector_metadata_count": vec_meta_cnt,
+            "valid_body_units": if has_blocks { val_b } else { 0 },
+            "valid_object_units": if has_blocks { val_o } else { 0 },
+            "valid_vector_count": effective_vec_for_status,
+            "body_semantic_ready": body_sem_ready,
+            "object_semantic_ready": obj_sem_ready,
+            "semantic_ready": sem_ready,
+            "semantic_verified": sem_verified,
+            "semantic_compatibility_mode": sem_compat_mode,
+            "lineage_state": lineage_state,
+            "main_note_path": main_note,
+            "pdf_path": pick_db_first(db_p.map(|p| p.pdf_path.as_str()), "pdf_path", ""),
+            "user_ann_count": u_cnt,
+            "agent_ann_count": a_cnt,
+            "memory_facet_count": m_cnt,
+            "memory_updated_at": m_upd,
+            "needs_diagnostic": needs_diag || ocr_asset_broken,
+        });
+        if let Some(m) = row_val.as_object_mut() {
+            m.insert(
+                "doi".into(),
+                json!(pick_db_first(db_p.map(|p| p.doi.as_str()), "doi", "")),
+            );
+            m.insert(
+                "abstract".into(),
+                json!(pick_db_first(
+                    db_p.map(|p| p.abstract_text.as_str()),
+                    "abstract",
+                    ""
+                )),
+            );
+            m.insert("projects".into(), json!(org_projects));
+            m.insert("org_folder_ids".into(), json!(org_folder_ids));
+        }
+        out_rows.insert(key.clone(), row_val);
     }
 
     stat_cache.flush_writes();
@@ -1089,28 +1124,127 @@ pub fn handle_base_snapshot_with_bg(
     (0, format!("{out}\n"), String::new(), pending_pdfs)
 }
 
+fn is_cjk_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{3400}'..='\u{4dbf}'
+            | '\u{4e00}'..='\u{9fff}'
+            | '\u{3040}'..='\u{30ff}'
+            | '\u{ac00}'..='\u{d7af}'
+    )
+}
+
+fn has_cjk(text: &str) -> bool {
+    text.chars().any(is_cjk_char)
+}
+
+/// Extract biomedical + CJK tokens preserving hyphenated/dotted/slashed terms
+/// (`PD-1`, `COVID-19`, `IL-6`, `SARS-CoV-2`, `T2-weighted`) intact, matching
+/// Python `paperforge/memory/fts.py::extract_biomedical_tokens`.
 fn tokenize_for_fts(q: &str) -> Vec<String> {
+    let chars: Vec<char> = q.chars().collect();
     let mut tokens = Vec::new();
-    let mut cur = String::new();
-    for ch in q.chars() {
-        let is_word = ch.is_alphanumeric() || ch == '_' || ('\u{4e00}'..='\u{9fff}').contains(&ch);
-        if is_word {
-            cur.push(ch);
-        } else if !cur.is_empty() {
-            tokens.push(std::mem::take(&mut cur));
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if is_cjk_char(ch) {
+            let start = i;
+            i += 1;
+            while i < chars.len() && is_cjk_char(chars[i]) {
+                i += 1;
+            }
+            let tok: String = chars[start..i].iter().collect();
+            if seen.insert(tok.clone()) {
+                tokens.push(tok);
+            }
+        } else if ch.is_ascii_alphanumeric() {
+            let start = i;
+            i += 1;
+            while i < chars.len() {
+                if chars[i].is_ascii_alphanumeric() {
+                    i += 1;
+                } else if matches!(chars[i], '-' | '.' | '/' | '+')
+                    && i + 1 < chars.len()
+                    && chars[i + 1].is_ascii_alphanumeric()
+                {
+                    i += 2;
+                } else {
+                    break;
+                }
+            }
+            let tok: String = chars[start..i].iter().collect();
+            let key = tok.to_ascii_lowercase();
+            if seen.insert(key) {
+                tokens.push(tok);
+            }
+        } else {
+            i += 1;
         }
-    }
-    if !cur.is_empty() {
-        tokens.push(cur);
     }
     tokens
 }
+
+fn quote_fts_token(tok: &str) -> String {
+    format!("\"{}\"", tok.replace('"', "\"\""))
+}
+
+fn parse_standalone_year_token(tok: &str) -> Option<i64> {
+    if tok.len() == 4 && tok.bytes().all(|b| b.is_ascii_digit()) {
+        let y = tok.parse::<i64>().ok()?;
+        if (1900..=2099).contains(&y) {
+            return Some(y);
+        }
+    }
+    None
+}
+
+fn escape_like_term(term: &str) -> String {
+    term.replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
+}
+
+fn cjk_ngrams(term: &str, n: usize) -> Vec<String> {
+    let chars: Vec<char> = term.trim().chars().collect();
+    if chars.is_empty() {
+        return Vec::new();
+    }
+    if chars.len() <= n {
+        return vec![chars.into_iter().collect()];
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for w in chars.windows(n) {
+        let g: String = w.iter().collect();
+        if seen.insert(g.clone()) {
+            out.push(g);
+        }
+    }
+    out
+}
+
+const SEARCHABLE_PAPER_LIKE_FIELDS: &[&str] = &[
+    "p.title",
+    "p.abstract",
+    "p.doi",
+    "p.citation_key",
+    "p.first_author",
+    "p.authors_json",
+    "p.journal",
+    "p.domain",
+    "p.collection_path",
+    "p.collections_json",
+    "p.zotero_key",
+    "CAST(p.year AS TEXT)",
+];
 
 #[derive(Default)]
 struct SearchFlags {
     query: String,
     limit: i64,
     domain: Option<String>,
+    org_folder: Option<String>,
     year_from: Option<i64>,
     year_to: Option<i64>,
     ocr: Option<String>,
@@ -1154,6 +1288,10 @@ fn parse_search_argv(argv: &[String]) -> Option<SearchFlags> {
                 i += 1;
                 flags.domain = Some(argv.get(i)?.clone());
             }
+            "--org-folder" => {
+                i += 1;
+                flags.org_folder = Some(argv.get(i)?.clone());
+            }
             "--year-from" => {
                 i += 1;
                 flags.year_from = Some(argv.get(i)?.parse().ok()?);
@@ -1183,6 +1321,9 @@ fn parse_search_argv(argv: &[String]) -> Option<SearchFlags> {
             }
             s if s.starts_with("--domain=") => {
                 flags.domain = Some(s.strip_prefix("--domain=")?.to_string());
+            }
+            s if s.starts_with("--org-folder=") => {
+                flags.org_folder = Some(s.strip_prefix("--org-folder=")?.to_string());
             }
             s if s.starts_with("--year-from=") => {
                 flags.year_from = Some(s.strip_prefix("--year-from=")?.parse().ok()?);
@@ -1242,47 +1383,73 @@ pub fn try_handle_search_cli(
     }
     let conn = open_readonly_db(&db_path)?;
 
-    let mut conds = Vec::new();
+    let mut conds: Vec<String> = Vec::new();
     let mut filter_vals: Vec<rusqlite::types::Value> = Vec::new();
     if let Some(ref d) = flags.domain {
         if !d.is_empty() {
-            conds.push("p.domain = ?");
+            conds.push("p.domain = ?".into());
             filter_vals.push(d.clone().into());
+        }
+    }
+    if let Some(ref of) = flags.org_folder {
+        let trimmed = of.trim();
+        if !trimmed.is_empty() {
+            let matching_ids = crate::org_ops::resolve_matching_folder_ids(&conn, trimmed);
+            if matching_ids.is_empty() {
+                let out = pf_ok(
+                    "search",
+                    json!({
+                        "query": flags.query,
+                        "org_folder": trimmed,
+                        "matches": [],
+                        "count": 0,
+                    }),
+                );
+                return Some((0, format!("{out}\n"), String::new()));
+            }
+            let placeholders = vec!["?"; matching_ids.len()].join(",");
+            conds.push(format!(
+                "EXISTS (SELECT 1 FROM org_memberships om JOIN org_folders ofld ON ofld.id = om.folder_id \
+                 WHERE om.paper_key = p.zotero_key AND om.folder_id IN ({placeholders}))"
+            ));
+            for fid in matching_ids {
+                filter_vals.push(fid.into());
+            }
         }
     }
     if let Some(yf) = flags.year_from {
         if yf > 0 {
-            conds.push("CAST(p.year AS INTEGER) >= ?");
+            conds.push("CAST(p.year AS INTEGER) >= ?".into());
             filter_vals.push(yf.into());
         }
     }
     if let Some(yt) = flags.year_to {
         if yt > 0 {
-            conds.push("CAST(p.year AS INTEGER) <= ?");
+            conds.push("CAST(p.year AS INTEGER) <= ?".into());
             filter_vals.push(yt.into());
         }
     }
     if let Some(ref o) = flags.ocr {
         if !o.is_empty() {
-            conds.push("p.ocr_status = ?");
+            conds.push("p.ocr_status = ?".into());
             filter_vals.push(o.clone().into());
         }
     }
     if let Some(ref dp) = flags.deep {
         if !dp.is_empty() {
-            conds.push("p.deep_reading_status = ?");
+            conds.push("p.deep_reading_status = ?".into());
             filter_vals.push(dp.clone().into());
         }
     }
     if let Some(ref lc) = flags.lifecycle {
         if !lc.is_empty() {
-            conds.push("p.lifecycle = ?");
+            conds.push("p.lifecycle = ?".into());
             filter_vals.push(lc.clone().into());
         }
     }
     if let Some(ref ns) = flags.next_step {
         if !ns.is_empty() {
-            conds.push("p.next_step = ?");
+            conds.push("p.next_step = ?".into());
             filter_vals.push(ns.clone().into());
         }
     }
@@ -1292,7 +1459,10 @@ pub fn try_handle_search_cli(
         format!(" AND {}", conds.join(" AND "))
     };
 
-    let run_fts = |match_expr: &str| -> Result<Vec<Value>, rusqlite::Error> {
+    let run_fts = |match_expr: &str,
+                   extra_sql: &str,
+                   extra_params: &[rusqlite::types::Value]|
+     -> Result<Vec<Value>, rusqlite::Error> {
         let sql = format!(
             "SELECT COALESCE(p.zotero_key,''), COALESCE(p.title,''), COALESCE(p.first_author,''), \
              COALESCE(CAST(p.year AS TEXT),''), COALESCE(p.journal,''), COALESCE(p.domain,''), \
@@ -1300,10 +1470,11 @@ pub fn try_handle_search_cli(
              (SELECT COUNT(*) FROM body_units b WHERE b.paper_id = p.zotero_key AND b.indexable = 1), \
              rank \
              FROM paper_fts f JOIN papers p ON p.rowid = f.rowid \
-             WHERE paper_fts MATCH ?{filter_clause} ORDER BY rank LIMIT ?"
+             WHERE paper_fts MATCH ?{filter_clause}{extra_sql} ORDER BY rank LIMIT ?"
         );
         let mut all_params: Vec<rusqlite::types::Value> = vec![match_expr.to_string().into()];
         all_params.extend(filter_vals.clone());
+        all_params.extend(extra_params.iter().cloned());
         all_params.push(flags.limit.into());
         let mut st = conn.prepare(&sql)?;
         let rows = st.query_map(params_from_iter(all_params), |r| {
@@ -1330,20 +1501,231 @@ pub fn try_handle_search_cli(
         rows.collect()
     };
 
-    let mut results = run_fts(&flags.query).ok();
-    if results.is_none() {
-        let toks = tokenize_for_fts(&flags.query);
-        if !toks.is_empty() {
-            let quoted = toks
+    let run_like = |tokens: &[String]| -> Result<Vec<Value>, rusqlite::Error> {
+        if tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut token_groups = Vec::with_capacity(tokens.len());
+        let mut like_params: Vec<rusqlite::types::Value> = Vec::new();
+        for tok in tokens {
+            let pat = format!("%{}%", escape_like_term(tok));
+            let per_field: Vec<String> = SEARCHABLE_PAPER_LIKE_FIELDS
                 .iter()
-                .map(|t| format!("\"{t}\""))
-                .collect::<Vec<_>>()
-                .join(" OR ");
-            results = run_fts(&quoted).ok();
+                .map(|field| format!("LOWER(COALESCE({field}, '')) LIKE LOWER(?) ESCAPE '\\'"))
+                .collect();
+            for _ in SEARCHABLE_PAPER_LIKE_FIELDS {
+                like_params.push(pat.clone().into());
+            }
+            token_groups.push(format!("({})", per_field.join(" OR ")));
+        }
+        let where_clause = format!("({})", token_groups.join(" AND "));
+        let sql = format!(
+            "SELECT COALESCE(p.zotero_key,''), COALESCE(p.title,''), COALESCE(p.first_author,''), \
+             COALESCE(CAST(p.year AS TEXT),''), COALESCE(p.journal,''), COALESCE(p.domain,''), \
+             COALESCE(substr(p.abstract, 1, 300),''), COALESCE(p.ocr_status,''), \
+             (SELECT COUNT(*) FROM body_units b WHERE b.paper_id = p.zotero_key AND b.indexable = 1) \
+             FROM papers p \
+             WHERE {where_clause}{filter_clause} ORDER BY p.year DESC LIMIT ?"
+        );
+        let mut all_params = like_params;
+        all_params.extend(filter_vals.clone());
+        all_params.push(flags.limit.into());
+        let mut st = conn.prepare(&sql)?;
+        let rows = st.query_map(params_from_iter(all_params), |r| {
+            let abs: String = r.get(6)?;
+            let body_cnt: i64 = r.get::<_, i64>(8).unwrap_or(0);
+            Ok(json!({
+                "zotero_key": r.get::<_, String>(0)?,
+                "title": r.get::<_, String>(1)?,
+                "first_author": r.get::<_, String>(2)?,
+                "year": r.get::<_, String>(3)?,
+                "journal": r.get::<_, String>(4)?,
+                "domain": r.get::<_, String>(5)?,
+                "abstract": abs,
+                "score": 0.0,
+                "text": abs,
+                "heading": "",
+                "source": "fts",
+                "fulltext_available": body_cnt > 0,
+                "body_units_count": body_cnt,
+                "ocr_status": r.get::<_, String>(7)?,
+            }))
+        })?;
+        rows.collect()
+    };
+
+    let toks = tokenize_for_fts(&flags.query);
+    let query_has_cjk = has_cjk(&flags.query);
+    let mut matches: Vec<Value> = Vec::new();
+
+    // Level 0 (CJK / mixed EN+CJK): SQLite FTS5 unicode61 does not segment contiguous CJK,
+    // so run CJK-aware cross-field LIKE first (plus trigram/bigram fallback) natively in Rust (~1ms).
+    if query_has_cjk {
+        if let Ok(hits) = run_like(&toks) {
+            if !hits.is_empty() {
+                matches = hits;
+            }
+        }
+        if matches.is_empty() {
+            let cjk_toks: Vec<&String> = toks.iter().filter(|t| has_cjk(t)).collect();
+            let ascii_toks: Vec<String> = toks.iter().filter(|t| !has_cjk(t)).cloned().collect();
+            let mut grams: Vec<String> = Vec::new();
+            for ct in cjk_toks {
+                let g3 = if ct.chars().count() >= 3 {
+                    cjk_ngrams(ct, 3)
+                } else {
+                    Vec::new()
+                };
+                if !g3.is_empty() {
+                    grams.extend(g3);
+                } else {
+                    grams.extend(cjk_ngrams(ct, 2));
+                }
+            }
+            grams.truncate(12);
+            if !grams.is_empty() {
+                let mut gram_clauses = Vec::new();
+                let mut gram_params: Vec<rusqlite::types::Value> = Vec::new();
+                for g in &grams {
+                    let pat = format!("%{}%", escape_like_term(g));
+                    let per_field: Vec<String> = SEARCHABLE_PAPER_LIKE_FIELDS
+                        .iter()
+                        .map(|field| format!("COALESCE({field}, '') LIKE ? ESCAPE '\\'"))
+                        .collect();
+                    for _ in SEARCHABLE_PAPER_LIKE_FIELDS {
+                        gram_params.push(pat.clone().into());
+                    }
+                    gram_clauses.push(format!("({})", per_field.join(" OR ")));
+                }
+                let cjk_where = format!("({})", gram_clauses.join(" OR "));
+                let mut all_params: Vec<rusqlite::types::Value> = Vec::new();
+                let combined_where = if ascii_toks.is_empty() {
+                    all_params.extend(gram_params);
+                    cjk_where
+                } else {
+                    let mut ascii_groups = Vec::new();
+                    for tok in &ascii_toks {
+                        let pat = format!("%{}%", escape_like_term(tok));
+                        let per_field: Vec<String> = SEARCHABLE_PAPER_LIKE_FIELDS
+                            .iter()
+                            .map(|field| {
+                                format!("LOWER(COALESCE({field}, '')) LIKE LOWER(?) ESCAPE '\\'")
+                            })
+                            .collect();
+                        for _ in SEARCHABLE_PAPER_LIKE_FIELDS {
+                            all_params.push(pat.clone().into());
+                        }
+                        ascii_groups.push(format!("({})", per_field.join(" OR ")));
+                    }
+                    all_params.extend(gram_params);
+                    format!("(({}) AND {cjk_where})", ascii_groups.join(" AND "))
+                };
+                all_params.extend(filter_vals.clone());
+                all_params.push(flags.limit.into());
+                let sql = format!(
+                    "SELECT COALESCE(p.zotero_key,''), COALESCE(p.title,''), COALESCE(p.first_author,''), \
+                     COALESCE(CAST(p.year AS TEXT),''), COALESCE(p.journal,''), COALESCE(p.domain,''), \
+                     COALESCE(substr(p.abstract, 1, 300),''), COALESCE(p.ocr_status,''), \
+                     (SELECT COUNT(*) FROM body_units b WHERE b.paper_id = p.zotero_key AND b.indexable = 1) \
+                     FROM papers p \
+                     WHERE {combined_where}{filter_clause} ORDER BY p.year DESC LIMIT ?"
+                );
+                if let Ok(mut st) = conn.prepare(&sql) {
+                    if let Ok(rows) = st.query_map(params_from_iter(all_params), |r| {
+                        let abs: String = r.get(6)?;
+                        let body_cnt: i64 = r.get::<_, i64>(8).unwrap_or(0);
+                        Ok(json!({
+                            "zotero_key": r.get::<_, String>(0)?,
+                            "title": r.get::<_, String>(1)?,
+                            "first_author": r.get::<_, String>(2)?,
+                            "year": r.get::<_, String>(3)?,
+                            "journal": r.get::<_, String>(4)?,
+                            "domain": r.get::<_, String>(5)?,
+                            "abstract": abs,
+                            "score": 0.0,
+                            "text": abs,
+                            "heading": "",
+                            "source": "fts",
+                            "fulltext_available": body_cnt > 0,
+                            "body_units_count": body_cnt,
+                            "ocr_status": r.get::<_, String>(7)?,
+                        }))
+                    }) {
+                        if let Ok(v) = rows.collect::<Result<Vec<_>, _>>() {
+                            matches = v;
+                        }
+                    }
+                }
+            }
         }
     }
-    let matches = results.unwrap_or_default();
-    if matches.is_empty() && python_available {
+
+    // Level 1: Safe phrase-quoted AND FTS5 (preserves hyphenated terms like "PD-1", "COVID-19", "T2-weighted").
+    if matches.is_empty() && !toks.is_empty() && !query_has_cjk {
+        let and_expr = toks
+            .iter()
+            .map(|t| quote_fts_token(t))
+            .collect::<Vec<_>>()
+            .join(" ");
+        if let Ok(hits) = run_fts(&and_expr, "", &[]) {
+            matches = hits;
+        }
+    }
+
+    // Level 1b (Author+Year / Term+Year native fast-path — PF-P1-20a):
+    // `year` lives on `papers.year` (not indexed in `paper_fts`), so queries like
+    // `Balint 2013` or `Huang 2020` split out 4-digit year tokens and combine
+    // native FTS5 on the remaining tokens with `CAST(p.year AS INTEGER) = ?`.
+    if matches.is_empty() && toks.len() >= 2 && !query_has_cjk {
+        let mut years = Vec::new();
+        let mut non_years = Vec::new();
+        for tok in &toks {
+            if let Some(y) = parse_standalone_year_token(tok) {
+                years.push(y);
+            } else {
+                non_years.push(tok.as_str());
+            }
+        }
+        if years.len() == 1 && !non_years.is_empty() {
+            let non_year_expr = non_years
+                .iter()
+                .map(|t| quote_fts_token(t))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let yparam = [rusqlite::types::Value::Integer(years[0])];
+            if let Ok(hits) = run_fts(&non_year_expr, " AND CAST(p.year AS INTEGER) = ?", &yparam) {
+                matches = hits;
+            }
+        }
+    }
+
+    // Level 2: Raw FTS5 (for explicit user operators like `cartil*` or `NEAR`, when no CJK and no hyphen).
+    if matches.is_empty() && !query_has_cjk && !flags.query.contains('-') {
+        if let Ok(hits) = run_fts(&flags.query, "", &[]) {
+            matches = hits;
+        }
+    }
+
+    // Level 3: Cross-field LIKE (handles pure year queries like `2013`, DOI substrings, author+year fallback).
+    if matches.is_empty() && !toks.is_empty() {
+        if let Ok(hits) = run_like(&toks) {
+            matches = hits;
+        }
+    }
+
+    // Level 4: Safe phrase-quoted OR FTS5 fallback for multi-token non-CJK queries (matching Python fts.py).
+    if matches.is_empty() && toks.len() >= 2 && !query_has_cjk {
+        let or_expr = toks
+            .iter()
+            .map(|t| quote_fts_token(t))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        if let Ok(hits) = run_fts(&or_expr, "", &[]) {
+            matches = hits;
+        }
+    }
+
+    if matches.is_empty() && python_available && flags.org_folder.is_none() {
         return None;
     }
 
@@ -1362,6 +1744,7 @@ pub fn try_handle_search_cli(
             "count": matches.len(),
             "filters_applied": {
                 "domain": flags.domain,
+                "org_folder": flags.org_folder,
                 "year_from": flags.year_from,
                 "year_to": flags.year_to,
                 "ocr": flags.ocr,
@@ -1397,6 +1780,7 @@ pub fn try_handle_retrieve_cli(
     let mut offset: i64 = 0;
     let mut paper_key: Option<String> = None;
     let mut domain: Option<String> = None;
+    let mut org_folder: Option<String> = None;
     let mut evidence_type: Option<String> = None;
     let mut deep = false;
     let mut json_out = false;
@@ -1433,6 +1817,13 @@ pub fn try_handle_retrieve_cli(
             }
             s if s.starts_with("--domain=") => {
                 domain = Some(s.strip_prefix("--domain=")?.trim().to_string());
+            }
+            "--org-folder" => {
+                i += 1;
+                org_folder = Some(argv.get(i)?.trim().to_string());
+            }
+            s if s.starts_with("--org-folder=") => {
+                org_folder = Some(s.strip_prefix("--org-folder=")?.trim().to_string());
             }
             "--evidence-type" => {
                 i += 1;
@@ -1498,7 +1889,7 @@ pub fn try_handle_retrieve_cli(
         .get("data")
         .and_then(|d| d.get("data"))
         .unwrap_or(&resp["data"]);
-    let hits = inner
+    let mut hits = inner
         .get("hits")
         .or_else(|| inner.get("matches"))
         .or_else(|| inner.get("metadata").and_then(|m| m.get("hits")))
@@ -1506,6 +1897,44 @@ pub fn try_handle_retrieve_cli(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    if let Some(ref of) = org_folder {
+        if !of.is_empty() {
+            let pf_db = resolve_engine_dir(vault).join("indexes").join("paperforge.db");
+            let allowed: std::collections::HashSet<String> = open_readonly_db(&pf_db)
+                .map(|conn| {
+                    let fids = crate::org_ops::resolve_matching_folder_ids(&conn, of);
+                    if fids.is_empty() {
+                        return std::collections::HashSet::new();
+                    }
+                    let placeholders = vec!["?"; fids.len()].join(",");
+                    let sql = format!(
+                        "SELECT DISTINCT om.paper_key FROM org_memberships om \
+                         JOIN org_folders ofld ON ofld.id = om.folder_id \
+                         WHERE om.folder_id IN ({placeholders})"
+                    );
+                    let params: Vec<rusqlite::types::Value> =
+                        fids.into_iter().map(Into::into).collect();
+                    conn.prepare(&sql)
+                        .and_then(|mut st| {
+                            let rows = st.query_map(params_from_iter(params), |r| {
+                                r.get::<_, String>(0)
+                            })?;
+                            Ok(rows.flatten().collect())
+                        })
+                        .unwrap_or_default()
+                })
+                .unwrap_or_default();
+            hits.retain(|h| {
+                let k = h
+                    .get("paper_id")
+                    .or_else(|| h.get("doc_id"))
+                    .or_else(|| h.get("zotero_key"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                allowed.contains(k)
+            });
+        }
+    }
     let mut data = json!({
         "query": query,
         "matches": hits,
@@ -1528,6 +1957,11 @@ pub fn try_handle_retrieve_cli(
     if let Some(ref d) = domain {
         if !d.is_empty() {
             data["domain"] = json!(d);
+        }
+    }
+    if let Some(ref of) = org_folder {
+        if !of.is_empty() {
+            data["org_folder"] = json!(of);
         }
     }
     let out = pf_ok("retrieve", data);
@@ -3170,6 +3604,76 @@ mod table_columns_tests {
             auto_items.iter().any(|item| item["id"] == "config.migrate_v2"),
             "expected config.migrate_v2 in {auto_items:?}"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_search_handles_author_year_hyphenated_and_cjk_without_python_fallback() {
+        let dir = uniq_dir("search-fts-parity");
+        let idx_dir = dir.join(".paperforge").join("indexes");
+        fs::create_dir_all(&idx_dir).unwrap();
+        let db_path = idx_dir.join("paperforge.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            crate::index_ops::ensure_schema(&conn).unwrap();
+            conn.execute_batch(
+                "INSERT INTO papers (zotero_key, citation_key, title, first_author, authors_json, abstract, journal, year, domain, collection_path, collections_json, has_pdf, ocr_status)
+                 VALUES
+                   ('BAL2013', 'balint_electrical', 'Electrical stimulation for cartilage tissue engineering', 'Balint, Richard', '[\"Balint, Richard\"]', 'Low-frequency T2-weighted MRI and PD-1 signaling.', 'Tissue Eng Part B', 2013, '骨科', '骨科/电刺激软骨修复综述/1', '[\"骨科/电刺激软骨修复综述/1\"]', 1, 'pending'),
+                   ('HUA2020', 'huang_piezo', 'Piezoelectric hydrogels for osteochondral repair', 'Huang, Wei', '[\"Huang, Wei\"]', 'Electromagnetic IL-6 modulation in articular cartilage.', 'Bioactive Materials', 2020, '骨科', '骨科/电刺激软骨修复综述/1', '[\"骨科/电刺激软骨修复综述/1\"]', 1, 'pending'),
+                   ('BAL2019', 'balint_other', 'Unrelated follow-up study', 'Balint, Richard', '[\"Balint, Richard\"]', 'Different year.', 'J Biomech', 2019, '骨科', '骨科/其他', '[\"骨科/其他\"]', 1, 'pending');",
+            )
+            .unwrap();
+        }
+
+        // 1. Author + Year (`Balint 2013`) must hit native Rust FTS5 (even when python_available = true!)
+        //    and return ONLY the 2013 paper, NOT the 2019 paper!
+        let (rc1, out1, _) = try_handle_search_cli(
+            &dir,
+            &["search".into(), "Balint 2013".into(), "--json".into()],
+            true,
+        )
+        .expect("Balint 2013 must NOT fall back to Python");
+        assert_eq!(rc1, 0);
+        let v1: Value = serde_json::from_str(&out1).unwrap();
+        assert_eq!(v1["data"]["count"], 1, "v1={v1}");
+        assert_eq!(v1["data"]["matches"][0]["zotero_key"], "BAL2013");
+
+        // 2. Author + Year (`Huang 2020`)
+        let (rc2, out2, _) = try_handle_search_cli(
+            &dir,
+            &["search".into(), "Huang 2020".into(), "--json".into()],
+            true,
+        )
+        .expect("Huang 2020 must NOT fall back to Python");
+        assert_eq!(rc2, 0);
+        let v2: Value = serde_json::from_str(&out2).unwrap();
+        assert_eq!(v2["data"]["count"], 1, "v2={v2}");
+        assert_eq!(v2["data"]["matches"][0]["zotero_key"], "HUA2020");
+
+        // 3. Hyphenated biomedical terms (`T2-weighted`, `PD-1`, `IL-6`)
+        let (rc3, out3, _) = try_handle_search_cli(
+            &dir,
+            &["search".into(), "T2-weighted PD-1".into(), "--json".into()],
+            true,
+        )
+        .expect("hyphenated query must hit native FTS5");
+        assert_eq!(rc3, 0);
+        let v3: Value = serde_json::from_str(&out3).unwrap();
+        assert_eq!(v3["data"]["count"], 1, "v3={v3}");
+        assert_eq!(v3["data"]["matches"][0]["zotero_key"], "BAL2013");
+
+        // 4. CJK collection_path query (`电刺激`) hits natively without Python fallback!
+        let (rc4, out4, _) = try_handle_search_cli(
+            &dir,
+            &["search".into(), "电刺激".into(), "--json".into()],
+            true,
+        )
+        .expect("CJK query must hit natively");
+        assert_eq!(rc4, 0);
+        let v4: Value = serde_json::from_str(&out4).unwrap();
+        assert_eq!(v4["data"]["count"], 2, "v4={v4}");
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

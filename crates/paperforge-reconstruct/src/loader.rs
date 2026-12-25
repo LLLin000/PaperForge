@@ -38,6 +38,107 @@ static PMC_DOI_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?is)<article-id[^>]*pub-id-type=["']doi["'][^>]*>(.*?)</article-id>"#).unwrap()
 });
 static XML_TAG_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<[^>]+>").unwrap());
+static HEADING_NUM_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^\s*(?:(?:[ivx]+|\d+(?:\.\d+)*|[a-z])[\.\):、\s]+|第[一二三四五六七八九十0-9]+[章节部分][\s、.]*)").unwrap()
+});
+static AUTHOR_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:\b[A-Z][a-zA-Z'\-]+(?:\s+[A-Z]\.?){0,2}\s+[A-Z][a-zA-Z'\-]+\s*(?:\d+(?:\s*,\s*\d+)*|[*†‡✉§]+|[a-f](?:\s*,\s*[a-f])+)?|(?:MD|PhD|M\.D\.|Ph\.D\.|DPhil|MSc)\b)").unwrap()
+});
+static INLINE_AUTHOR_START_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\s+(?:[A-Z][a-z]+(?:\s+[A-Z]\.?)?\s+[A-Z][a-zA-Z\-]+\s*(?:\d+(?:,\s*\d+)*|[*†‡✉]+)?\s*,\s*){2,}[A-Z][a-z]+").unwrap()
+});
+
+fn normalize_heading_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = HEADING_NUM_PREFIX_RE.replace(trimmed, "");
+    stripped
+        .trim()
+        .trim_end_matches([':', '：', '.', '。'])
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+fn looks_like_author_list(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let lower = t.to_ascii_lowercase();
+    if lower.contains("department of ")
+        || lower.contains("university")
+        || lower.contains("hospital")
+        || lower.contains("correspondence")
+        || lower.contains('@')
+        || lower.contains("orcid")
+    {
+        return true;
+    }
+    let comma_count = t.matches(',').count() + t.matches('·').count() + t.matches('•').count();
+    let author_hits = AUTHOR_TOKEN_RE.find_iter(t).count();
+    if comma_count >= 2 && author_hits >= 3 {
+        return true;
+    }
+    if (t.contains('*')
+        || t.contains('†')
+        || t.contains('‡')
+        || t.contains("MD")
+        || t.contains("PhD"))
+        && comma_count >= 1
+        && author_hits >= 2
+    {
+        return true;
+    }
+    // Many comma-separated short capitalized name segments (e.g. "Wei Zhang, Li Wang, Ming Chen, ...")
+    let segments: Vec<&str> = t
+        .split([',', ';', '•', '|'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if segments.len() >= 4 {
+        let name_like = segments
+            .iter()
+            .filter(|seg| {
+                let words: Vec<&str> = seg
+                    .trim_start_matches("and ")
+                    .trim_start_matches("& ")
+                    .split_whitespace()
+                    .collect();
+                (1..=4).contains(&words.len())
+                    && words.iter().all(|w| {
+                        w.chars().next().is_some_and(|c| {
+                            c.is_uppercase() || c.is_ascii_digit() || matches!(c, '*' | '†' | '‡')
+                        })
+                    })
+            })
+            .count();
+        if name_like * 100 >= segments.len() * 65 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Strip accidentally concatenated trailing author list from a single title block
+/// (e.g. `"Cartilage Repair Study Wei Zhang 1, Li Wang 1, Ming Chen 2, ..."`).
+fn strip_trailing_authors_from_title(raw: &str) -> (String, Vec<String>) {
+    let t = raw.trim();
+    if let Some(m) = INLINE_AUTHOR_START_RE.find(t) {
+        let prefix = t[..m.start()].trim();
+        let suffix = t[m.start()..].trim();
+        if prefix.chars().count() >= 12 && looks_like_author_list(suffix) {
+            let parsed_authors: Vec<String> = suffix
+                .split([',', ';', '•', '|'])
+                .map(|s| s.trim().trim_start_matches("and ").trim())
+                .filter(|s| !s.is_empty() && s.len() < 80)
+                .map(ToOwned::to_owned)
+                .collect();
+            return (prefix.to_string(), parsed_authors);
+        }
+    }
+    (t.to_string(), Vec::new())
+}
 
 fn read_json_opt(path: &Path) -> Option<Value> {
     let content = fs::read_to_string(path).ok()?;
@@ -643,15 +744,149 @@ pub fn load_and_reconstruct(bundle_dir: &Path, opts: &LoadOptions) -> Result<Doc
                 .unwrap_or("paper")
                 .to_string()
         });
-    let mut title_src = blocks
+
+    let is_title_role = |r: &str| matches!(r, "paper_title" | "doc_title" | "title");
+    let mut title_block_ids: Vec<String> = Vec::new();
+    let explicit_title_blocks: Vec<usize> = blocks
         .iter()
-        .find(|b| b.role == "paper_title")
-        .map(|b| b.text.clone())
-        .unwrap_or_else(|| doc_id.clone());
+        .enumerate()
+        .filter(|(_, b)| is_title_role(&b.role) && !b.text.trim().is_empty())
+        .map(|(i, _)| i)
+        .collect();
+
+    let mut extracted_title_authors: Vec<String> = Vec::new();
+    let mut title_src = if !explicit_title_blocks.is_empty() {
+        let first_page = blocks[explicit_title_blocks[0]].page;
+        let same_page_title_idxs: Vec<usize> = explicit_title_blocks
+            .iter()
+            .copied()
+            .filter(|&i| blocks[i].page == first_page)
+            .collect();
+        let max_title_font = same_page_title_idxs
+            .iter()
+            .filter(|&&i| !looks_like_author_list(&blocks[i].text))
+            .map(|&i| blocks[i].font_size)
+            .fold(0.0_f64, f64::max);
+
+        let mut parts: Vec<String> = Vec::new();
+        let mut demote_to_authors: Vec<usize> = Vec::new();
+        for &i in &same_page_title_idxs {
+            let txt = blocks[i].text.trim();
+            let smaller_than_title = max_title_font > 0.0
+                && blocks[i].font_size > 0.0
+                && blocks[i].font_size < max_title_font * 0.82;
+            if !parts.is_empty() && (looks_like_author_list(txt) || smaller_than_title) {
+                demote_to_authors.push(i);
+                continue;
+            }
+            if parts.is_empty() && looks_like_author_list(txt) && same_page_title_idxs.len() > 1 {
+                demote_to_authors.push(i);
+                continue;
+            }
+            let (clean_part, inline_authors) = strip_trailing_authors_from_title(txt);
+            if !inline_authors.is_empty() {
+                extracted_title_authors.extend(inline_authors);
+            }
+            title_block_ids.push(blocks[i].block_id.clone());
+            parts.push(clean_part);
+        }
+        for i in demote_to_authors {
+            blocks[i].role = "author_block".to_string();
+        }
+        let joined = parts.join(" ");
+        let (final_title, inline_authors) = strip_trailing_authors_from_title(&joined);
+        if !inline_authors.is_empty() && extracted_title_authors.is_empty() {
+            extracted_title_authors.extend(inline_authors);
+        }
+        final_title
+    } else if let Some(meta_title) = resolved
+        .get("title")
+        .or_else(|| resolved.get("metadata").and_then(|m| m.get("title")))
+        .and_then(Value::as_str)
+        .map(clean_text)
+        .filter(|t| !t.is_empty() && t != &doc_id)
+    {
+        meta_title
+    } else {
+        // Fallback: select prominent page-1 title block before falling back to raw folder `doc_id` (`TC-11`).
+        let (_, ph1) = page_sizes.get(&1).copied().unwrap_or((595.276, 790.866));
+        let is_non_title_chrome = |txt: &str| -> bool {
+            let l = txt.trim().to_ascii_lowercase();
+            l.starts_with("http://")
+                || l.starts_with("https://")
+                || l.starts_with("doi:")
+                || l.starts_with("10.")
+                || l.contains('@')
+                || l.starts_with('©')
+                || l.starts_with("copyright")
+                || l.starts_with("keywords")
+                || l.starts_with("abstract")
+                || l.starts_with("received")
+                || l.starts_with("accepted")
+                || l.starts_with("published")
+                || l.contains("check for updates")
+                || matches!(
+                    l.as_str(),
+                    "article"
+                        | "original article"
+                        | "research article"
+                        | "review"
+                        | "review article"
+                        | "open access"
+                        | "communication"
+                        | "short communication"
+                        | "letter"
+                )
+        };
+        let best_idx = blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| {
+                let len = b.text.chars().count();
+                b.page == 1
+                    && b.rect.y0 < ph1 * 0.45
+                    && (12..=320).contains(&len)
+                    && !matches!(
+                        b.role.as_str(),
+                        "abstract_body"
+                            | "abstract_heading"
+                            | "figure_asset"
+                            | "figure_caption"
+                            | "figure_inner_text"
+                            | "table_asset"
+                            | "table_caption"
+                            | "reference_item"
+                            | "reference_entry"
+                            | "author_block"
+                            | "footnote"
+                    )
+                    && !is_non_title_chrome(&b.text)
+                    && (b.font_size >= 1.2 * body_median || b.role == "section_heading")
+            })
+            .max_by(|(_, a), (_, b)| {
+                a.font_size
+                    .partial_cmp(&b.font_size)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| {
+                        b.rect
+                            .y0
+                            .partial_cmp(&a.rect.y0)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+            })
+            .map(|(i, _)| i);
+        if let Some(ti) = best_idx {
+            blocks[ti].role = "paper_title".to_string();
+            title_block_ids.push(blocks[ti].block_id.clone());
+            blocks[ti].text.clone()
+        } else {
+            doc_id.clone()
+        }
+    };
     let mut doi: Option<String> = None;
     let mut year: Option<String> = None;
     let mut journal: Option<String> = None;
-    let mut authors: Vec<String> = Vec::new();
+    let mut authors: Vec<String> = extracted_title_authors;
     let mut keywords: Vec<String> = Vec::new();
 
     for b in blocks.iter().filter(|b| b.page == 1) {
@@ -675,11 +910,14 @@ pub fn load_and_reconstruct(bundle_dir: &Path, opts: &LoadOptions) -> Result<Doc
             }
         } else if matches!(b.role.as_str(), "author_block" | "frontmatter_noise")
             && authors.is_empty()
-            && (b.text.contains("MD") || b.text.contains("PhD") || b.text.contains('•'))
-            && b.text.len() < 360
+            && (b.role == "author_block"
+                || b.text.contains("MD")
+                || b.text.contains("PhD")
+                || b.text.contains('•'))
+            && b.text.len() < 800
         {
-            for part in b.text.split(['•', '|']) {
-                let p = part.trim();
+            for part in b.text.split(['•', '|', ',', ';']) {
+                let p = part.trim().trim_start_matches("and ").trim();
                 if !p.is_empty() && !p.to_ascii_lowercase().contains("doi") && p.len() < 80 {
                     authors.push(p.to_string());
                 }
@@ -713,7 +951,7 @@ pub fn load_and_reconstruct(bundle_dir: &Path, opts: &LoadOptions) -> Result<Doc
         }
     }
 
-    let title_trans = lookup_trans(&title_src);
+    let title_trans = lookup_with_ctx(&title_src, "title", "", "", &title_block_ids);
     if title_trans.is_some() {
         stats.translated_nodes += 1;
     }
@@ -986,6 +1224,11 @@ pub fn load_and_reconstruct(bundle_dir: &Path, opts: &LoadOptions) -> Result<Doc
     let mut pending_callout_subhead: Option<BilingualText> = None;
     let mut active_callout_kind: Option<&'static str> = None;
     let mut in_callout_bullets = false;
+    // Track constituent `(block_id, text, section_context)` segments per paragraph ID
+    // so merged paragraphs (`model_merged_paragraphs`) can match/concatenate segment
+    // translations and batched `<p>...</p>` cache entries cleanly (`PF-P1-22`).
+    let mut para_segments: HashMap<String, Vec<(String, String, String)>> = HashMap::new();
+    let mut dynamic_sec_contexts: HashSet<String> = all_contexts.iter().cloned().collect();
 
     for (bi, b) in blocks.iter().enumerate() {
         let next_is_callout = blocks
@@ -1051,7 +1294,6 @@ pub fn load_and_reconstruct(bundle_dir: &Path, opts: &LoadOptions) -> Result<Doc
                 pending_callout_subhead = None;
                 in_callout_bullets = false;
                 in_references = false;
-                sec_seq += 1;
                 let default_lvl = match b.role.as_str() {
                     "subsection_heading" => 2,
                     "subsubsection_heading" => 3,
@@ -1067,18 +1309,68 @@ pub fn load_and_reconstruct(bundle_dir: &Path, opts: &LoadOptions) -> Result<Doc
                 if tr.is_some() {
                     stats.translated_nodes += 1;
                 }
-                sections.push(SectionNode {
-                    id: format!("sec-{sec_seq}"),
-                    level: b.heading_level.unwrap_or(default_lvl).clamp(1, 3),
-                    title: BilingualText::new(b.text.clone(), tr),
-                    provenance: Provenance {
-                        page: b.page,
-                        block_ids: vec![b.block_id.clone()],
-                        bbox: b.rect.as_array(),
-                    },
-                    elements: Vec::new(),
-                    subsections: Vec::new(),
-                });
+                let sec_title_ctx = b.text.trim().chars().take(80).collect::<String>();
+                if !sec_title_ctx.is_empty() {
+                    dynamic_sec_contexts.insert(sec_title_ctx);
+                }
+                let new_title = BilingualText::new(b.text.clone(), tr);
+                let new_level = b.heading_level.unwrap_or(default_lvl).clamp(1, 3);
+                let new_norm_en = normalize_heading_key(&new_title.source);
+                let new_norm_zh = new_title
+                    .translated
+                    .as_deref()
+                    .map(normalize_heading_key)
+                    .unwrap_or_default();
+
+                // Deduplicate synthetic `Introduction / 引言` (or empty duplicate heading)
+                // when followed by real `1. Introduction` / `1. 引言` so we never emit
+                // both `引言` and `1. 引言`.
+                let mut merged_into_prev = false;
+                if let Some(prev) = sections.last_mut() {
+                    let prev_norm_en = normalize_heading_key(&prev.title.source);
+                    let prev_norm_zh = prev
+                        .title
+                        .translated
+                        .as_deref()
+                        .map(normalize_heading_key)
+                        .unwrap_or_default();
+                    let same_heading = (!new_norm_en.is_empty() && new_norm_en == prev_norm_en)
+                        || (!new_norm_zh.is_empty() && new_norm_zh == prev_norm_zh)
+                        || (new_norm_en == "引言" && prev_norm_zh == "引言")
+                        || (new_norm_en == "introduction" && prev_norm_en == "introduction");
+                    let prev_is_synthetic = prev.provenance.block_ids.is_empty();
+                    let prev_only_callouts_or_empty = prev
+                        .elements
+                        .iter()
+                        .all(|el| matches!(el, BodyElement::Callout { .. }));
+                    if (prev_is_synthetic && (same_heading || prev_only_callouts_or_empty))
+                        || (prev.elements.is_empty() && prev.subsections.is_empty() && same_heading)
+                    {
+                        prev.level = new_level;
+                        prev.title = new_title.clone();
+                        prev.provenance = Provenance {
+                            page: b.page,
+                            block_ids: vec![b.block_id.clone()],
+                            bbox: b.rect.as_array(),
+                        };
+                        merged_into_prev = true;
+                    }
+                }
+                if !merged_into_prev {
+                    sec_seq += 1;
+                    sections.push(SectionNode {
+                        id: format!("sec-{sec_seq}"),
+                        level: new_level,
+                        title: new_title,
+                        provenance: Provenance {
+                            page: b.page,
+                            block_ids: vec![b.block_id.clone()],
+                            bbox: b.rect.as_array(),
+                        },
+                        elements: Vec::new(),
+                        subsections: Vec::new(),
+                    });
+                }
             }
             "reference_item" | "reference_entry" => {
                 last_body_block = None;
@@ -1154,26 +1446,81 @@ pub fn load_and_reconstruct(bundle_dir: &Path, opts: &LoadOptions) -> Result<Doc
                 }
 
                 if should_stitch {
+                    let cur_sec_title = cur_sec.title.source.trim().to_string();
+                    let cur_sec_ctx = if !b.section_context.is_empty() {
+                        b.section_context.clone()
+                    } else {
+                        cur_sec_title
+                    };
                     if let Some(BodyElement::Paragraph {
-                        text, provenance, ..
+                        id,
+                        text,
+                        provenance,
                     }) = cur_sec.elements.last_mut()
                     {
-                        if text.source.ends_with('-') {
+                        if text.source.ends_with('-')
+                            && b.text.chars().next().is_some_and(|c| c.is_lowercase())
+                        {
                             text.source.pop();
                             text.source.push_str(&b.text);
                         } else {
                             text.source.push(' ');
                             text.source.push_str(&b.text);
                         }
-                        if let Some(merged_tr) = lookup_trans(&text.source) {
+                        provenance.block_ids.push(b.block_id.clone());
+                        let segs = para_segments.entry(id.clone()).or_default();
+                        segs.push((b.block_id.clone(), b.text.clone(), cur_sec_ctx.clone()));
+
+                        let had_trans = text.translated.is_some();
+                        if let Some(merged_tr) = lookup_with_ctx(
+                            &text.source,
+                            "paragraph",
+                            &cur_sec_ctx,
+                            "",
+                            &provenance.block_ids,
+                        ) {
                             text.translated = Some(merged_tr);
-                        } else if let Some(part_tr) = lookup_trans(&b.text) {
-                            match &mut text.translated {
-                                Some(existing) => existing.push_str(&part_tr),
-                                None => text.translated = Some(part_tr),
+                        } else {
+                            // Try looking up every constituent segment cleanly and concatenating.
+                            let mut seg_trs: Vec<String> = Vec::with_capacity(segs.len());
+                            let mut all_found = !segs.is_empty();
+                            for (sid, stxt, sctx) in segs.iter() {
+                                let eff_ctx = if sctx.is_empty() {
+                                    cur_sec_ctx.as_str()
+                                } else {
+                                    sctx.as_str()
+                                };
+                                if let Some(hit) = lookup_with_ctx(
+                                    stxt,
+                                    "paragraph",
+                                    eff_ctx,
+                                    "",
+                                    std::slice::from_ref(sid),
+                                ) {
+                                    seg_trs.push(hit);
+                                } else {
+                                    all_found = false;
+                                    break;
+                                }
+                            }
+                            if all_found {
+                                text.translated = Some(seg_trs.concat());
+                            } else if let Some(part_tr) = lookup_with_ctx(
+                                &b.text,
+                                "paragraph",
+                                &cur_sec_ctx,
+                                "",
+                                std::slice::from_ref(&b.block_id),
+                            ) {
+                                match &mut text.translated {
+                                    Some(existing) => existing.push_str(&part_tr),
+                                    None => text.translated = Some(part_tr),
+                                }
                             }
                         }
-                        provenance.block_ids.push(b.block_id.clone());
+                        if !had_trans && text.translated.is_some() {
+                            stats.translated_nodes += 1;
+                        }
                         if provenance.page == b.page {
                             let old_r = Rect::new(
                                 provenance.bbox[0],
@@ -1190,18 +1537,28 @@ pub fn load_and_reconstruct(bundle_dir: &Path, opts: &LoadOptions) -> Result<Doc
                 }
 
                 para_seq += 1;
+                let para_id = format!("p-{para_seq}");
+                let eff_ctx = if !b.section_context.is_empty() {
+                    b.section_context.clone()
+                } else {
+                    cur_sec.title.source.trim().to_string()
+                };
                 let tr = lookup_with_ctx(
                     &b.text,
                     "paragraph",
-                    &b.section_context,
+                    &eff_ctx,
                     "",
                     std::slice::from_ref(&b.block_id),
                 );
                 if tr.is_some() {
                     stats.translated_nodes += 1;
                 }
+                para_segments.insert(
+                    para_id.clone(),
+                    vec![(b.block_id.clone(), b.text.clone(), eff_ctx)],
+                );
                 cur_sec.elements.push(BodyElement::Paragraph {
-                    id: format!("p-{para_seq}"),
+                    id: para_id,
                     text: BilingualText::new(b.text.clone(), tr),
                     provenance: Provenance {
                         page: b.page,
@@ -1323,6 +1680,208 @@ pub fn load_and_reconstruct(bundle_dir: &Path, opts: &LoadOptions) -> Result<Doc
                 }
             }
             _ => {}
+        }
+    }
+
+    // Post-pass: recover translations for paragraphs (including `model_merged_paragraphs`)
+    // that were translated by `paperforge-trans` inside `<p>...</p>\n<p>...</p>` batch tasks
+    // or under dynamic section heading contexts (`PF-P1-22`).
+    if !trans_lookup.is_empty() {
+        let mut ctx_vec: Vec<String> = dynamic_sec_contexts.into_iter().collect();
+        ctx_vec.sort();
+        let ctx_refs: Vec<&str> = ctx_vec.iter().map(String::as_str).collect();
+
+        for sec in &mut sections {
+            let sec_ctx = sec.title.source.trim().to_string();
+            let mut local_ctxs: Vec<&str> = Vec::with_capacity(ctx_refs.len() + 2);
+            if !sec_ctx.is_empty() {
+                local_ctxs.push(sec_ctx.as_str());
+            }
+            local_ctxs.extend(ctx_refs.iter().copied());
+            local_ctxs.push("");
+
+            // First try dynamic section-title context on any single/merged untranslated paragraph.
+            for el in &mut sec.elements {
+                if let BodyElement::Paragraph {
+                    id,
+                    text,
+                    provenance,
+                } = el
+                {
+                    if text.translated.is_some() {
+                        continue;
+                    }
+                    for &ctx in &local_ctxs {
+                        if let Some(hit) = trans_lookup.lookup(&text.source, "paragraph", ctx, "") {
+                            text.translated = Some(hit);
+                            stats.translated_nodes += 1;
+                            break;
+                        }
+                    }
+                    if text.translated.is_none() {
+                        if let Some(segs) = para_segments.get(id) {
+                            if segs.len() > 1 {
+                                let mut parts: Vec<String> = Vec::with_capacity(segs.len());
+                                let mut ok = true;
+                                for (_, stxt, _) in segs {
+                                    let mut found = None;
+                                    for &ctx in &local_ctxs {
+                                        if let Some(h) =
+                                            trans_lookup.lookup(stxt, "paragraph", ctx, "")
+                                        {
+                                            found = Some(h);
+                                            break;
+                                        }
+                                    }
+                                    if let Some(h) = found {
+                                        parts.push(h);
+                                    } else {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                                if ok && !parts.is_empty() {
+                                    text.translated = Some(parts.concat());
+                                    stats.translated_nodes += 1;
+                                }
+                            } else if let Some(hit) =
+                                trans_lookup.lookup_block_ids(&provenance.block_ids)
+                            {
+                                text.translated = Some(hit);
+                                stats.translated_nodes += 1;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Second: probe `<p>...</p>\n<p>...</p>` batch windows over contiguous paragraph runs.
+            let mut idx = 0usize;
+            while idx < sec.elements.len() {
+                if !matches!(sec.elements[idx], BodyElement::Paragraph { .. }) {
+                    idx += 1;
+                    continue;
+                }
+                let run_start = idx;
+                while idx < sec.elements.len()
+                    && matches!(sec.elements[idx], BodyElement::Paragraph { .. })
+                {
+                    idx += 1;
+                }
+                let run_end = idx;
+                let has_missing = (run_start..run_end).any(|i| {
+                    matches!(
+                        &sec.elements[i],
+                        BodyElement::Paragraph { text, .. } if text.translated.is_none()
+                    )
+                });
+                if !has_missing {
+                    continue;
+                }
+
+                // (a) Paragraph-level batch windows (2..=10)
+                let run_len = run_end - run_start;
+                for w_start in 0..run_len {
+                    let max_w = (run_len - w_start).min(10);
+                    for w_len in (2..=max_w).rev() {
+                        let any_missing = (w_start..w_start + w_len).any(|off| {
+                            matches!(
+                                &sec.elements[run_start + off],
+                                BodyElement::Paragraph { text, .. } if text.translated.is_none()
+                            )
+                        });
+                        if !any_missing {
+                            continue;
+                        }
+                        let seg_slices: Vec<&str> = (w_start..w_start + w_len)
+                            .filter_map(|off| match &sec.elements[run_start + off] {
+                                BodyElement::Paragraph { text, .. } => Some(text.source.as_str()),
+                                _ => None,
+                            })
+                            .collect();
+                        if let Some(parts) =
+                            trans_lookup.lookup_batch_chunk(&seg_slices, &local_ctxs)
+                        {
+                            for (off, tr) in parts.into_iter().enumerate() {
+                                if let BodyElement::Paragraph { text, .. } =
+                                    &mut sec.elements[run_start + w_start + off]
+                                {
+                                    if text.translated.is_none() {
+                                        text.translated = Some(tr);
+                                        stats.translated_nodes += 1;
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+
+                // (b) Flattened unmerged-segment batch windows (recovers merged paragraphs whose
+                //     individual blocks were batched together in `paperforge-trans`!).
+                let still_missing = (run_start..run_end).any(|i| {
+                    matches!(
+                        &sec.elements[i],
+                        BodyElement::Paragraph { text, .. } if text.translated.is_none()
+                    )
+                });
+                if still_missing {
+                    let mut flat_refs: Vec<(usize, usize, String)> = Vec::new();
+                    for elem_idx in run_start..run_end {
+                        if let BodyElement::Paragraph { id, text, .. } = &sec.elements[elem_idx] {
+                            if let Some(segs) = para_segments.get(id) {
+                                for (seg_i, (_, stxt, _)) in segs.iter().enumerate() {
+                                    flat_refs.push((elem_idx, seg_i, stxt.clone()));
+                                }
+                            } else {
+                                flat_refs.push((elem_idx, 0, text.source.clone()));
+                            }
+                        }
+                    }
+                    let mut recovered: HashMap<(usize, usize), String> = HashMap::new();
+                    for w_start in 0..flat_refs.len() {
+                        let max_w = (flat_refs.len() - w_start).min(10);
+                        for w_len in (2..=max_w).rev() {
+                            let slices: Vec<&str> = flat_refs[w_start..w_start + w_len]
+                                .iter()
+                                .map(|(_, _, s)| s.as_str())
+                                .collect();
+                            if let Some(parts) =
+                                trans_lookup.lookup_batch_chunk(&slices, &local_ctxs)
+                            {
+                                for (off, tr) in parts.into_iter().enumerate() {
+                                    let (ei, si, _) = &flat_refs[w_start + off];
+                                    recovered.entry((*ei, *si)).or_insert(tr);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    for elem_idx in run_start..run_end {
+                        if let BodyElement::Paragraph { id, text, .. } = &mut sec.elements[elem_idx]
+                        {
+                            if text.translated.is_some() {
+                                continue;
+                            }
+                            let seg_count = para_segments.get(id).map(Vec::len).unwrap_or(1);
+                            let mut pieces = Vec::with_capacity(seg_count);
+                            let mut all_ok = true;
+                            for si in 0..seg_count {
+                                if let Some(tr) = recovered.get(&(elem_idx, si)) {
+                                    pieces.push(tr.as_str());
+                                } else {
+                                    all_ok = false;
+                                    break;
+                                }
+                            }
+                            if all_ok && !pieces.is_empty() {
+                                text.translated = Some(pieces.concat());
+                                stats.translated_nodes += 1;
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 

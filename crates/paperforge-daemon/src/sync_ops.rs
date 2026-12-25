@@ -100,7 +100,72 @@ fn yaml_abstract_block(value: &str) -> Vec<String> {
     lines
 }
 
-fn render_formal_note_stub(entry: &Value) -> String {
+fn is_external_os_path(path: &str) -> bool {
+    let p = path.trim();
+    if p.starts_with('/') || p.starts_with('\\') {
+        return true;
+    }
+    let bytes = p.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'/' || bytes[2] == b'\\')
+}
+
+fn normalize_pdf_path_for_vault(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some(inner) = trimmed
+        .strip_prefix("[[")
+        .and_then(|s| s.strip_suffix("]]"))
+    {
+        let inner_trimmed = inner.trim();
+        if is_external_os_path(inner_trimmed) {
+            return inner_trimmed.replace('\\', "/");
+        }
+    }
+    if is_external_os_path(trimmed) {
+        return trimmed.replace('\\', "/");
+    }
+    trimmed.to_string()
+}
+
+fn yaml_impact_factor_line(entry: &Value) -> String {
+    match entry.get("impact_factor") {
+        Some(Value::Number(n)) => format!("impact_factor: {n}"),
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                "impact_factor: null".to_string()
+            } else if let Ok(v) = trimmed.parse::<f64>() {
+                if v.is_finite() {
+                    format!("impact_factor: {trimmed}")
+                } else {
+                    format!("impact_factor: {}", yaml_quote(trimmed))
+                }
+            } else {
+                format!("impact_factor: {}", yaml_quote(trimmed))
+            }
+        }
+        _ => "impact_factor: null".to_string(),
+    }
+}
+
+fn yaml_tag_line(tag: &str) -> String {
+    let trimmed = tag.trim();
+    if trimmed.is_empty() {
+        return "  - \"General\"".to_string();
+    }
+    if trimmed.chars().all(|c| c.is_ascii_digit()) {
+        format!("  - {}", yaml_quote(trimmed))
+    } else {
+        format!("  - {trimmed}")
+    }
+}
+
+fn render_formal_note_stub(entry: &Value, org_projects: &[String]) -> String {
     let s = |k: &str| entry.get(k).and_then(Value::as_str).unwrap_or("");
     let b = |k: &str| entry.get(k).and_then(Value::as_bool).unwrap_or(false);
     let str_vec = |k: &str| -> Vec<String> {
@@ -165,7 +230,16 @@ fn render_formal_note_stub(entry: &Value) -> String {
     ];
     lines.extend(yaml_list("collection_path", &collections));
     lines.extend(yaml_list("collection_tags", &collection_tags));
-    lines.push(format!("impact_factor: {}", yaml_quote(s("impact_factor"))));
+    lines.extend(yaml_list("projects", org_projects));
+    lines.push(yaml_impact_factor_line(entry));
+    lines.push(format!(
+        "impact_factor_source: {}",
+        yaml_quote(s("impact_factor_source"))
+    ));
+    lines.push(format!(
+        "journal_partition: {}",
+        yaml_quote(s("journal_partition"))
+    ));
     lines.extend(yaml_abstract_block(abstract_txt));
     lines.extend([
         format!("has_pdf: {}", if b("has_pdf") { "true" } else { "false" }),
@@ -179,7 +253,7 @@ fn render_formal_note_stub(entry: &Value) -> String {
         format!("ocr_time: {}", yaml_quote(s("ocr_time"))),
         "tags:".to_string(),
         "  - 文献阅读".to_string(),
-        format!("  - {domain}"),
+        yaml_tag_line(domain),
         "---".to_string(),
         String::new(),
         format!("# {title}"),
@@ -378,10 +452,9 @@ fn resolve_domain(item: &ZoteroItem, existing: Option<&Value>, domain_map: &Hash
         .to_string()
 }
 
-fn find_existing_workspace(lit_dir: &Path, domain: &str, key: &str) -> Option<PathBuf> {
-    let domain_dir = lit_dir.join(domain);
+fn find_workspace_in_dir(dir: &Path, key: &str) -> Option<PathBuf> {
     let prefix = format!("{key} - ");
-    let rd = fs::read_dir(domain_dir).ok()?;
+    let rd = fs::read_dir(dir).ok()?;
     for ent in rd.flatten() {
         let p = ent.path();
         if p.is_dir() {
@@ -393,6 +466,83 @@ fn find_existing_workspace(lit_dir: &Path, domain: &str, key: &str) -> Option<Pa
         }
     }
     None
+}
+
+fn find_existing_workspace(
+    vault: &Path,
+    lit_dir: &Path,
+    domain: &str,
+    key: &str,
+    existing: Option<&Value>,
+) -> Option<PathBuf> {
+    // 1. Exact domain directory match first.
+    if let Some(p) = find_workspace_in_dir(&lit_dir.join(domain), key) {
+        return Some(p);
+    }
+    // 2. Existing index entry's paper_root / main_note_path parent if still present on disk.
+    if let Some(prev) = existing {
+        if let Some(pr) = prev
+            .get("paper_root")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let cand = vault.join(pr.trim_end_matches('/'));
+            if cand.is_dir() {
+                return Some(cand);
+            }
+        }
+        if let Some(np) = prev
+            .get("main_note_path")
+            .or_else(|| prev.get("note_path"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let note_abs = vault.join(np);
+            if let Some(parent) = note_abs.parent().filter(|p| p.is_dir()) {
+                if parent != lit_dir {
+                    return Some(parent.to_path_buf());
+                }
+            }
+        }
+    }
+    // 3. Fallback across sibling domain directories so changing domain/collection formatting
+    //    never creates duplicate workspaces for the same Zotero key.
+    if let Ok(rd) = fs::read_dir(lit_dir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.is_dir() {
+                if let Some(found) = find_workspace_in_dir(&p, key) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Self-heal a legacy `<KEY> - <Title>.md` formal note inside a workspace dir to
+/// the canonical `<KEY>.md` filename (matching Python `sync.py`), preserving user edits.
+fn heal_legacy_workspace_note(ws_dir: &Path, key: &str, main_note_path: &Path) {
+    if main_note_path.exists() || !ws_dir.is_dir() {
+        return;
+    }
+    let prefix = format!("{key} - ");
+    let Ok(rd) = fs::read_dir(ws_dir) else {
+        return;
+    };
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if !p.is_file() {
+            continue;
+        }
+        if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+            if name.starts_with(&prefix) && name.ends_with(".md") && fs::rename(&p, main_note_path).is_ok() {
+                break;
+            }
+        }
+    }
 }
 
 fn normalize_rel(vault: &Path, path: &Path) -> String {
@@ -441,19 +591,23 @@ fn build_synced_entry(
     let pdf_path = item
         .main_pdf
         .as_deref()
-        .map(|p| obsidian_wikilink_for_pdf(p, vault, Some(zotero_dir), base_att_dir))
+        .map(|p| {
+            normalize_pdf_path_for_vault(&obsidian_wikilink_for_pdf(
+                p,
+                vault,
+                Some(zotero_dir),
+                base_att_dir,
+            ))
+        })
         .unwrap_or_default();
 
-    let ws_dir = find_existing_workspace(lit_dir, &domain, &item.key).unwrap_or_else(|| {
-        let slug = slugify_filename(&item.title);
-        lit_dir.join(&domain).join(format!("{} - {slug}", item.key))
-    });
-    let ws_name = ws_dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| item.key.clone());
-    let main_note_path = ws_dir.join(format!("{ws_name}.md"));
+    let ws_dir = find_existing_workspace(vault, lit_dir, &domain, &item.key, existing)
+        .unwrap_or_else(|| {
+            let slug = slugify_filename(&item.title);
+            lit_dir.join(&domain).join(format!("{} - {slug}", item.key))
+        });
+    // Canonical formal note filename shared with Python sync: `<ws_dir>/<KEY>.md`
+    let main_note_path = ws_dir.join(format!("{}.md", item.key));
     let paper_root_rel = format!("{}/", normalize_rel(vault, &ws_dir));
     let main_note_rel = normalize_rel(vault, &main_note_path);
     let ai_rel = format!("{}/", normalize_rel(vault, &ws_dir.join("ai")));
@@ -812,6 +966,22 @@ pub fn try_handle_sync_cli(
     let mut seen_keys: HashSet<String> = HashSet::new();
     let mut changed_keys: Vec<String> = Vec::new();
 
+    // Read organizer memberships from `paperforge.db` once so newly created note stubs
+    // emit the exact same `projects:` frontmatter field as `org.*` RPCs (zero race condition).
+    let org_projects_map: HashMap<String, Vec<String>> = {
+        let db_path = resolve_engine_dir(vault)
+            .join("indexes")
+            .join("paperforge.db");
+        crate::query_ops::open_readonly_db(&db_path)
+            .map(|conn| {
+                crate::org_ops::read_all_org_project_paths(&conn)
+                    .into_iter()
+                    .map(|(k, (paths, _))| (k, paths))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
     for zitem in &library.items {
         if zitem.key.is_empty() || !seen_keys.insert(zitem.key.clone()) {
             skipped += 1;
@@ -842,10 +1012,16 @@ pub fn try_handle_sync_cli(
             }
         }
 
-        // Create workspace stub + Formal Note ONLY if missing (never overwrite user edits!).
-        if !flags.selection_only && !main_note_path.exists() {
-            if fs::create_dir_all(ws_dir.join("ai")).is_ok() {
-                let md = render_formal_note_stub(&entry);
+        // Self-heal legacy `<KEY> - *.md` -> `<KEY>.md` and create Formal Note ONLY if missing
+        // (never overwrite user edits and never create duplicate notes!).
+        if !flags.selection_only {
+            heal_legacy_workspace_note(&ws_dir, &zitem.key, &main_note_path);
+            if !main_note_path.exists() && fs::create_dir_all(ws_dir.join("ai")).is_ok() {
+                let projects = org_projects_map
+                    .get(&zitem.key)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let md = render_formal_note_stub(&entry, projects);
                 if atomic_write_bytes(&main_note_path, md.as_bytes()).is_ok() {
                     notes_created += 1;
                 }
@@ -906,15 +1082,25 @@ pub fn try_handle_sync_cli(
     }
 
     if !flags.selection_only && !flags.index_only {
-        if let Err(e) = finish_post_upgrade_sync(vault, &engine, &synced_items) {
-            let err = pf_err(
-                "sync",
-                "SYNC_FAILED",
-                &e,
-                json!({ "phase": "post_upgrade_sync" }),
-                &[],
-            );
-            return Some((1, format!("{err}\n"), String::new()));
+        match finish_post_upgrade_sync(vault, &engine, &synced_items) {
+            Ok(true) => {}
+            Ok(false) => {
+                // Keep paperforge.db (`papers` + `paper_fts`) continuously synced on
+                // every normal native sync so `search` and `base-snapshot` work immediately.
+                if !synced_items.is_empty() {
+                    let _ = crate::index_ops::refresh_papers_in_db(vault, &synced_items);
+                }
+            }
+            Err(e) => {
+                let err = pf_err(
+                    "sync",
+                    "SYNC_FAILED",
+                    &e,
+                    json!({ "phase": "post_upgrade_sync" }),
+                    &[],
+                );
+                return Some((1, format!("{err}\n"), String::new()));
+            }
         }
     }
 
@@ -1366,6 +1552,109 @@ mod tests {
         let after: Value =
             serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
         assert_eq!(after["post_upgrade_sync_pending"], true);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_uses_canonical_key_filename_preserves_hierarchy_and_heals_legacy_note() {
+        let root = make_temp_dir("canonical-filename-parity");
+        let vault = root.join("vault");
+        let zdir = root.join("zotero");
+        fs::create_dir_all(vault.join(".paperforge").join("indexes")).unwrap();
+        seed_minimal_zotero(&zdir);
+
+        // Give ZOTKEY01 a 3-level nested Zotero collection path: 骨科/电刺激软骨修复综述/1
+        {
+            let zconn = Connection::open(zdir.join("zotero.sqlite")).unwrap();
+            zconn
+                .execute_batch(
+                    "DELETE FROM collectionItems;
+                     DELETE FROM collections;
+                     INSERT INTO collections VALUES
+                       (20, '骨科', NULL, 'COLROOT1', 1),
+                       (21, '电刺激软骨修复综述', 20, 'COLMID01', 1),
+                       (22, '1', 21, 'RNXWR5WV', 1);
+                     INSERT INTO collectionItems VALUES (22, 100);",
+                )
+                .unwrap();
+        }
+
+        fs::write(
+            vault.join("paperforge.json"),
+            serde_json::to_string_pretty(&json!({
+                "schema_version": 2,
+                "vault_config": {
+                    "system_dir": ".paperforge",
+                    "resources_dir": "Resources",
+                    "literature_dir": "Literature"
+                },
+                "zotero_source_mode": "sqlite",
+                "zotero_data_dir": zdir.to_string_lossy(),
+                "zotero_selected_collections": "[\"RNXWR5WV\"]"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Pre-seed a legacy `<KEY> - <Title>.md` note with user edits inside the workspace.
+        let legacy_ws = vault
+            .join("Resources")
+            .join("Literature")
+            .join("骨科")
+            .join("ZOTKEY01 - Cardiac MRI Prognosis");
+        fs::create_dir_all(&legacy_ws).unwrap();
+        let legacy_note = legacy_ws.join("ZOTKEY01 - Cardiac MRI Prognosis.md");
+        fs::write(&legacy_note, "---\nzotero_key: \"ZOTKEY01\"\n---\nUser legacy edit\n").unwrap();
+
+        let (rc, out, err) =
+            try_handle_sync_cli(&vault, &["sync".into(), "--json".into()], false).unwrap();
+        assert_eq!(rc, 0, "stderr={err} stdout={out}");
+        let resp: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(resp["ok"], true);
+        assert_eq!(resp["data"]["notes_created"], 0, "should heal legacy note, not create duplicate");
+
+        let canonical_note = legacy_ws.join("ZOTKEY01.md");
+        assert!(canonical_note.is_file(), "canonical <KEY>.md must exist");
+        assert!(!legacy_note.exists(), "legacy <KEY> - <Title>.md must be renamed, not duplicated");
+        assert!(fs::read_to_string(&canonical_note).unwrap().contains("User legacy edit"));
+
+        let idx: Value = serde_json::from_str(
+            &fs::read_to_string(
+                vault
+                    .join(".paperforge")
+                    .join("indexes")
+                    .join("formal-library.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let entry = &idx["items"][0];
+        assert_eq!(entry["domain"], "骨科");
+        assert_eq!(entry["collection_path"], "骨科/电刺激软骨修复综述/1");
+        assert!(
+            entry["main_note_path"]
+                .as_str()
+                .unwrap()
+                .ends_with("/ZOTKEY01.md"),
+            "main_note_path must end with /<KEY>.md: {:?}",
+            entry["main_note_path"]
+        );
+        let pdf_p = entry["pdf_path"].as_str().unwrap();
+        assert!(
+            !pdf_p.starts_with("[["),
+            "external OS pdf_path must not be wrapped in wikilinks: {pdf_p}"
+        );
+
+        // Verify paperforge.db was populated immediately on normal sync (PF-P0-01 parity).
+        let (s_rc, s_out, _) = crate::query_ops::try_handle_search_cli(
+            &vault,
+            &["search".into(), "Cardiac MRI".into(), "--json".into()],
+            false,
+        )
+        .unwrap();
+        assert_eq!(s_rc, 0);
+        assert!(s_out.contains("ZOTKEY01"), "immediate search must hit: {s_out}");
 
         let _ = fs::remove_dir_all(&root);
     }

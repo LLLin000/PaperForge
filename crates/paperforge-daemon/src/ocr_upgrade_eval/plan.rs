@@ -310,8 +310,20 @@ pub(super) fn read(
         if !in_catalog || r.get_ref(2)?.as_str().is_ok_and(str::is_empty) {
             facts.has_job |= !r.get::<_, String>(18)?.is_empty();
         }
+        let intact: bool = r.get(3)?;
+        let has_raw: bool = r.get(13)?;
+        // Only papers already tracked in `ocr_catalog` (or with existing OCR evidence)
+        // need a catalog refresh when `plan_facts_json` is empty/stale. Un-OCR'd PDFs
+        // (`!in_catalog && !intact && !has_raw && status in pending/not_started/""`)
+        // are simply `State::NeedsOcr` (`PI-07b`).
+        let un_ocrd_pdf = !in_catalog
+            && !intact
+            && !has_raw
+            && !facts.has_job
+            && matches!(status.as_str(), "" | "pending" | "not_started" | "nopdf");
         let refresh = canonical
             && has_pdf != Some(false)
+            && !un_ocrd_pdf
             && (raw.is_empty()
                 || facts.locator_hash != format!("{:x}", Sha256::digest(locator.as_bytes())));
         let mut paper = Paper {
@@ -319,7 +331,7 @@ pub(super) fn read(
             title: r.get::<_, String>(19)?,
             in_catalog,
             salvage: r.get(2)?,
-            intact: r.get(3)?,
+            intact,
             engine: r.get(4)?,
             stages: parse_stage_versions_str(&r.get::<_, String>(5)?),
             flags: r.get::<_, i64>(6)?.max(0) as u64,
@@ -329,7 +341,7 @@ pub(super) fn read(
             failed_sig: r.get(10)?,
             retries: r.get(11)?,
             status,
-            has_raw: r.get(13)?,
+            has_raw,
             has_pdf,
             facts,
             refresh,
