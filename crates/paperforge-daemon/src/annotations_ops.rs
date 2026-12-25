@@ -1123,12 +1123,7 @@ fn handle_add(vault: &Path, argv: &[String]) -> Option<(i32, String, String)> {
                             }
                         }
                         Err(_) => {
-                            if crate::pdf_render_ops::probe_pdfium_path().is_none()
-                                && crate::supervisor::NativeControlDaemon::resolve_python_exe()
-                                    .is_some()
-                            {
-                                return None;
-                            }
+                            // Zero-Python: keep the annotation record cleanly even if PDFium crop is unavailable.
                         }
                     }
                 }
@@ -1716,8 +1711,7 @@ mod tests {
         assert_eq!(rc_prom, 0, "prom_resp={prom_resp}");
         assert_eq!(prom_resp["ok"], true);
 
-        // 8. `add --kind area` with a live PDF handles natively when PDFium is present,
-        // or falls through to Python only when PDFium is absent AND Python is available.
+        // 8. `add --kind area` is always handled natively in Zero-Python mode (with or without PDFium).
         let area_res = try_handle_annotations_cli(
             &vault,
             &[
@@ -1733,13 +1727,7 @@ mod tests {
                 "--json".into(),
             ],
         );
-        if crate::pdf_render_ops::probe_pdfium_path().is_none()
-            && crate::supervisor::NativeControlDaemon::resolve_python_exe().is_some()
-        {
-            assert!(area_res.is_none());
-        } else {
-            assert!(area_res.is_some());
-        }
+        assert!(area_res.is_some());
 
         let _ = fs::remove_dir_all(&vault);
     }

@@ -1827,8 +1827,14 @@ pub fn load_and_reconstruct(bundle_dir: &Path, opts: &LoadOptions) -> Result<Doc
                 });
                 if still_missing {
                     let mut flat_refs: Vec<(usize, usize, String)> = Vec::new();
-                    for elem_idx in run_start..run_end {
-                        if let BodyElement::Paragraph { id, text, .. } = &sec.elements[elem_idx] {
+                    for (elem_idx, elem) in sec
+                        .elements
+                        .iter()
+                        .enumerate()
+                        .take(run_end)
+                        .skip(run_start)
+                    {
+                        if let BodyElement::Paragraph { id, text, .. } = elem {
                             if let Some(segs) = para_segments.get(id) {
                                 for (seg_i, (_, stxt, _)) in segs.iter().enumerate() {
                                     flat_refs.push((elem_idx, seg_i, stxt.clone()));
@@ -1857,9 +1863,14 @@ pub fn load_and_reconstruct(bundle_dir: &Path, opts: &LoadOptions) -> Result<Doc
                             }
                         }
                     }
-                    for elem_idx in run_start..run_end {
-                        if let BodyElement::Paragraph { id, text, .. } = &mut sec.elements[elem_idx]
-                        {
+                    for (elem_idx, elem) in sec
+                        .elements
+                        .iter_mut()
+                        .enumerate()
+                        .take(run_end)
+                        .skip(run_start)
+                    {
+                        if let BodyElement::Paragraph { id, text, .. } = elem {
                             if text.translated.is_some() {
                                 continue;
                             }

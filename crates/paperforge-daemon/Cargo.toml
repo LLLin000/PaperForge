@@ -21,13 +21,11 @@ rusqlite = { version = "0.32", features = ["bundled", "backup"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
 sha2 = "0.10"
-tar = "0.4"
 unicode-normalization = "0.1"
 # Note: For corporate/hospital TLS-inspecting proxies with OS-installed custom root CAs,
 # add `"native-certs"` to ureq features (`features = ["tls", "native-certs"]`), which pulls
 # `rustls-native-certs` (not currently vendored in Cargo.lock for offline builds).
 ureq = { version = "2.10", default-features = false, features = ["tls"] }
-zip = { version = "2.2", default-features = false, features = ["deflate"] }
 
 [profile.release]
 opt-level = "z"

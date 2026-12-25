@@ -619,41 +619,67 @@ pub fn agent_installs_registry_path() -> Option<PathBuf> {
     Some(paperforge_home_dir()?.join("agent-installs.json"))
 }
 
+/// Locate packaged `paperforge/skills/paperforge` source directory (Zero-Python):
+/// 1. `PAPERFORGE_SKILL_SOURCE_DIR` env var
+/// 2. Packaged sibling/repo `paperforge/skills/paperforge` (or `skills/paperforge` next to daemon binary)
+/// 3. Existing machine Skill Hub `~/.paperforge/skills/paperforge`
+pub fn resolve_packaged_skill_source_dir() -> Option<PathBuf> {
+    if let Ok(env_dir) = env::var("PAPERFORGE_SKILL_SOURCE_DIR") {
+        let trimmed = env_dir.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.join("SKILL.md").is_file() {
+                return Some(strip_verbatim_prefix(&p));
+            }
+        }
+    }
+    if let Ok(exe) = env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            for rel in [
+                exe_dir.join("skills").join("paperforge"),
+                exe_dir.join("paperforge").join("skills").join("paperforge"),
+            ] {
+                if rel.join("SKILL.md").is_file() {
+                    return Some(strip_verbatim_prefix(&rel));
+                }
+            }
+            let mut cur = Some(exe_dir);
+            for _ in 0..6 {
+                let Some(dir) = cur else { break };
+                let cand = dir.join("paperforge").join("skills").join("paperforge");
+                if cand.join("SKILL.md").is_file() {
+                    return Some(strip_verbatim_prefix(&cand));
+                }
+                cur = dir.parent();
+            }
+        }
+    }
+    if let Ok(cwd) = env::current_dir() {
+        let mut cur = Some(cwd.as_path());
+        for _ in 0..4 {
+            let Some(dir) = cur else { break };
+            let cand = dir.join("paperforge").join("skills").join("paperforge");
+            if cand.join("SKILL.md").is_file() {
+                return Some(strip_verbatim_prefix(&cand));
+            }
+            cur = dir.parent();
+        }
+    }
+    if let Some(hub) = machine_skill_hub_dir() {
+        if hub.join("SKILL.md").is_file() {
+            return Some(strip_verbatim_prefix(&hub));
+        }
+    }
+    None
+}
+
 pub fn resolve_skill_source_dir() -> Option<PathBuf> {
     if let Some(hub) = machine_skill_hub_dir() {
         if hub.join("SKILL.md").is_file() {
             return Some(strip_verbatim_prefix(&hub));
         }
     }
-    let pf_home = paperforge_home_dir()?;
-    let ptr_path = pf_home.join("runtime").join("pointer.json");
-    let raw = fs::read_to_string(&ptr_path).ok()?;
-    let val: Value = serde_json::from_str(&raw).ok()?;
-    let env_root = PathBuf::from(val.get("environment_root")?.as_str()?.trim());
-    let win_cand = env_root
-        .join("Lib")
-        .join("site-packages")
-        .join("paperforge")
-        .join("skills")
-        .join("paperforge");
-    if win_cand.join("SKILL.md").is_file() {
-        return Some(strip_verbatim_prefix(&win_cand));
-    }
-    let lib_dir = env_root.join("lib");
-    if let Ok(rd) = fs::read_dir(&lib_dir) {
-        for entry in rd.flatten() {
-            let p = entry
-                .path()
-                .join("site-packages")
-                .join("paperforge")
-                .join("skills")
-                .join("paperforge");
-            if p.join("SKILL.md").is_file() {
-                return Some(strip_verbatim_prefix(&p));
-            }
-        }
-    }
-    None
+    resolve_packaged_skill_source_dir()
 }
 
 fn collect_skill_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
@@ -993,6 +1019,114 @@ pub fn handle_skill_sync_all() -> Value {
         );
     };
     sync_all_registered_installs_with_paths(&hub, &reg)
+}
+
+/// Sync packaged PaperForge skill files into `~/.paperforge/skills/paperforge`,
+/// update `.skill-meta.json`, and propagate updates to registered Agent installs.
+pub fn sync_skill_hub_with_paths(
+    src_dir: Option<&Path>,
+    hub: &Path,
+    meta_path: &Path,
+    reg_path: &Path,
+) -> (i32, Value) {
+    let resolved_src = src_dir
+        .map(PathBuf::from)
+        .or_else(resolve_packaged_skill_source_dir);
+    let Some(src) = resolved_src.filter(|p| p.join("SKILL.md").is_file()) else {
+        return (
+            1,
+            json!({
+                "ok": false,
+                "hub_updated": false,
+                "hub_dir": strip_verbatim_prefix(hub).to_string_lossy(),
+                "error": "Skills source not found",
+            }),
+        );
+    };
+    let Some(src_digest) = skill_tree_digest(&src) else {
+        return (
+            1,
+            json!({
+                "ok": false,
+                "hub_updated": false,
+                "hub_dir": strip_verbatim_prefix(hub).to_string_lossy(),
+                "error": "Failed to compute skill tree digest",
+            }),
+        );
+    };
+
+    let same_dir = match (fs::canonicalize(&src), fs::canonicalize(hub)) {
+        (Ok(a), Ok(b)) => strip_verbatim_prefix(&a) == strip_verbatim_prefix(&b),
+        _ => false,
+    };
+    let mut hub_updated = false;
+    if !same_dir && (!hub.is_dir() || skill_tree_digest(hub).as_deref() != Some(src_digest.as_str()))
+    {
+        if let Err(e) = atomic_replace_dir(&src, hub) {
+            return (
+                1,
+                json!({
+                    "ok": false,
+                    "hub_updated": false,
+                    "hub_dir": strip_verbatim_prefix(hub).to_string_lossy(),
+                    "error": format!("Failed to sync Skill Hub: {e}"),
+                }),
+            );
+        }
+        hub_updated = true;
+    }
+
+    let hub_clean = strip_verbatim_prefix(hub).to_string_lossy().into_owned();
+    let meta_payload = json!({
+        "schema_version": 1,
+        "digest": src_digest,
+        "paperforge_version": PF_VERSION,
+        "source_dir": hub_clean,
+        "updated_at": format_unix_iso_utc(now_unix_secs() as u64),
+    });
+    if let Ok(mut bytes) = serde_json::to_vec_pretty(&meta_payload) {
+        bytes.push(b'\n');
+        let _ = atomic_write_bytes(meta_path, &bytes);
+    }
+
+    let sync_env = sync_all_registered_installs_with_paths(hub, reg_path);
+    let sync_data = sync_env.get("data").cloned().unwrap_or_else(|| json!({}));
+    let mut out = Map::new();
+    out.insert("ok".into(), json!(true));
+    out.insert("hub_dir".into(), json!(hub_clean));
+    out.insert("hub_updated".into(), json!(hub_updated));
+    out.insert("hub_exists".into(), json!(true));
+    out.insert("hub_digest".into(), json!(src_digest));
+    for k in [
+        "updated",
+        "up_to_date",
+        "customized_preserved",
+        "pruned",
+        "total_registered",
+        "errors",
+    ] {
+        if let Some(v) = sync_data.get(k) {
+            out.insert(k.into(), v.clone());
+        }
+    }
+    (0, Value::Object(out))
+}
+
+pub fn handle_skill_sync_hub() -> (i32, Value) {
+    let Some(pf_home) = paperforge_home_dir() else {
+        return (
+            1,
+            json!({
+                "ok": false,
+                "hub_updated": false,
+                "error": "Cannot determine home directory for ~/.paperforge/skills",
+            }),
+        );
+    };
+    let hub = pf_home.join("skills").join("paperforge");
+    let meta_path = pf_home.join("skills").join(".skill-meta.json");
+    let reg_path = pf_home.join("agent-installs.json");
+    sync_skill_hub_with_paths(None, &hub, &meta_path, &reg_path)
 }
 
 pub fn handle_agent_onboarding(
@@ -2070,13 +2204,13 @@ pub fn mcp_tools_list() -> Value {
             }),
             json!({
                 "name": "paperforge_job",
-                "description": "Inspect or control pipeline jobs: status, index (OCR->Memory->Embed), ocr, embed, sync, reconcile, or cancel.",
+                "description": "Inspect or control native Rust pipeline jobs: status, ocr (OCR->Memory->Auto-Embed), embed, sync, reconcile, or cancel.",
                 "annotations": { "readOnlyHint": false, "destructiveHint": false, "openWorldHint": true },
                 "inputSchema": {
                     "type": "object",
                     "required": ["action"],
                     "properties": {
-                        "action": { "type": "string", "enum": ["status", "index", "ocr", "embed", "sync", "reconcile", "cancel"] },
+                        "action": { "type": "string", "enum": ["status", "ocr", "embed", "sync", "reconcile", "cancel"] },
                         "paper_keys": { "type": "array", "items": { "type": "string" } },
                         "collection": { "type": "string" },
                         "domain": { "type": "string" },
@@ -2085,9 +2219,6 @@ pub fn mcp_tools_list() -> Value {
                         "embed_mode": { "type": "string", "enum": ["incremental", "rebuild"], "default": "incremental" },
                         "job_id": { "type": "string" },
                         "dry_run": { "type": "boolean" },
-                        "confirm": { "type": "boolean", "default": false },
-                        "plan_token": { "type": "string" },
-                        "allow_all_library": { "type": "boolean", "default": false },
                         "vault": { "type": "string" }
                     }
                 }
@@ -2697,8 +2828,19 @@ fn self_heal_vault_in_place(daemon: &NativeControlDaemon, vault: &Path) -> bool 
     db_path.is_file() && logs_dir.is_dir()
 }
 
-fn call_python_json_value(daemon: &NativeControlDaemon, vault: &Path, argv: &[String]) -> Value {
-    let (rc, out, err) = daemon.delegate_to_python(Some(vault), argv, None);
+fn call_native_cli_json_value(daemon: &NativeControlDaemon, vault: &Path, argv: &[String]) -> Value {
+    let Some((rc, out, err)) =
+        crate::kernel_router::try_dispatch_native_cli(daemon, vault, argv, None, false)
+    else {
+        let cmd = argv.first().map(String::as_str).unwrap_or("cli");
+        return pf_err(
+            cmd,
+            "UNSUPPORTED_COMMAND",
+            &format!("Unsupported native command: {cmd}"),
+            json!({ "argv": argv }),
+            &[],
+        );
+    };
     let trimmed = out.trim();
     if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
         return parsed;
@@ -3035,13 +3177,18 @@ pub(crate) fn build_reading_log_payload(
     Ok(Value::Object(payload))
 }
 
-fn call_python_tool(
+fn call_native_cli_tool(
     daemon: &NativeControlDaemon,
     vault: &Path,
     argv: &[String],
     stdin_text: Option<&str>,
 ) -> Value {
-    let (rc, out, err) = daemon.delegate_to_python(Some(vault), argv, stdin_text);
+    let Some((rc, out, err)) =
+        crate::kernel_router::try_dispatch_native_cli(daemon, vault, argv, stdin_text, false)
+    else {
+        let cmd = argv.first().map(String::as_str).unwrap_or("cli");
+        return tool_err(&format!("UNSUPPORTED_COMMAND: native Rust handler unavailable for `{cmd}`"));
+    };
     let trimmed = out.trim();
     if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
         let ok_flag = parsed.get("ok").and_then(|v| v.as_bool()).unwrap_or(rc == 0);
@@ -3058,7 +3205,7 @@ fn call_python_tool(
     } else {
         let msg = if err.trim().is_empty() {
             if trimmed.is_empty() {
-                format!("Python worker exited with code {rc}")
+                format!("Native command exited with code {rc}")
             } else {
                 trimmed.to_string()
             }
@@ -3170,8 +3317,7 @@ fn execute_mcp_tool_with_meta(
             argv.push("--".into());
             argv.push(query.to_string());
 
-            let python_available = NativeControlDaemon::resolve_python_exe().is_some();
-            if let Some((rc, out, err)) = try_handle_search_cli(&vault, &argv, python_available) {
+            if let Some((rc, out, err)) = try_handle_search_cli(&vault, &argv, false) {
                 if let Ok(parsed) = serde_json::from_str::<Value>(out.trim()) {
                     return (Ok(tool_ok(parsed)), Some(vault), None);
                 }
@@ -3185,7 +3331,7 @@ fn execute_mcp_tool_with_meta(
                     None,
                 );
             }
-            Ok(call_python_tool(daemon, &vault, &argv, None))
+            Ok(call_native_cli_tool(daemon, &vault, &argv, None))
         }
         "paperforge_paper_board" => {
             let key = args
@@ -3391,7 +3537,7 @@ fn execute_mcp_tool_with_meta(
                 argv.push("--json".into());
                 argv.push("--".into());
                 argv.push(key.into());
-                Ok(call_python_tool(daemon, &vault, &argv, None))
+                Ok(call_native_cli_tool(daemon, &vault, &argv, None))
             }
         }
         "paperforge_view_pdf" => {
@@ -3462,69 +3608,7 @@ fn execute_mcp_tool_with_meta(
                     }
                     Ok(tool_err("Native PDF renderer returned empty image data."))
                 }
-                Err(native_err) => {
-                    if crate::pdf_render_ops::probe_pdfium_path().is_none()
-                        && NativeControlDaemon::resolve_python_exe().is_some()
-                    {
-                        let mut argv = vec!["view-pdf".to_string(), "--json".to_string()];
-                        if let Some(oid) = oid_opt {
-                            argv.push("--object-id".into());
-                            argv.push(oid.into());
-                        }
-                        if let Some(p) = page_opt {
-                            argv.push("--page".into());
-                            argv.push(p.to_string());
-                        }
-                        if let Some(b) = bbox_opt {
-                            argv.push("--bbox".into());
-                            argv.push(format!("{},{},{},{}", b[0], b[1], b[2], b[3]));
-                        }
-                        argv.push("--dpi".into());
-                        argv.push(dpi.to_string());
-                        argv.push("--".into());
-                        argv.push(key.into());
-                        let (rc, out, err) = daemon.delegate_to_python(Some(&vault), &argv, None);
-                        if let Ok(parsed) = serde_json::from_str::<Value>(out.trim()) {
-                            let ok_flag = parsed.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
-                            if ok_flag && rc == 0 {
-                                if let Some(data) = parsed.get("data") {
-                                    let b64 = data.get("base64_png").and_then(|v| v.as_str()).unwrap_or("");
-                                    let mime = data
-                                        .get("mime_type")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("image/png");
-                                    let meta = json!({
-                                        "paper_key": data.get("paper_key"),
-                                        "source": data.get("source"),
-                                        "object_id": data.get("object_id"),
-                                        "page": data.get("page"),
-                                        "bbox": data.get("bbox"),
-                                        "width": data.get("width"),
-                                        "height": data.get("height"),
-                                        "caption": data.get("caption"),
-                                    });
-                                    if !b64.is_empty() {
-                                        return (
-                                            Ok(json!({
-                                                "content": [
-                                                    { "type": "image", "data": b64, "mimeType": mime },
-                                                    { "type": "text", "text": serde_json::to_string_pretty(&meta).unwrap_or_default() }
-                                                ],
-                                                "isError": false
-                                            })),
-                                            Some(vault),
-                                            None,
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                        let detail = if !out.trim().is_empty() { out.trim() } else { err.trim() };
-                        Ok(tool_err(detail))
-                    } else {
-                        Ok(tool_err(&native_err))
-                    }
-                }
+                Err(native_err) => Ok(tool_err(&native_err)),
             }
         }
         "paperforge_retrieve" => {
@@ -3588,27 +3672,8 @@ fn execute_mcp_tool_with_meta(
                     None => return (Ok(tool_err("`paper` must be a string when provided.")), Some(vault), None),
                 },
             };
-            let has_python = NativeControlDaemon::resolve_python_exe().is_some();
-            let force_rust_bm25 = (!has_python && deep_flag) || org_folder_opt.is_some();
-            if let Some(native_res) = (offset == 0)
-                .then(|| {
-                    try_retrieve_bm25_native(
-                        &vault,
-                        query,
-                        limit,
-                        paper_opt.as_deref(),
-                        dom_opt,
-                        org_folder_opt,
-                        force_rust_bm25,
-                    )
-                })
-                .flatten()
-            {
-                match native_res {
-                    Ok(data) => Ok(tool_ok(pf_ok("retrieve", data))),
-                    Err(msg) => Ok(tool_ok(pf_err("retrieve", "VALIDATION_ERROR", &msg, json!({}), &[]))),
-                }
-            } else {
+            // 1. Prefer native hybrid embed.db retrieval via `try_handle_retrieve_cli` when available.
+            if !query.starts_with('-') {
                 let mut argv = vec!["retrieve".to_string(), "--json".to_string()];
                 if args.get("limit").is_some() {
                     argv.push("--limit".into());
@@ -3624,12 +3689,58 @@ fn execute_mcp_tool_with_meta(
                 if let Some(dom) = dom_opt {
                     argv.push(format!("--domain={dom}"));
                 }
+                if let Some(of) = org_folder_opt {
+                    argv.push(format!("--org-folder={of}"));
+                }
                 if let Some(ref key) = paper_opt {
                     argv.push(format!("--paper={key}"));
                 }
-                argv.push("--".into());
                 argv.push(query.to_string());
-                Ok(call_python_tool(daemon, &vault, &argv, None))
+                if let Some((rc, out, err)) =
+                    crate::query_ops::try_handle_retrieve_cli(daemon, &vault, &argv)
+                {
+                    if let Ok(parsed) = serde_json::from_str::<Value>(out.trim()) {
+                        return (Ok(tool_ok(parsed)), Some(vault), None);
+                    }
+                    return (
+                        Ok(if rc == 0 {
+                            tool_ok(json!({ "ok": true, "raw": out.trim() }))
+                        } else {
+                            tool_err(if err.trim().is_empty() { &out } else { &err })
+                        }),
+                        Some(vault),
+                        None,
+                    );
+                }
+            }
+            // 2. Native Rust FTS5 BM25 retrieval (always available, zero Python).
+            let fetch_limit = limit.saturating_add(offset).min(100);
+            match try_retrieve_bm25_native(
+                &vault,
+                query,
+                fetch_limit,
+                paper_opt.as_deref(),
+                dom_opt,
+                org_folder_opt,
+                true,
+            ) {
+                Some(Ok(mut data)) => {
+                    if offset > 0 {
+                        if let Some(arr) = data.get_mut("results").and_then(Value::as_array_mut) {
+                            let sliced: Vec<Value> = arr.iter().skip(offset).take(limit).cloned().collect();
+                            *arr = sliced;
+                        }
+                    }
+                    Ok(tool_ok(pf_ok("retrieve", data)))
+                }
+                Some(Err(msg)) => Ok(tool_ok(pf_err("retrieve", "VALIDATION_ERROR", &msg, json!({}), &[]))),
+                None => Ok(tool_ok(pf_err(
+                    "retrieve",
+                    "DB_NOT_FOUND",
+                    "paperforge.db is not initialized yet. Run `paperforge sync` or `paperforge memory build` first.",
+                    json!({}),
+                    &[],
+                ))),
             }
         }
         "paperforge_related" => {
@@ -3927,7 +4038,7 @@ fn execute_mcp_tool_with_meta(
                     return (Ok(tool_err(detail)), Some(vault), reconciled_now);
                 }
             }
-            Ok(call_python_tool(daemon, &vault, &argv, None))
+            Ok(call_native_cli_tool(daemon, &vault, &argv, None))
         }
         "paperforge_memory_refine" => {
             if let Some(barrier) = active_exclusive_barrier(daemon, &vault) {
@@ -4143,7 +4254,7 @@ fn execute_mcp_tool_with_meta(
                 .unwrap_or("");
             if let Err(e) = validate_enum(
                 action,
-                &["status", "index", "ocr", "embed", "sync", "reconcile", "cancel"],
+                &["status", "ocr", "embed", "sync", "reconcile", "cancel"],
                 "action",
             ) {
                 return (Ok(tool_err(&e)), Some(vault), None);
@@ -4182,41 +4293,22 @@ fn execute_mcp_tool_with_meta(
             match action {
                 "status" => {
                     let daemon_jobs = daemon.list_jobs(Some(&vault), true);
-                    let py_avail = NativeControlDaemon::resolve_python_exe().is_some();
-                    if !py_avail {
-                        return (
-                            Ok(tool_ok(pf_ok(
-                                "job",
-                                json!({
-                                    "action": "status",
-                                    "python_worker_available": false,
-                                    "daemon_jobs": daemon_jobs,
-                                }),
-                            ))),
-                            Some(vault),
-                            None,
-                        );
-                    }
-                    let vault_status = call_python_json_value(
-                        daemon,
-                        &vault,
-                        &["status".into(), "--json".into()],
-                    );
-                    let embed_status = call_python_json_value(
+                    let (_, vault_status) = crate::health_ops::build_dashboard(daemon, &vault);
+                    let embed_status = call_native_cli_json_value(
                         daemon,
                         &vault,
                         &["embed".into(), "status".into(), "--json".into()],
                     );
-                    let ocr_provider_status = call_python_json_value(
+                    let ocr_provider_status = call_native_cli_json_value(
                         daemon,
                         &vault,
-                        &["ocr".into(), "status".into(), "--json".into()],
+                        &["probe".into(), "ocr".into(), "--json".into()],
                     );
                     let papers_status = if !paper_keys.is_empty() {
                         let mut argv = vec!["paper-status".into(), "--keys".into()];
                         argv.extend(paper_keys.clone());
                         argv.push("--json".into());
-                        Some(call_python_json_value(daemon, &vault, &argv))
+                        Some(call_native_cli_json_value(daemon, &vault, &argv))
                     } else {
                         None
                     };
@@ -4224,7 +4316,7 @@ fn execute_mcp_tool_with_meta(
                         "job",
                         json!({
                             "action": "status",
-                            "python_worker_available": true,
+                            "python_worker_available": false,
                             "daemon_jobs": daemon_jobs,
                             "vault_status": vault_status,
                             "embed_status": embed_status,
@@ -4232,80 +4324,6 @@ fn execute_mcp_tool_with_meta(
                             "papers_status": papers_status,
                         }),
                     )))
-                }
-                "index" => {
-                    let allow_all_library = args
-                        .get("allow_all_library")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    let confirm_flag = args
-                        .get("confirm")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    let plan_token = args
-                        .get("plan_token")
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .unwrap_or("");
-                    if let Err(e) = validate_no_nul(plan_token, "plan_token") {
-                        return (Ok(tool_err(&e)), Some(vault), None);
-                    }
-
-                    if dry_run {
-                        let mut argv = vec!["index".into()];
-                        if !paper_keys.is_empty() {
-                            for pk in &paper_keys {
-                                argv.push("--key".into());
-                                argv.push(pk.clone());
-                            }
-                        } else {
-                            argv.push("--all".into());
-                        }
-                        argv.push("--dry-run".into());
-                        argv.push("--json".into());
-                        Ok(call_python_tool(daemon, &vault, &argv, None))
-                    } else if paper_keys.is_empty() && !allow_all_library {
-                        Ok(tool_err(
-                            "ACTION_SCOPE_INVALID: Whole-library MCP indexing requires explicit `allow_all_library: true` (or specify `paper_keys`). Call `dry_run: true` first to inspect scope and cost.",
-                        ))
-                    } else if !confirm_flag || plan_token.is_empty() {
-                        Ok(tool_err(
-                            "ACTION_CONFIRMATION_REQUIRED: call `paperforge_job(action='index', dry_run=true, ...)` first, present the target papers/pages/provider/model disclosure to the user, then re-call with `confirm: true` and the returned `plan_token`.",
-                        ))
-                    } else {
-                        let mut argv = vec![
-                            "action".into(),
-                            "run".into(),
-                            "index.run".into(),
-                        ];
-                        if !paper_keys.is_empty() {
-                            argv.push("--scope".into());
-                            argv.push("papers".into());
-                            for pk in &paper_keys {
-                                argv.push("--key".into());
-                                argv.push(pk.clone());
-                            }
-                        } else {
-                            argv.push("--scope".into());
-                            argv.push("all".into());
-                        }
-                        argv.push("--confirm".into());
-                        argv.push("index.run".into());
-                        argv.push("--plan-token".into());
-                        argv.push(plan_token.to_string());
-                        argv.push("--stream".into());
-                        let prio = if paper_keys.len() == 1 {
-                            Some(paper_keys[0].clone())
-                        } else {
-                            None
-                        };
-                        let res = daemon.submit_job(&vault, "index", Some(argv), prio, false);
-                        if res.get("accepted").and_then(|v| v.as_bool()) == Some(true) {
-                            Ok(tool_ok(pf_ok("job", res)))
-                        } else {
-                            Ok(tool_err(res.get("error").and_then(|v| v.as_str()).unwrap_or("Failed to submit index job")))
-                        }
-                    }
                 }
                 "ocr" => {
                     let mut argv = vec!["ocr".into(), "run".into()];
@@ -4337,7 +4355,7 @@ fn execute_mcp_tool_with_meta(
                     if dry_run {
                         argv.push("--dry-run".into());
                         argv.push("--json".into());
-                        Ok(call_python_tool(daemon, &vault, &argv, None))
+                        Ok(call_native_cli_tool(daemon, &vault, &argv, None))
                     } else {
                         argv.push("--stream".into());
                         let prio = if paper_keys.len() == 1 {
@@ -4364,7 +4382,7 @@ fn execute_mcp_tool_with_meta(
                         return (Ok(tool_err(&e)), Some(vault), None);
                     }
                     if dry_run {
-                        let status_val = call_python_json_value(
+                        let status_val = call_native_cli_json_value(
                             daemon,
                             &vault,
                             &["embed".into(), "status".into(), "--json".into()],
@@ -4407,7 +4425,7 @@ fn execute_mcp_tool_with_meta(
                 }
                 "sync" => {
                     if dry_run {
-                        Ok(call_python_tool(
+                        Ok(call_native_cli_tool(
                             daemon,
                             &vault,
                             &["sync".into(), "--dry-run".into(), "--json".into()],
@@ -4438,13 +4456,18 @@ fn execute_mcp_tool_with_meta(
                             }
                         }
                         argv.push("--json".into());
-                        Ok(call_python_tool(daemon, &vault, &argv, None))
+                        Ok(call_native_cli_tool(daemon, &vault, &argv, None))
                     } else {
-                        let mut argv = vec!["doctor".into(), "--reconcile".into(), "--json".into()];
+                        let mut argv = vec![
+                            "doctor".into(),
+                            "--reconcile".into(),
+                            "--apply".into(),
+                            "--json".into(),
+                        ];
                         if force {
                             argv.push("--force".into());
                         }
-                        let out = call_python_tool(daemon, &vault, &argv, None);
+                        let out = call_native_cli_tool(daemon, &vault, &argv, None);
                         daemon.invalidate_vault(Some(&vault));
                         reconciled_now = Some(check_vault_reconciled(&vault));
                         Ok(out)

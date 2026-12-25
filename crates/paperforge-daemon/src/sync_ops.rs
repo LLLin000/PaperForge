@@ -88,18 +88,6 @@ fn yaml_list(key: &str, items: &[String]) -> Vec<String> {
     out
 }
 
-fn yaml_abstract_block(value: &str) -> Vec<String> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return vec!["abstract: |-".to_string(), "  ".to_string()];
-    }
-    let mut lines = vec!["abstract: |-".to_string()];
-    for line in trimmed.lines() {
-        lines.push(format!("  {line}"));
-    }
-    lines
-}
-
 fn is_external_os_path(path: &str) -> bool {
     let p = path.trim();
     if p.starts_with('/') || p.starts_with('\\') {
@@ -159,9 +147,110 @@ fn yaml_tag_line(tag: &str) -> String {
         return "  - \"General\"".to_string();
     }
     if trimmed.chars().all(|c| c.is_ascii_digit()) {
-        format!("  - {}", yaml_quote(trimmed))
+        format!("  - {}", yaml_quote(&format!("col-{trimmed}")))
     } else {
         format!("  - {trimmed}")
+    }
+}
+
+/// Surgically update ONLY `impact_factor`, `impact_factor_source`, and `journal_partition`
+/// inside an existing note's leading YAML frontmatter (`--- ... ---`), preserving 100% of
+/// user YAML keys, comments, line endings, and Markdown body.
+/// Returns `None` when `entry` has no non-empty `impact_factor`, when no change is needed,
+/// or when the note lacks valid leading YAML frontmatter.
+fn update_frontmatter_journal_metrics(content: &str, entry: &Value) -> Option<String> {
+    let has_if = match entry.get("impact_factor") {
+        Some(Value::Number(_)) => true,
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        _ => false,
+    };
+    if !has_if {
+        return None;
+    }
+
+    let eol = if content.contains("\r\n") { "\r\n" } else { "\n" };
+    let has_bom = content.starts_with('\u{feff}');
+    let body_src = content.strip_prefix('\u{feff}').unwrap_or(content);
+
+    let after_open = body_src
+        .strip_prefix("---\r\n")
+        .or_else(|| body_src.strip_prefix("---\n"))?;
+
+    let mut fm_lines: Vec<&str> = Vec::new();
+    let mut rest_start_byte: Option<usize> = None;
+    let mut offset = 0usize;
+    for chunk in after_open.split_inclusive('\n') {
+        let stripped = chunk.trim_end_matches(['\r', '\n']);
+        if stripped == "---" {
+            rest_start_byte = Some(offset + chunk.len());
+            break;
+        }
+        fm_lines.push(stripped);
+        offset += chunk.len();
+    }
+    if rest_start_byte.is_none() && offset < after_open.len() {
+        let tail = after_open[offset..].trim_end_matches(['\r', '\n']);
+        if tail == "---" {
+            rest_start_byte = Some(after_open.len());
+        }
+    }
+    let rest_idx = rest_start_byte?;
+    let trailing_body = &after_open[rest_idx..];
+
+    let s = |k: &str| entry.get(k).and_then(Value::as_str).unwrap_or("");
+    let if_line = yaml_impact_factor_line(entry);
+    let src_line = format!("impact_factor_source: {}", yaml_quote(s("impact_factor_source")));
+    let part_line = format!("journal_partition: {}", yaml_quote(s("journal_partition")));
+
+    let mut new_fm_lines: Vec<String> = Vec::with_capacity(fm_lines.len() + 3);
+    let mut saw_if = false;
+    let mut saw_src = false;
+    let mut saw_part = false;
+    for line in fm_lines {
+        let is_top_level = !line.starts_with(' ') && !line.starts_with('\t');
+        if is_top_level && line.starts_with("impact_factor:") && !saw_if {
+            saw_if = true;
+            new_fm_lines.push(if_line.clone());
+        } else if is_top_level && line.starts_with("impact_factor_source:") && !saw_src {
+            saw_src = true;
+            new_fm_lines.push(src_line.clone());
+        } else if is_top_level && line.starts_with("journal_partition:") && !saw_part {
+            saw_part = true;
+            new_fm_lines.push(part_line.clone());
+        } else {
+            new_fm_lines.push(line.to_string());
+        }
+    }
+    if !saw_if {
+        new_fm_lines.push(if_line);
+    }
+    if !saw_src {
+        new_fm_lines.push(src_line);
+    }
+    if !saw_part {
+        new_fm_lines.push(part_line);
+    }
+
+    let mut rebuilt = String::with_capacity(content.len() + 64);
+    if has_bom {
+        rebuilt.push('\u{feff}');
+    }
+    rebuilt.push_str("---");
+    rebuilt.push_str(eol);
+    for l in &new_fm_lines {
+        rebuilt.push_str(l);
+        rebuilt.push_str(eol);
+    }
+    rebuilt.push_str("---");
+    if !trailing_body.is_empty() || after_open[..rest_idx].ends_with('\n') {
+        rebuilt.push_str(eol);
+    }
+    rebuilt.push_str(trailing_body);
+
+    if rebuilt == content {
+        None
+    } else {
+        Some(rebuilt)
     }
 }
 
@@ -240,7 +329,6 @@ fn render_formal_note_stub(entry: &Value, org_projects: &[String]) -> String {
         "journal_partition: {}",
         yaml_quote(s("journal_partition"))
     ));
-    lines.extend(yaml_abstract_block(abstract_txt));
     lines.extend([
         format!("has_pdf: {}", if b("has_pdf") { "true" } else { "false" }),
         format!("do_ocr: {}", if b("do_ocr") { "true" } else { "false" }),
@@ -570,6 +658,7 @@ fn normalize_rel(vault: &Path, path: &Path) -> String {
     p_s
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_synced_entry(
     vault: &Path,
     lit_dir: &Path,
@@ -579,6 +668,8 @@ fn build_synced_entry(
     item: &ZoteroItem,
     existing: Option<&Value>,
     domain_map: &HashMap<String, String>,
+    journal_metrics_mode: &str,
+    allow_journal_network: bool,
 ) -> (Value, PathBuf, PathBuf) {
     let domain = resolve_domain(item, existing, domain_map);
     let authors = item.authors();
@@ -632,6 +723,17 @@ fn build_synced_entry(
         },
     );
 
+    // Resolve journal metrics (EasyScholar `.cc` 4-layer anti-ban, SQLite cache, Zotero extra/plugin).
+    let resolved_jm = crate::journal_metrics::lookup_journal_metric(
+        item.publication_title.as_deref().unwrap_or(""),
+        item.extra.as_deref().unwrap_or(""),
+        vault,
+        item.issn.as_deref().unwrap_or(""),
+        Some(zotero_dir),
+        journal_metrics_mode,
+        allow_journal_network,
+    );
+
     let mut obj = Map::new();
     obj.insert("zotero_key".into(), json!(item.key));
     obj.insert(
@@ -678,9 +780,15 @@ fn build_synced_entry(
     obj.insert("ocr_json_path".into(), json!(disk_ocr_json));
     obj.insert("ocr_redo".into(), json!(false));
     obj.insert("ocr_time".into(), json!(""));
-    obj.insert("impact_factor".into(), json!(""));
-    obj.insert("impact_factor_source".into(), json!(""));
-    obj.insert("journal_partition".into(), json!(""));
+    obj.insert("impact_factor".into(), json!(resolved_jm.impact_factor));
+    obj.insert(
+        "impact_factor_source".into(),
+        json!(resolved_jm.impact_factor_source),
+    );
+    obj.insert(
+        "journal_partition".into(),
+        json!(resolved_jm.journal_partition),
+    );
     obj.insert("note_path".into(), json!(main_note_rel));
     obj.insert("main_note_path".into(), json!(main_note_rel));
     obj.insert("paper_root".into(), json!(paper_root_rel));
@@ -695,6 +803,32 @@ fn build_synced_entry(
             if let Some(v) = prev.get(*field) {
                 if v.is_null() {
                     continue;
+                }
+                if matches!(
+                    *field,
+                    "impact_factor" | "impact_factor_source" | "journal_partition"
+                ) {
+                    // Fresh resolved metrics always take precedence over stale/empty previous values;
+                    // also never preserve internal `easyscholar_miss` sentinel.
+                    if resolved_jm.is_hit() {
+                        continue;
+                    }
+                    if *field == "impact_factor_source"
+                        && v.as_str() == Some(crate::journal_metrics::EASYSCHOLAR_MISS_SOURCE)
+                    {
+                        continue;
+                    }
+                    let prev_has_if = prev
+                        .get("impact_factor")
+                        .and_then(|iv| match iv {
+                            Value::String(s) => Some(!s.trim().is_empty()),
+                            Value::Number(_) => Some(true),
+                            _ => None,
+                        })
+                        .unwrap_or(false);
+                    if !prev_has_if {
+                        continue;
+                    }
                 }
                 if matches!(*field, "fulltext_path" | "ocr_md_path" | "ocr_json_path") {
                     let prev_empty = v.as_str().map(str::trim).unwrap_or("").is_empty();
@@ -982,53 +1116,72 @@ pub fn try_handle_sync_cli(
             .unwrap_or_default()
     };
 
-    for zitem in &library.items {
-        if zitem.key.is_empty() || !seen_keys.insert(zitem.key.clone()) {
-            skipped += 1;
-            continue;
-        }
-        let prev = existing_map.get(&zitem.key);
-        let (entry, ws_dir, main_note_path) = build_synced_entry(
-            vault,
-            &lit_dir,
-            &ocr_root,
-            &zotero_dir,
-            base_att_dir.as_deref(),
-            zitem,
-            prev,
-            &domain_map,
-        );
-        match prev {
-            None => {
-                added += 1;
-                changed_keys.push(zitem.key.clone());
-            }
-            Some(p) if p != &entry => {
-                updated += 1;
-                changed_keys.push(zitem.key.clone());
-            }
-            Some(_) => {
-                skipped += 1;
-            }
-        }
+    let cfg_val = Value::Object(cfg.doc.clone());
+    let journal_metrics_mode = crate::journal_metrics::resolve_journal_metrics_mode(&cfg_val);
+    let allow_journal_network = journal_metrics_mode == "easyscholar"
+        && crate::auth_ops::read_secret("easyscholar", None).is_some();
 
-        // Self-heal legacy `<KEY> - *.md` -> `<KEY>.md` and create Formal Note ONLY if missing
-        // (never overwrite user edits and never create duplicate notes!).
-        if !flags.selection_only {
-            heal_legacy_workspace_note(&ws_dir, &zitem.key, &main_note_path);
-            if !main_note_path.exists() && fs::create_dir_all(ws_dir.join("ai")).is_ok() {
-                let projects = org_projects_map
-                    .get(&zitem.key)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                let md = render_formal_note_stub(&entry, projects);
-                if atomic_write_bytes(&main_note_path, md.as_bytes()).is_ok() {
-                    notes_created += 1;
+    {
+        let _es_batch = crate::journal_metrics::begin_easyscholar_sync_batch();
+        for zitem in &library.items {
+            if zitem.key.is_empty() || !seen_keys.insert(zitem.key.clone()) {
+                skipped += 1;
+                continue;
+            }
+            let prev = existing_map.get(&zitem.key);
+            let (entry, ws_dir, main_note_path) = build_synced_entry(
+                vault,
+                &lit_dir,
+                &ocr_root,
+                &zotero_dir,
+                base_att_dir.as_deref(),
+                zitem,
+                prev,
+                &domain_map,
+                &journal_metrics_mode,
+                allow_journal_network,
+            );
+            match prev {
+                None => {
+                    added += 1;
+                    changed_keys.push(zitem.key.clone());
+                }
+                Some(p) if p != &entry => {
+                    updated += 1;
+                    changed_keys.push(zitem.key.clone());
+                }
+                Some(_) => {
+                    skipped += 1;
                 }
             }
-        }
 
-        synced_items.push(entry);
+            // Self-heal legacy `<KEY> - *.md` -> `<KEY>.md`, create Formal Note ONLY if missing,
+            // and surgically enrich `impact_factor`/`impact_factor_source`/`journal_partition`
+            // on existing notes when fresh metrics arrive (preserving 100% of user edits).
+            if !flags.selection_only {
+                heal_legacy_workspace_note(&ws_dir, &zitem.key, &main_note_path);
+                if !main_note_path.exists() {
+                    if fs::create_dir_all(ws_dir.join("ai")).is_ok() {
+                        let projects = org_projects_map
+                            .get(&zitem.key)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]);
+                        let md = render_formal_note_stub(&entry, projects);
+                        if atomic_write_bytes(&main_note_path, md.as_bytes()).is_ok() {
+                            notes_created += 1;
+                        }
+                    }
+                } else if let Ok(existing_md) = fs::read_to_string(&main_note_path) {
+                    if let Some(updated_md) =
+                        update_frontmatter_journal_metrics(&existing_md, &entry)
+                    {
+                        let _ = atomic_write_bytes(&main_note_path, updated_md.as_bytes());
+                    }
+                }
+            }
+
+            synced_items.push(entry);
+        }
     }
 
     // Preserve any existing items not returned in this scoped sync? Keep only
@@ -1081,6 +1234,12 @@ pub fn try_handle_sync_cli(
         return Some((1, format!("{err}\n"), String::new()));
     }
 
+    let mut metadata_embed = json!({
+        "skipped": true,
+        "reason": "partial_sync",
+        "embedded": 0,
+        "reused": 0,
+    });
     if !flags.selection_only && !flags.index_only {
         match finish_post_upgrade_sync(vault, &engine, &synced_items) {
             Ok(true) => {}
@@ -1102,6 +1261,14 @@ pub fn try_handle_sync_cli(
                 return Some((1, format!("{err}\n"), String::new()));
             }
         }
+
+        // Day-1 fail-soft local ONNX `:meta_abstract` embedding hook (ADR-021 / D-6):
+        // skips cleanly on cloud providers or missing local model/binary; never fails sync.
+        metadata_embed = crate::embed_bridge::sync_embed_metadata_abstracts_local_fail_soft(
+            vault,
+            &cfg_val,
+            &synced_items,
+        );
     }
 
     let key_refs: Vec<&str> = changed_keys.iter().map(String::as_str).collect();
@@ -1118,6 +1285,7 @@ pub fn try_handle_sync_cli(
         "zotero_data_dir": zotero_dir.to_string_lossy(),
         "source_mode": "sqlite",
         "engine": "rust-native",
+        "metadata_embed": metadata_embed,
     });
     if flags.json_out {
         let out = pf_ok("sync", data);
@@ -1655,6 +1823,172 @@ mod tests {
         .unwrap();
         assert_eq!(s_rc, 0);
         assert!(s_out.contains("ZOTKEY01"), "immediate search must hit: {s_out}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_enriches_journal_metrics_in_sqlite_and_frontmatter_with_easyscholar_precedence() {
+        let _env_guard = crate::platform::env_test_lock();
+        crate::journal_metrics::clear_inmem_caches();
+        crate::journal_metrics::reset_easyscholar_sync_budget(true);
+
+        let root = make_temp_dir("jm-sync-enrich");
+        let vault = root.join("vault");
+        let zdir = root.join("zotero");
+        let idx_dir = vault.join(".paperforge").join("indexes");
+        fs::create_dir_all(&idx_dir).unwrap();
+        seed_minimal_zotero(&zdir);
+
+        // Add stale Zotero `extra` IF (3.2) and ISSN to ZOTKEY01.
+        {
+            let zconn = Connection::open(zdir.join("zotero.sqlite")).unwrap();
+            zconn
+                .execute_batch(
+                    "INSERT INTO fields VALUES (6, 'extra'), (7, 'ISSN');
+                     INSERT INTO itemDataValues VALUES
+                       (7, '影响因子: 3.2\nJCR: Q3'),
+                       (8, '0033-8419');
+                     INSERT INTO itemData VALUES (100, 6, 7), (100, 7, 8);",
+                )
+                .unwrap();
+        }
+
+        // First sync in local_only mode: picks up Zotero `extra` (IF=3.2, source=extra, Q3).
+        fs::write(
+            vault.join("paperforge.json"),
+            serde_json::to_string_pretty(&json!({
+                "schema_version": 2,
+                "vault_config": {
+                    "system_dir": ".paperforge",
+                    "resources_dir": "Resources",
+                    "literature_dir": "Literature"
+                },
+                "zotero_source_mode": "sqlite",
+                "zotero_data_dir": zdir.to_string_lossy(),
+                "zotero_selected_collections": "Radiology",
+                "journal_metrics_mode": "local_only",
+                "vector_db_provider_type": "openai_sdk"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let (rc1, out1, err1) =
+            try_handle_sync_cli(&vault, &["sync".into(), "--json".into()], false).unwrap();
+        assert_eq!(rc1, 0, "stderr={err1} stdout={out1}");
+        let resp1: Value = serde_json::from_str(&out1).unwrap();
+        assert_eq!(resp1["data"]["metadata_embed"]["skipped"], true);
+        assert_eq!(resp1["data"]["metadata_embed"]["reason"], "not_onnx_local");
+
+        let idx1: Value = serde_json::from_str(
+            &fs::read_to_string(idx_dir.join("formal-library.json")).unwrap(),
+        )
+        .unwrap();
+        let entry1 = &idx1["items"][0];
+        assert_eq!(entry1["impact_factor"], "3.2");
+        assert_eq!(entry1["impact_factor_source"], "extra");
+        assert_eq!(entry1["journal_partition"], "Q3");
+
+        let note_abs = vault.join(entry1["main_note_path"].as_str().unwrap());
+        let note_txt1 = fs::read_to_string(&note_abs).unwrap();
+        assert!(note_txt1.contains("impact_factor: 3.2"));
+        assert!(note_txt1.contains("impact_factor_source: \"extra\""));
+        assert!(note_txt1.contains("journal_partition: \"Q3\""));
+        // D-6 parity: YAML omits duplicate `abstract:`, body keeps `## 摘要`.
+        assert!(!note_txt1.contains("\nabstract: |-"));
+        assert!(note_txt1.contains("## 摘要\n\nProspective multicenter cohort study."));
+
+        // Append user edit to note to verify surgical frontmatter enrichment preserves body 100%.
+        let edited = format!("{note_txt1}\n## My User Reflections\nKeep this untouched!\n");
+        fs::write(&note_abs, &edited).unwrap();
+
+        // Seed fresh EasyScholar JCR cache row in paperforge.db and switch mode -> "easyscholar".
+        let db_path = idx_dir.join("paperforge.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            let now_s = crate::platform::now_unix_secs();
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS journal_metrics (
+                    journal_key TEXT PRIMARY KEY,
+                    journal_name TEXT NOT NULL DEFAULT '',
+                    issn TEXT NOT NULL DEFAULT '',
+                    impact_factor TEXT NOT NULL DEFAULT '',
+                    impact_factor_source TEXT NOT NULL DEFAULT '',
+                    journal_partition TEXT NOT NULL DEFAULT '',
+                    fetched_at REAL NOT NULL DEFAULT 0
+                 );",
+            )
+            .unwrap();
+            let jk = crate::journal_metrics::normalize_journal_key("Radiology", "0033-8419");
+            conn.execute(
+                "INSERT OR REPLACE INTO journal_metrics VALUES (?1, 'Radiology', '0033-8419', '12.1', 'jcr', 'Q1 · 医学1区', ?2)",
+                rusqlite::params![jk, now_s],
+            )
+            .unwrap();
+        }
+        fs::write(
+            vault.join("paperforge.json"),
+            serde_json::to_string_pretty(&json!({
+                "schema_version": 2,
+                "vault_config": {
+                    "system_dir": ".paperforge",
+                    "resources_dir": "Resources",
+                    "literature_dir": "Literature"
+                },
+                "zotero_source_mode": "sqlite",
+                "zotero_data_dir": zdir.to_string_lossy(),
+                "zotero_selected_collections": "Radiology",
+                "journal_metrics_mode": "easyscholar",
+                "vector_db_provider_type": "openai_sdk"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        crate::journal_metrics::clear_inmem_caches();
+        let (rc2, out2, err2) =
+            try_handle_sync_cli(&vault, &["sync".into(), "--json".into()], false).unwrap();
+        assert_eq!(rc2, 0, "stderr={err2} stdout={out2}");
+
+        // Fresh EasyScholar ("jcr", 12.1) MUST override stale Zotero extra ("extra", 3.2) in
+        // formal-library.json, SQLite `papers`, AND existing note frontmatter without losing user edits!
+        let idx2: Value = serde_json::from_str(
+            &fs::read_to_string(idx_dir.join("formal-library.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(idx2["items"][0]["impact_factor"], "12.1");
+        assert_eq!(idx2["items"][0]["impact_factor_source"], "jcr");
+        assert_eq!(idx2["items"][0]["journal_partition"], "Q1 · 医学1区");
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            let (imp, src, part): (f64, String, String) = conn
+                .query_row(
+                    "SELECT impact_factor, impact_factor_source, journal_partition FROM papers WHERE zotero_key = 'ZOTKEY01'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert!((imp - 12.1).abs() < 1e-6);
+            assert_eq!(src, "jcr");
+            assert_eq!(part, "Q1 · 医学1区");
+        }
+
+        let note_txt2 = fs::read_to_string(&note_abs).unwrap();
+        assert!(note_txt2.contains("impact_factor: 12.1"), "note={note_txt2}");
+        assert!(
+            note_txt2.contains("impact_factor_source: \"jcr\""),
+            "note={note_txt2}"
+        );
+        assert!(
+            note_txt2.contains("journal_partition: \"Q1 · 医学1区\""),
+            "note={note_txt2}"
+        );
+        assert!(
+            note_txt2.contains("Keep this untouched!"),
+            "user edits must be preserved verbatim!"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

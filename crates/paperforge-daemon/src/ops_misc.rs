@@ -7,17 +7,21 @@
 //! - `render audit` / `render promote-r`: RAW JSON (NOT `PFResult`), `rc=1` on failure.
 //! - `repair`: `PFResult` envelope, `rc=1` when divergences or path errors remain.
 
-use crate::config_ops::{load_canonical_config, pf_err, pf_ok, resolve_vault_paths, PF_VERSION};
+use crate::config_ops::{
+    load_canonical_config, pf_err, pf_ok, resolve_vault_paths, strip_verbatim_prefix, PF_VERSION,
+};
 use crate::index_ops::{build_memory_db, read_formal_library_envelope};
 use crate::mcp::{bump_vault_state_seq, format_unix_iso_utc};
 use crate::ocr_artifact::{has_nonempty_fulltext, read_ocr_manifest, resolve_fulltext_md, resolve_raw_truth};
 use crate::platform::{acquire_advisory_lock, atomic_write_bytes};
-use crate::query_ops::resolve_engine_dir;
+use crate::query_ops::{
+    open_readonly_db, resolve_engine_dir, resolve_pdf_for_key, table_columns, table_exists,
+};
 use crate::supervisor::NativeControlDaemon;
-use crate::sync_ops::try_handle_sync_cli;
 use rusqlite::{params, Connection, OpenFlags};
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -680,18 +684,6 @@ const ACTION_REGISTRY: &[ActionMeta] = &[
         execution_mode: "stream",
     },
     ActionMeta {
-        action_id: "index.run",
-        label_code: "action.index.run",
-        description_code: "action.index.run.description",
-        scope_kinds: &["all", "papers"],
-        cost: "remote_possible",
-        impact: "mutating",
-        confirmation: "required",
-        automatic: false,
-        interruptible: true,
-        execution_mode: "stream",
-    },
-    ActionMeta {
         action_id: "library.prune",
         label_code: "action.library.prune",
         description_code: "action.library.prune.description",
@@ -1108,13 +1100,6 @@ pub fn try_handle_action_cli(
                     } else {
                         None
                     }
-                }
-                "index.run" => {
-                    let mut sync_argv = vec!["sync".to_string()];
-                    if json_out {
-                        sync_argv.push("--json".to_string());
-                    }
-                    try_handle_sync_cli(vault, &sync_argv, true)
                 }
                 _ => None,
             }
@@ -1584,6 +1569,668 @@ pub fn try_handle_repair_cli(vault: &Path, argv: &[String]) -> Option<(i32, Stri
     Some((rc, stdout, String::new()))
 }
 
+// ---------------------------------------------------------------------------
+// Native Zero-Python `ocr --dry-run --json` (and thin `index --dry-run` alias)
+// ---------------------------------------------------------------------------
+
+fn estimate_pdf_pages_fast(path: &Path) -> usize {
+    use std::io::Read;
+    let Ok(mut f) = fs::File::open(path) else {
+        return 0;
+    };
+    let mut buf = Vec::new();
+    let max_read: u64 = 4 * 1024 * 1024;
+    if f.by_ref().take(max_read).read_to_end(&mut buf).is_err() || buf.is_empty() {
+        return 0;
+    }
+    let is_pdf = buf.starts_with(b"%PDF-");
+
+    // 1. Count `/Type /Page` (excluding `/Type /Pages`) markers.
+    let mut page_markers = 0usize;
+    let mut i = 0usize;
+    while i + 5 <= buf.len() {
+        if &buf[i..i + 5] == b"/Type" {
+            let mut j = i + 5;
+            while j < buf.len() && buf[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j + 5 <= buf.len() && &buf[j..j + 5] == b"/Page" {
+                let next_byte = buf.get(j + 5).copied().unwrap_or(b' ');
+                if !next_byte.is_ascii_alphanumeric() {
+                    page_markers += 1;
+                }
+                i = j + 5;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if page_markers > 0 {
+        return page_markers;
+    }
+
+    // 2. Fallback for PDF 1.5+ compressed object streams: scan max `/Count N`.
+    let mut max_count = 0usize;
+    let mut k = 0usize;
+    while k + 6 <= buf.len() {
+        if &buf[k..k + 6] == b"/Count" {
+            let mut j = k + 6;
+            while j < buf.len() && buf[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            let start = j;
+            while j < buf.len() && buf[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > start {
+                if let Ok(s) = std::str::from_utf8(&buf[start..j]) {
+                    if let Ok(n) = s.parse::<usize>() {
+                        if n <= 10_000 {
+                            max_count = max_count.max(n);
+                        }
+                    }
+                }
+            }
+            k = j;
+            continue;
+        }
+        k += 1;
+    }
+    if max_count > 0 {
+        return max_count;
+    }
+    usize::from(is_pdf)
+}
+
+fn resolve_ocr_plan_provider(vault: &Path) -> (String, String, bool, bool) {
+    let cfg_doc = load_canonical_config(vault).ok().map(|c| c.doc);
+    let env_prov = std::env::var("PAPERFORGE_OCR_PROVIDER")
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let cfg_prov = cfg_doc
+        .as_ref()
+        .and_then(|d| d.get("ocr_provider"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let provider = env_prov
+        .or(cfg_prov)
+        .unwrap_or_else(|| "paddleocr".to_string());
+    let is_remote = !matches!(
+        provider.as_str(),
+        "native_pdf" | "local" | "preparsed" | "pymupdf" | "docling" | "marker_local"
+    );
+    let label = match provider.as_str() {
+        "native_pdf" => "Native PDF (Local)".to_string(),
+        "mineru" => "MinerU".to_string(),
+        "paddleocr" => "PaddleOCR".to_string(),
+        other => other.to_string(),
+    };
+    let cred_ok = crate::auth_ops::credential_status_json("ocr", None)
+        .get("configured")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let env_key_ok = [
+        "PAPERFORGE_OCR_API_KEY",
+        "PADDLEOCR_ACCESS_TOKEN",
+        "PADDLEOCR_API_TOKEN",
+        "PADDLEOCR_API_KEY",
+        "MINERU_API_KEY",
+        "MINERU_TOKEN",
+    ]
+    .iter()
+    .any(|k| std::env::var(k).ok().is_some_and(|v| !v.trim().is_empty()));
+    let ocr_configured = !is_remote || cred_ok || env_key_ok;
+    (provider, label, is_remote, ocr_configured)
+}
+
+fn resolve_embed_plan_provider(vault: &Path) -> (bool, bool, String) {
+    let cfg_doc = load_canonical_config(vault).ok().map(|c| c.doc);
+    let local_enabled = cfg_doc
+        .as_ref()
+        .and_then(|d| d.get("local_embedding_enabled"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let ptype = cfg_doc
+        .as_ref()
+        .and_then(|d| d.get("vector_db_provider_type"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "openai_sdk".to_string());
+    if ptype == "onnx_local" {
+        return (
+            local_enabled,
+            false,
+            "Local ONNX (potion-multilingual-128M)".to_string(),
+        );
+    }
+    let cred_ok = crate::auth_ops::credential_status_json("embed", None)
+        .get("configured")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let base_url = cfg_doc
+        .as_ref()
+        .and_then(|d| d.get("vector_db_api_base"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let is_local_host = base_url.contains("://127.0.0.1")
+        || base_url.contains("://localhost")
+        || base_url.contains("://[::1]");
+    let model = cfg_doc
+        .as_ref()
+        .and_then(|d| d.get("vector_db_model"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("未配置");
+    (cred_ok, !is_local_host, model.to_string())
+}
+
+struct OcrPlanRow {
+    key: String,
+    title: String,
+    domain: String,
+    collection_path: String,
+    has_pdf: bool,
+    pdf_path: String,
+    ocr_status: String,
+    page_count: usize,
+}
+
+fn load_ocr_plan_rows(vault: &Path) -> Vec<OcrPlanRow> {
+    let engine = resolve_engine_dir(vault);
+    let db_path = engine.join("indexes").join("paperforge.db");
+    let mut rows = Vec::new();
+    if let Some(conn) = open_readonly_db(&db_path) {
+        if table_exists(&conn, "papers") {
+            let cols = table_columns(&conn, "papers");
+            let has = |c: &str| cols.iter().any(|x| x == c);
+            let txt = |c: &str| {
+                if has(c) {
+                    format!("COALESCE(CAST({c} AS TEXT), '')")
+                } else {
+                    "''".to_string()
+                }
+            };
+            let int_col = |c: &str| {
+                if has(c) {
+                    format!("COALESCE({c}, 0)")
+                } else {
+                    "0".to_string()
+                }
+            };
+            let sql = format!(
+                "SELECT zotero_key, {}, {}, {}, {}, {}, {}, {} FROM papers ORDER BY zotero_key",
+                txt("title"),
+                txt("domain"),
+                txt("collection_path"),
+                int_col("has_pdf"),
+                txt("pdf_path"),
+                txt("ocr_status"),
+                int_col("page_count"),
+            );
+            if let Ok(mut stmt) = conn.prepare(&sql) {
+                if let Ok(mapped) = stmt.query_map([], |r| {
+                    Ok(OcrPlanRow {
+                        key: r.get::<_, String>(0)?,
+                        title: r.get::<_, String>(1)?,
+                        domain: r.get::<_, String>(2)?,
+                        collection_path: r.get::<_, String>(3)?,
+                        has_pdf: r.get::<_, i64>(4).unwrap_or(0) != 0,
+                        pdf_path: r.get::<_, String>(5)?,
+                        ocr_status: r.get::<_, String>(6)?,
+                        page_count: r.get::<_, i64>(7).unwrap_or(0).max(0) as usize,
+                    })
+                }) {
+                    for row in mapped.flatten() {
+                        if !row.key.trim().is_empty() {
+                            rows.push(row);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !rows.is_empty() {
+        return rows;
+    }
+    if let Some((items, _, _)) = read_formal_library_envelope(vault) {
+        for item in items {
+            let key = item
+                .get("zotero_key")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if key.is_empty() {
+                continue;
+            }
+            rows.push(OcrPlanRow {
+                key,
+                title: item.get("title").and_then(Value::as_str).unwrap_or("").to_string(),
+                domain: item.get("domain").and_then(Value::as_str).unwrap_or("").to_string(),
+                collection_path: item
+                    .get("collection_path")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                has_pdf: item.get("has_pdf").and_then(Value::as_bool).unwrap_or(false),
+                pdf_path: item.get("pdf_path").and_then(Value::as_str).unwrap_or("").to_string(),
+                ocr_status: item
+                    .get("ocr_status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("pending")
+                    .to_string(),
+                page_count: item.get("page_count").and_then(Value::as_u64).unwrap_or(0) as usize,
+            });
+        }
+    }
+    rows
+}
+
+/// Native Zero-Python dry-run planner for `ocr --dry-run --json` (and `index --dry-run --json` alias).
+pub fn plan_ocr_dry_run(
+    vault: &Path,
+    keys: Option<&[String]>,
+    force: bool,
+    collection: Option<&str>,
+    domain: Option<&str>,
+    limit: Option<usize>,
+) -> Value {
+    let vault_root = strip_verbatim_prefix(&fs::canonicalize(vault).unwrap_or_else(|_| vault.to_path_buf()));
+    let paths = load_canonical_config(&vault_root)
+        .ok()
+        .map(|c| resolve_vault_paths(&vault_root, &c.doc))
+        .unwrap_or_default();
+    let engine = resolve_engine_dir(&vault_root);
+    let ocr_root = ocr_root_for_vault(&vault_root);
+    let db_path = engine.join("indexes").join("paperforge.db");
+
+    let (ocr_provider, ocr_provider_label, ocr_is_remote, ocr_configured) =
+        resolve_ocr_plan_provider(&vault_root);
+    let (embedding_configured, embed_is_remote, embedding_provider_label) =
+        resolve_embed_plan_provider(&vault_root);
+
+    let mut body_unit_papers: HashSet<String> = HashSet::new();
+    if let Some(conn) = open_readonly_db(&db_path) {
+        if table_exists(&conn, "body_units") {
+            if let Ok(mut stmt) =
+                conn.prepare("SELECT DISTINCT paper_id FROM body_units WHERE indexable = 1")
+            {
+                if let Ok(mapped) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                    body_unit_papers.extend(mapped.flatten());
+                }
+            }
+        }
+    }
+    let embed_snap = crate::embed_bridge::read_embed_db_coverage(&vault_root);
+    let embedded_papers = embed_snap.doc_ids;
+
+    let key_filter: Option<BTreeSet<String>> = keys.filter(|k| !k.is_empty()).map(|ks| {
+        ks.iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    });
+    let dom_filter = domain.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
+    let col_filter = collection
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let mut candidates: Vec<OcrPlanRow> = load_ocr_plan_rows(&vault_root)
+        .into_iter()
+        .filter(|row| {
+            if let Some(ref kf) = key_filter {
+                if !kf.contains(&row.key) {
+                    return false;
+                }
+            }
+            if let Some(ref df) = dom_filter {
+                if row.domain.trim().to_ascii_lowercase() != *df {
+                    return false;
+                }
+            }
+            if let Some(ref cf) = col_filter {
+                if !row.collection_path.to_ascii_lowercase().contains(cf.as_str()) {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
+    if let Some(lim) = limit {
+        candidates.truncate(lim);
+    }
+
+    let mut selected_keys: Vec<String> = Vec::new();
+    let mut needs_ocr_keys: Vec<String> = Vec::new();
+    let mut skip_ocr_keys: Vec<String> = Vec::new();
+    let mut needs_memory_keys: Vec<String> = Vec::new();
+    let mut needs_embed_keys: Vec<String> = Vec::new();
+    let mut already_indexed_keys: Vec<String> = Vec::new();
+    let mut no_pdf_keys: Vec<String> = Vec::new();
+    let mut pdf_file_missing_keys: Vec<String> = Vec::new();
+    let mut needs_ocr_pages: usize = 0;
+    let mut papers_detail: Vec<Value> = Vec::new();
+
+    for row in &candidates {
+        selected_keys.push(row.key.clone());
+        let resolved_pdf = resolve_pdf_for_key(&vault_root, &paths, &row.key, &row.pdf_path)
+            .ok()
+            .flatten()
+            .map(|(p, _, _, _)| p)
+            .or_else(|| {
+                let raw = row.pdf_path.trim();
+                if raw.is_empty() {
+                    return None;
+                }
+                let p = Path::new(raw);
+                let cand = if p.is_absolute() {
+                    p.to_path_buf()
+                } else {
+                    vault_root.join(p)
+                };
+                cand.is_file().then_some(cand)
+            });
+
+        let pdf_exists = resolved_pdf.is_some();
+        if !pdf_exists && !row.has_pdf {
+            no_pdf_keys.push(row.key.clone());
+            papers_detail.push(json!({
+                "key": row.key,
+                "title": row.title,
+                "needs_ocr": false,
+                "needs_memory": false,
+                "needs_embed": false,
+                "pdf_pages": 0,
+            }));
+            continue;
+        }
+        if !pdf_exists {
+            no_pdf_keys.push(row.key.clone());
+            pdf_file_missing_keys.push(row.key.clone());
+            papers_detail.push(json!({
+                "key": row.key,
+                "title": row.title,
+                "needs_ocr": false,
+                "needs_memory": false,
+                "needs_embed": false,
+                "pdf_pages": 0,
+            }));
+            continue;
+        }
+
+        let pdir = ocr_root.join(&row.key);
+        let has_ft = has_nonempty_fulltext(&pdir);
+        let manifest = read_ocr_manifest(&pdir);
+        let st_low = row.ocr_status.trim().to_ascii_lowercase();
+        let ocr_done = !force
+            && has_ft
+            && (st_low == "done"
+                || st_low == "done_degraded"
+                || manifest
+                    .as_ref()
+                    .is_some_and(|m| !m.corrupt && (m.status == "done" || m.status == "done_degraded")));
+
+        let pages = if row.page_count > 0 {
+            row.page_count
+        } else if let Some(ref pdf_p) = resolved_pdf {
+            estimate_pdf_pages_fast(pdf_p)
+        } else {
+            0
+        };
+
+        let needs_ocr = !ocr_done;
+        if needs_ocr {
+            needs_ocr_keys.push(row.key.clone());
+            needs_ocr_pages += pages;
+        } else {
+            skip_ocr_keys.push(row.key.clone());
+        }
+
+        let has_mem = body_unit_papers.contains(&row.key);
+        let needs_mem = needs_ocr || !has_mem;
+        if needs_mem {
+            needs_memory_keys.push(row.key.clone());
+        }
+
+        let has_emb = embedded_papers.contains(&row.key);
+        let needs_emb = embedding_configured && (needs_ocr || !has_emb);
+        if needs_emb {
+            needs_embed_keys.push(row.key.clone());
+        }
+
+        if !needs_ocr && !needs_mem && !needs_emb {
+            already_indexed_keys.push(row.key.clone());
+        }
+
+        papers_detail.push(json!({
+            "key": row.key,
+            "title": row.title,
+            "needs_ocr": needs_ocr,
+            "needs_derived_rebuild": false,
+            "needs_memory": needs_mem,
+            "needs_embed": needs_emb,
+            "pdf_replaced": false,
+            "pdf_pages": pages,
+        }));
+    }
+
+    let target_status = if embedding_configured {
+        "indexed"
+    } else {
+        "indexed_text_only"
+    };
+    let target_label = if embedding_configured {
+        "已索引"
+    } else {
+        "已 OCR"
+    };
+
+    let mut disclosure_parts: Vec<String> = Vec::new();
+    if !needs_ocr_keys.is_empty() {
+        if ocr_is_remote {
+            let skip_note = if !skip_ocr_keys.is_empty() {
+                format!("；已有 OCR 产物的 {} 篇将跳过 OCR 计费", skip_ocr_keys.len())
+            } else {
+                String::new()
+            };
+            disclosure_parts.push(format!(
+                "将上传 {} 篇需解析 PDF（共 {} 页）至 {}{skip_note}。",
+                needs_ocr_keys.len(),
+                needs_ocr_pages,
+                ocr_provider_label
+            ));
+        } else {
+            disclosure_parts.push(format!(
+                "将本地离线解析 {} 篇 PDF（共 {} 页，{}，0 云端上传）。",
+                needs_ocr_keys.len(),
+                needs_ocr_pages,
+                ocr_provider_label
+            ));
+        }
+    } else {
+        disclosure_parts.push("本次无需上传 PDF 至 OCR 服务商，仅执行本地结构化/向量增量补齐。".to_string());
+    }
+    if !needs_embed_keys.is_empty() && embedding_configured {
+        if embed_is_remote {
+            disclosure_parts.push(format!(
+                "文本单元将发送至语义服务「{embedding_provider_label}」生成向量。"
+            ));
+        } else {
+            disclosure_parts.push(format!(
+                "文本单元将在本地使用「{embedding_provider_label}」生成向量（0 云端上传）。"
+            ));
+        }
+    }
+
+    let scope_kind = if key_filter.is_some() { "papers" } else { "all" };
+    let token_payload = json!({
+        "vault": vault_root.to_string_lossy(),
+        "scope_kind": scope_kind,
+        "selected_keys": selected_keys,
+        "needs_ocr_keys": needs_ocr_keys,
+        "needs_memory_keys": needs_memory_keys,
+        "needs_embed_keys": needs_embed_keys,
+        "needs_ocr_pages": needs_ocr_pages,
+        "ocr_provider": ocr_provider,
+        "embedding_provider_label": embedding_provider_label,
+    });
+    let mut hasher = Sha256::new();
+    hasher.update(token_payload.to_string().as_bytes());
+    let plan_token = format!("{:x}", hasher.finalize());
+
+    let requires_remote_upload =
+        (!needs_ocr_keys.is_empty() && ocr_is_remote) || (!needs_embed_keys.is_empty() && embed_is_remote);
+
+    pf_ok(
+        "ocr",
+        json!({
+            "scope_kind": scope_kind,
+            "selected_keys": selected_keys,
+            "total_selected": papers_detail.len(),
+            "needs_ocr_keys": needs_ocr_keys,
+            "needs_derived_rebuild_keys": [],
+            "skip_ocr_keys": skip_ocr_keys,
+            "pdf_replaced_keys": [],
+            "needs_memory_keys": needs_memory_keys,
+            "needs_embed_keys": needs_embed_keys,
+            "already_indexed_keys": already_indexed_keys,
+            "no_pdf_keys": no_pdf_keys,
+            "pdf_file_missing_keys": pdf_file_missing_keys,
+            "needs_ocr_pages": needs_ocr_pages,
+            "ocr_provider": ocr_provider,
+            "ocr_provider_label": ocr_provider_label,
+            "ocr_configured": ocr_configured,
+            "embedding_configured": embedding_configured,
+            "embedding_provider_label": embedding_provider_label,
+            "requires_remote_upload": requires_remote_upload,
+            "vector_substrate_state": "compatible",
+            "vector_substrate_compatible": true,
+            "vector_rebuild_required": false,
+            "target_status": target_status,
+            "target_label": target_label,
+            "degraded_to_ocr_only": !embedding_configured,
+            "upload_disclosure": disclosure_parts.join(" "),
+            "plan_token": plan_token,
+            "papers": papers_detail,
+        }),
+    )
+}
+
+/// Handle `ocr [run|redo] --dry-run --json [--key K ... | --keys K ... | --all]`
+/// and thin compatibility alias `index --dry-run --json [--key K ... | --all]`.
+pub fn try_handle_ocr_dry_run_cli(
+    vault: &Path,
+    argv: &[String],
+) -> Option<(i32, String, String)> {
+    let first = argv.first().map(String::as_str)?;
+    if first != "ocr" && first != "index" {
+        return None;
+    }
+    if !argv.iter().any(|a| a == "--dry-run") || !argv.iter().any(|a| a == "--json") {
+        return None;
+    }
+
+    let mut i = 1usize;
+    if first == "ocr" && matches!(argv.get(1).map(String::as_str), Some("run" | "redo")) {
+        i = 2;
+    }
+    let mut keys: Vec<String> = Vec::new();
+    let mut force = false;
+    let mut collection: Option<String> = None;
+    let mut domain: Option<String> = None;
+    let mut limit: Option<usize> = None;
+
+    while i < argv.len() {
+        let a = argv[i].as_str();
+        match a {
+            "--dry-run" | "--json" | "--all" => {}
+            "--force" => force = true,
+            "--key" => {
+                if let Some(v) = argv.get(i + 1) {
+                    let k = v.trim();
+                    if !k.is_empty() {
+                        keys.push(k.to_string());
+                    }
+                    i += 1;
+                }
+            }
+            s if s.starts_with("--key=") => {
+                let k = s.trim_start_matches("--key=").trim();
+                if !k.is_empty() {
+                    keys.push(k.to_string());
+                }
+            }
+            "--keys" => {
+                let mut j = i + 1;
+                while j < argv.len() && !argv[j].starts_with('-') {
+                    for tok in argv[j].split(',') {
+                        let k = tok.trim();
+                        if !k.is_empty() {
+                            keys.push(k.to_string());
+                        }
+                    }
+                    j += 1;
+                }
+                i = j - 1;
+            }
+            s if s.starts_with("--keys=") => {
+                for tok in s.trim_start_matches("--keys=").split(',') {
+                    let k = tok.trim();
+                    if !k.is_empty() {
+                        keys.push(k.to_string());
+                    }
+                }
+            }
+            "--collection" => {
+                if let Some(v) = argv.get(i + 1) {
+                    collection = Some(v.clone());
+                    i += 1;
+                }
+            }
+            s if s.starts_with("--collection=") => {
+                collection = Some(s.trim_start_matches("--collection=").to_string());
+            }
+            "--domain" => {
+                if let Some(v) = argv.get(i + 1) {
+                    domain = Some(v.clone());
+                    i += 1;
+                }
+            }
+            s if s.starts_with("--domain=") => {
+                domain = Some(s.trim_start_matches("--domain=").to_string());
+            }
+            "--limit" => {
+                if let Some(v) = argv.get(i + 1) {
+                    limit = v.trim().parse::<usize>().ok();
+                    i += 1;
+                }
+            }
+            s if s.starts_with("--limit=") => {
+                limit = s.trim_start_matches("--limit=").trim().parse::<usize>().ok();
+            }
+            _ => return None,
+        }
+        i += 1;
+    }
+
+    let keys_opt = (!keys.is_empty()).then_some(keys.as_slice());
+    let env = plan_ocr_dry_run(
+        vault,
+        keys_opt,
+        force,
+        collection.as_deref(),
+        domain.as_deref(),
+        limit,
+    );
+    Some((0, format!("{env}\n"), String::new()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1679,7 +2326,9 @@ mod tests {
         assert_eq!(rc_list, 0);
         let list_json: Value = serde_json::from_str(&out_list).unwrap();
         assert_eq!(list_json["ok"], true);
-        assert_eq!(list_json["data"]["actions"].as_array().unwrap().len(), 10);
+        let actions = list_json["data"]["actions"].as_array().unwrap();
+        assert_eq!(actions.len(), 9);
+        assert!(!actions.iter().any(|a| a["action_id"] == "index.run"));
 
         let (rc_desc, out_desc, _) = try_handle_action_cli(
             &daemon,
@@ -1727,6 +2376,100 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rc_run, 3, "out={out_run}");
+
+        let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn ocr_dry_run_and_index_alias_return_index_plan_dto() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let vault = std::env::temp_dir().join(format!("pf_ocr_dry_run_{nanos}"));
+        let _ = fs::remove_dir_all(&vault);
+        fs::create_dir_all(vault.join(".paperforge/indexes")).unwrap();
+        fs::create_dir_all(vault.join(".paperforge/ocr/DONE01/exports")).unwrap();
+        fs::create_dir_all(vault.join("Papers/PEND01")).unwrap();
+        fs::create_dir_all(vault.join("Papers/DONE01")).unwrap();
+        fs::write(
+            vault.join("paperforge.json"),
+            json!({
+                "schema_version": 2,
+                "vault_config": { "system_dir": ".paperforge", "literature_dir": "Papers" },
+                "ocr_provider": "paddleocr",
+                "local_embedding_enabled": true,
+                "vector_db_provider_type": "onnx_local"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            vault.join("Papers/PEND01/paper.pdf"),
+            b"%PDF-1.4\n1 0 obj << /Type /Page >> endobj\n2 0 obj << /Type /Page >> endobj\n",
+        )
+        .unwrap();
+        fs::write(
+            vault.join("Papers/DONE01/paper.pdf"),
+            b"%PDF-1.4\n1 0 obj << /Type /Page >> endobj\n",
+        )
+        .unwrap();
+        fs::write(
+            vault.join(".paperforge/ocr/DONE01/exports/fulltext.md"),
+            "# Done paper\n",
+        )
+        .unwrap();
+
+        let db = vault.join(".paperforge/indexes/paperforge.db");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE papers (
+                zotero_key TEXT PRIMARY KEY, title TEXT, domain TEXT, collection_path TEXT,
+                has_pdf INTEGER, pdf_path TEXT, ocr_status TEXT, page_count INTEGER
+            );
+            INSERT INTO papers VALUES ('PEND01', 'Pending PDF', 'Bio', 'Lab', 1, 'Papers/PEND01/paper.pdf', 'pending', 0);
+            INSERT INTO papers VALUES ('DONE01', 'Done PDF', 'Bio', 'Lab', 1, 'Papers/DONE01/paper.pdf', 'done', 3);
+            INSERT INTO papers VALUES ('NOPDF1', 'No PDF', 'Bio', 'Lab', 0, '', 'pending', 0);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let (rc, out, _) = try_handle_ocr_dry_run_cli(
+            &vault,
+            &["ocr".into(), "--dry-run".into(), "--json".into(), "--all".into()],
+        )
+        .expect("ocr --dry-run handled");
+        assert_eq!(rc, 0, "out={out}");
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["command"], "ocr");
+        let data = &parsed["data"];
+        assert_eq!(data["total_selected"], 3);
+        assert_eq!(data["needs_ocr_keys"], json!(["PEND01"]));
+        assert_eq!(data["skip_ocr_keys"], json!(["DONE01"]));
+        assert_eq!(data["no_pdf_keys"], json!(["NOPDF1"]));
+        assert_eq!(data["needs_ocr_pages"], 2);
+        assert!(data["ocr_configured"].is_boolean());
+        assert_eq!(data["target_label"], "已索引");
+        assert!(data["upload_disclosure"].as_str().unwrap().contains("1 篇"));
+        assert_eq!(data["plan_token"].as_str().unwrap().len(), 64);
+
+        // Thin compatibility alias: `index --dry-run --json --key PEND01`
+        let (rc2, out2, _) = try_handle_ocr_dry_run_cli(
+            &vault,
+            &[
+                "index".into(),
+                "--dry-run".into(),
+                "--json".into(),
+                "--key".into(),
+                "PEND01".into(),
+            ],
+        )
+        .expect("index --dry-run alias handled");
+        assert_eq!(rc2, 0, "out2={out2}");
+        let parsed2: Value = serde_json::from_str(&out2).unwrap();
+        assert_eq!(parsed2["data"]["total_selected"], 1);
+        assert_eq!(parsed2["data"]["needs_ocr_keys"], json!(["PEND01"]));
 
         let _ = fs::remove_dir_all(&vault);
     }
