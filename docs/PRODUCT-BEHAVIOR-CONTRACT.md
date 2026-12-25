@@ -81,7 +81,7 @@ PR 必须填写 `## Product Behavior Contracts` 声明（模板见 `.github/PULL
 - **Release**：全量矩阵只在正式发布、周期性审计或重大架构变更时运行，不要求每次 PR 全量重跑。
 - 字段不得重复；`Evidence` 必须同时提供非空的 `Command / test / artifact:` 与 `Result:`；模板占位符不得原样提交。
 - 纯文档/非行为变更可写 `Direct: none` / `Touched contracts: none`，但必须在 `Not applicable / Exceptions` 写明理由。
-- 生产代码变更使用 `Direct: none` 时必须明确说明非行为变更理由；高风险路径（`paperforge/plugin/styles.css`、`paperforge/plugin/src/**`、`paperforge/memory/**`、`paperforge/journal_metrics.py`、`crates/paperforge-daemon/src/**`）还必须在 Related 或 Exceptions 中说明候选契约影响范围。
+- 生产代码变更使用 `Direct: none` 时必须明确说明非行为变更理由；高风险路径（`paperforge/plugin/styles.css`、`paperforge/plugin/src/**`、`crates/paperforge-daemon/src/index_ops.rs`、`crates/paperforge-daemon/src/journal_metrics.rs`、`crates/paperforge-daemon/src/**`）还必须在 Related 或 Exceptions 中说明候选契约影响范围。
 - 文件路径映射只生成**候选影响范围**，不得机械要求整个领域全部重新验收。
 - PR 描述编辑通过轻量 `contracts-pr` workflow 重新校验声明（带 `--base` 的转换校验），不重跑完整 CI 矩阵。
 
@@ -138,7 +138,7 @@ PR 必须填写 `## Product Behavior Contracts` 声明（模板见 `.github/PULL
 | --- | --- | --- | --- | --- | --- | --- |
 | RT-001 | 零 Python 前置可启动，四步引导完成配置；未配置不阻塞进入帮助 | P0 | L1/L3 | auto(L1) tests/journey/test_onboarding.py；auto(L1) paperforge/plugin/tests/settings-decision-tree-walkthrough.test.ts | COVERED | — |
 | RT-002 | 运行时版本与插件 minEngineVersion 兼容判定正确；不兼容明确提示或自动升级 | P0 | L1 | auto(L1) paperforge/plugin/tests/real-upgrade-decision-tree.test.ts；auto(L1) paperforge/plugin/tests/settings-decision-tree-walkthrough.test.ts | COVERED | — |
-| RT-003 | 运行时缺失/损坏可自动安装、修复；网络失败给出可操作诊断 | P0 | L2+故障注入 | auto(L1) paperforge/plugin/tests/managed-runtime.test.ts；auto(L1) paperforge/plugin/tests/runtime-installer-launch.test.ts | PARTIAL | 缺少断网/损坏/下载中断真实演练与故障注入 |
+| RT-003 | 运行时缺失/损坏可自动安装、修复；网络失败给出可操作诊断 | P0 | L2+故障注入 | auto(L1) paperforge/plugin/tests/client/native-rust-daemon.test.ts；auto(L1) paperforge/plugin/tests/client/node-transport.test.ts | PARTIAL | 缺少断网/损坏/下载中断真实演练与故障注入 |
 | RT-004 | 运行时安装单所有者互斥，并发启动不互相覆盖 venv/pointer | P1 | L1 | auto(L1) paperforge/plugin/tests/runtime-single-owner.test.ts | COVERED | — |
 | RT-005 | daemon 按平台/架构下载、checksums 校验、镜像回退、原子替换 | P0 | L3/L4 | auto(L1) paperforge/plugin/tests/client/native-rust-daemon.test.ts；run(L2) workflow #49324236358 @ commit 90c986c1 | PARTIAL | 真实 GUI 自动下载与替换链路仅文件级/发布级验证，缺真机升级演练 |
 | RT-006 | daemon 替换/升级等待在途任务完成，transport swap 不丢请求/事件 | P0 | L2+故障注入 | auto(L1) paperforge/plugin/tests/long-task-client.test.ts；auto(L1) paperforge/plugin/tests/daemon-timeout-protection.test.ts | PARTIAL | 缺任务进行中升级/transport swap 真机并发测试 |
@@ -151,7 +151,7 @@ PR 必须填写 `## Product Behavior Contracts` 声明（模板见 `.github/PULL
 | RT-013 | 运行状态异常（缺凭据/缺模型/缺 daemon）在控制中心/doctor 给出结构化诊断 | P0 | L1/L2 | auto(L1) tests/test_doctor.py；auto(L2) tests/e2e/test_status_doctor_repair.py | COVERED | — |
 | RT-014 | 安装/升级失败 fail-closed，不静默破坏现有可用运行时 | P0 | L2+故障注入 | auto(L1) paperforge/plugin/tests/client/native-rust-daemon.test.ts；auto(L2+故障注入) tests/test_rc1_data_safety.py | COVERED | — |
 | RT-015 | 生产构建不暴露开发调试入口（UI Gallery 与 dev 命令剥离） | P1 | L1 | auto(L1) paperforge/plugin/tests/commands.test.ts；auto(L0) scripts/preflight.py | COVERED | — |
-| RT-016 | 卸载/重装运行时或插件不误删用户文献库、配置与备份 | P0 | L3 | auto(L2) tests/test_rc1_data_safety.py；auto(L1) paperforge/plugin/tests/runtime-installer-launch.test.ts | PARTIAL | 运行时重装/失败隔离已测，真实宿主插件卸载重装 GUI 流程仍需人工或独立宿主测试 |
+| RT-016 | 卸载/重装运行时或插件不误删用户文献库、配置与备份 | P0 | L3 | auto(L2) crates/paperforge-daemon/src/trash_engine.rs；auto(L1) paperforge/plugin/tests/client/native-rust-daemon.test.ts | PARTIAL | 运行时重装/失败隔离已测，真实宿主插件卸载重装 GUI 流程仍需人工或独立宿主测试 |
 
 ### 2.2 配置、凭据与设置（CFG）
 
@@ -362,7 +362,7 @@ PR 必须填写 `## Product Behavior Contracts` 声明（模板见 `.github/PULL
 | ID | 契约（用户可见保证 / 边界） | P | Required Evidence | 现有证据（类型/位置/运行） | Status | Gap / 说明 |
 | --- | --- | --- | --- | --- | --- | --- |
 | STATE-001 | 单一 OperationLock 互斥，长任务不重叠/不互相污染 | P0 | L1 | auto(L1) paperforge/plugin/tests/runtime-single-owner.test.ts；auto(L1) paperforge/plugin/tests/client/x03-concurrency-isolation.test.ts | COVERED | — |
-| STATE-002 | daemon 崩溃/重启/超时后 UI 能恢复真实状态，不假死 | P0 | L2+故障注入 | auto(L1) paperforge/plugin/tests/managed-runtime-real-kill.test.ts；auto(L1) paperforge/plugin/tests/client/runtime-status-retry.test.ts | PARTIAL | 需真实进程击杀与恢复完整路径验证 |
+| STATE-002 | daemon 崩溃/重启/超时后 UI 能恢复真实状态，不假死 | P0 | L2+故障注入 | auto(L1) crates/paperforge-daemon/src/supervisor.rs；auto(L1) paperforge/plugin/tests/client/runtime-status-retry.test.ts | PARTIAL | 需真实进程击杀与恢复完整路径验证 |
 | STATE-003 | 用户取消（PAPERFORGE_STOP/cancel）协作式停止且落盘状态一致 | P0 | L2 | auto(L2) tests/harness/test_d04_ocr_stop.py；auto(L2) tests/integration/test_stop_idle_resume.py | COVERED | — |
 | STATE-004 | daemon 升级 transport swap 不丢请求/事件，旧传输正确清理 | P0 | L2+故障注入 | auto(L1) paperforge/plugin/tests/client/daemon-transport.test.ts | PARTIAL | 真机高速事件并发升级未测 |
 | STATE-005 | state-seq 作为失效通知最终一致：连续读失败、watch 丢事件、聚焦对账、seq 异常均能收敛 | P0 | L2+故障注入 | auto(L2+故障注入) paperforge/plugin/tests/state-seq-consistency.test.ts；auto(L1) paperforge/plugin/tests/commands.test.ts；run(L2+故障注入) 2026-12-15 连续读失败/丢事件/聚焦/周期对账/低版本 seq 重置/重试耗尽 pending 保留故障注入 @ commit 8eadcb5f | COVERED | — |
@@ -445,7 +445,7 @@ PR 必须填写 `## Product Behavior Contracts` 声明（模板见 `.github/PULL
 | `paperforge/plugin/src/main.ts` 协议 handler / 深链 | `UI-011`、`UI-012`、`UI-013`、`PDF-011` | `LIB-008`、`PDF-003`、`STATE-014` | 全量深链/菜单/命令真机交互 |
 | `paperforge/plugin/src/main.ts` state-seq/快照刷新/同步事件 | `STATE-005`、`STATE-006`、`STATE-014` | `CITE-007`、`LIB-011`、`STATE-007` | 跨进程状态机故障注入矩阵 |
 | `paperforge/plugin/src/main.ts` 与 `paperforge/plugin/src/client/paperforge-client.ts` skillSync | `AGT-008`、`AGT-009`、`AGT-010`、`AGT-011` | `CFG-012`、`CFG-002` | 真实多 Agent daemon CLI + 重启验收 |
-| `paperforge/memory/db.py`、`paperforge/journal_metrics.py`、连接/PRAGMA | `MEM-003`、`MEM-004`、`MEM-005`、`PERF-008` | `STATE-009`、`MEM-018` | 并发连接内存/迁移恢复矩阵 |
+| `crates/paperforge-daemon/src/index_ops.rs`、`crates/paperforge-daemon/src/journal_metrics.rs`、连接/PRAGMA | `MEM-003`、`MEM-004`、`MEM-005`、`PERF-008` | `STATE-009`、`MEM-018` | 并发连接内存/迁移恢复矩阵 |
 | `crates/paperforge-daemon/src/query_ops.rs` | `MEM-016`、`PERF-006`、`PERF-007` | `AGT-003`、`LIB-017`、`MEM-013` | Rust daemon 全量测试 + 基准复核 |
 | OCR 管线阶段/对象匹配/渲染 | `OCR-006`、`OCR-007`、`OCR-008`、`OCR-009`、`OCR-017`、`OCR-019` | `OCR-005`、`OCR-010`、`OCR-016`、`STO-010` | 代表性语料全量 diff + 聚焦套件 |
 | PDF 阅读器/批注/选区 | `PDF-004`、`PDF-005`、`PDF-006`、`PDF-008`、`PDF-011`、`PDF-012` | `PDF-007`、`PDF-014`、`PDF-015`、`A11Y-001` | 全量 PDF 用户行为矩阵 + 性能基准 |

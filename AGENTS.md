@@ -1,84 +1,88 @@
 # PaperForge — Agent Operating Guide
 
 > Principles and execution rules for this project. Detailed how-tos live in `docs/` and project skills.
+>
+> **Architecture (ADR-024)**: Zero-Python Rust Core (`crates/paperforge-daemon/`, `crates/paperforge-reconstruct/`) + Obsidian Plugin (`paperforge/plugin/`) + pinned Rust companion binaries (`paperforge-ocr-rs v0.2.1`, `paperforge-embed v0.2.0`, `paperforge-trans v0.4.3`, `paperforge-fetch v0.1.5`) + zero-dependency skills (`paperforge/skills/`).
 
-Stable command entry points: `paperforge search` (metadata/fulltext search), `paperforge status` (pipeline health), `paperforge sync` (Zotero/library sync). Full reference: `docs/COMMANDS.md`.
+Stable native daemon entry points: `search` (SQLite FTS5 + metadata/memory search), `status` (pipeline health), `sync` (Zotero sync + EasyScholar `.cc` metrics + Day-1 `:meta_abstract` ONNX embed), `ocr` (`OCR -> build_memory_db -> maybe_trigger_auto_embed`, plus `ocr --dry-run` for Base `建立索引` plans), `related` (Title+Abstract TF-IDF + ONNX vector scoring). Full reference: `docs/COMMANDS.md` & `docs/HANDOFF.md`.
 
 ---
 
 ## Design Rules
 
-### 1. The pipeline is a contract, not code
+### 1. Zero-Python Rust Core & Companion Boundary (ADR-024)
 
-The OCR pipeline has a fixed ordering because each stage makes assumptions about what the previous stage has written. Breaking the order breaks those assumptions silently — no crash, just wrong output.
+- **Single Native Engine (`crates/paperforge-daemon/`)**: All runtime control, Zotero sync, EasyScholar `.cc` 4-layer anti-ban metrics, SQLite `paperforge.db` management, Day-1 `:meta_abstract` local ONNX embedding, TF-IDF `related`, MCP, and `ocr` orchestration run natively in Rust. Do **not** re-introduce Python runtime dependencies, `uv`/virtualenv installers, `local_query_worker`, or `index` / `index.run` (retired in favor of native `ocr` + `ocr --dry-run`).
+- **Standalone Rust OCR Engine (`LLLin000/PaperForge-ocr`, `paperforge-ocr-rs v0.2.1`)**: Passed the R0–R4 shadow parity gate (`1.7x–2.75x` faster, `20/20` byte-deterministic) and replaces the legacy 42.7K-line Python V3 OCR in this repo.
+- **Version SSOT**: `paperforge/plugin/manifest.json` is the canonical version source of truth, synced across root `manifest.json`, `versions.json`, `paperforge/plugin/versions.json`, `crates/paperforge-daemon/Cargo.toml`, `paperforge/plugin/package.json`, and root `package.json` (`python3 -I scripts/check_version_sync.py`).
+- **Zero-Dependency Skill Helpers**: Scripts in `paperforge/skills/paperforge/scripts/` (`pf_deep.py`, `pf_bootstrap.py`) must use Python stdlib only and run cleanly under `python3 -I` with zero `import paperforge`.
 
-The order is:
+### 2. OCR Stage Ordering & Figure `inner_text` Contract
 
-raw blocks → build structured (seed roles) → pre_match_normalize → figure/table matching → post_match_normalize → apply_object_writebacks → write inventory → extract objects → render
+The OCR pipeline (executed by companion `paperforge-ocr-rs v0.2.1`) has a fixed stage ordering because each stage depends on fields stamped by earlier stages:
+
+raw blocks → seed roles → pre_match_normalize → figure/table matching → post_match_normalize → apply_object_writebacks → write inventory → extract objects → render
 
 Key invariants:
 
-- **writeback before write_inventory** — `apply_object_writebacks` stamps `associated_text_block_ids` onto the in-memory figure inventory. If inventory is written before writeback runs, those claims are lost from disk. The in-memory `figure_inventory` dict is the one source of truth during a session; the JSON file is a checkpoint.
-- **matching on candidate roles, not final roles** — V3 runs matching with `role_candidate` set but `role` still at `seed_role`. The matching code uses `_match_role()` which reads `role_candidate → role → seed_role` in priority order. This is intentional: it lets figure/table matching see caption candidates before normalize hard-commits their role.
+- **writeback before write_inventory** — `apply_object_writebacks` stamps `associated_text_block_ids` onto the in-memory figure inventory before checkpointing to disk.
+- **matching on candidate roles, not final roles** — matching reads `role_candidate → role → seed_role` so figure/table matching sees caption candidates before normalize hard-commits roles.
+- **Figure `inner_text` is figure content, not body text** — blocks identified as `figure_inner_text` (axis labels, panel markers, nomogram variable names) are absorbed via bbox expansion into the cropped figure image; never emit a separate text dump of `inner_text` below a figure image.
 
-### 2. V3 is on by default; trust the shadow
+### 3. Unified Organizer SSOT, Clean Notes & Honest Probing (`D-1`～`D-8`)
 
-`OCR_PIPELINE_V3=0` reverts to legacy. V3 was enabled after a 555-paper full vault corpus diff: 547/555 no diff, 5/555 v3 improvements (3 more figures found, 2 block boundary corrections). All 5 diffs were v3 being more correct.
+- **Unified `paperforge.db` Organizer SSOT (`D-1`)**: `org_folders` and `org_memberships` live in `paperforge.db` (mirrored atomically to `.paperforge/config/org-snapshot.json`), survive `memory build` shadow-DB swaps, and **never** invalidate `vec_*` / `body_units` / `object_units` / `build_state` (0 vector rebuilds on folder moves).
+- **Selective Frontmatter Projection & Human-Sovereign Notes (`D-2`, `D-3`)**: Rust `org_ops.rs` is the sole atomic writer projecting `projects: [...]` onto **only affected `.md` notes**; Zotero `collection_tags` stays read-only. Never auto-project Research Memory blocks into user `.md` notes unless explicitly requested.
+- **Canonical Note & Sync Contract (`D-6`)**: Note path is `<lit_dir>/<domain>/<KEY> - <slug>/<KEY>.md`; external OS `pdf_path` never uses `[[...]]`; YAML omits duplicate `abstract:` (kept in note body + SQLite); `sync` immediately populates `papers` + `paper_fts` and fail-soft runs local ONNX `:meta_abstract` embedding (`potion-multilingual-128M`) when installed.
+- **EasyScholar `.cc` 4-Layer Anti-Ban (`D-7`)**: Always target `www.easyscholar.cc` (never `.cn`) with 90-day hit / 7-day miss SQLite cache + normalized-name/ISSN dedup, `0.35s` pacing, `25`-journal per-sync cap with backfill, and `429`/`403`/3-error `15m` circuit breaker.
+- **Hybrid Native UI, AsterLab C1 Calm Aesthetic & Zero Fake-Green (`D-4`, `D-5`, `D-8`)**: Preserve the 224px Organizer Tree, `[表格 | 卡片]` toggle, Bottom Floating Selection Dock (`[建立索引]` -> native `ocr`), Screening SidePeek, 90/10 Monochrome Graphite + Instrument Amber palette, `>= 12px` CJK floor, `LayerStack` LIFO Escape, and strict zero fake-green status reporting across probes and settings.
 
-Trading rule: if V3 produces a different answer than legacy, believe V3. Legacy's normalize-then-match order prematurely hardens roles before matching can see caption candidates. V3 defers role commit until after matching. The diff evidence supports this.
-
-### 3. Figure inner_text is figure content, not body text
-
-Blocks identified as `figure_inner_text` (y-axis labels, panel markers, nomogram variable names) belong in the cropped figure image, not as separate text in the render. The chain:
-
-`tag_figure_contained_text` or side-adjacent scoring → stamps `_object_owner_id` on the block → `extract_and_write_objects` expands crop bbox to include the block → `render_figure_object_markdown` outputs only image + Legend
-
-Never add a text listing of inner_text below a figure image. The bbox expansion IS the merge. This applies equally to side-adjacent and contained-text blocks — role unifies them.
-
-### 4. Ownership evidence is the test surface
-
-The `apply_object_writebacks` seam is where figure/table ownership claims are stamped onto blocks. Test through this interface: if the claim is wrong, the problem is in the scoring or the inventory, not in the writeback. Tests should assert on `block["_object_owner_id"]` and `block["_object_association_reason"]` after writeback runs.
-
-### 5. Balance storage, memory, and runtime performance
+### 4. Balance storage, memory, and runtime performance
 
 During every design and implementation decision, explicitly weigh **disk storage footprint**, **memory usage**, and **runtime performance (speed)** against the concrete feature requirement, and choose the optimal trade-off rather than optimizing one axis blindly.
 
 - **Storage**: Do not persist redundant or cheaply regenerable artifacts (e.g., keep PDF page renders in memory instead of duplicating disk caches, unify artifact formats, and pair every cache/backup/DB table with a clear lifecycle and reclamation path).
 - **Memory**: Keep working sets, batch windows, and worker pools bounded — never load full-vault corpora or unbounded image/vector buffers into RAM when streaming or chunking suffices.
-- **Performance**: Keep interactive paths (UI reads, preflight/describe, Base snapshots) free of full-library scans; prefer incremental/scoped updates over full rebuilds; and validate speed trade-offs with real wall-clock timings on a realistic corpus rather than guessing.
+- **Performance**: Keep interactive paths (UI reads, preflight/describe, Base snapshots) free of full-library scans; prefer incremental/scoped updates over full rebuilds; and validate speed trade-offs with real wall-clock timings (`npm run bench`, real Chromium chaos harnesses) rather than guessing.
 
-### 6. Unified Organizer SSOT, Clean Notes & Release Discipline
+### 5. No Machine Paths & Patch-Only Releases (`D-9`, `D-10`)
 
-- **Unified `paperforge.db` Organizer SSOT**: `org_folders` and `org_memberships` live in `paperforge.db` (mirrored to `.paperforge/config/org-snapshot.json`) and never invalidate `vec_*` / `body_units` / `build_state`. Only affected `.md` notes receive read-only `projects: [...]` frontmatter projection; never auto-project Research Memory into user `.md` notes unless explicitly requested.
-- **No Machine Paths & Patch-Only Releases**: Never commit machine-identifying paths or secrets into tracked files (`python scripts/check_machine_paths.py`). Follow patch-only default bumps (`X.Y.Z -> X.Y.(Z+1)`) unless explicitly instructed otherwise.
+- Never commit machine-identifying paths or secrets into tracked files (`python3 -I scripts/check_machine_paths.py`, `python3 -I scripts/check_no_evidence_tracking.py`). Always use generic placeholders (`<vault>`, `<workspace>/PaperForge`, `~/.paperforge/`).
+- Follow patch-only default bumps (`X.Y.Z -> X.Y.(Z+1)`) across `PaperForge` and companion repos unless explicitly instructed otherwise.
 
 ---
 
 ## Execution Rules
 
-### 1. Two verification phases
+### 1. Zero-Python Verification Gates (Required Before Commit / Push)
 
-Before committing: (a) run the focused suite (`105 tests — v3 + writeback + tail settlement + appendix numbering + rendering`), (b) if changing figure/table matching, also run the full figure test suite.
+1. **L0 Static Gates**:
+   - `python3 -I scripts/check_version_sync.py`
+   - `python3 -I scripts/check_machine_paths.py`
+   - `python3 -I scripts/check_no_evidence_tracking.py`
+   - `python3 -I scripts/contracts_lint.py`
+   - `python3 -I scripts/check_module_graph.py --check`
+   - `python3 -I paperforge/skills/paperforge/scripts/pf_deep.py --help`
+2. **Rust Core (`crates/paperforge-daemon` & `crates/paperforge-reconstruct`)**:
+   - `cargo fmt --check`, `cargo clippy`, and `cargo test` (`-- --test-threads=1` for daemon).
+3. **Obsidian Plugin (`paperforge/plugin/`)**:
+   - `npm run build && npm run typecheck && npm run gallery && env -u PF_PYTHON -u PAPERFORGE_PYTHON_EXE npm run test && npm run bench`
+   - From repo root: `npm run lint:css && npm run lint:obsidian-review`
+   - Keep `main.js < 1,500 KB` and `styles.css < 650 KB`.
+4. **Chromium UI Chaos** (when touching UI/reader/CSS/Base/Settings):
+   - `python3 scripts/dev/run_all_ui_chaos.py`
 
-If focused suite fails, don't push. No exception.
+If any required gate fails, do not push. No exception.
 
-### 2. Rebuild before debug
-
-If a production paper has wrong output, rebuild it with `python scripts/dev/ocr_rebuild_paper.py <KEY>` before investigating. The rebuild runs the current code path; what's on disk may be stale.
-
-### 3. Start from context, not grep
-
-The project has many interlocking modules. Use `search_graph` (codebase memory MCP) to trace call chains before opening files. `trace_path("build_figure_inventory", direction="both")` gives callees and callers in one shot. `get_code_snippet("_score_side_adjacent_text_claim")` gives the exact function body without the 6295-line file dump.
-
-### 4. Commit granularity
+### 2. Commit granularity
 
 One logical change per commit. A logical change is: a bug fix, a feature, a refactor. Not "fix + new test + unrelated lint." Every commit message must state what changed and why — the rationale that a reviewer (human or agent) needs to decide whether it's correct.
 
-### 5. Post-session
+### 3. Post-session
 
 Record user-visible behavior changes in the release notes and keep the public documentation aligned with the shipped command surface.
 
-### 6. UI visual verification & outcome summaries
+### 4. UI visual verification & outcome summaries
 
 - **UI changes require screenshots**: Whenever a task adds or modifies Obsidian plugin UI, layout, or styling, render real `@2x` screenshots (Light + Dark themes and key interactive states using the actual `styles.css` and view components), inspect them visually before finishing, fix any layout/contrast/clipping defects, and include the screenshots in the final response.
 - **Outcome-first summaries**: Every final summary must explicitly state both **what was changed** (components/capabilities) and **what concrete user-visible effect / UX behavior it achieves** — never stop at a bare file list or test counts.
@@ -87,7 +91,7 @@ Record user-visible behavior changes in the release notes and keep the public do
 
 ## Agent skills
 
-The packaged `paperforge/skills/` directory is the source of the PaperForge skill content. Deploy it into the user's vault with the documented `paperforge skill` command; repository-local agent workspaces are not part of the product source.
+The packaged `paperforge/skills/` directory is the source of the PaperForge skill content. Deploy it into the user's vault via the plugin Skill Hub (`skillSyncHub` / `skillSyncAll`) or the `paperforge-skills-<tag>.tar.gz` release bundle; repository-local agent workspaces are not part of the product source.
 
 ---
 

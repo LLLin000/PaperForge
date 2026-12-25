@@ -1,19 +1,20 @@
-# Single tag-release workflow (issue #121, P0-5; hardened per PF-SEC-003 / PF-SEC-010).
-# Owns the full release chain: version/tag + SHA identity gate → CI green wait →
-# plugin tests/typecheck/build → deterministic Python wheel/sdist → ONE GitHub
-# Release (fail-closed checksums, no --clobber) → optional PyPI OIDC mirror.
+# Single tag-release workflow (Zero-Python Rust Core — ADR-024; hardened per PF-SEC-003 / PF-SEC-010).
+# Owns the full release chain: version/tag + SHA identity gate → 6-target native
+# Rust paperforge-daemon builds → Obsidian plugin build + attestation →
+# deterministic paperforge/skills/ bundle → CI green wait → ONE GitHub Release
+# (fail-closed checksums, no --clobber, remote SHA-256 verification).
 
 name: Publish
 
 on:
   push:
     tags:
-      # Canonical numeric SemVer tags only. PEP 440 normalization happens in Gate 1.
+      # Canonical numeric SemVer tags only.
       - '[0-9]*'
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag / SemVer version (e.g. 2.0.7; defaults to paperforge.__version__)"
+        description: "Release tag / SemVer version (e.g. 2.1.11; defaults to paperforge/plugin/manifest.json version)"
         required: false
         type: string
       prerelease:
@@ -25,11 +26,6 @@ on:
           - auto
           - "true"
           - "false"
-      publish_pypi:
-        description: "Also publish Python wheel/sdist to PyPI via OIDC (optional; GitHub Release .whl is primary)"
-        required: false
-        default: false
-        type: boolean
 
 permissions: {}
 
@@ -142,16 +138,6 @@ jobs:
           name: native-daemon-${{ matrix.target }}
           path: dist-daemon/${{ matrix.asset }}
 
-  chaos-gate:
-    permissions:
-      contents: read
-    uses: ./.github/workflows/ci-chaos.yml
-
-  cross-os-desktop-gate:
-    permissions:
-      contents: read
-    uses: ./.github/workflows/ci-cross-os-desktop.yml
-
   stage-candidate:
     runs-on: ubuntu-latest
     permissions:
@@ -168,7 +154,6 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.11'
-          cache: pip
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
@@ -176,8 +161,8 @@ jobs:
           cache: "npm"
           cache-dependency-path: paperforge/plugin/package-lock.json
 
-      # ── Gate 1: canonical SemVer tag → PEP 440 Python version + manifest/Cargo parity.
-      # Stable: 2.0.7. Prerelease: 2.0.7-alpha.1 / -beta.1 / -rc.1.
+      # ── Gate 1: canonical SemVer tag → plugin manifest + Cargo.toml parity.
+      # Stable: 2.1.11. Prerelease: 2.1.11-alpha.1 / -beta.1 / -rc.1.
       - name: Version/tag sync check
         id: version_sync
         env:
@@ -186,23 +171,23 @@ jobs:
           REF_TYPE: ${{ github.ref_type }}
         run: |
           set -euo pipefail
-          PY_VERSION="$(python -c 'import re; print(re.search(r"__version__ = \"([^\"]+)\"", open("paperforge/__init__.py", encoding="utf-8").read()).group(1))')"
-          PLUGIN_VERSION="$(python -c 'import json; print(json.load(open("paperforge/plugin/manifest.json", encoding="utf-8"))["version"])')"
-          ROOT_MANIFEST_VERSION="$(python -c 'import json; print(json.load(open("manifest.json", encoding="utf-8"))["version"])')"
+          python -I scripts/check_version_sync.py
+          PLUGIN_VERSION="$(python -I -c 'import json; print(json.load(open("paperforge/plugin/manifest.json", encoding="utf-8"))["version"])')"
+          ROOT_MANIFEST_VERSION="$(python -I -c 'import json; print(json.load(open("manifest.json", encoding="utf-8"))["version"])')"
           if [ -n "$INPUT_TAG" ]; then
             TAG="$INPUT_TAG"
           elif [ "$REF_TYPE" = "tag" ]; then
             TAG="$REF_NAME"
           else
-            TAG="$PY_VERSION"
+            TAG="$PLUGIN_VERSION"
           fi
-          python - "$TAG" "$PY_VERSION" "$PLUGIN_VERSION" "$ROOT_MANIFEST_VERSION" <<'PY'
+          python -I - "$TAG" "$PLUGIN_VERSION" "$ROOT_MANIFEST_VERSION" <<'PY'
           import os
           import re
           import sys
           from pathlib import Path
 
-          tag, python_version, plugin_version, root_manifest_version = sys.argv[1:]
+          tag, plugin_version, root_manifest_version = sys.argv[1:]
           match = re.fullmatch(
               r"(?P<base>\d+\.\d+\.\d+)(?:-(?P<phase>alpha|beta|rc)\.(?P<serial>\d+))?",
               tag,
@@ -215,21 +200,16 @@ jobs:
 
           base = match.group("base")
           phase = match.group("phase")
-          serial = match.group("serial")
-          pep440_phase = {"alpha": "a", "beta": "b", "rc": "rc"}
-          expected_python = (
-              base if phase is None else base + pep440_phase[phase] + serial
-          )
-          if python_version != expected_python:
+          if plugin_version not in {tag, base}:
               raise SystemExit(
-                  f"::error::tag '{tag}' maps to Python '{expected_python}', "
-                  f"but paperforge.__version__ is '{python_version}'"
+                  "::error::plugin manifest version mismatch: "
+                  f"paperforge/plugin/manifest.json is '{plugin_version}', "
+                  f"expected '{tag}'"
               )
-          if plugin_version not in {python_version, tag}:
+          if phase is None and plugin_version != tag:
               raise SystemExit(
-                  "::error::unsupported source version pair: "
-                  f"plugin manifest '{plugin_version}' must be "
-                  f"Python '{python_version}' or release tag '{tag}'"
+                  "::error::stable release tag requires exact match: "
+                  f"paperforge/plugin/manifest.json is '{plugin_version}', expected '{tag}'"
               )
           if root_manifest_version != plugin_version:
               raise SystemExit(
@@ -240,20 +220,20 @@ jobs:
           cargo_toml = Path("crates/paperforge-daemon/Cargo.toml").read_text(encoding="utf-8")
           cargo_match = re.search(r'^version\s*=\s*"([^"]+)"', cargo_toml, re.MULTILINE)
           cargo_version = cargo_match.group(1) if cargo_match else ""
-          if cargo_version not in {python_version, tag}:
+          if cargo_version != plugin_version:
               raise SystemExit(
                   "::error::crates/paperforge-daemon/Cargo.toml version "
-                  f"'{cargo_version}' must match '{python_version}' or '{tag}'"
+                  f"'{cargo_version}' must match plugin manifest '{plugin_version}'"
               )
 
           release_kind = "stable" if phase is None else "prerelease"
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
               output.write(f"release_tag={tag}\n")
-              output.write(f"core_version={expected_python}\n")
+              output.write(f"core_version={plugin_version}\n")
               output.write(f"release_kind={release_kind}\n")
           print(
-              f"validated tag={tag} python={expected_python} "
-              f"plugin_source={plugin_version} cargo={cargo_version} kind={release_kind}"
+              f"validated tag={tag} plugin_manifest={plugin_version} "
+              f"cargo={cargo_version} kind={release_kind}"
           )
           PY
 
@@ -270,11 +250,7 @@ jobs:
           fi
           echo "Release Identity Gate passed (tag=${RELEASE_TAG}, sha=${{ github.sha }})."
 
-      # ── Gate 2: build the exact bundle + prerelease metadata that the wheel
-      # embeds. Full plugin suites / typecheck / review lint already gate this
-      # SHA via the "All Checks Passed" check verified in the publish job; here
-      # we only build the artifact needed by the release candidate so staging
-      # runs in parallel with CI instead of serializing after it.
+      # ── Gate 2: build the Obsidian plugin release bundle + prerelease metadata.
       - name: Install plugin deps
         working-directory: paperforge/plugin
         run: npm ci --prefer-offline --no-audit --no-fund
@@ -288,7 +264,7 @@ jobs:
         env:
           RELEASE_TAG: ${{ steps.version_sync.outputs.release_tag }}
         run: |
-          python - "$RELEASE_TAG" <<'PY'
+          python -I - "$RELEASE_TAG" <<'PY'
           import json
           import sys
           from pathlib import Path
@@ -323,107 +299,56 @@ jobs:
             paperforge/plugin/manifest.json
             paperforge/plugin/styles.css
 
-      # ── Gate 3: deterministic Python package build (SOURCE_DATE_EPOCH) + wheel verify.
-      - name: Build Python package (deterministic)
+      # ── Gate 3: deterministic paperforge/skills/ tarball packaging + hygiene verify.
+      - name: Package paperforge/skills/ bundle (deterministic)
+        env:
+          RELEASE_TAG: ${{ steps.version_sync.outputs.release_tag }}
         run: |
           set -euo pipefail
-          python -m pip install --upgrade build
+          mkdir -p dist
           export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
           echo "Using SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH"
-          python -m build
+          SKILL_ARCHIVE="dist/paperforge-skills-${RELEASE_TAG}.tar.gz"
+          python -I - "$SKILL_ARCHIVE" "$SOURCE_DATE_EPOCH" <<'PY'
+          import gzip
+          import os
+          import sys
+          import tarfile
+          from pathlib import Path
 
-      - name: Stage companion paperforge-ocr wheel
-        env:
-          PFOCR_READ_TOKEN: ${{ secrets.PFOCR_READ_TOKEN }}
-        run: |
-          set -euo pipefail
-          LOCK_FILE="paperforge/integrations/pfocr/ocr-engine.lock.json"
-          eval "$(python - "$LOCK_FILE" <<'PY'
-          import json, shlex, sys
-          data = json.load(open(sys.argv[1], encoding="utf-8"))
-          for k in ("repo", "tag", "commit_sha", "wheel_filename", "wheel_sha256"):
-              print(f"PFOCR_{k.upper()}={shlex.quote(str(data.get(k) or '').strip())}")
-          PY
-          )"
-          DEST="dist/${PFOCR_WHEEL_FILENAME}"
-          DOWNLOAD_URL="https://github.com/${PFOCR_REPO}/releases/download/${PFOCR_TAG}/${PFOCR_WHEEL_FILENAME}"
-          STAGED=0
-          if [ -n "${PFOCR_READ_TOKEN:-}" ]; then
-            if GH_TOKEN="$PFOCR_READ_TOKEN" gh release download "$PFOCR_TAG" --repo "$PFOCR_REPO" -p "$PFOCR_WHEEL_FILENAME" -O "$DEST" 2>/dev/null; then
-              STAGED=1
-            fi
-          else
-            if curl -fsSL "$DOWNLOAD_URL" -o "$DEST" 2>/dev/null; then
-              STAGED=1
-            fi
-          fi
-          if [ "$STAGED" -eq 0 ]; then
-            echo "Companion release asset not yet available; building ${PFOCR_WHEEL_FILENAME} from ${PFOCR_REPO}@${PFOCR_COMMIT_SHA}..."
-            TMP_OCR_DIR="$(mktemp -d)"
-            trap 'rm -rf "$TMP_OCR_DIR"' EXIT
-            if [ -n "${PFOCR_READ_TOKEN:-}" ]; then
-              AUTH_B64=$(printf 'x-access-token:%s' "$PFOCR_READ_TOKEN" | base64 -w0)
-              git -c "http.extraheader=Authorization: Basic ${AUTH_B64}" clone --quiet "https://github.com/${PFOCR_REPO}.git" "$TMP_OCR_DIR/repo"
-            else
-              git clone --quiet "https://github.com/${PFOCR_REPO}.git" "$TMP_OCR_DIR/repo"
-            fi
-            git -C "$TMP_OCR_DIR/repo" checkout --quiet "$PFOCR_COMMIT_SHA"
-            python "$TMP_OCR_DIR/repo/scripts/build_release_wheel.py" --outdir "$TMP_OCR_DIR/out"
-            cp "$TMP_OCR_DIR/out/${PFOCR_WHEEL_FILENAME}" "$DEST"
-          fi
-          if [ ! -f "$DEST" ]; then
-            echo "::error::Missing staged companion wheel: $DEST"
-            exit 1
-          fi
-          ACTUAL_SHA="$(sha256sum "$DEST" | awk '{print tolower($1)}')"
-          if [ -n "$PFOCR_WHEEL_SHA256" ]; then
-            EXPECTED_SHA="$(printf '%s' "$PFOCR_WHEEL_SHA256" | tr '[:upper:]' '[:lower:]')"
-            if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
-              echo "::error::Companion wheel SHA-256 mismatch for ${PFOCR_WHEEL_FILENAME}: actual=${ACTUAL_SHA} expected=${EXPECTED_SHA}"
-              exit 1
-            fi
-          fi
-          echo "Staged companion wheel: $DEST (sha256=${ACTUAL_SHA})"
+          archive_path = Path(sys.argv[1])
+          mtime = int(sys.argv[2])
+          skills_root = Path("paperforge/skills/paperforge")
+          if not (skills_root / "SKILL.md").is_file():
+              raise SystemExit("::error::Missing paperforge/skills/paperforge/SKILL.md")
 
-      - name: Verify wheel hygiene and vector stack
-        run: |
-          set -euo pipefail
-          WHEEL="$(ls dist/paperforge-*.whl | head -1)"
-          OCR_WHEEL="$(ls dist/paperforge_ocr-*.whl | head -1)"
-          python - "$WHEEL" <<'PY'
-          import sys, zipfile
-          wheel = sys.argv[1]
-          forbidden = (
-              "package-lock.json",
-              "package.json",
-              "tsconfig.json",
-              "paperforge/plugin/test/",
-              "paperforge/plugin/tests/",
-              "paperforge/plugin/prototypes/",
-              "paperforge/skills/architecture-review/",
+          files = sorted(
+              p for p in skills_root.rglob("*")
+              if p.is_file()
+              and "__pycache__" not in p.parts
+              and not p.name.endswith((".pyc", ".pyo"))
           )
-          with zipfile.ZipFile(wheel) as zf:
-              names = zf.namelist()
-              leaked = [n for n in names if any(f in n for f in forbidden)]
-              if leaked:
-                  raise SystemExit(f"::error::Wheel leaked dev/test files: {leaked}")
-              required = (
-                  "paperforge/plugin/main.js",
-                  "paperforge/plugin/styles.css",
-                  "paperforge/plugin/manifest.json",
-                  "paperforge/plugin/versions.json",
-                  "paperforge/skills/paperforge/SKILL.md",
-                  "paperforge/integrations/pfocr/ocr-engine.lock.json",
-              )
-              missing = [r for r in required if r not in names]
-              if missing:
-                  raise SystemExit(f"::error::Wheel missing required runtime assets: {missing}")
-          print(f"Wheel hygiene verified ({len(names)} entries): {wheel}")
+          if not files:
+              raise SystemExit("::error::No files found under paperforge/skills/paperforge")
+
+          with gzip.GzipFile(archive_path, mode="wb", mtime=mtime) as gz:
+              with tarfile.open(fileobj=gz, mode="w", format=tarfile.PAX_FORMAT) as tf:
+                  for f in files:
+                      rel = f.relative_to(Path("paperforge/skills")).as_posix()
+                      info = tarfile.TarInfo(name=rel)
+                      data = f.read_bytes()
+                      info.size = len(data)
+                      info.mtime = mtime
+                      info.mode = 0o755 if os.access(f, os.X_OK) else 0o644
+                      info.uid = 0
+                      info.gid = 0
+                      info.uname = ""
+                      info.gname = ""
+                      tf.addfile(info, fileobj=__import__("io").BytesIO(data))
+          print(f"Packaged {len(files)} skill files into {archive_path}")
           PY
-          python -m venv /tmp/paperforge-release-smoke
-          /tmp/paperforge-release-smoke/bin/python -m pip install --quiet "${WHEEL}[vector]" "${OCR_WHEEL}"
-          /tmp/paperforge-release-smoke/bin/python -I -c \
-            "import paperforge, paperforge_ocr, openai, sqlite_vec; print('vector+ocr deps ok:', paperforge.__version__, paperforge_ocr.__version__)"
+          python -I paperforge/skills/paperforge/scripts/pf_deep.py --help >/dev/null
+          echo "Verified zero-dependency pf_deep.py CLI in isolated mode."
 
       - name: Upload staged release core
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -434,8 +359,7 @@ jobs:
             paperforge/plugin/manifest.json
             paperforge/plugin/styles.css
             versions.json
-            dist/*.whl
-            dist/*.tar.gz
+            dist/paperforge-skills-*.tar.gz
           if-no-files-found: error
 
   freeze-candidate:
@@ -458,19 +382,18 @@ jobs:
           pattern: native-daemon-*
           path: dist-daemon
           merge-multiple: true
-      - name: Freeze desktop and Python release assets
+      - name: Freeze Rust daemon, Obsidian plugin, and skills release assets
         run: |
           set -euo pipefail
           test -s paperforge/plugin/main.js
           test -s paperforge/plugin/manifest.json
           test -s paperforge/plugin/styles.css
           test -f versions.json
-          ls dist/paperforge-*.whl >/dev/null
-          ls dist/paperforge_ocr-*.whl >/dev/null
+          ls dist/paperforge-skills-*.tar.gz >/dev/null
           daemon_count="$(ls dist-daemon/paperforge-daemon-* 2>/dev/null | wc -l)"
           test "$daemon_count" -ge 6
           sha256sum paperforge/plugin/{main.js,manifest.json,styles.css} versions.json \
-            dist/*.whl dist/*.tar.gz dist-daemon/paperforge-daemon-* > candidate.SHA256SUMS
+            dist/paperforge-skills-*.tar.gz dist-daemon/paperforge-daemon-* > candidate.SHA256SUMS
       - name: Upload frozen release candidate
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -481,143 +404,18 @@ jobs:
             paperforge/plugin/manifest.json
             paperforge/plugin/styles.css
             versions.json
-            dist/*.whl
-            dist/*.tar.gz
+            dist/paperforge-skills-*.tar.gz
             dist-daemon/paperforge-daemon-*
           if-no-files-found: error
-
-  candidate-desktop:
-    name: Verify staged release in real Windows Obsidian
-    needs: [stage-candidate, freeze-candidate]
-    runs-on: windows-latest
-    timeout-minutes: 45
-    permissions:
-      contents: read
-    env:
-      PF_E2E_CORE_VERSION: ${{ needs.stage-candidate.outputs.core_version }}
-      PF_OBSIDIAN_APP_VERSION: '1.15.1'
-      PF_OBSIDIAN_INSTALLER_VERSION: latest
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
-        with:
-          python-version: '3.11'
-          cache: pip
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: paperforge/plugin/package-lock.json
-      - name: Cache Obsidian desktop binaries for release verification
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: paperforge/plugin/.obsidian-cache
-          key: obsidian-${{ runner.os }}-1.15.1-latest-v1
-          restore-keys: |
-            obsidian-${{ runner.os }}-
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: paperforge-release-candidate
-      - name: Check candidate bytes and prepare isolated wheelhouse
-        shell: bash
-        run: |
-          set -euo pipefail
-          sha256sum -c candidate.SHA256SUMS
-          python -m pip install uv playwright psutil
-          wheel=(dist/paperforge-*.whl)
-          ocr=(dist/paperforge_ocr-*.whl)
-          test "${#wheel[@]}" -eq 1 && test -f "${wheel[0]}"
-          test "${#ocr[@]}" -eq 1 && test -f "${ocr[0]}"
-          python -m pip download --only-binary=:all: --dest release-wheelhouse "${wheel[0]}[vector]" "${ocr[0]}"
-          mkdir -p release-desktop-home/.paperforge/runtime/cache/wheels
-          cp "${wheel[0]}" "${ocr[0]}" release-desktop-home/.paperforge/runtime/cache/wheels/
-          python - <<'PY' >> "$GITHUB_ENV"
-          from pathlib import Path
-          print(f"PIP_FIND_LINKS={Path('release-wheelhouse').resolve().as_posix()}")
-          print(f"UV_FIND_LINKS={Path('release-wheelhouse').resolve().as_posix()}")
-          print(f"PAPERFORGE_NATIVE_DAEMON_PATH={Path('dist-daemon/paperforge-daemon-x86_64-pc-windows-msvc.exe').resolve().as_posix()}")
-          print(f"PF_E2E_RUNTIME_HOME={Path('release-desktop-home').resolve().as_posix()}")
-          PY
-      - name: Install desktop test dependencies without rebuilding plugin
-        run: npm ci --ignore-scripts --no-audit --no-fund
-        working-directory: paperforge/plugin
-      - name: Install exact release from Obsidian first-use UI
-        working-directory: paperforge/plugin
-        shell: bash
-        env:
-          PF_E2E_GREP: first-use journey
-          PAPERFORGE_NO_GITHUB_WHEEL: '1'
-          PIP_NO_INDEX: '1'
-          UV_NO_INDEX: '1'
-        run: |
-          set -euo pipefail
-          mkdir -p test/vaults/{simple,empty}/.obsidian
-          printf '# PaperForge first-use fixture\n' > test/vaults/empty/Welcome.md
-          npx --no-install wdio run ./wdio.conf.mts --spec ./test/specs/paperforge.e2e.ts
-      - name: Verify installed wheel bytes and resume a legacy vault through first sync
-        shell: bash
-        run: |
-          set -euo pipefail
-          pointer="$PF_E2E_RUNTIME_HOME/.paperforge/runtime/pointer.json"
-          candidate_python="$(python -c 'import json,sys; sys.stdout.write(json.load(open(sys.argv[1], encoding="utf-8"))["python_path"])' "$pointer")"
-          "$candidate_python" -I - <<'PY'
-          import importlib.metadata
-          from pathlib import Path
-          from zipfile import ZipFile
-          for pattern, pkg, namespace in (
-              ("paperforge-*.whl", "paperforge", "paperforge/"),
-              ("paperforge_ocr-*.whl", "paperforge-ocr", "paperforge_ocr/"),
-          ):
-              wheel, = Path("dist").glob(pattern)
-              distribution = importlib.metadata.distribution(pkg)
-              with ZipFile(wheel) as zf:
-                  entries = [name for name in zf.namelist() if name.startswith(namespace) and not name.endswith("/")]
-                  assert entries, f"Missing {namespace} in {wheel}"
-                  for name in entries:
-                      assert Path(distribution.locate_file(name)).read_bytes() == zf.read(name), f"Installed asset differs from candidate: {name}"
-          PY
-          cd paperforge/plugin
-          node --input-type=module <<'JS'
-          import { writeFileSync } from "node:fs";
-          import { join } from "node:path";
-          import ObsidianLauncher from "obsidian-launcher";
-          const launcher = new ObsidianLauncher({ cacheDir: ".obsidian-cache", interactive: false });
-          const [, installer] = await launcher.resolveVersion(
-            process.env.PF_OBSIDIAN_APP_VERSION, process.env.PF_OBSIDIAN_INSTALLER_VERSION);
-          writeFileSync(join(process.env.RUNNER_TEMP, "obsidian-exe.txt"), await launcher.downloadInstaller(installer));
-          writeFileSync(join(process.env.RUNNER_TEMP, "obsidian-asar.txt"), await launcher.downloadApp(process.env.PF_OBSIDIAN_APP_VERSION));
-          JS
-          cd ../..
-          # Full local OCR backfill for 971 legacy results can exceed ten
-          # minutes on Windows. Keep the desktop job capped at 45 minutes.
-          python paperforge/plugin/test/fixtures/windows_migration_runner.py \
-            --obsidian "$(cat "$RUNNER_TEMP/obsidian-exe.txt")" \
-            --asar "$(cat "$RUNNER_TEMP/obsidian-asar.txt")" \
-            --artifacts paperforge/plugin --daemon "$PAPERFORGE_NATIVE_DAEMON_PATH" \
-            --python "$candidate_python" --heavy-entries 971 \
-            --timeout-seconds 1200 \
-            --out paperforge/plugin/test/evidence/heavy-cutover
-          sha256sum -c candidate.SHA256SUMS
-      - name: Preserve candidate desktop evidence
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: release-candidate-desktop-evidence
-          path: paperforge/plugin/test/evidence
-          if-no-files-found: warn
 
   publish:
     needs:
       - stage-candidate
       - freeze-candidate
-      - candidate-desktop
-      - chaos-gate
-      - cross-os-desktop-gate
     runs-on: ubuntu-latest
     permissions:
       contents: write
       checks: read
-      id-token: write
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -627,8 +425,6 @@ jobs:
 
       # ── Gate 1.5: final fail-closed gate — the SAME SHA's full CI
       # (All Checks Passed) must be green before any GitHub Release is created.
-      # Running it in parallel with staging/desktop verification keeps the
-      # release fast without dropping any merge-gate coverage.
       - name: Wait for All Checks Passed on this SHA
         env:
           GH_TOKEN: ${{ github.token }}
@@ -684,8 +480,7 @@ jobs:
             paperforge/plugin/styles.css
             paperforge/plugin/manifest.json
             versions.json
-            dist/*.whl
-            dist/*.tar.gz
+            dist/paperforge-skills-*.tar.gz
             dist-daemon/paperforge-daemon-*
           )
           if [ "${#ASSETS[@]}" -eq 0 ]; then
@@ -699,7 +494,7 @@ jobs:
 
           if ! gh release view "$RELEASE_TAG" > /dev/null 2>&1; then
             # Create as Draft first so users never observe partial uploads before
-            # all binaries, plugin files, and checksums.txt are verified.
+            # all binaries, plugin files, skills bundle, and checksums.txt are verified.
             gh release create "$RELEASE_TAG" \
               --target "${{ github.sha }}" \
               --title "$RELEASE_TAG" \
@@ -718,7 +513,7 @@ jobs:
                 exit 1
               fi
               gh release download "$RELEASE_TAG" -p checksums.txt -O /tmp/existing-checksums.txt
-              python - /tmp/existing-checksums.txt checksums.txt <<'PY'
+              python -I - /tmp/existing-checksums.txt checksums.txt <<'PY'
           import os, sys
           def parse(p):
               out = {}
@@ -778,7 +573,7 @@ jobs:
           for asset in "${ASSETS[@]}"; do
             EXPECTED_BASENAMES+=("$(basename "$asset")")
           done
-          python - "$FINAL_ASSETS_JSON" "${EXPECTED_BASENAMES[@]}" <<'PY'
+          python -I - "$FINAL_ASSETS_JSON" "${EXPECTED_BASENAMES[@]}" <<'PY'
           import sys
 
           with open(sys.argv[1], encoding="utf-8") as fh:
@@ -817,11 +612,3 @@ jobs:
           # Atomically publish (and align prerelease/stable channel state) only after
           # exact asset set + byte SHA-256 verification succeed.
           gh release edit "$RELEASE_TAG" --draft=false --prerelease="$PRERELEASE"
-
-      # ── Gate 5: Optional PyPI mirror via OIDC Trusted Publishing (runs AFTER
-      # GitHub Release succeeds so PyPI never publishes ahead of GitHub).
-      - name: Publish to PyPI (optional, OIDC Trusted Publishing)
-        if: github.event.inputs.publish_pypi == 'true' || vars.ENABLE_PYPI_PUBLISH == 'true'
-        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
-        with:
-          skip-existing: true

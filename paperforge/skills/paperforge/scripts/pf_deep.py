@@ -1,49 +1,287 @@
 #!/usr/bin/env python3
-"""Helpers for /pf-deep literature sessions."""
+"""Helpers for /pf-deep literature sessions (zero-dependency stdlib)."""
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import logging
+import os
 import re
+import shutil
+import sys
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TypeVar
 
-from paperforge.worker._utils import get_analyze_queue
-
 logger = logging.getLogger(__name__)
 
+_VAULT_DEFAULTS: dict[str, str] = {
+    "system_dir": "System",
+    "resources_dir": "Resources",
+    "literature_dir": "Literature",
+    "control_dir": "LiteratureControl",
+    "base_dir": "Bases",
+    "skill_dir": ".agents/skills",
+    "command_dir": ".opencode/command",
+}
 
-def _load_vault_config(vault: Path) -> dict:
-    """Load vault directory configuration — delegates to shared resolver.
+_VAULT_ENV_OVERRIDES: dict[str, str] = {
+    "system_dir": "PAPERFORGE_SYSTEM_DIR",
+    "resources_dir": "PAPERFORGE_RESOURCES_DIR",
+    "literature_dir": "PAPERFORGE_LITERATURE_DIR",
+    "control_dir": "PAPERFORGE_CONTROL_DIR",
+    "base_dir": "PAPERFORGE_BASE_DIR",
+    "skill_dir": "PAPERFORGE_SKILL_DIR",
+    "command_dir": "PAPERFORGE_COMMAND_DIR",
+}
 
-    Preserves the public name for legacy callers.
+_WIN_RESERVED_NAMES = frozenset(
+    {
+        "con",
+        "prn",
+        "aux",
+        "nul",
+        *(f"com{i}" for i in range(1, 10)),
+        *(f"lpt{i}" for i in range(1, 10)),
+    }
+)
+
+_LITERATURE_SKIP_DIRS = frozenset(
+    {".obsidian", ".trash", ".git", "node_modules", "assets", "ai", "render", "figures", "tables"}
+)
+
+
+def _is_windows_reserved_name(name: str) -> bool:
+    cleaned = str(name or "").rstrip(". ").strip()
+    if not cleaned:
+        return False
+    return cleaned.split(".", 1)[0].lower() in _WIN_RESERVED_NAMES
+
+
+def _safe_rglob_md(root: Path) -> list[Path]:
+    """Recursively collect .md files under *root*, skipping system/asset dirs and reserved names."""
+    if not root or _is_windows_reserved_name(root.name):
+        return []
+    try:
+        if not root.is_dir():
+            return []
+    except OSError:
+        return []
+    matched: list[Path] = []
+    try:
+        for dirpath_str, dirnames, filenames in os.walk(str(root), followlinks=False):
+            dirnames[:] = [
+                d
+                for d in sorted(dirnames)
+                if d not in _LITERATURE_SKIP_DIRS and not _is_windows_reserved_name(d)
+            ]
+            base = Path(dirpath_str)
+            for fname in sorted(filenames):
+                if _is_windows_reserved_name(fname):
+                    continue
+                if fname.lower().endswith(".md"):
+                    matched.append(base / fname)
+    except OSError:
+        return sorted(matched)
+    matched.sort()
+    return matched
+
+
+def _resolve_vault(start: Path | None = None) -> Path:
+    """Resolve vault path: PAPERFORGE_VAULT env -> nearest ancestor with paperforge.json -> start/cwd."""
+    env_vault = os.environ.get("PAPERFORGE_VAULT", "").strip()
+    if env_vault:
+        return Path(env_vault).expanduser().resolve()
+    origin = Path(start).expanduser().resolve() if start is not None else Path.cwd().resolve()
+    search = origin
+    while search != search.parent:
+        if (search / "paperforge.json").exists():
+            return search
+        search = search.parent
+    if (search / "paperforge.json").exists():
+        return search
+    return origin
+
+
+def _load_vault_config(vault: Path) -> dict[str, str]:
+    """Load vault directory configuration from ``paperforge.json`` (stdlib-only).
+
+    Supports schema-v2 nested ``vault_config``, legacy flat keys, and
+    ``PAPERFORGE_*`` environment overrides.
     """
-    from paperforge.config import load_vault_config as _shared_load_vault_config
+    vault_root = Path(vault).expanduser().resolve()
+    cfg = dict(_VAULT_DEFAULTS)
+    pf_json = vault_root / "paperforge.json"
+    if pf_json.exists():
+        try:
+            raw = json.loads(pf_json.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+            raw = {}
+        if isinstance(raw, dict):
+            nested = raw.get("vault_config")
+            if isinstance(nested, dict):
+                for key in _VAULT_DEFAULTS:
+                    val = nested.get(key)
+                    if isinstance(val, str) and val.strip():
+                        cfg[key] = val.strip()
+            for key in _VAULT_DEFAULTS:
+                val = raw.get(key)
+                if isinstance(val, str) and val.strip():
+                    cfg[key] = val.strip()
+    elif (vault_root / ".paperforge").exists() and not (vault_root / "System" / "PaperForge").exists():
+        cfg["system_dir"] = ".paperforge"
 
-    return _shared_load_vault_config(vault)
+    for key, env_name in _VAULT_ENV_OVERRIDES.items():
+        env_val = os.environ.get(env_name, "").strip()
+        if env_val:
+            cfg[key] = env_val
+    return cfg
 
 
 def _paperforge_paths(vault: Path) -> dict[str, Path]:
-    """Build PaperForge path inventory for /pf-deep — delegates to shared resolver.
+    """Build PaperForge path inventory for /pf-deep (stdlib-only).
 
-    Returns ocr, literature keys matching shared resolver output.
+    Returns ``ocr``, ``literature``, ``paperforge``, and ``index`` paths.
     """
-    from paperforge.config import paperforge_paths as _shared_paperforge_paths
-
-    shared = _shared_paperforge_paths(vault)
+    vault_root = Path(vault).expanduser().resolve()
+    cfg = _load_vault_config(vault_root)
+    sys_rel = cfg.get("system_dir", "System").strip() or "System"
+    sys_path = vault_root / sys_rel
+    pf_root = sys_path if Path(sys_rel).name == ".paperforge" else sys_path / "PaperForge"
+    resources = vault_root / cfg.get("resources_dir", "Resources")
+    literature = resources / cfg.get("literature_dir", "Literature")
     return {
-        "ocr": shared["ocr"],
-        "literature": shared["literature"],
+        "paperforge": pf_root,
+        "ocr": pf_root / "ocr",
+        "literature": literature,
+        "index": pf_root / "indexes" / "formal-library.json",
     }
 
 
 def _get_ocr_root(vault: Path) -> Path:
     """Get OCR root path dynamically from config."""
     return _paperforge_paths(vault)["ocr"]
+
+
+def _read_frontmatter_bool(note_path: Path, key: str, default: bool = False) -> bool:
+    """Read a boolean field from a formal note's YAML frontmatter."""
+    if not note_path or not note_path.exists():
+        return default
+    try:
+        text = note_path.read_text(encoding="utf-8")
+    except OSError:
+        return default
+    match = re.search(
+        rf"^{re.escape(key)}:\s*(?:[\"'])?(true|false)(?:[\"'])?\s*$",
+        text,
+        re.MULTILINE | re.IGNORECASE,
+    )
+    if not match:
+        return default
+    return match.group(1).lower() == "true"
+
+
+def _sync_workspace_visual_assets(
+    ocr_paper_dir: Path,
+    workspace_dir: Path,
+    zotero_key: str,
+) -> list[str]:
+    """Copy cropped figure/table JPGs from OCR assets into ``<workspace>/assets/<KEY>_*.jpg``."""
+    assets_src = ocr_paper_dir / "assets"
+    if not assets_src.exists() or not zotero_key:
+        return []
+    dst_dir = workspace_dir / "assets"
+    materialized: list[str] = []
+    for subdir in ("figures", "tables"):
+        src_folder = assets_src / subdir
+        if not src_folder.exists():
+            continue
+        for img_path in sorted(src_folder.glob("*.jpg")):
+            target_name = f"{zotero_key}_{img_path.name}"
+            dst_path = dst_dir / target_name
+            try:
+                src_st = img_path.stat()
+                dst_st = dst_path.stat() if dst_path.exists() else None
+            except OSError:
+                src_st = None
+                dst_st = None
+            changed = (
+                dst_st is None
+                or src_st is None
+                or src_st.st_size != dst_st.st_size
+                or src_st.st_mtime_ns != dst_st.st_mtime_ns
+            )
+            if changed:
+                dst_dir.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(str(img_path), str(dst_path))
+            materialized.append(target_name)
+    return materialized
+
+
+def get_analyze_queue(vault: Path) -> list[dict]:
+    """Scan formal literature notes for ``analyze: true`` entries (stdlib-only)."""
+    paths = _paperforge_paths(vault)
+    lit_root = paths.get("literature")
+    if not lit_root or not lit_root.exists():
+        return []
+
+    results: list[dict] = []
+    for note_file in _safe_rglob_md(lit_root):
+        if note_file.name in ("fulltext.md", "deep-reading.md", "discussion.md"):
+            continue
+        try:
+            text = note_file.read_text(encoding="utf-8")
+        except OSError:
+            continue
+
+        analyze_match = re.search(
+            r"^analyze:\s*(?:[\"'])?(true|false)(?:[\"'])?\s*$",
+            text,
+            re.MULTILINE | re.IGNORECASE,
+        )
+        if not analyze_match or analyze_match.group(1).lower() != "true":
+            continue
+
+        key_match = re.search(r'^zotero_key:\s*"?(.+?)"?\s*$', text, re.MULTILINE)
+        zotero_key = key_match.group(1).strip() if key_match else ""
+
+        domain_match = re.search(r'^domain:\s*"?(.+?)"?\s*$', text, re.MULTILINE)
+        domain = domain_match.group(1).strip() if domain_match else ""
+
+        title_match = re.search(r'^title:\s*"?(.+?)"?\s*$', text, re.MULTILINE)
+        title = title_match.group(1).strip() if title_match else ""
+
+        do_ocr_match = re.search(
+            r"^do_ocr:\s*(?:[\"'])?(true|false)(?:[\"'])?\s*$",
+            text,
+            re.MULTILINE | re.IGNORECASE,
+        )
+        do_ocr = bool(do_ocr_match and do_ocr_match.group(1).lower() == "true")
+
+        ocr_match = re.search(r'^ocr_status:\s*"?(.+?)"?\s*$', text, re.MULTILINE)
+        ocr_status = ocr_match.group(1).strip() if ocr_match else "pending"
+
+        dr_match = re.search(r'^deep_reading_status:\s*"?(.+?)"?\s*$', text, re.MULTILINE)
+        dr_status = dr_match.group(1).strip() if dr_match else "pending"
+
+        results.append(
+            {
+                "zotero_key": zotero_key,
+                "domain": domain,
+                "title": title,
+                "analyze": True,
+                "do_ocr": do_ocr,
+                "ocr_status": ocr_status,
+                "deep_reading_status": dr_status,
+                "note_path": note_file,
+            }
+        )
+
+    results.sort(key=lambda r: (r["domain"], r["zotero_key"]))
+    return results
 
 
 STUDY_HEADER = "## 🔍 精读"
@@ -1443,28 +1681,28 @@ def prepare_deep_reading(vault: Path, zotero_key: str, force: bool = False) -> d
     literature_root = paths["literature"]
     ocr_root = paths["ocr"]
 
-    # 0. Refresh canonical index entry so upstream frontmatter changes are reflected
-    try:
-        from paperforge.worker.asset_index import refresh_index_entry
-
-        refresh_index_entry(vault, zotero_key)
-    except Exception:
-        pass
-
     # 1. Look up from canonical index (fast, no file scanning)
     domain: str | None = None
     title: str = ""
-    try:
-        from paperforge.worker.asset_index import read_index
-
-        index = read_index(vault)
-        if index:
-            items = index.get("items") if isinstance(index, dict) else index
+    index = _read_json(paths["index"])
+    if index:
+        items = index.get("items") if isinstance(index, dict) else index
+        if isinstance(items, dict):
+            items = list(items.values())
+        if isinstance(items, list):
             for entry in items:
+                if not isinstance(entry, dict):
+                    continue
                 if entry.get("zotero_key") == zotero_key:
                     domain = entry.get("domain")
                     title = entry.get("title", "")
-                    if not entry.get("analyze"):
+                    note_hint = entry.get("note_path")
+                    note_analyze = (
+                        _read_frontmatter_bool(Path(note_hint), "analyze")
+                        if isinstance(note_hint, str) and note_hint
+                        else False
+                    )
+                    if not entry.get("analyze") and not note_analyze:
                         result["message"] = (
                             f"[ERROR] analyze=False for {zotero_key}. "
                             "Set analyze: true in formal note frontmatter first."
@@ -1476,22 +1714,20 @@ def prepare_deep_reading(vault: Path, zotero_key: str, force: bool = False) -> d
                         )
                         return result
                     break
-    except Exception:
-        pass
 
     # 2. Fallback: search formal notes by zotero_key pattern
     if domain is None:
         if literature_root.exists():
-            for candidate in literature_root.rglob(f"*.md"):
+            for candidate in _safe_rglob_md(literature_root):
+                if candidate.name in ("fulltext.md", "deep-reading.md", "discussion.md"):
+                    continue
                 try:
                     text = candidate.read_text(encoding="utf-8")
                     key_match = re.search(rf'^zotero_key:\s*"?{re.escape(zotero_key)}"?', text, re.MULTILINE)
                     if key_match:
-                        domain_match = re.search(r"^domain:\s*(.+)$", text, re.MULTILINE)
+                        domain_match = re.search(r'^domain:\s*"?(.+?)"?\s*$', text, re.MULTILINE)
                         domain = domain_match.group(1).strip() if domain_match else candidate.parent.name
-                        from paperforge.adapters.obsidian_frontmatter import read_frontmatter_bool
-
-                        if not read_frontmatter_bool(candidate, "analyze"):
+                        if not _read_frontmatter_bool(candidate, "analyze"):
                             result["message"] = (
                                 f"[ERROR] analyze=False for {zotero_key} in {candidate}. "
                                 "Set analyze: true first."
@@ -1598,9 +1834,7 @@ def prepare_deep_reading(vault: Path, zotero_key: str, force: bool = False) -> d
 
         # 8. Sync workspace visual assets & run ensure-scaffold
         with contextlib.suppress(Exception):
-            from paperforge.worker.asset_index import sync_workspace_visual_assets
-
-            sync_workspace_visual_assets(ocr_dir, formal_note.parent, zotero_key)
+            _sync_workspace_visual_assets(ocr_dir, formal_note.parent, zotero_key)
 
         figure_candidates = extract_figures_from_fulltext(fulltext_text, figure_map)
         table_candidates = extract_tables_from_fulltext(fulltext_text, figure_map)
@@ -1659,9 +1893,6 @@ def scan_deep_reading_queue(vault: Path) -> list[dict]:
     )
     return queue
 
-
-import contextlib
-import sys
 
 # Fix Windows console encoding for Unicode output
 if sys.platform == "win32":
@@ -1741,7 +1972,6 @@ def main() -> int:
 
     if args.command in ("prepare", "queue"):
         if args.vault is None:
-            from paperforge.config import resolve_vault as _resolve_vault
             args.vault = _resolve_vault(Path.cwd())
 
     if args.command == "prepare":
