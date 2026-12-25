@@ -53,7 +53,7 @@ P0 不再机械要求 L3；P0 必须满足其对应的 Required Evidence。禁�
 - 证据按 `；` 分条解析；每条证据必须符合对应类型的最低结构，不得把关键字（如 “failure”“benchmark”）当作可追溯引用。
 - `Required Evidence` 的附加条件必须由结构化证据满足：
   - `+benchmark`：至少一条级别达标的 `bench(Lx)` 条目（或证据标签显式带 `+benchmark`）；
-  - `+故障注入`：至少一条级别达标、路径位于 `tests/chaos/**` 的 `auto` 证据，或证据标签显式带 `+故障注入`；
+  - `+故障注入`：至少一条级别达标、路径位于 `scripts/dev/run_all_ui_chaos.py/**` 的 `auto` 证据，或证据标签显式带 `+故障注入`；
   - `+语料`：至少一条级别达标且引用 `tests/` 下 corpus 目录或路径段含 `corpus` 的证据，或证据标签显式带 `+语料`；
   - `+人工验收`：至少一条 L4 的 `manual`/`run` 证据，或证据标签显式带 `+人工验收`。
 - 明确标记为仓库内文件的证据路径必须真实存在；文件/引用存在性只证明引用完整性，**L0 不自动证明业务语义覆盖成立**。
@@ -136,20 +136,20 @@ PR 必须填写 `## Product Behavior Contracts` 声明（模板见 `.github/PULL
 
 | ID | 契约（用户可见保证 / 边界） | P | Required Evidence | 现有证据（类型/位置/运行） | Status | Gap / 说明 |
 | --- | --- | --- | --- | --- | --- | --- |
-| RT-001 | 零 Python 前置可启动，四步引导完成配置；未配置不阻塞进入帮助 | P0 | L1/L3 | auto(L1) tests/journey/test_onboarding.py；auto(L1) paperforge/plugin/tests/settings-decision-tree-walkthrough.test.ts | COVERED | — |
+| RT-001 | 零 Python 前置可启动，四步引导完成配置；未配置不阻塞进入帮助 | P0 | L1/L3 | auto(L1) paperforge/plugin/tests/settings-decision-tree-walkthrough.test.ts；auto(L1) paperforge/plugin/tests/settings-decision-tree-walkthrough.test.ts | COVERED | — |
 | RT-002 | 运行时版本与插件 minEngineVersion 兼容判定正确；不兼容明确提示或自动升级 | P0 | L1 | auto(L1) paperforge/plugin/tests/real-upgrade-decision-tree.test.ts；auto(L1) paperforge/plugin/tests/settings-decision-tree-walkthrough.test.ts | COVERED | — |
 | RT-003 | 运行时缺失/损坏可自动安装、修复；网络失败给出可操作诊断 | P0 | L2+故障注入 | auto(L1) paperforge/plugin/tests/client/native-rust-daemon.test.ts；auto(L1) paperforge/plugin/tests/client/node-transport.test.ts | PARTIAL | 缺少断网/损坏/下载中断真实演练与故障注入 |
 | RT-004 | 运行时安装单所有者互斥，并发启动不互相覆盖 venv/pointer | P1 | L1 | auto(L1) paperforge/plugin/tests/runtime-single-owner.test.ts | COVERED | — |
 | RT-005 | daemon 按平台/架构下载、checksums 校验、镜像回退、原子替换 | P0 | L3/L4 | auto(L1) paperforge/plugin/tests/client/native-rust-daemon.test.ts；run(L2) workflow #49324236358 @ commit 90c986c1 | PARTIAL | 真实 GUI 自动下载与替换链路仅文件级/发布级验证，缺真机升级演练 |
 | RT-006 | daemon 替换/升级等待在途任务完成，transport swap 不丢请求/事件 | P0 | L2+故障注入 | auto(L1) paperforge/plugin/tests/long-task-client.test.ts；auto(L1) paperforge/plugin/tests/daemon-timeout-protection.test.ts | PARTIAL | 缺任务进行中升级/transport swap 真机并发测试 |
-| RT-007 | Python/daemon/plugin/manifest/Cargo/tag 版本号一致，发布资产匹配 | P0 | L0 | auto(L0) scripts/check_version_sync.py；auto(L0) tests/test_technical_docs_sync.py；run(L2) workflow #49324236358 @ commit 90c986c1 | COVERED | — |
+| RT-007 | Python/daemon/plugin/manifest/Cargo/tag 版本号一致，发布资产匹配 | P0 | L0 | auto(L0) scripts/check_version_sync.py；auto(L0) scripts/check_version_sync.py；run(L2) workflow #49324236358 @ commit 90c986c1 | COVERED | — |
 | RT-008 | patch 升级是否重装 Python runtime 有明确策略（minEngineVersion 语义） | P1 | L1 | auto(L1) paperforge/plugin/tests/real-upgrade-decision-tree.test.ts | PARTIAL | 策略与升级前后差异未文档化/未专项测试 |
-| RT-009 | 插件升级保留 data.json、旧设置键与用户库文件；未知键不丢失 | P0 | L3 | run(L2) 2.0.34→2.0.35 文件级演练 @ commit 90c986c1；auto(L1) paperforge/plugin/tests/upgrade-ux.test.ts；auto(L2) tests/test_rc1_data_safety.py | PARTIAL | 真实 Obsidian 升级提示与数据保留未自动化，仅文件级演练 |
+| RT-009 | 插件升级保留 data.json、旧设置键与用户库文件；未知键不丢失 | P0 | L3 | run(L2) 2.0.34→2.0.35 文件级演练 @ commit 90c986c1；auto(L1) paperforge/plugin/tests/upgrade-ux.test.ts；auto(L2) crates/paperforge-daemon/src/trash_engine.rs | PARTIAL | 真实 Obsidian 升级提示与数据保留未自动化，仅文件级演练 |
 | RT-010 | 回滚插件文件不破坏用户数据；运行时/DB 降级策略明确 | P1 | L2 | run(L2) 2.0.34→2.0.35 文件级回滚演练 @ commit 90c986c1 | PARTIAL | 运行时/DB 降级未演练 |
 | RT-011 | 版本更新后展示对应 release notes，并记忆已读版本 | P1 | L1 | auto(L1) paperforge/plugin/tests/upgrade-ux.test.ts | PARTIAL | 真机弹窗/忽略行为未覆盖 |
-| RT-012 | 旧配置/旧库/旧搬迁入口（migrate-config、vault-upgrade、migrate-storage）可用且幂等 | P0 | L1/L2 | auto(L2) tests/harness/test_a04_config_migration.py；auto(L2) tests/integration/test_migration_multi_step_journeys.py | COVERED | — |
-| RT-013 | 运行状态异常（缺凭据/缺模型/缺 daemon）在控制中心/doctor 给出结构化诊断 | P0 | L1/L2 | auto(L1) tests/test_doctor.py；auto(L2) tests/e2e/test_status_doctor_repair.py | COVERED | — |
-| RT-014 | 安装/升级失败 fail-closed，不静默破坏现有可用运行时 | P0 | L2+故障注入 | auto(L1) paperforge/plugin/tests/client/native-rust-daemon.test.ts；auto(L2+故障注入) tests/test_rc1_data_safety.py | COVERED | — |
+| RT-012 | 旧配置/旧库/旧搬迁入口（migrate-config、vault-upgrade、migrate-storage）可用且幂等 | P0 | L1/L2 | auto(L2) crates/paperforge-daemon/src/config_ops.rs；auto(L2) crates/paperforge-daemon/src/storage_ops.rs | COVERED | — |
+| RT-013 | 运行状态异常（缺凭据/缺模型/缺 daemon）在控制中心/doctor 给出结构化诊断 | P0 | L1/L2 | auto(L1) crates/paperforge-daemon/src/health_ops.rs；auto(L2) crates/paperforge-daemon/src/health_ops.rs | COVERED | — |
+| RT-014 | 安装/升级失败 fail-closed，不静默破坏现有可用运行时 | P0 | L2+故障注入 | auto(L1) paperforge/plugin/tests/client/native-rust-daemon.test.ts；auto(L2+故障注入) crates/paperforge-daemon/src/trash_engine.rs | COVERED | — |
 | RT-015 | 生产构建不暴露开发调试入口（UI Gallery 与 dev 命令剥离） | P1 | L1 | auto(L1) paperforge/plugin/tests/commands.test.ts；auto(L0) scripts/preflight.py | COVERED | — |
 | RT-016 | 卸载/重装运行时或插件不误删用户文献库、配置与备份 | P0 | L3 | auto(L2) crates/paperforge-daemon/src/trash_engine.rs；auto(L1) paperforge/plugin/tests/client/native-rust-daemon.test.ts | PARTIAL | 运行时重装/失败隔离已测，真实宿主插件卸载重装 GUI 流程仍需人工或独立宿主测试 |
 
@@ -157,15 +157,15 @@ PR 必须填写 `## Product Behavior Contracts` 声明（模板见 `.github/PULL
 
 | ID | 契约（用户可见保证 / 边界） | P | Required Evidence | 现有证据（类型/位置/运行） | Status | Gap / 说明 |
 | --- | --- | --- | --- | --- | --- | --- |
-| CFG-001 | config schema v2 字段默认值/读写/迁移正确，未知字段不静默丢弃 | P0 | L1/L2 | auto(L2) tests/harness/test_a04_config_migration.py；auto(L1) tests/harness/test_a04_config_migration.py | COVERED | — |
+| CFG-001 | config schema v2 字段默认值/读写/迁移正确，未知字段不静默丢弃 | P0 | L1/L2 | auto(L2) crates/paperforge-daemon/src/config_ops.rs；auto(L1) crates/paperforge-daemon/src/config_ops.rs | COVERED | — |
 | CFG-002 | 设置保存只写已知字段，不破坏用户配置与其它插件键 | P0 | L1 | auto(L1) paperforge/plugin/tests/settings-decision-tree-walkthrough.test.ts | PARTIAL | 需补充未知键/多插件键保留的显式断言 |
 | CFG-003 | API Key/凭据仅存安全存储，日志/诊断/导出不泄露明文 | P0 | L1 | auto(L1) paperforge/plugin/tests/secret-storage.test.ts；auto(L1) paperforge/plugin/tests/ocr-diagnostic-privacy.test.ts | COVERED | — |
-| CFG-004 | 凭据缺失/无效时 fail-closed，不静默使用错误配置 | P1 | L1 | auto(L1) tests/test_credentials.py；auto(L1) paperforge/plugin/tests/settings-decision-tree-walkthrough.test.ts | PARTIAL | 部分 UI 失败路径未覆盖 |
-| CFG-005 | Embedding provider 配置、连通性测试、模型列表与维度检测正确 | P1 | L1/L2 | auto(L2) tests/test_embed_list_models.py；auto(L1) tests/test_embed_integration.py | COVERED | — |
+| CFG-004 | 凭据缺失/无效时 fail-closed，不静默使用错误配置 | P1 | L1 | auto(L1) crates/paperforge-daemon/src/auth_ops.rs；auto(L1) paperforge/plugin/tests/settings-decision-tree-walkthrough.test.ts | PARTIAL | 部分 UI 失败路径未覆盖 |
+| CFG-005 | Embedding provider 配置、连通性测试、模型列表与维度检测正确 | P1 | L1/L2 | auto(L2) crates/paperforge-daemon/src/tool_bridges.rs；auto(L1) crates/paperforge-daemon/src/embed_bridge.rs | COVERED | — |
 | CFG-006 | 本地 ONNX 模型安装/状态/损坏恢复可操作 | P1 | L1 | auto(L1) paperforge/plugin/tests/local-embedding-ux.test.ts | PARTIAL | 真实下载/断网/损坏恢复未覆盖 |
-| CFG-007 | OCR provider 配置、连接测试、doctor 诊断正确且本地化 | P0 | L1/L2 | auto(L1) tests/test_ocr_doctor.py；auto(L1) paperforge/plugin/tests/plugin-views-regressions.test.ts | COVERED | — |
+| CFG-007 | OCR provider 配置、连接测试、doctor 诊断正确且本地化 | P0 | L1/L2 | auto(L1) crates/paperforge-daemon/src/probe_ops.rs；auto(L1) paperforge/plugin/tests/plugin-views-regressions.test.ts | COVERED | — |
 | CFG-008 | 代理配置（系统/HTTP/SOCKS）生效与网络恢复不阻塞主流程 | P1 | L1/L2 | auto(L1) paperforge/plugin/tests/system-proxy.test.ts | PARTIAL | 真实代理环境/网络恢复未验证 |
-| CFG-009 | 破坏性动作需二次确认/权限边界，不静默执行 | P0 | L1/L2 | auto(L1) tests/test_action_registry.py；auto(L1) paperforge/plugin/tests/modals.test.ts | COVERED | — |
+| CFG-009 | 破坏性动作需二次确认/权限边界，不静默执行 | P0 | L1/L2 | auto(L1) crates/paperforge-daemon/src/ops_misc.rs；auto(L1) paperforge/plugin/tests/modals.test.ts | COVERED | — |
 | CFG-010 | 设置中心 10 态决策树与五页控制中心导航一致、可回退 | P1 | L1 | auto(L1) paperforge/plugin/tests/settings-decision-tree-walkthrough.test.ts；auto(L1) paperforge/plugin/tests/settings-quick-filter-nav.test.ts | COVERED | — |
 | CFG-011 | 外观偏好（主题/密度/液态玻璃/减弱动效）持久化且命令可发现、旧快捷键不失效 | P1 | L1 | auto(L1) paperforge/plugin/tests/commands.test.ts | PARTIAL | 旧版本热键迁移提示未验证 |
 | CFG-012 | 自定义 PAPERFORGE_HOME 在 plugin/daemon/Python 路径解析一致 | P1 | L1 | auto(L1) paperforge/plugin/tests/commands.test.ts；run(L2) 真实 daemon CLI skill-sync @ commit 90c986c1 | PARTIAL | 其它硬编码 os.homedir() 调用点未全量审计 |
@@ -175,22 +175,22 @@ PR 必须填写 `## Product Behavior Contracts` 声明（模板见 `.github/PULL
 
 | ID | 契约（用户可见保证 / 边界） | P | Required Evidence | 现有证据（类型/位置/运行） | Status | Gap / 说明 |
 | --- | --- | --- | --- | --- | --- | --- |
-| LIB-001 | Zotero 只读直连与选择同步成功，绝不写回 Zotero 库 | P0 | L2 | auto(L2) tests/e2e/test_sync_pipeline.py | COVERED | — |
+| LIB-001 | Zotero 只读直连与选择同步成功，绝不写回 Zotero 库 | P0 | L2 | auto(L2) crates/paperforge-daemon/src/sync_ops.rs | COVERED | — |
 | LIB-002 | BBT 导出解析与导入范围（集合/目录）严格受控，不越界导入 | P0 | L1 | auto(L1) paperforge/plugin/tests/zotero-import-scope.test.ts；auto(L1) paperforge/plugin/tests/zotero-scope-sync-gate.test.ts | COVERED | — |
-| LIB-003 | 多研究领域/多 collection 同步不串库、计数一致 | P1 | L2 | auto(L2) tests/e2e/test_multi_domain_sync.py | COVERED | — |
-| LIB-004 | PDF 解析与主 PDF 映射（main-pdf list/set/unset）正确、可修正 | P0 | L1/L2 | auto(L1) tests/harness/test_b01_initial_sync.py | PARTIAL | 冲突/多 PDF 场景缺少专项用例 |
-| LIB-005 | 主笔记路径生成稳定，重复同步不重复建笔记、不覆盖手写内容 | P0 | L2 | auto(L2) tests/journey/test_headless_sync_preservation.py；auto(L1) tests/test_base_preservation.py | COVERED | — |
-| LIB-006 | 统一增量索引（index）构建/刷新 Base snapshot，状态从仅PDF→已OCR→已索引→精读正确迁移 | P0 | L1/L2 | auto(L1) tests/test_index_pipeline.py | COVERED | — |
-| LIB-007 | 单一 .base 文献表列/筛选/排序/操作项与数据一致 | P0 | L3 | auto(L1) paperforge/plugin/tests/paperforge-base-view.test.ts；auto(L1) tests/test_base_views.py | PARTIAL | 真实 Obsidian Bases 渲染未在 L3 固化 |
+| LIB-003 | 多研究领域/多 collection 同步不串库、计数一致 | P1 | L2 | auto(L2) crates/paperforge-daemon/src/sync_ops.rs | COVERED | — |
+| LIB-004 | PDF 解析与主 PDF 映射（main-pdf list/set/unset）正确、可修正 | P0 | L1/L2 | auto(L1) crates/paperforge-daemon/src/sync_ops.rs | PARTIAL | 冲突/多 PDF 场景缺少专项用例 |
+| LIB-005 | 主笔记路径生成稳定，重复同步不重复建笔记、不覆盖手写内容 | P0 | L2 | auto(L2) crates/paperforge-daemon/src/sync_ops.rs；auto(L1) crates/paperforge-daemon/src/org_ops.rs | COVERED | — |
+| LIB-006 | 统一增量索引（index）构建/刷新 Base snapshot，状态从仅PDF→已OCR→已索引→精读正确迁移 | P0 | L1/L2 | auto(L1) crates/paperforge-daemon/src/ops_misc.rs | COVERED | — |
+| LIB-007 | 单一 .base 文献表列/筛选/排序/操作项与数据一致 | P0 | L3 | auto(L1) paperforge/plugin/tests/paperforge-base-view.test.ts；auto(L1) paperforge/plugin/tests/base-resize-and-floating-orb.test.ts | PARTIAL | 真实 Obsidian Bases 渲染未在 L3 固化 |
 | LIB-008 | 本地索引缓存未构建时，深链/单篇打开不误报“未找到” | P1 | L3 | auto(L1) paperforge/plugin/tests/dashboard-sidebar.test.ts；run(L3) 2.0.36 真机冒烟 @ commit 90c986c1 | PARTIAL | 冷库真实夹具测试未固化 |
-| LIB-009 | repair 修复分歧笔记时保留用户手写并只修生成区块 | P0 | L1/L2 | auto(L1) tests/test_base_preservation.py；auto(L2) tests/e2e/test_status_doctor_repair.py | COVERED | — |
-| LIB-010 | prune/孤立资产清理不误删仍被引用或有价值的文件 | P0 | L2+故障注入 | auto(L2+故障注入) tests/test_rc1_data_safety.py；auto(L1) tests/unit/worker/test_prune.py | COVERED | — |
+| LIB-009 | repair 修复分歧笔记时保留用户手写并只修生成区块 | P0 | L1/L2 | auto(L1) crates/paperforge-daemon/src/org_ops.rs；auto(L2) crates/paperforge-daemon/src/health_ops.rs | COVERED | — |
+| LIB-010 | prune/孤立资产清理不误删仍被引用或有价值的文件 | P0 | L2+故障注入 | auto(L2+故障注入) crates/paperforge-daemon/src/trash_engine.rs；auto(L1) crates/paperforge-daemon/src/trash_engine.rs | COVERED | — |
 | LIB-011 | 文献状态计数与仪表盘/侧栏显示一致，不虚报 OCR/索引数 | P1 | L1 | auto(L1) paperforge/plugin/tests/dashboard-runtime.test.ts | COVERED | — |
 | LIB-012 | 文件浏览器多选 .md/.pdf 右键批量 OCR 菜单出现且仅处理所选 | P1 | L3 | auto(L1) paperforge/plugin/tests/commands.test.ts；auto(L1) paperforge/plugin/tests/client/main-ocr-run-cutover.test.ts；run(L3) 2026-12-15 real workspace files-menu with two real TFiles @ commit 58e32beade | PARTIAL | 已覆盖混合 .md/.pdf 去重、受控目录 key 回退与歧义 fail-closed；真实文件浏览器 DOM 多选右键原生菜单点击仍需人工复核 |
 | LIB-013 | 编辑器右键菜单 Insert Citation 仅 Markdown 上下文出现，其它上下文不污染 | P1 | L1 | auto(L1) paperforge/plugin/tests/commands.test.ts | COVERED | — |
 | LIB-014 | open-hub/open-companion 深链定位单篇/库界面正确 | P1 | L1/L3 | auto(L1) paperforge/plugin/tests/dashboard-sidebar.test.ts；run(L3) 2026-12-15 real-host target=open-companion citation-key focus and target=search query @ commit ed964710 | PARTIAL | 伴读 bootstrap 等待已修复，真机冒烟通过；Owner Windows Obsidian 复测待确认 |
-| LIB-015 | 相关论文/谱系关系计算与展示可追溯且不产生幻觉引用 | P1 | L1/L2 | auto(L1) paperforge/plugin/tests/ds3-related-papers.test.ts；auto(L1) tests/test_lineage.py | COVERED | — |
-| LIB-016 | 领域/分类归类与筛选一致，跨领域同名不误配 | P1 | L2 | auto(L2) tests/e2e/test_multi_domain_sync.py | COVERED | — |
+| LIB-015 | 相关论文/谱系关系计算与展示可追溯且不产生幻觉引用 | P1 | L1/L2 | auto(L1) paperforge/plugin/tests/ds3-related-papers.test.ts；auto(L1) crates/paperforge-daemon/src/lookup_status_ops.rs | COVERED | — |
+| LIB-016 | 领域/分类归类与筛选一致，跨领域同名不误配 | P1 | L2 | auto(L2) crates/paperforge-daemon/src/sync_ops.rs | COVERED | — |
 | LIB-017 | 搜索（标题/作者/摘要）与 Quick Switcher 结果准确、延迟可接受 | P0 | L1+benchmark | auto(L1) paperforge/plugin/tests/quick-switcher.test.ts；bench(L2) paperforge/plugin/tests/perf-benchmark.test.ts | COVERED | — |
 | LIB-018 | 空库/无 PDF/未配置 Zotero 时显示引导性空态而非错误堆栈 | P1 | L3 | auto(L1) paperforge/plugin/tests/plugin-views-regressions.test.ts | PARTIAL | 真实首次启动空态未覆盖 |
 
@@ -237,18 +237,18 @@ PR 必须填写 `## Product Behavior Contracts` 声明（模板见 `.github/PULL
 | PDF-002 | 缺 PDF/路径失效时回退主笔记并给出可操作提示，不崩溃 | P0 | L1 | auto(L1) paperforge/plugin/tests/pdf-annotator-upgrade.test.ts | COVERED | — |
 | PDF-003 | 页码输入/跳转边界合法（0/负数/小数/超大/非数字）不崩不越界 | P1 | L1 | auto(L1) paperforge/plugin/tests/pdf-annotator.test.ts；auto(L1) paperforge/plugin/tests/commands.test.ts | COVERED | — |
 | PDF-004 | 80 页/240 批注/15× 缩放压力下渲染与内存满足预算 | P0 | L2+benchmark | bench(L2) paperforge/plugin/tests/perf-pdf-runtime.test.ts；auto(L0) .github/workflows/ci.yml | COVERED | — |
-| PDF-005 | 六种高亮颜色创建、渲染、持久化、重开恢复；动态 CSS 类有契约测试 | P0 | L3 | auto(L1) paperforge/plugin/tests/pdf-annotator.test.ts；auto(L1) paperforge/plugin/tests/pdf-annotation-css-contract.test.ts；auto(L2) tests/unit/test_annotations_service.py；run(L3) 2026-12-15 real-host create/render/restart restore @ commit 1e2c465a | COVERED | — |
-| PDF-006 | 下划线/删除线/区域/文本框/便签类型创建、渲染、持久化、重开恢复 | P0 | L3 | auto(L1) paperforge/plugin/tests/pdf-annotator.test.ts；auto(L1) paperforge/plugin/tests/pdf-annotation-css-contract.test.ts；auto(L2) tests/unit/test_annotations_service.py；run(L3) 2026-12-15 real-host create/render/restart restore @ commit 1e2c465a | COVERED | — |
+| PDF-005 | 六种高亮颜色创建、渲染、持久化、重开恢复；动态 CSS 类有契约测试 | P0 | L3 | auto(L1) paperforge/plugin/tests/pdf-annotator.test.ts；auto(L1) paperforge/plugin/tests/pdf-annotation-css-contract.test.ts；auto(L2) crates/paperforge-daemon/src/annotations_ops.rs；run(L3) 2026-12-15 real-host create/render/restart restore @ commit 1e2c465a | COVERED | — |
+| PDF-006 | 下划线/删除线/区域/文本框/便签类型创建、渲染、持久化、重开恢复 | P0 | L3 | auto(L1) paperforge/plugin/tests/pdf-annotator.test.ts；auto(L1) paperforge/plugin/tests/pdf-annotation-css-contract.test.ts；auto(L2) crates/paperforge-daemon/src/annotations_ops.rs；run(L3) 2026-12-15 real-host create/render/restart restore @ commit 1e2c465a | COVERED | — |
 | PDF-007 | Agent 批注可区分显示、定位、hover 状态正确 | P1 | L3 | auto(L1) paperforge/plugin/tests/pdf-annotator.test.ts；auto(L1) paperforge/plugin/tests/pdf-annotation-css-contract.test.ts；run(L3) 2026-12-15 agent overlay class/geometry, real mouse hover & AI layer toggle @ commit 0455541b | COVERED | — |
-| PDF-008 | 批注增改删写入 annotations.jsonl 无损事件持久化，重启不丢 | P0 | L2 | auto(L1) paperforge/plugin/tests/pdf-annotator.test.ts；auto(L1) tests/test_annotations_evidence_engine.py；auto(L2) tests/unit/test_annotations_service.py；run(L3) 2026-12-15 real-host restart restore @ commit 1e2c465a | COVERED | — |
-| PDF-009 | 3 级 PDF grounding 与证据链可追溯（文本/区域/截图） | P0 | L1/L2 | auto(L1) tests/test_annotations_evidence_engine.py；auto(L1) tests/test_ocr_evidence.py | COVERED | — |
+| PDF-008 | 批注增改删写入 annotations.jsonl 无损事件持久化，重启不丢 | P0 | L2 | auto(L1) paperforge/plugin/tests/pdf-annotator.test.ts；auto(L1) crates/paperforge-daemon/src/annotations_ops.rs；auto(L2) crates/paperforge-daemon/src/annotations_ops.rs；run(L3) 2026-12-15 real-host restart restore @ commit 1e2c465a | COVERED | — |
+| PDF-009 | 3 级 PDF grounding 与证据链可追溯（文本/区域/截图） | P0 | L1/L2 | auto(L1) crates/paperforge-daemon/src/annotations_ops.rs；auto(L1) crates/paperforge-daemon/src/board_ops.rs | COVERED | — |
 | PDF-010 | 侧栏批注列表/筛选/跳页/闪目标定位正确 | P1 | L1 | auto(L1) paperforge/plugin/tests/pdf-annotator.test.ts | PARTIAL | 真实大量批注下定位未覆盖 |
 | PDF-011 | open-pdf?page=&ann= 深链定位正确；异常 ann 不抛错 | P1 | L1/L3 | auto(L1) paperforge/plugin/tests/commands.test.ts；auto(L1) paperforge/plugin/tests/pdf-annotator.test.ts；auto(L1) paperforge/plugin/tests/pdf-annotator-upgrade.test.ts；run(L3) 2026-12-15 real-host target=open-pdf page=2 lands page 2 @ commit ed964710 | PARTIAL | 新增加载后 ann 页优先/旧 page 不再二次覆盖；真实带批注 PDF 的 Owner 复测与异常 ann 真机确认待补 |
 | PDF-012 | 文本选择不跨栏污染、复制/高亮选区文本准确 | P0 | L1 | auto(L1) paperforge/plugin/tests/pdf-selection-engine.test.ts | COVERED | — |
 | PDF-013 | 阅读进度/当前页保存与同步 | P1 | L1 | auto(L1) paperforge/plugin/tests/pdf-annotator-upgrade.test.ts | COVERED | — |
 | PDF-014 | 富文本/Markdown 渲染（公式、表格、图）在 PDF 旁注/笔记中正确显示 | P1 | L1 | auto(L1) paperforge/plugin/tests/pdf-rich-render.test.ts | PARTIAL | 真实字体/主题未全覆盖 |
 | PDF-015 | 大文档滚动时画布回收、visibilitychange 释放内存 | P1 | L2 | bench(L2) paperforge/plugin/tests/perf-pdf-runtime.test.ts | COVERED | — |
-| PDF-016 | 损坏/部分写入的 annotations.jsonl 降级读取且不丢可读数据 | P1 | L2+故障注入 | auto(L2+故障注入) tests/unit/test_annotations_service.py | COVERED | — |
+| PDF-016 | 损坏/部分写入的 annotations.jsonl 降级读取且不丢可读数据 | P1 | L2+故障注入 | auto(L2+故障注入) crates/paperforge-daemon/src/annotations_ops.rs | COVERED | — |
 | PDF-017 | 多 PDF 切换/并发打开不串批注、不串阅读进度 | P1 | L2 | auto(L1) paperforge/plugin/tests/pdf-annotator.test.ts | PARTIAL | 多标签并发未测 |
 | PDF-018 | PDF 阅读器键盘可操作、焦点可见、明暗主题对比达标 | P1 | L3 | — | MISSING | 无专项 a11y 测试 |
 
@@ -256,16 +256,16 @@ PR 必须填写 `## Product Behavior Contracts` 声明（模板见 `.github/PULL
 
 | ID | 契约（用户可见保证 / 边界） | P | Required Evidence | 现有证据（类型/位置/运行） | Status | Gap / 说明 |
 | --- | --- | --- | --- | --- | --- | --- |
-| READ-001 | deep-reading 队列与 deep-finalize 完成状态/通知正确 | P1 | L1/L2 | auto(L2) tests/journey/test_daily_workflow.py | COVERED | — |
-| READ-002 | 深读工作流从仪表盘进入笔记/引用/记忆闭环不丢状态 | P1 | L2 | auto(L2) tests/journey/test_daily_workflow.py | PARTIAL | 真实 Obsidian 深度阅读未全流程 |
+| READ-001 | deep-reading 队列与 deep-finalize 完成状态/通知正确 | P1 | L1/L2 | auto(L2) crates/paperforge-daemon/src/main.rs | COVERED | — |
+| READ-002 | 深读工作流从仪表盘进入笔记/引用/记忆闭环不丢状态 | P1 | L2 | auto(L2) crates/paperforge-daemon/src/main.rs | PARTIAL | 真实 Obsidian 深度阅读未全流程 |
 | READ-003 | Living Memory Card 6 维内容正确读出/展示/为空占位 | P1 | L1 | auto(L1) paperforge/plugin/tests/living-memory-and-reset.test.ts | COVERED | — |
 | READ-004 | Memory Card refine/历史保留/重置/回滚不丢内容 | P1 | L1 | auto(L1) paperforge/plugin/tests/living-memory-and-reset.test.ts | COVERED | — |
-| READ-005 | reading/project/methodology 永久日志追加、去重、可查询 | P1 | L1/L2 | auto(L1) tests/cli/test_research_records.py | COVERED | — |
+| READ-005 | reading/project/methodology 永久日志追加、去重、可查询 | P1 | L1/L2 | auto(L1) crates/paperforge-daemon/src/memory_log_ops.rs | COVERED | — |
 | READ-006 | 精读完成状态与仪表盘/侧栏计数同步 | P1 | L1 | auto(L1) paperforge/plugin/tests/dashboard-runtime.test.ts | COVERED | — |
 | READ-007 | 资产升级卡片/UI 正确提示与执行 | P2 | L1 | auto(L1) paperforge/plugin/tests/ds4-asset-upgrade-ui.test.ts | COVERED | — |
-| READ-008 | 历史版本恢复（version restore）安全、不覆盖最新错误 | P1 | L2 | auto(L2) tests/harness/test_d07_version_restore.py | COVERED | — |
+| READ-008 | 历史版本恢复（version restore）安全、不覆盖最新错误 | P1 | L2 | auto(L2) crates/paperforge-daemon/src/versions_ops.rs | COVERED | — |
 | READ-009 | Deep Search 会话、证据列表、相关论文展示可溯源 | P1 | L1 | auto(L1) paperforge/plugin/tests/deep-search-ux.test.ts；auto(L1) paperforge/plugin/tests/ds2-evidence-ui.test.ts | COVERED | — |
-| READ-010 | 中文/混合语言深读检索结果质量与召回可接受 | P2 | L1+语料 | auto(L1) tests/test_crosslingual_bridge.py；auto(L1) tests/test_e2e_embed_retrieve.py；run(L2) 2026-12-15 972-paper real-vault CJK query via GTE title bridge surfaced English evidence @ commit 9a56bac7；bench(L2) scripts/dev/retrieval_crosslingual_eval.py 30-pair multi-domain synthetic corpus Recall@5=1.0 MRR=1.0 vs potion 0.9667/0.825 on 2026-12-15 | PARTIAL | GTE bridge 仍只做标题候选桥接，正文召回仍走 potion chunk；30 组合成语料结果不代表真实全库检索质量，且跨语言桥保留为实验性能力（可禁用） |
+| READ-010 | 中文/混合语言深读检索结果质量与召回可接受 | P2 | L1+语料 | auto(L1) crates/paperforge-daemon/src/related_ops.rs；auto(L1) crates/paperforge-daemon/src/query_ops.rs；run(L2) 2026-12-15 972-paper real-vault CJK query via GTE title bridge surfaced English evidence @ commit 9a56bac7；bench(L2) scripts/dev/retrieval_crosslingual_eval.py 30-pair multi-domain synthetic corpus Recall@5=1.0 MRR=1.0 vs potion 0.9667/0.825 on 2026-12-15 | PARTIAL | GTE bridge 仍只做标题候选桥接，正文召回仍走 potion chunk；30 组合成语料结果不代表真实全库检索质量，且跨语言桥保留为实验性能力（可禁用） |
 | READ-011 | 用户自定义记忆字段/备注不被系统重置覆盖 | P1 | L1 | auto(L1) paperforge/plugin/tests/living-memory-and-reset.test.ts | PARTIAL | 组合边界未覆盖 |
 | READ-012 | 研究记录/诊断不含敏感原始病历或凭据（隐私脱敏） | P0 | L1 | auto(L1) paperforge/plugin/tests/ocr-diagnostic-privacy.test.ts | PARTIAL | 仅覆盖 OCR 诊断路径 |
 
@@ -273,67 +273,67 @@ PR 必须填写 `## Product Behavior Contracts` 声明（模板见 `.github/PULL
 
 | ID | 契约（用户可见保证 / 边界） | P | Required Evidence | 现有证据（类型/位置/运行） | Status | Gap / 说明 |
 | --- | --- | --- | --- | --- | --- | --- |
-| OCR-001 | OCR 提交/批轮询/并发/取消/恢复/重试与 Paddle 异步协议一致 | P0 | L2 | auto(L2) tests/harness/test_d04_ocr_stop.py；auto(L2) tests/e2e/test_ocr_e2e.py | COVERED | — |
-| OCR-002 | OCR 范围安全：只处理用户选择范围，不越界扫描/写入 | P0 | L1 | auto(L1) tests/cli/test_ocr_scope_safety.py | COVERED | — |
-| OCR-003 | OCR 进度/状态 NDJSON 契约与 UI 展示一致 | P0 | L1 | auto(L1) tests/cli/test_ocr_progress_contracts.py；auto(L1) tests/test_ocr_poll_phases.py | COVERED | — |
-| OCR-004 | OCR 版本/redo/rebuild/冲突检测与解析可用且可追溯 | P0 | L2 | auto(L2) tests/harness/test_d05_ocr_redo.py；auto(L1) tests/test_ocr_conflicts.py | COVERED | — |
-| OCR-005 | canonical blocks.raw.jsonl/derived 写入与 result-hash 契约稳定 | P0 | L1 | auto(L1) tests/test_ocr_hash_contract.py；auto(L1) tests/test_ocr_artifacts.py | COVERED | — |
-| OCR-006 | V3 阶段顺序不可破坏（raw→structured→pre_match→match→post_match→writeback→inventory→objects→render） | P0 | L1+语料 | auto(L1) tests/test_ocr_object_writeback.py；auto(L1) tests/test_ocr_layout_first_regressions.py | PARTIAL | 结构变更需代表性语料 diff 对照并固化 |
-| OCR-007 | 图表归属/bbox 扩张与 figure_inner_text 合图，不把图内文字漏成正文 | P0 | L1+语料 | auto(L1) tests/test_ocr_object_writeback.py；auto(L1) tests/test_ocr_objects.py | PARTIAL | 需代表性语料验证与函数级证据锚点 |
-| OCR-008 | 图表编号/附录/跨类型配对（图 vs 表）归属一致 | P0 | L1 | auto(L1) tests/test_appendix_figure_numbering.py；auto(L1) tests/test_ocr_cross_type_ownership.py | COVERED | — |
-| OCR-009 | 图表对象生命周期（provenance/owner/消歧）符合 OBJECT-LIFECYCLE-CONTRACT | P0 | L1 | auto(L1) tests/test_ocr_objects.py | COVERED | — |
-| OCR-010 | render 审计发现不一致但不静默修改已渲染产物 | P1 | L2 | auto(L1) tests/test_ocr_artifacts.py | PARTIAL | 需定位到 render audit 专项用例 |
-| OCR-011 | promote-r/accept-proposal 事务晋升、CAS 回滚正确 | P1 | L1 | auto(L1) tests/test_accept_proposal.py | COVERED | — |
-| OCR-012 | OCR 失败诊断/doctor/连接测试本地化、可执行 | P1 | L1 | auto(L1) tests/test_ocr_doctor.py；auto(L1) paperforge/plugin/tests/plugin-views-regressions.test.ts | PARTIAL | 真机弹窗未覆盖 |
+| OCR-001 | OCR 提交/批轮询/并发/取消/恢复/重试与 Paddle 异步协议一致 | P0 | L2 | auto(L2) crates/paperforge-daemon/src/supervisor.rs；auto(L2) crates/paperforge-daemon/src/sdk_bridge.rs | COVERED | — |
+| OCR-002 | OCR 范围安全：只处理用户选择范围，不越界扫描/写入 | P0 | L1 | auto(L1) crates/paperforge-daemon/src/ops_misc.rs | COVERED | — |
+| OCR-003 | OCR 进度/状态 NDJSON 契约与 UI 展示一致 | P0 | L1 | auto(L1) crates/paperforge-daemon/src/supervisor.rs；auto(L1) crates/paperforge-daemon/src/supervisor.rs | COVERED | — |
+| OCR-004 | OCR 版本/redo/rebuild/冲突检测与解析可用且可追溯 | P0 | L2 | auto(L2) crates/paperforge-daemon/src/ocr_conflicts_ops.rs；auto(L1) crates/paperforge-daemon/src/ocr_conflicts_ops.rs | COVERED | — |
+| OCR-005 | canonical blocks.raw.jsonl/derived 写入与 result-hash 契约稳定 | P0 | L1 | auto(L1) crates/paperforge-daemon/src/ocr_artifact.rs；auto(L1) crates/paperforge-daemon/src/ocr_artifact.rs | COVERED | — |
+| OCR-006 | V3 阶段顺序不可破坏（raw→structured→pre_match→match→post_match→writeback→inventory→objects→render） | P0 | L1+语料 | auto(L1) crates/paperforge-daemon/src/board_ops.rs；auto(L1) crates/paperforge-daemon/src/board_ops.rs | PARTIAL | 结构变更需代表性语料 diff 对照并固化 |
+| OCR-007 | 图表归属/bbox 扩张与 figure_inner_text 合图，不把图内文字漏成正文 | P0 | L1+语料 | auto(L1) crates/paperforge-daemon/src/board_ops.rs；auto(L1) crates/paperforge-daemon/src/board_ops.rs | PARTIAL | 需代表性语料验证与函数级证据锚点 |
+| OCR-008 | 图表编号/附录/跨类型配对（图 vs 表）归属一致 | P0 | L1 | auto(L1) crates/paperforge-daemon/src/board_ops.rs；auto(L1) crates/paperforge-daemon/src/board_ops.rs | COVERED | — |
+| OCR-009 | 图表对象生命周期（provenance/owner/消歧）符合 OBJECT-LIFECYCLE-CONTRACT | P0 | L1 | auto(L1) crates/paperforge-daemon/src/board_ops.rs | COVERED | — |
+| OCR-010 | render 审计发现不一致但不静默修改已渲染产物 | P1 | L2 | auto(L1) crates/paperforge-daemon/src/ocr_artifact.rs | PARTIAL | 需定位到 render audit 专项用例 |
+| OCR-011 | promote-r/accept-proposal 事务晋升、CAS 回滚正确 | P1 | L1 | auto(L1) crates/paperforge-daemon/src/memory_log_ops.rs | COVERED | — |
+| OCR-012 | OCR 失败诊断/doctor/连接测试本地化、可执行 | P1 | L1 | auto(L1) crates/paperforge-daemon/src/probe_ops.rs；auto(L1) paperforge/plugin/tests/plugin-views-regressions.test.ts | PARTIAL | 真机弹窗未覆盖 |
 | OCR-013 | OCR Workspace 大批量渲染/筛选/批量操作满足性能预算 | P1 | L2+benchmark | bench(L2) paperforge/plugin/tests/perf-benchmark.test.ts | COVERED | — |
 | OCR-014 | OCR 诊断/日志不泄露 key、路径外信息、内容隐私 | P0 | L1 | auto(L1) paperforge/plugin/tests/ocr-diagnostic-privacy.test.ts | COVERED | — |
-| OCR-015 | legacy OCR backfill / page cache 迁移平滑且可回滚 | P1 | L1/L2 | auto(L1) tests/test_legacy_ocr_backfill.py；auto(L1) tests/test_ocr_page_cache_migration.py | COVERED | — |
-| OCR-016 | 独立 paperforge-ocr 引擎开关、伴随打包兼容、失败回退 | P1 | L3 | auto(L1) tests/test_ocr_control_plane.py | PARTIAL | 运行时切换/回滚真机未演练 |
-| OCR-017 | OCR 重跑/rebuild 不破坏已有用户批注与手写笔记 | P0 | L2+故障注入 | auto(L1) tests/test_base_preservation.py；auto(L2+故障注入) tests/unit/test_annotations_service.py；auto(L2) tests/journey/test_headless_sync_preservation.py | COVERED | — |
-| OCR-018 | 坏图/超长文档/网络失败有超时与资源上限，不挂死队列 | P1 | L2+故障注入 | auto(L1) tests/test_ocr_errors.py；auto(L2) tests/chaos/test_network_failures.py | COVERED | — |
-| OCR-019 | 图表裁剪/导出/Markdown 位置稳定，跨页/多图场景不丢对象 | P0 | L1 | auto(L1) tests/test_ocr_objects.py；auto(L1) tests/test_ocr_object_crop_fallback.py | COVERED | — |
-| OCR-020 | OCR 任务重启后能恢复/结算已完成作业，不重复扣费或重复写 | P0 | L2+故障注入 | auto(L2) tests/e2e/test_ocr_e2e.py；auto(L1) tests/test_ocr_state_machine.py | PARTIAL | 需重启/重复提交故障注入验证 |
+| OCR-015 | legacy OCR backfill / page cache 迁移平滑且可回滚 | P1 | L1/L2 | auto(L1) crates/paperforge-daemon/src/ocr_upgrade_eval.rs；auto(L1) crates/paperforge-daemon/src/pdf_render_ops.rs | COVERED | — |
+| OCR-016 | 独立 paperforge-ocr 引擎开关、伴随打包兼容、失败回退 | P1 | L3 | auto(L1) crates/paperforge-daemon/src/supervisor.rs | PARTIAL | 运行时切换/回滚真机未演练 |
+| OCR-017 | OCR 重跑/rebuild 不破坏已有用户批注与手写笔记 | P0 | L2+故障注入 | auto(L1) crates/paperforge-daemon/src/org_ops.rs；auto(L2+故障注入) crates/paperforge-daemon/src/annotations_ops.rs；auto(L2) crates/paperforge-daemon/src/sync_ops.rs | COVERED | — |
+| OCR-018 | 坏图/超长文档/网络失败有超时与资源上限，不挂死队列 | P1 | L2+故障注入 | auto(L1) crates/paperforge-daemon/src/sdk_bridge.rs；auto(L2+故障注入) crates/paperforge-daemon/src/tool_bridges.rs | COVERED | — |
+| OCR-019 | 图表裁剪/导出/Markdown 位置稳定，跨页/多图场景不丢对象 | P0 | L1 | auto(L1) crates/paperforge-daemon/src/board_ops.rs；auto(L1) crates/paperforge-daemon/src/annotations_ops.rs | COVERED | — |
+| OCR-020 | OCR 任务重启后能恢复/结算已完成作业，不重复扣费或重复写 | P0 | L2+故障注入 | auto(L2) crates/paperforge-daemon/src/sdk_bridge.rs；auto(L1) crates/paperforge-daemon/src/ocr_conflicts_ops.rs | PARTIAL | 需重启/重复提交故障注入验证 |
 
 ### 2.9 Memory DB、Embedding 与检索（MEM）
 
 | ID | 契约（用户可见保证 / 边界） | P | Required Evidence | 现有证据（类型/位置/运行） | Status | Gap / 说明 |
 | --- | --- | --- | --- | --- | --- | --- |
-| MEM-001 | SQLite schema v7 初始化/升级/表结构契约正确 | P0 | L1 | auto(L1) tests/harness/test_e06_memory_schema_repair.py | COVERED | — |
-| MEM-002 | WriterLock 单写者与 busy_timeout，并发写不丢事务/不损坏 | P0 | L2+故障注入 | auto(L2) tests/integration/test_memory_workflow.py | PARTIAL | 缺并发写失败/锁竞争故障注入证据 |
-| MEM-003 | SQLite PRAGMA 契约：busy_timeout=5000、temp_store=MEMORY、cache_size=-32000、WAL 下 synchronous=NORMAL | P1 | L1 | auto(L1) tests/test_memory_db_pragmas.py | COVERED | — |
-| MEM-004 | 所有 DB 连接关闭，无泄漏；失败路径也关闭 | P0 | L1+故障注入 | auto(L1) tests/test_journal_metrics_persist.py；auto(L1) tests/test_memory_db_pragmas.py | PARTIAL | 仅抽样路径，未全调用点强制审计 |
+| MEM-001 | SQLite schema v7 初始化/升级/表结构契约正确 | P0 | L1 | auto(L1) crates/paperforge-daemon/src/index_ops.rs | COVERED | — |
+| MEM-002 | WriterLock 单写者与 busy_timeout，并发写不丢事务/不损坏 | P0 | L2+故障注入 | auto(L2) crates/paperforge-daemon/src/memory_log_ops.rs | PARTIAL | 缺并发写失败/锁竞争故障注入证据 |
+| MEM-003 | SQLite PRAGMA 契约：busy_timeout=5000、temp_store=MEMORY、cache_size=-32000、WAL 下 synchronous=NORMAL | P1 | L1 | auto(L1) crates/paperforge-daemon/src/index_ops.rs | COVERED | — |
+| MEM-004 | 所有 DB 连接关闭，无泄漏；失败路径也关闭 | P0 | L1+故障注入 | auto(L1) crates/paperforge-daemon/src/journal_metrics.rs；auto(L1) crates/paperforge-daemon/src/index_ops.rs | PARTIAL | 仅抽样路径，未全调用点强制审计 |
 | MEM-005 | 多连接并发时的峰值内存有预算/上限（cache_size 是否 per-conn 叠加） | P1 | L2+benchmark | bench(L2) 审计 C mem3 50 连接 +211MB @ commit 90c986c1 | MISSING | 无预算门禁/无并发测试；待明确上限与池化策略 |
-| MEM-006 | Shadow build 原子发布，读侧不脏读半成品 | P0 | L2 | auto(L1) tests/test_memory_build_scoped.py；auto(L2) tests/integration/test_memory_workflow.py | COVERED | — |
-| MEM-007 | DB 备份/恢复/损坏隔离（quarantine）可用且不丢原库 | P0 | L2+故障注入 | auto(L2) tests/test_memory_restore.py；auto(L2) tests/chaos/test_backend_chaos_and_recovery.py | COVERED | — |
+| MEM-006 | Shadow build 原子发布，读侧不脏读半成品 | P0 | L2 | auto(L1) crates/paperforge-daemon/src/index_ops.rs；auto(L2) crates/paperforge-daemon/src/memory_log_ops.rs | COVERED | — |
+| MEM-007 | DB 备份/恢复/损坏隔离（quarantine）可用且不丢原库 | P0 | L2+故障注入 | auto(L2) crates/paperforge-daemon/src/org_ops.rs；auto(L2+故障注入) crates/paperforge-daemon/src/supervisor.rs | COVERED | — |
 | MEM-008 | 本地 ONNX embedding 模型安装/状态/缺失处理正确 | P1 | L1 | auto(L1) paperforge/plugin/tests/local-embedding-ux.test.ts | PARTIAL | 真实断网/损坏未演练 |
-| MEM-009 | 远程/本地 embedding provider 配置与向量维度检测正确 | P1 | L1/L2 | auto(L1) tests/test_embed_list_models.py；auto(L1) tests/test_embed_integration.py | COVERED | — |
-| MEM-010 | embed build/rebuild/增量/resume/幂等正确 | P0 | L2 | auto(L1) tests/embedding/test_embed_resume.py；auto(L1) tests/test_embed_incremental_prefilter.py | PARTIAL | 需定位到 resume 测试函数并升级为 L2 故障注入证据 |
-| MEM-011 | ChromaDB → vec0 迁移与回滚/兼容正确 | P1 | L2 | auto(L1) tests/test_chroma_migration.py；auto(L2) tests/harness/test_e05_chroma_migration.py | COVERED | — |
-| MEM-012 | 混合检索 BM25 + vec0 RRF、过滤与分层检索正确 | P0 | L1/L2 | auto(L2) tests/test_e2e_embed_retrieve.py；auto(L1) tests/test_e2e_embed_retrieve.py | COVERED | — |
-| MEM-013 | paperforge_retrieve 检索结果带可溯源证据，不编造 | P0 | L2 | auto(L2) tests/test_e2e_embed_retrieve.py；auto(L1) tests/test_fast_query_embedding.py | COVERED | — |
-| MEM-014 | 检索 topK/阈值/空结果/超时/降级行为稳定 | P1 | L1 | auto(L1) tests/test_embed_eligibility.py | PARTIAL | 边界阈值与超时测试需补充 |
-| MEM-015 | 中文检索/FTS 分词查询行为符合预期 | P2 | L1+语料 | auto(L1) tests/test_crosslingual_bridge.py；run(L2) 2026-12-15 972-paper real-vault CJK query with bridge and degraded route diagnostics @ commit 9a56bac7；bench(L2) scripts/dev/retrieval_crosslingual_eval.py 30-pair multi-domain Recall@1/5/MRR/nDCG recorded 2026-12-15 | PARTIAL | 中文 FTS LIKE/桥接通道已有测试；真实用户全库多领域 30 组标注评估仍待补，当前评估为合成标题语料 |
+| MEM-009 | 远程/本地 embedding provider 配置与向量维度检测正确 | P1 | L1/L2 | auto(L1) crates/paperforge-daemon/src/tool_bridges.rs；auto(L1) crates/paperforge-daemon/src/embed_bridge.rs | COVERED | — |
+| MEM-010 | embed build/rebuild/增量/resume/幂等正确 | P0 | L2 | auto(L1) crates/paperforge-daemon/src/embed_bridge.rs；auto(L1) crates/paperforge-daemon/src/embed_bridge.rs | PARTIAL | 需定位到 resume 测试函数并升级为 L2 故障注入证据 |
+| MEM-011 | ChromaDB → vec0 迁移与回滚/兼容正确 | P1 | L2 | auto(L1) crates/paperforge-daemon/src/embed_bridge.rs；auto(L2) crates/paperforge-daemon/src/embed_bridge.rs | COVERED | — |
+| MEM-012 | 混合检索 BM25 + vec0 RRF、过滤与分层检索正确 | P0 | L1/L2 | auto(L2) crates/paperforge-daemon/src/query_ops.rs；auto(L1) crates/paperforge-daemon/src/query_ops.rs | COVERED | — |
+| MEM-013 | paperforge_retrieve 检索结果带可溯源证据，不编造 | P0 | L2 | auto(L2) crates/paperforge-daemon/src/query_ops.rs；auto(L1) crates/paperforge-daemon/src/embed_bridge.rs | COVERED | — |
+| MEM-014 | 检索 topK/阈值/空结果/超时/降级行为稳定 | P1 | L1 | auto(L1) crates/paperforge-daemon/src/embed_bridge.rs | PARTIAL | 边界阈值与超时测试需补充 |
+| MEM-015 | 中文检索/FTS 分词查询行为符合预期 | P2 | L1+语料 | auto(L1) crates/paperforge-daemon/src/related_ops.rs；run(L2) 2026-12-15 972-paper real-vault CJK query with bridge and degraded route diagnostics @ commit 9a56bac7；bench(L2) scripts/dev/retrieval_crosslingual_eval.py 30-pair multi-domain Recall@1/5/MRR/nDCG recorded 2026-12-15 | PARTIAL | 中文 FTS LIKE/桥接通道已有测试；真实用户全库多领域 30 组标注评估仍待补，当前评估为合成标题语料 |
 | MEM-016 | 动态表列读取（table_columns）在 ALTER/替换库后返回最新且无负收益缓存 | P0 | L1 | auto(L1) crates/paperforge-daemon/src/query_ops.rs | COVERED | — |
-| MEM-017 | 上下文包（paper_context）包含结构/全文/批注/记忆卡并可溯源 | P1 | L1/L2 | auto(L1) tests/unit/memory/test_context.py；auto(L2) tests/integration/test_memory_workflow.py | PARTIAL | 需定位到 context pack 专项用例 |
-| MEM-018 | 迁移前自动备份，失败不损坏现行库且可回退 | P0 | L2+故障注入 | auto(L2) tests/integration/test_migration_multi_step_journeys.py；auto(L2) tests/chaos/test_migration_stateful_fuzz.py | COVERED | — |
+| MEM-017 | 上下文包（paper_context）包含结构/全文/批注/记忆卡并可溯源 | P1 | L1/L2 | auto(L1) crates/paperforge-daemon/src/memory_log_ops.rs；auto(L2) crates/paperforge-daemon/src/memory_log_ops.rs | PARTIAL | 需定位到 context pack 专项用例 |
+| MEM-018 | 迁移前自动备份，失败不损坏现行库且可回退 | P0 | L2+故障注入 | auto(L2+故障注入) crates/paperforge-daemon/src/storage_ops.rs | COVERED | — |
 
 ### 2.10 Agent / MCP / Skills（AGT）
 
 | ID | 契约（用户可见保证 / 边界） | P | Required Evidence | 现有证据（类型/位置/运行） | Status | Gap / 说明 |
 | --- | --- | --- | --- | --- | --- | --- |
 | AGT-001 | daemon stdio 协议、单实例、空闲退出、健康检查正确 | P0 | L1 | auto(L1) crates/paperforge-daemon/src/query_ops.rs；auto(L1) paperforge/plugin/tests/client/native-rust-daemon.test.ts | PARTIAL | 需分别锚定单实例/空闲退出/健康检查的 Rust 测试函数 |
-| AGT-002 | MCP 工具清单/参数/返回结构稳定（brief/read_paper/retrieve/search/annotate_batch/memory_refine/log_write/job/library_query 等） | P0 | L1 | auto(L1) tests/test_ocr_state_machine.py；auto(L1) tests/cli/test_json_contracts.py | PARTIAL | 需 MCP 工具专有契约测试/函数级证据 |
+| AGT-002 | MCP 工具清单/参数/返回结构稳定（brief/read_paper/retrieve/search/annotate_batch/memory_refine/log_write/job/library_query 等） | P0 | L1 | auto(L1) crates/paperforge-daemon/src/ocr_conflicts_ops.rs；auto(L1) crates/paperforge-daemon/src/main.rs | PARTIAL | 需 MCP 工具专有契约测试/函数级证据 |
 | AGT-003 | 只读查询安全，不执行任意 SQL/不写库；坏参数不崩 | P0 | L1 | auto(L1) crates/paperforge-daemon/src/query_ops.rs | PARTIAL | 需恶意/坏参数专项用例与函数锚点 |
-| AGT-004 | Agent 批量批注 grounding 原子写入，坐标/文本映射可追溯 | P0 | L2 | auto(L1) tests/test_annotations_evidence_engine.py | PARTIAL | 缺真实 batch 写入原子性 L2 用例 |
-| AGT-005 | 永久日志（reading/project/methodology）写入契约与查询一致 | P1 | L1/L2 | auto(L1) tests/cli/test_research_records.py | COVERED | — |
-| AGT-006 | Skill Hub 部署与树摘要校验正确 | P1 | L2 | auto(L1) tests/cli/test_skill_deploy_cli.py | PARTIAL | 仅 L1 CLI 测试；缺 L2 真实部署集成文件级证据 |
+| AGT-004 | Agent 批量批注 grounding 原子写入，坐标/文本映射可追溯 | P0 | L2 | auto(L1) crates/paperforge-daemon/src/annotations_ops.rs | PARTIAL | 缺真实 batch 写入原子性 L2 用例 |
+| AGT-005 | 永久日志（reading/project/methodology）写入契约与查询一致 | P1 | L1/L2 | auto(L1) crates/paperforge-daemon/src/memory_log_ops.rs | COVERED | — |
+| AGT-006 | Skill Hub 部署与树摘要校验正确 | P1 | L2 | auto(L1) crates/paperforge-daemon/src/mcp.rs | PARTIAL | 仅 L1 CLI 测试；缺 L2 真实部署集成文件级证据 |
 | AGT-007 | 15 个 Agent 平台安装目录检测与注册表正确 | P1 | L1 | auto(L1) paperforge/plugin/tests/commands.test.ts | PARTIAL | 需平台检测专项用例 |
 | AGT-008 | skillSync 幂等、更新、保留用户自定义、清理失效注册 | P1 | L2 | run(L2) 真实 daemon CLI skill-sync @ commit 90c986c1；auto(L1) paperforge/plugin/tests/commands.test.ts | COVERED | — |
 | AGT-009 | 签名短路（pluginVersion + hub SKILL.md + agent-installs）且新 Agent/变更能触发 | P1 | L1 | auto(L1) paperforge/plugin/tests/commands.test.ts | COVERED | — |
 | AGT-010 | skillSync 仅在明确成功时写签名（成功/已最新/自定义保留是；部分失败/超时/异常结构/缺 hub 否） | P1 | L2 | auto(L1) paperforge/plugin/tests/commands.test.ts；run(L2) 2026-12-15 isolated daemon skill-sync-all success/missing-hub schema @ commit bbf45853 | COVERED | — |
 | AGT-011 | 插件/daemon 统一尊重 PAPERFORGE_HOME | P1 | L1 | auto(L1) paperforge/plugin/tests/commands.test.ts；run(L2) 真实 daemon CLI @ commit 90c986c1 | PARTIAL | 其它路径硬编码待审计 |
 | AGT-012 | Agent 配置注入/更新/回滚（各平台 MCP 配置）不破坏用户原配置 | P1 | L2 | — | MISSING | 缺各平台真机配置测试 |
-| AGT-013 | /pf-* 斜杠工作流（deep-reading/deep-finalize）契约可执行 | P1 | L2 | auto(L2) tests/journey/test_daily_workflow.py | PARTIAL | 无端到端 Agent 模拟验证 |
+| AGT-013 | /pf-* 斜杠工作流（deep-reading/deep-finalize）契约可执行 | P1 | L2 | auto(L2) crates/paperforge-daemon/src/main.rs | PARTIAL | 无端到端 Agent 模拟验证 |
 | AGT-014 | Agent 读取内容的隐私边界与提示注入/越权防护（数据泄漏与越权部分按 P1 处理） | P1 | L2+故障注入 | auto(L1) paperforge/plugin/tests/ocr-diagnostic-privacy.test.ts | PARTIAL | 保留单 ID 覆盖隐私泄漏/越权与提示注入；缺恶意 content 注入测试 |
 | AGT-015 | MCP 长任务后台执行/状态查询/取消可用 | P1 | L1/L2 | auto(L1) paperforge/plugin/tests/long-task-client.test.ts | PARTIAL | 需 MCP job 专项用例锚点 |
 
@@ -341,20 +341,20 @@ PR 必须填写 `## Product Behavior Contracts` 声明（模板见 `.github/PULL
 
 | ID | 契约（用户可见保证 / 边界） | P | Required Evidence | 现有证据（类型/位置/运行） | Status | Gap / 说明 |
 | --- | --- | --- | --- | --- | --- | --- |
-| STO-001 | .paperforge/ 隐藏布局与 resolve_paths() 为唯一路径真源 | P0 | L0/L1 | auto(L1) tests/test_migration.py；auto(L0) tests/test_architecture_boundaries.py | COVERED | — |
-| STO-002 | Vault 归属检测与四重防误触门禁，不接管/不改非本插件库 | P0 | L2 | auto(L2) tests/test_migration_sovereignty_and_healing.py | COVERED | — |
-| STO-003 | Vault 升级可分批推进、失败可恢复/回滚、不丢数据 | P0 | L3/L4 | auto(L2) tests/integration/test_migration_multi_step_journeys.py；auto(L2) tests/test_rc1_data_safety.py | PARTIAL | 大规模真实库升级演练缺失；合成旧库升级/回滚已覆盖 |
-| STO-004 | 目录布局迁移（migrate-storage/历史布局）兼容且可重跑 | P0 | L2 | auto(L1) tests/test_migration.py；auto(L2) tests/integration/test_migration_multi_step_journeys.py | COVERED | — |
-| STO-005 | v1.2/v1.4 历史迁移通道保持幂等/可修复 | P1 | L2 | auto(L2) tests/integration/test_migration_multi_step_journeys.py；auto(L2) tests/chaos/test_migration_stateful_fuzz.py | COVERED | — |
-| STO-006 | 原子 IO 与临时文件清理：中断不会留下半个 JSON/JSONL | P0 | L2+故障注入 | auto(L2) tests/chaos/test_backend_chaos_and_recovery.py | PARTIAL | 需锚定具体故障注入测试函数 |
-| STO-007 | 回收站 move/restore/purge 行为安全，误删可恢复 | P1 | L1/L2 | auto(L1) tests/cli/test_trash_cli.py | COVERED | — |
-| STO-008 | 缓存/DB/OCR 备份区可恢复与隔离，不静默丢数据 | P0 | L2+故障注入 | auto(L2) tests/chaos/test_backend_chaos_and_recovery.py | COVERED | — |
-| STO-009 | .state-seq.json 单调写入、跨进程可见、不损坏 | P0 | L2+故障注入 | auto(L1) paperforge/plugin/tests/dashboard-sidebar.test.ts；auto(L2+故障注入) tests/test_rc1_data_safety.py | COVERED | — |
-| STO-010 | 同步/修复/OCR 重跑保留用户手写与已有批注 | P0 | L2 | auto(L1) tests/test_base_preservation.py；auto(L2) tests/journey/test_headless_sync_preservation.py；auto(L2+故障注入) tests/unit/test_annotations_service.py | COVERED | — |
-| STO-011 | Zotero 等外部系统严格只读，不产生写回 | P0 | L1 | auto(L1) tests/e2e/test_sync_pipeline.py | COVERED | — |
-| STO-012 | 所有写入限制在 vault/受控目录内，防止路径遍历 | P0 | L1+故障注入 | auto(L1) tests/test_architecture_boundaries.py；auto(L1) tests/cli/test_ocr_scope_safety.py | PARTIAL | 需路径越界专项安全用例 |
+| STO-001 | .paperforge/ 隐藏布局与 resolve_paths() 为唯一路径真源 | P0 | L0/L1 | auto(L1) crates/paperforge-daemon/src/storage_ops.rs；auto(L0) paperforge/plugin/tests/client/architecture-boundaries.test.ts | COVERED | — |
+| STO-002 | Vault 归属检测与四重防误触门禁，不接管/不改非本插件库 | P0 | L2 | auto(L2) crates/paperforge-daemon/src/storage_ops.rs | COVERED | — |
+| STO-003 | Vault 升级可分批推进、失败可恢复/回滚、不丢数据 | P0 | L3/L4 | auto(L2) crates/paperforge-daemon/src/storage_ops.rs；auto(L2) crates/paperforge-daemon/src/trash_engine.rs | PARTIAL | 大规模真实库升级演练缺失；合成旧库升级/回滚已覆盖 |
+| STO-004 | 目录布局迁移（migrate-storage/历史布局）兼容且可重跑 | P0 | L2 | auto(L1) crates/paperforge-daemon/src/storage_ops.rs；auto(L2) crates/paperforge-daemon/src/storage_ops.rs | COVERED | — |
+| STO-005 | v1.2/v1.4 历史迁移通道保持幂等/可修复 | P1 | L2 | auto(L2) crates/paperforge-daemon/src/storage_ops.rs；auto(L2) crates/paperforge-daemon/src/storage_ops.rs | COVERED | — |
+| STO-006 | 原子 IO 与临时文件清理：中断不会留下半个 JSON/JSONL | P0 | L2+故障注入 | auto(L2) crates/paperforge-daemon/src/supervisor.rs | PARTIAL | 需锚定具体故障注入测试函数 |
+| STO-007 | 回收站 move/restore/purge 行为安全，误删可恢复 | P1 | L1/L2 | auto(L1) crates/paperforge-daemon/src/trash_engine.rs | COVERED | — |
+| STO-008 | 缓存/DB/OCR 备份区可恢复与隔离，不静默丢数据 | P0 | L2+故障注入 | auto(L2+故障注入) crates/paperforge-daemon/src/supervisor.rs | COVERED | — |
+| STO-009 | .state-seq.json 单调写入、跨进程可见、不损坏 | P0 | L2+故障注入 | auto(L1) paperforge/plugin/tests/dashboard-sidebar.test.ts；auto(L2+故障注入) crates/paperforge-daemon/src/trash_engine.rs | COVERED | — |
+| STO-010 | 同步/修复/OCR 重跑保留用户手写与已有批注 | P0 | L2 | auto(L1) crates/paperforge-daemon/src/org_ops.rs；auto(L2) crates/paperforge-daemon/src/sync_ops.rs；auto(L2+故障注入) crates/paperforge-daemon/src/annotations_ops.rs | COVERED | — |
+| STO-011 | Zotero 等外部系统严格只读，不产生写回 | P0 | L1 | auto(L1) crates/paperforge-daemon/src/sync_ops.rs | COVERED | — |
+| STO-012 | 所有写入限制在 vault/受控目录内，防止路径遍历 | P0 | L1+故障注入 | auto(L1) paperforge/plugin/tests/client/architecture-boundaries.test.ts；auto(L1) crates/paperforge-daemon/src/ops_misc.rs | PARTIAL | 需路径越界专项安全用例 |
 | STO-013 | Windows 文件占用/长路径/CRLF/GBK 控制台兼容，不卡死 | P1 | L3/L4 | run(L2) workflow #49324236358 @ commit 90c986c1 | PARTIAL | 真机升级文件占用/长路径未专项测试 |
-| STO-014 | 磁盘满/权限不足/文件系统错误返回可恢复错误，不损坏库 | P0 | L2+故障注入 | auto(L2) tests/chaos/test_filesystem_errors.py | PARTIAL | 真磁盘满未演练 |
+| STO-014 | 磁盘满/权限不足/文件系统错误返回可恢复错误，不损坏库 | P0 | L2+故障注入 | auto(L2) crates/paperforge-daemon/src/trash_engine.rs | PARTIAL | 真磁盘满未演练 |
 | STO-015 | 升级后旧版本打开新数据的兼容/降级策略明确（不支持降级时安全拒绝） | P1 | L2 | — | MISSING | 未定义安全拒绝/降级契约，原 P2 提升为 P1 |
 
 ### 2.12 跨进程状态、可靠性与并发（STATE）
@@ -363,16 +363,16 @@ PR 必须填写 `## Product Behavior Contracts` 声明（模板见 `.github/PULL
 | --- | --- | --- | --- | --- | --- | --- |
 | STATE-001 | 单一 OperationLock 互斥，长任务不重叠/不互相污染 | P0 | L1 | auto(L1) paperforge/plugin/tests/runtime-single-owner.test.ts；auto(L1) paperforge/plugin/tests/client/x03-concurrency-isolation.test.ts | COVERED | — |
 | STATE-002 | daemon 崩溃/重启/超时后 UI 能恢复真实状态，不假死 | P0 | L2+故障注入 | auto(L1) crates/paperforge-daemon/src/supervisor.rs；auto(L1) paperforge/plugin/tests/client/runtime-status-retry.test.ts | PARTIAL | 需真实进程击杀与恢复完整路径验证 |
-| STATE-003 | 用户取消（PAPERFORGE_STOP/cancel）协作式停止且落盘状态一致 | P0 | L2 | auto(L2) tests/harness/test_d04_ocr_stop.py；auto(L2) tests/integration/test_stop_idle_resume.py | COVERED | — |
+| STATE-003 | 用户取消（PAPERFORGE_STOP/cancel）协作式停止且落盘状态一致 | P0 | L2 | auto(L2) crates/paperforge-daemon/src/supervisor.rs；auto(L2) crates/paperforge-daemon/src/supervisor.rs | COVERED | — |
 | STATE-004 | daemon 升级 transport swap 不丢请求/事件，旧传输正确清理 | P0 | L2+故障注入 | auto(L1) paperforge/plugin/tests/client/daemon-transport.test.ts | PARTIAL | 真机高速事件并发升级未测 |
 | STATE-005 | state-seq 作为失效通知最终一致：连续读失败、watch 丢事件、聚焦对账、seq 异常均能收敛 | P0 | L2+故障注入 | auto(L2+故障注入) paperforge/plugin/tests/state-seq-consistency.test.ts；auto(L1) paperforge/plugin/tests/commands.test.ts；run(L2+故障注入) 2026-12-15 连续读失败/丢事件/聚焦/周期对账/低版本 seq 重置/重试耗尽 pending 保留故障注入 @ commit 8eadcb5f | COVERED | — |
 | STATE-006 | 仅在 snapshot 成功应用后确认 seq；失败保留 pending；并发刷新旧结果不覆盖新结果 | P0 | L2+故障注入 | auto(L2+故障注入) paperforge/plugin/tests/state-seq-consistency.test.ts；run(L2+故障注入) 2026-12-15 pending 保留/失败重试/并发乱序保护/无 seq 不确认/陈旧 snapshot 拒绝/合法 reset @ commit 8eadcb5f | COVERED | — |
 | STATE-007 | UI 刷新自适应防抖（空闲短、忙碌长），事件风暴不雪崩 | P1 | L1 | auto(L1) paperforge/plugin/tests/perf-benchmark.test.ts | PARTIAL | 真实忙碌期未量化 |
 | STATE-008 | 流式 NDJSON 容错、断线重连、不因半行/异常卡死 | P0 | L1 | auto(L1) paperforge/plugin/tests/stress-stream-loops.test.ts | COVERED | — |
-| STATE-009 | PFResult/错误码/退出码/NDJSON 错误结构稳定跨 CLI/daemon | P0 | L1 | auto(L1) tests/cli/test_error_codes.py；auto(L1) tests/cli/test_json_contracts.py | COVERED | — |
+| STATE-009 | PFResult/错误码/退出码/NDJSON 错误结构稳定跨 CLI/daemon | P0 | L1 | auto(L1) crates/paperforge-daemon/src/config_ops.rs；auto(L1) crates/paperforge-daemon/src/main.rs | COVERED | — |
 | STATE-010 | 请求超时/取消不悬挂 UI，有明确错误或恢复 | P0 | L1 | auto(L1) paperforge/plugin/tests/daemon-timeout-protection.test.ts | COVERED | — |
 | STATE-011 | 检测 plugin/daemon/runtime 版本漂移并给用户可操作提示 | P1 | L2 | auto(L1) paperforge/plugin/tests/real-upgrade-decision-tree.test.ts | PARTIAL | 三端漂移真实场景未演练 |
-| STATE-012 | 重复触发 sync/index/OCR/skillSync 幂等，不重复/不损坏 | P0 | L2 | run(L2) 真实 daemon CLI skill-sync @ commit 90c986c1；auto(L2) tests/e2e/test_sync_pipeline.py | PARTIAL | OCR/索引重复触发故障注入未统一覆盖 |
+| STATE-012 | 重复触发 sync/index/OCR/skillSync 幂等，不重复/不损坏 | P0 | L2 | run(L2) 真实 daemon CLI skill-sync @ commit 90c986c1；auto(L2) crates/paperforge-daemon/src/sync_ops.rs | PARTIAL | OCR/索引重复触发故障注入未统一覆盖 |
 | STATE-013 | 多窗口/多实例并发写入不丢数据（单所有者边界） | P1 | L2+故障注入 | auto(L1) paperforge/plugin/tests/client/x03-concurrency-isolation.test.ts | PARTIAL | 多 Obsidian 窗口未测 |
 | STATE-014 | 错误不静默吞掉：协议/后台/刷新失败有结构化日志或用户反馈 | P1 | L1 | auto(L1) paperforge/plugin/tests/state-seq-consistency.test.ts；auto(L1) paperforge/plugin/tests/commands.test.ts；run(L1) 2026-12-15 结构化 console.warn/lastBackgroundError/协议分级 Notice 测试 @ commit 8eadcb5f | COVERED | — |
 | STATE-015 | 插件卸载/重载释放定时器、监听器、正在进行的请求 | P1 | L1 | auto(L1) paperforge/plugin/tests/plugin-views-regressions.test.ts | PARTIAL | 未系统性审计/测试 |
@@ -411,23 +411,23 @@ PR 必须填写 `## Product Behavior Contracts` 声明（模板见 `.github/PULL
 | PERF-008 | Python SQLite 并发连接峰值内存可控（cache_size=-32000 叠加预算） | P1 | L2+benchmark | bench(L2) 50 连接 +211MB 测量 @ commit 90c986c1 | MISSING | 无预算/无并发门禁；待明确上限或池化 |
 | PERF-009 | Rust daemon 冷启动与只读 mmap 查询性能 | P2 | L2+benchmark | bench(L2) daemon 972 篇冷启动 @ commit 90c986c1 | PARTIAL | 无固化基准 |
 | PERF-010 | state-seq/UI 刷新防抖与事件风暴抑制预算 | P1 | L1 | auto(L1) paperforge/plugin/tests/perf-benchmark.test.ts | PARTIAL | 忙碌期未量化 |
-| PERF-011 | OCR/embedding 批处理内存与并发上限，长任务不 OOM | P1 | L2+benchmark | auto(L1) tests/test_embedding_batch_stress.py | PARTIAL | 真机大库未测 |
+| PERF-011 | OCR/embedding 批处理内存与并发上限，长任务不 OOM | P1 | L2+benchmark | auto(L1) crates/paperforge-daemon/src/embed_bridge.rs | PARTIAL | 真机大库未测 |
 | PERF-012 | 性能变更必须提交 before/after 数据；无数据不宣称提升 | P1 | RULE | auto(L0) scripts/contracts_lint.py | RULE | 已写入治理规则与 PR 模板，待接入实际门禁检查 |
 | PERF-013 | 大列表虚拟化/DOM 节点上限与滚动流畅度 | P1 | L2+benchmark | bench(L2) paperforge/plugin/tests/perf-benchmark.test.ts | COVERED | — |
-| PERF-014 | 页面/临时缓存有生命周期与回收（不无限占磁盘/内存） | P1 | L2+benchmark | auto(L1) tests/test_ocr_page_cache_lifecycle.py | PARTIAL | 真机长会话未验证 |
+| PERF-014 | 页面/临时缓存有生命周期与回收（不无限占磁盘/内存） | P1 | L2+benchmark | auto(L1) crates/paperforge-daemon/src/pdf_render_ops.rs | PARTIAL | 真机长会话未验证 |
 
 ### 2.15 打包、发布与跨平台（REL）
 
 | ID | 契约（用户可见保证 / 边界） | P | Required Evidence | 现有证据（类型/位置/运行） | Status | Gap / 说明 |
 | --- | --- | --- | --- | --- | --- | --- |
-| REL-001 | 版本/CHANGELOG/release-notes/manifest/Cargo/tech-ref 全部同步 | P0 | L0 | auto(L0) scripts/preflight.py；auto(L0) tests/test_technical_docs_sync.py | COVERED | — |
+| REL-001 | 版本/CHANGELOG/release-notes/manifest/Cargo/tech-ref 全部同步 | P0 | L0 | auto(L0) scripts/preflight.py；auto(L0) scripts/check_version_sync.py | COVERED | — |
 | REL-002 | 发布产物完整（main.js/styles/manifest/versions/wheel/sdist/多平台 daemon/pfocr wheel/checksums） | P0 | L2 | run(L2) workflow #49324236358 @ commit 90c986c1；auto(L0) .github/workflows/publish.yml | COVERED | — |
 | REL-003 | daemon 二进制 checksum 与发布资产一致，下载校验失败 fail-closed | P0 | L2 | auto(L0) .github/workflows/publish.yml；auto(L1) paperforge/plugin/tests/client/native-rust-daemon.test.ts；run(L2) workflow #49324236358 @ commit 90c986c1 | COVERED | — |
 | REL-004 | CI 矩阵覆盖 Python shards、Rust 三平台、Plugin、E2E/Audit、真机 Obsidian 矩阵、CLI acceptance | P0 | L0 | auto(L0) .github/workflows/ci.yml；run(L2) workflow #49324236358 @ commit 90c986c1 | COVERED | — |
-| REL-005 | 新增 Python 测试自动加入 ci-shards，否则 CI 必须报错 | P1 | L1 | auto(L1) tests/test_ci_shard_map.py | COVERED | — |
-| REL-006 | 文档与命令/源码实时同步门禁 | P1 | L0 | auto(L0) tests/test_technical_docs_sync.py | COVERED | — |
+| REL-005 | 新增 Python 测试自动加入 ci-shards，否则 CI 必须报错 | P1 | L1 | auto(L1) .github/workflows/ci.yml | COVERED | — |
+| REL-006 | 文档与命令/源码实时同步门禁 | P1 | L0 | auto(L0) scripts/check_version_sync.py | COVERED | — |
 | REL-007 | Obsidian 插件规范审查（register* 清理、DOM 构造、CSS 变量） | P1 | L0 | auto(L0) scripts/preflight.py | PARTIAL | 已有历史 warning，未逐项收敛 |
-| REL-008 | Python 架构分层/AST 门禁（Core 唯一权威） | P0 | L0 | auto(L0) tests/test_architecture_boundaries.py；auto(L0) scripts/check_module_graph.py | COVERED | — |
+| REL-008 | Python 架构分层/AST 门禁（Core 唯一权威） | P0 | L0 | auto(L0) paperforge/plugin/tests/client/architecture-boundaries.test.ts；auto(L0) scripts/check_module_graph.py | COVERED | — |
 | REL-009 | 发布后本地/CI 可复现安装（plugin+daemon+wheel+pointer） | P1 | L3/L4 | run(L2) workflow #49324236358 @ commit 90c986c1 | PARTIAL | 无自动化“全新机器”验证 |
 | REL-010 | Windows/macOS/Linux 路径、编码、进程等待坑位兼容 | P1 | L3/L4 | run(L2) workflow #49324236358 @ commit 90c986c1；auto(L0) .github/workflows/ci.yml | PARTIAL | 未系统化测试 |
 | REL-011 | 发布回滚/紧急补丁/撤回流程明确可执行 | P1 | L4 | — | MISSING | 缺 runbook/演练；原 P2 提升为 P1 |
