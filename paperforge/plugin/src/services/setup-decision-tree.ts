@@ -20,8 +20,13 @@
 
 import type { ProbeEnvelope } from "../constants";
 import type { VaultUpgradePlanDto } from "../client";
-import type { PointerInfo } from "./managed-runtime";
 import { t } from "../i18n";
+
+export interface RuntimeVersionPointer {
+  readonly paperforgeVersion: string;
+  readonly pythonPath?: string;
+  readonly environmentRoot?: string;
+}
 
 export type SetupDecisionId =
   | "engine_updating"
@@ -88,7 +93,7 @@ export interface SetupDecisionInput {
   quarantinedBinDir: string | null;
   upgradePlan: VaultUpgradePlanDto | null;
   upgradeBannerDismissed: boolean;
-  runtimePointer: PointerInfo | null;
+  runtimePointer?: RuntimeVersionPointer | null;
   expectedVersion: string;
   minEngineVersion?: string;
   installationEnv: ProbeEnvelope;
@@ -340,14 +345,19 @@ export function resolveSetupDecision(input: SetupDecisionInput): SetupDecision {
   }
 
   // 5. Engine IS installed on disk, but probe failed / unresponsive — NEVER lie and say "install step 1"!
-  if (instState !== "ready" && ptr) {
+  if (
+    instState !== "ready" &&
+    (ptr ||
+      (input.nativeEngineReady === true &&
+        (instState === "detection_failed" || instState === "setup_required")))
+  ) {
     return {
       id: "engine_probe_failed",
       badgeCls: "attention",
       badgeText: t("dt_badge_check_failed"),
       title: t("dt_probe_failed_title").replace(
         "{version}",
-        ptr.paperforgeVersion || input.expectedVersion || "?"
+        ptr?.paperforgeVersion || input.expectedVersion || "?"
       ),
       body: t("dt_probe_failed_body"),
       primaryAction: {

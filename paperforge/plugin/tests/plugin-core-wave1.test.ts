@@ -163,7 +163,6 @@ import {
   setLanguagePreference,
   t,
 } from "../src/i18n";
-import { readRuntimePointer } from "../src/services/managed-runtime";
 import {
   managedNativeDaemonPath,
   openProxyTunnel,
@@ -287,19 +286,6 @@ describe("Wave 0 + Wave 1 Plugin Core Runtime & Perf Regressions", () => {
     fs.writeFileSync(tmpBin, "stub");
     const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "pf-backoff-home-"));
     tempDirs.push(tmpHome);
-    const ptrDir = path.join(tmpHome, "runtime");
-    fs.mkdirSync(ptrDir, { recursive: true });
-    const fakePy = path.join(tmpHome, "python.exe");
-    fs.writeFileSync(fakePy, "stub");
-    fs.writeFileSync(
-      path.join(ptrDir, "pointer.json"),
-      JSON.stringify({
-        schema_version: 1,
-        python_path: fakePy,
-        environment_root: tmpHome,
-        paperforge_version: "2.0.37",
-      })
-    );
     setEnv("PAPERFORGE_HOME", tmpHome);
 
     try {
@@ -311,31 +297,38 @@ describe("Wave 0 + Wave 1 Plugin Core Runtime & Perf Regressions", () => {
         clock: () => now,
       });
 
-      // Failure #1 -> falls back to spawn, enters 5s backoff
-      const r1 = JSON.parse(await transport.execute(["ping"]));
-      expect(r1.via).toBe("spawn");
+      // Failure #1 -> enters 5s backoff (Zero-Python: no Python cold-spawn fallback)
+      await expect(transport.execute(["ping"])).rejects.toMatchObject({
+        daemonUnavailable: true,
+      });
       expect(daemonSpawns).toBe(1);
-      expect(coldSpawns).toBe(1);
+      expect(coldSpawns).toBe(0);
       expect(transport.getDaemonBackoffState().failureCount).toBe(1);
       expect(transport.getDaemonBackoffState().backoffUntil).toBe(now + 5_000);
       expect(transport.getDaemonStderrTail()).toContain("[daemon-crash-1]");
 
-      // Within 5s window -> skips daemon completely
+      // Within 5s window -> skips spawning daemon completely
       now += 4_000;
-      await transport.execute(["ping"]);
+      await expect(transport.execute(["ping"])).rejects.toMatchObject({
+        daemonUnavailable: true,
+      });
       expect(daemonSpawns).toBe(1);
-      expect(coldSpawns).toBe(2);
+      expect(coldSpawns).toBe(0);
 
       // After 5s -> Failure #2 -> enters 15s backoff
       now += 1_500;
-      await transport.execute(["ping"]);
+      await expect(transport.execute(["ping"])).rejects.toMatchObject({
+        daemonUnavailable: true,
+      });
       expect(daemonSpawns).toBe(2);
       expect(transport.getDaemonBackoffState().failureCount).toBe(2);
       expect(transport.getDaemonBackoffState().backoffUntil).toBe(now + 15_000);
 
       // After 15s -> Failure #3 -> enters 45s backoff with cooldown reset pending
       now += 15_000;
-      await transport.execute(["ping"]);
+      await expect(transport.execute(["ping"])).rejects.toMatchObject({
+        daemonUnavailable: true,
+      });
       expect(daemonSpawns).toBe(3);
       expect(transport.getDaemonBackoffState().failureCount).toBe(3);
       expect(transport.getDaemonBackoffState().backoffUntil).toBe(now + 45_000);
@@ -359,35 +352,14 @@ describe("Wave 0 + Wave 1 Plugin Core Runtime & Perf Regressions", () => {
     }
   });
 
-  it("2. discoverBasePython runs asynchronously via execFile without blocking main thread", async () => {
-    const execFileFn = vi.fn(
-      (
-        cmd: string,
-        args: string[],
-        _opts: unknown,
-        cb: (err: Error | null, stdout?: string) => void
-      ) => {
-        queueMicrotask(() => {
-          if (cmd === "python3" && args[0] === "--version") {
-            cb(null, "Python 3.12.8");
-            return;
-          }
-          if (cmd === "python3" && args[0] === "-c") {
-            cb(null, "/usr/local/bin/python3.12\n");
-            return;
-          }
-          cb(new Error("ENOENT"));
-        });
-      }
-    ) as never;
-
+  it("2. NodeProcessTransport fails closed with NO_NATIVE_DAEMON when native daemon is absent", async () => {
     const transport = new NodeProcessTransport({
       vaultPath: os.tmpdir(),
-      execFileFn,
+      nativeDaemonPath: null,
     });
-    const resolved = await transport.discoverBasePython();
-    expect(resolved).toBe("/usr/local/bin/python3.12");
-    expect(execFileFn).toHaveBeenCalled();
+    await expect(
+      transport.execute(["config", "paths", "--json"])
+    ).rejects.toMatchObject({ code: "NO_NATIVE_DAEMON" });
   });
 
   it("3. RingBuffer & AsyncEventQueue deliver O(1) FIFO + bounded overflow without Array.shift()", async () => {
@@ -420,7 +392,7 @@ describe("Wave 0 + Wave 1 Plugin Core Runtime & Perf Regressions", () => {
     expect(drained[drained.length - 1]).toBe(199);
   });
 
-  it("4. native-daemon & managed-runtime honor PAPERFORGE_HOME and support SOCKS5 proxies (RFC 1928/1929)", async () => {
+  it("4. native-daemon honors PAPERFORGE_HOME and supports SOCKS5 proxies (RFC 1928/1929)", async () => {
     const customHome = fs.mkdtempSync(path.join(os.tmpdir(), "pf-home-env-"));
     tempDirs.push(customHome);
     setEnv("PAPERFORGE_HOME", customHome);
@@ -436,20 +408,6 @@ describe("Wave 0 + Wave 1 Plugin Core Runtime & Perf Regressions", () => {
     fs.mkdirSync(path.dirname(expectedBin), { recursive: true });
     fs.writeFileSync(expectedBin, "stub-bin");
     expect(resolveNativeDaemonBinary()).toBe(expectedBin);
-
-    const rtDir = path.join(customHome, "runtime");
-    fs.mkdirSync(rtDir, { recursive: true });
-    const pyPath = path.join(customHome, "venv", "python");
-    fs.writeFileSync(
-      path.join(rtDir, "pointer.json"),
-      JSON.stringify({
-        schema_version: 1,
-        python_path: pyPath,
-        environment_root: path.join(customHome, "venv"),
-        paperforge_version: "2.0.37",
-      })
-    );
-    expect(readRuntimePointer()?.pythonPath).toBe(pyPath);
 
     // SOCKS5 proxy URL resolution
     expect(

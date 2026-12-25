@@ -30,6 +30,7 @@ const nodeBuiltins = new Set([
   "util",
   "events",
   "buffer",
+  "zlib",
 ]);
 
 const shimPlugin = {

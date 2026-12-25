@@ -1,26 +1,15 @@
 /**
- * NodeProcessTransport unit tests.
+ * NodeProcessTransport unit tests (Zero-Python native Rust daemon).
  *
- * Verifies Python resolution priority, sanitized environment application,
- * stdin submission, and streaming delegation.
+ * Verifies native Rust daemon spawning, stdin payload forwarding (for
+ * credentials), non-zero exit rejection, missing-daemon NO_NATIVE_DAEMON
+ * handling, and sanitized PATH enrichment.
  */
 
 import { describe, it, expect, vi } from "vitest";
 import { EventEmitter } from "events";
+import * as os from "os";
 import * as path from "path";
-const runtimeState = vi.hoisted(() => ({ pythonPath: "C:/py/python.exe" }));
-vi.mock("../../src/services/managed-runtime", () => ({
-  readRuntimePointer: () =>
-    runtimeState.pythonPath
-      ? {
-          pythonPath: runtimeState.pythonPath,
-          environmentRoot: "C:/managed",
-          paperforgeVersion: "1.0.0",
-        }
-      : null,
-  resolveRuntimeCommand: (pointer: { pythonPath: string } | null) =>
-    pointer ? { command: pointer.pythonPath, args: [] } : null,
-}));
 import {
   NodeProcessTransport,
   paperforgeEnrichedEnv,
@@ -33,119 +22,158 @@ class MockStream extends EventEmitter {
 class MockChildProcess extends EventEmitter {
   public stdout = new MockStream();
   public stderr = new MockStream();
+  public writes: string[] = [];
   public stdin = {
-    write: vi.fn(),
+    write: vi.fn((chunk: string) => {
+      this.writes.push(chunk);
+      return true;
+    }),
     end: vi.fn(),
   };
   public exitCode: number | null = null;
-  public kill = vi.fn();
+  public signalCode: NodeJS.Signals | null = null;
+  public kill = vi.fn(() => {
+    this.exitCode = 0;
+    return true;
+  });
 }
 
 describe("NodeProcessTransport", () => {
   const vaultPath = "C:/mock/vault";
+  const nativeDaemonPath = "/mock/bin/paperforge-daemon";
 
-  describe("resolvePython", () => {
-    it("resolves only the Python-published runtime pointer", async () => {
-      runtimeState.pythonPath = "C:/managed/python.exe";
-      const transport = new NodeProcessTransport({ vaultPath });
-
-      const result = await transport.resolvePython();
-      expect(result).toEqual({
-        path: "C:/managed/python.exe",
-        args: [],
+  describe("native daemon resolution", () => {
+    it("fails closed with NO_NATIVE_DAEMON when native daemon binary is absent", async () => {
+      const transport = new NodeProcessTransport({
+        vaultPath,
+        nativeDaemonPath: null,
       });
-    });
 
-    it("shows the non-terminal Settings setup hint when the pointer is absent", async () => {
-      runtimeState.pythonPath = "";
-      const transport = new NodeProcessTransport({ vaultPath });
-
-      await expect(transport.resolvePython()).rejects.toThrow(
-        /Settings → PaperForge.*no terminal required/
-      );
+      await expect(
+        transport.execute(["probe", "ocr", "--json"])
+      ).rejects.toMatchObject({
+        code: "NO_NATIVE_DAEMON",
+      });
+      expect(transport.hasNativeDaemonRpc()).toBe(false);
     });
   });
 
   describe("execute", () => {
-    it("spawns python with vault path and executes subcommand", async () => {
+    it("spawns native paperforge-daemon with --stdio and executes subcommand", async () => {
       const mockChild = new MockChildProcess();
       const mockSpawn = vi.fn().mockReturnValue(mockChild);
 
-      runtimeState.pythonPath = "C:/py/python.exe";
       const transport = new NodeProcessTransport({
         vaultPath,
-        spawnFn: mockSpawn as any,
+        nativeDaemonPath,
+        spawnFn: mockSpawn as never,
       });
 
       const execPromise = transport.execute(["probe", "ocr", "--json"]);
-      await Promise.resolve(); // wait for resolvePython microtask
+      await Promise.resolve();
 
       expect(mockSpawn).toHaveBeenCalledWith(
-        "C:/py/python.exe",
-        ["-m", "paperforge", "--vault", vaultPath, "probe", "ocr", "--json"],
+        nativeDaemonPath,
+        ["--stdio", "--idle-timeout", "300"],
         expect.objectContaining({
-          cwd: vaultPath,
+          cwd: os.tmpdir(),
           shell: false,
           windowsHide: true,
           stdio: ["pipe", "pipe", "pipe"],
         })
       );
+      expect(mockChild.writes).toHaveLength(1);
+      const req = JSON.parse(mockChild.writes[0].trim()) as {
+        id: number;
+        vault: string;
+        argv: string[];
+      };
+      expect(req.vault).toBe(vaultPath);
+      expect(req.argv).toEqual(["probe", "ocr", "--json"]);
 
-      // Emit stdout and close
-      mockChild.stdout.emit("data", '{"module":"ocr","status":"ok"}');
-      mockChild.emit("close", 0);
+      mockChild.stdout.emit(
+        "data",
+        JSON.stringify({
+          id: req.id,
+          exit_code: 0,
+          stdout: '{"module":"ocr","status":"ok"}',
+          stderr: "",
+        }) + "\n"
+      );
 
       const result = await execPromise;
       expect(result).toBe('{"module":"ocr","status":"ok"}');
+      transport.shutdownDaemon();
     });
 
-    it("writes stdin input when provided (for credentials)", async () => {
+    it("forwards stdin payload over daemon JSON-RPC (for credentials)", async () => {
       const mockChild = new MockChildProcess();
       const mockSpawn = vi.fn().mockReturnValue(mockChild);
 
-      runtimeState.pythonPath = "C:/py/python.exe";
       const transport = new NodeProcessTransport({
         vaultPath,
-        spawnFn: mockSpawn as any,
+        nativeDaemonPath,
+        spawnFn: mockSpawn as never,
       });
 
       const execPromise = transport.execute(["auth", "set", "ocr", "--stdin"], {
         stdin: "secret-token-123\n",
       });
-      await Promise.resolve(); // wait for resolvePython microtask
+      await Promise.resolve();
 
-      expect(mockChild.stdin.write).toHaveBeenCalledWith("secret-token-123\n");
-      expect(mockChild.stdin.end).toHaveBeenCalled();
+      const req = JSON.parse(mockChild.writes[0].trim()) as {
+        id: number;
+        stdin: string;
+      };
+      expect(req.stdin).toBe("secret-token-123\n");
 
-      mockChild.emit("close", 0);
+      mockChild.stdout.emit(
+        "data",
+        JSON.stringify({
+          id: req.id,
+          exit_code: 0,
+          stdout: '{"ok":true}',
+          stderr: "",
+        }) + "\n"
+      );
       await execPromise;
+      transport.shutdownDaemon();
     });
 
-    it("rejects with exit code and stderr on non-zero return", async () => {
+    it("rejects with exit code and stderr on non-zero daemon reply", async () => {
       const mockChild = new MockChildProcess();
       const mockSpawn = vi.fn().mockReturnValue(mockChild);
 
-      runtimeState.pythonPath = "C:/py/python.exe";
       const transport = new NodeProcessTransport({
         vaultPath,
-        spawnFn: mockSpawn as any,
+        nativeDaemonPath,
+        spawnFn: mockSpawn as never,
       });
       const execPromise = transport.execute(["failing", "command"]);
-      await Promise.resolve(); // wait for resolvePython microtask
+      await Promise.resolve();
 
-      mockChild.stderr.emit("data", "Error: command failed");
-      mockChild.emit("close", 1);
+      const req = JSON.parse(mockChild.writes[0].trim()) as { id: number };
+      mockChild.stdout.emit(
+        "data",
+        JSON.stringify({
+          id: req.id,
+          exit_code: 1,
+          stdout: "",
+          stderr: "Error: command failed",
+        }) + "\n"
+      );
 
       await expect(execPromise).rejects.toThrow(
         /PaperForge command failed \(exit code 1\)/
       );
+      transport.shutdownDaemon();
     });
   });
 
   describe("paperforgeEnrichedEnv", () => {
     it("preserves active PATH ahead of fallback system directories", () => {
       const prevPath = process.env.PATH;
-      const customBin = "/custom/priority-python/bin";
+      const customBin = "/custom/priority-bin/bin";
       process.env.PATH = prevPath
         ? `${customBin}${path.delimiter}${prevPath}`
         : customBin;
@@ -164,7 +192,8 @@ describe("NodeProcessTransport", () => {
           }
         }
       } finally {
-        process.env.PATH = prevPath;
+        if (prevPath === undefined) delete process.env.PATH;
+        else process.env.PATH = prevPath;
       }
     });
   });

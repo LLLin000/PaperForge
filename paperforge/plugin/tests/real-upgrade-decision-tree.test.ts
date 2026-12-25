@@ -18,11 +18,6 @@ import * as os from "os";
 import * as path from "path";
 import { describe, expect, it, vi } from "vitest";
 
-vi.mock("../src/services/managed-runtime", () => ({
-  readRuntimePointer: () => null,
-  resolveRuntimeCommand: () => null,
-}));
-
 import { NodeProcessTransport } from "../src/client/node-transport";
 import { PaperForgeClient } from "../src/client/paperforge-client";
 import { setLanguage } from "../src/i18n";

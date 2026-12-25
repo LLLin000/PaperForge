@@ -55,7 +55,6 @@ import {
   ACTIONS,
   DEFAULT_SETTINGS,
   PaperForgeSettings,
-  resolveMinEngineVersion,
 } from "./constants";
 import { t, setLanguage } from "./i18n";
 import {
@@ -66,11 +65,6 @@ import {
   formatLiveTaskPhase,
 } from "./services/feedback";
 import {
-  readRuntimePointer,
-  resolveRuntimeCommand,
-  type PointerInfo,
-} from "./services/managed-runtime";
-import {
   MAX_CHECKSUMS_BYTES,
   createObsidianRequestFetcher,
   ensureNativeDaemonDownloaded,
@@ -78,10 +72,7 @@ import {
   resolveNativeDaemonBinary,
 } from "./services/native-daemon";
 import { ensureAllCompanionBinaries } from "./services/companion-bins";
-import {
-  isEngineVersionCompatible,
-  normalizeSemverForCompare,
-} from "./services/setup-decision-tree";
+import { normalizeSemverForCompare } from "./services/setup-decision-tree";
 import {
   resolveElectronSessionProxy,
   setCachedSystemProxy,
@@ -1066,35 +1057,6 @@ export default class PaperForgePlugin extends Plugin {
       return this._upgradePlanCache;
     }
     try {
-      const nativeReady = Boolean(this._hasNativeDaemonReady?.());
-      const ptr = nativeReady ? null : readRuntimePointer();
-      const minVer = resolveMinEngineVersion(this.manifest);
-      if (
-        ptr?.paperforgeVersion &&
-        minVer &&
-        ptr.paperforgeVersion !== minVer
-      ) {
-        const pa = ptr.paperforgeVersion
-          .split(".")
-          .map((n) => parseInt(n, 10) || 0);
-        const pb = minVer.split(".").map((n) => parseInt(n, 10) || 0);
-        const len = Math.max(pa.length, pb.length);
-        let cmp = 0;
-        for (let i = 0; i < len; i++) {
-          const d = (pa[i] ?? 0) - (pb[i] ?? 0);
-          if (d !== 0) {
-            cmp = d;
-            break;
-          }
-        }
-        if (cmp < 0) {
-          return this._upgradePlanCache;
-        }
-      }
-    } catch {
-      // Ignore pointer parse errors and let normal probe/upgrade path handle it
-    }
-    try {
       const plan = await this.getClient().vaultUpgradePlan(
         opts?.full ? undefined : { fast: true }
       );
@@ -1532,8 +1494,7 @@ export default class PaperForgePlugin extends Plugin {
       !finishingHeavyCutover &&
       (!plan ||
         plan.fast_summary === true ||
-        ((readRuntimePointer() !== null ||
-          Boolean(this._hasNativeDaemonReady?.())) &&
+        (Boolean(this._hasNativeDaemonReady?.()) &&
           cachedWorkspaces === 0 &&
           cachedCleanupCount === 0))
     ) {
@@ -1605,22 +1566,6 @@ export default class PaperForgePlugin extends Plugin {
       this._upgradeModalOpen = false;
       throw err;
     }
-  }
-
-  /** Read-only view of the Python-published runtime pointer.
-   *
-   * The pointer is the only runtime truth (#174): the plugin never resolves an
-   * installed-but-unpublished environment. Nothing here creates or changes
-   * runtime state — installation is the CLI's job. */
-  getManagedRuntime(): { readPointer(): PointerInfo | null } {
-    return { readPointer: () => readRuntimePointer() };
-  }
-
-  /** Resolved backend command for diagnostics, or null when no pointer is
-   * published yet. */
-  _getPythonCommand(): { path: string; args: string[] } | null {
-    const run = resolveRuntimeCommand(readRuntimePointer());
-    return run ? { path: run.command, args: [...run.args] } : null;
   }
 
   /**
@@ -1956,28 +1901,33 @@ export default class PaperForgePlugin extends Plugin {
     ).open();
   }
 
-  /** Unified incremental index run path (OCR -> Memory upsert -> Embedding). */
-  async requestIndexRun(scope: ActionScope = { kind: "all" }): Promise<void> {
+  /** Unified incremental index run path via native Rust OCR -> Memory -> Auto-Embed pipeline. */
+  async requestIndexRun(
+    scope: ActionScope | { kind?: ActionScope["kind"]; keys?: string[] } = {
+      kind: "all",
+    }
+  ): Promise<void> {
     if (this.getClient().isOperationActive()) {
       new Notice(t("ocr_already_running"));
       return;
     }
-    const cleanKeys =
-      scope.kind === "papers"
-        ? [
-            ...new Set(
-              (scope.keys ?? []).map((key) => key.trim()).filter(Boolean)
-            ),
-          ]
-        : [];
-    if (scope.kind === "papers" && cleanKeys.length === 0) {
+    const isPapersScope =
+      scope.kind === "papers" ||
+      (!scope.kind && Array.isArray(scope.keys) && scope.keys.length > 0);
+    const cleanKeys = isPapersScope
+      ? [
+          ...new Set(
+            (scope.keys ?? []).map((key) => key.trim()).filter(Boolean)
+          ),
+        ]
+      : [];
+    if (isPapersScope && cleanKeys.length === 0) {
       new Notice(t("ocr_scope_empty"));
       return;
     }
-    const snapshot: ActionScope =
-      scope.kind === "papers"
-        ? { kind: "papers", keys: cleanKeys }
-        : { kind: "all" };
+    const snapshot: ActionScope = isPapersScope
+      ? { kind: "papers", keys: cleanKeys }
+      : { kind: "all" };
 
     let planInfo: {
       total_selected: number;
@@ -2022,23 +1972,45 @@ export default class PaperForgePlugin extends Plugin {
         new Notice(t("ocr_already_running"));
         return;
       }
+      const targetKeys =
+        planInfo && planInfo.needs_ocr_keys.length > 0
+          ? planInfo.needs_ocr_keys
+          : cleanKeys;
       this._ocrRunning = true;
       this._indexRunLocal = true;
       this._ocrProgress = {
         current: 0,
-        total: Math.max(1, snapshot.kind === "papers" ? cleanKeys.length : 1),
-        key: cleanKeys[0] || "",
+        total: Math.max(1, targetKeys.length),
+        key: targetKeys[0] || "",
       };
       this._refreshSettingTabIfOpen();
       this._emitStateChanged();
       void (async () => {
-        const request: ActionRequest = {
-          action_id: "index.run",
-          scope: snapshot,
-          confirm: "index.run",
-          plan_token: planInfo?.plan_token,
-        };
-        const result = await this.getClient().runAction(request, {
+        // When all selected papers already have OCR artifacts, trigger native
+        // incremental embedding / refresh without duplicating OCR work.
+        if (planInfo && planInfo.needs_ocr_keys.length === 0) {
+          await this.getClient().daemonTriggerAutoEmbed?.().catch(() => null);
+          this._ocrRunning = false;
+          this._indexRunLocal = false;
+          this._emitStateChanged();
+          this._refreshSettingTabIfOpen();
+          this.getClient().invalidateCache();
+          if (planInfo.skip_ocr_keys.length > 0) {
+            void refreshBaseSnapshotLogged(
+              this,
+              planInfo.skip_ocr_keys,
+              "ocr.changed-keys"
+            );
+          }
+          new Notice(t("ocr_run_complete"));
+          return;
+        }
+        const dispatchScope: ActionScope =
+          targetKeys.length > 0
+            ? { kind: "papers", keys: targetKeys }
+            : snapshot;
+        const result = await this.getClient().runOcrIndex(dispatchScope, {
+          planToken: planInfo?.plan_token,
           onEvent: (event) => {
             if (
               event.event === "start" ||
@@ -2083,10 +2055,16 @@ export default class PaperForgePlugin extends Plugin {
         this._indexRunLocal = false;
         this._emitStateChanged();
         this._refreshSettingTabIfOpen();
-        const data = result.payload?.data;
+        const data = result.payload?.data as
+          | Record<string, unknown>
+          | undefined;
         const changed =
-          data && typeof data === "object" && "changed_keys" in data
-            ? data.changed_keys
+          data && typeof data === "object"
+            ? Array.isArray(data.changed_keys)
+              ? data.changed_keys
+              : Array.isArray(data.succeeded)
+                ? data.succeeded
+                : undefined
             : undefined;
         if (
           Array.isArray(changed) &&
@@ -2493,8 +2471,6 @@ export default class PaperForgePlugin extends Plugin {
 
     const pluginVersion = this.manifest?.version ?? "";
 
-    const minEngineVersion = resolveMinEngineVersion(this.manifest);
-
     const runStartupHydration = () => {
       if (this._unloaded || !vaultBase) return;
       // Fast Rust-native upgrade plan check (< 3ms, zero Python spawned)
@@ -2509,7 +2485,9 @@ export default class PaperForgePlugin extends Plugin {
             !this._welcomeModalShown
           ) {
             this._welcomeModalShown = true;
-            const engineInstalled = Boolean(readRuntimePointer());
+            const engineInstalled = Boolean(
+              this._hasNativeDaemonReady?.(vaultBase)
+            );
             new PaperForgeWelcomeModal(this.app, {
               engineInstalled,
               onStartSetup: ({ consentDownload }) => {
@@ -2534,13 +2512,10 @@ export default class PaperForgePlugin extends Plugin {
           }
         })
         .catch(() => undefined);
-      // Non-blocking config mirror hydration (Python runtime OR native Rust daemon).
+      // Non-blocking config mirror hydration via native Rust daemon.
       // PF-ARCH-007: _startStateSeqWatcher() MUST run AFTER _hydrateConfigMirrors()
       // so isConfigHydrated() and resolveVaultPaths() are populated first.
-      if (
-        readRuntimePointer() ||
-        Boolean(this._hasNativeDaemonReady?.(vaultBase))
-      ) {
+      if (this._hasNativeDaemonReady?.(vaultBase)) {
         void this._hydrateConfigMirrors(vaultBase).then(() => {
           if (this._unloaded) return;
           this._startStateSeqWatcher(vaultBase);
@@ -2628,7 +2603,7 @@ export default class PaperForgePlugin extends Plugin {
         const runSkillSyncCheck = (forceSync: boolean) => {
           if (skillSyncDone || !vaultBase || this._unloaded) return;
           skillSyncDone = true;
-          const ptr = readRuntimePointer();
+          const nativeReady = Boolean(this._hasNativeDaemonReady?.(vaultBase));
           const pfHome = resolvePaperForgeHomeDir();
           const hubSkillMd = path.join(
             pfHome,
@@ -2663,7 +2638,7 @@ export default class PaperForgePlugin extends Plugin {
           } catch {
             prevSkillSig = "";
           }
-          if (ptr && !hubBytes) {
+          if (nativeReady && !hubBytes) {
             void this.getClient()
               .skillSyncHub()
               .catch((err) => logBackgroundError(this, "skillSyncHub", err));
@@ -2794,46 +2769,6 @@ export default class PaperForgePlugin extends Plugin {
               return;
             }
             runSkillSyncCheck(swapped);
-            if (!downloadedBin) {
-              this._notifySettingTabDaemonSwapFinished();
-              return;
-            }
-            const nativeReady = Boolean(
-              this._hasNativeDaemonReady?.(vaultBase)
-            );
-            const ptr = nativeReady ? null : readRuntimePointer();
-            if (
-              ptr &&
-              pluginVersion &&
-              !isEngineVersionCompatible(
-                ptr.paperforgeVersion,
-                pluginVersion,
-                minEngineVersion
-              )
-            ) {
-              void this.getClient()
-                .daemonSubmitRuntimeUpdate(pluginVersion)
-                .then((res) => {
-                  if (this._unloaded) return;
-                  if (res?.accepted && !res?.coalesced) {
-                    new Notice(
-                      t("main_runtime_autoupdate_started").replace(
-                        "{version}",
-                        pluginVersion
-                      ),
-                      6000
-                    );
-                  }
-                  this._emitStateChanged();
-                  this._refreshSettingTabIfOpen();
-                })
-                .catch(() => undefined)
-                .finally(() => {
-                  if (!this._unloaded)
-                    this._notifySettingTabDaemonSwapFinished();
-                });
-              return;
-            }
             this._notifySettingTabDaemonSwapFinished();
           })
           .catch(() => {
@@ -3046,8 +2981,7 @@ export default class PaperForgePlugin extends Plugin {
     ) {
       return;
     }
-    if (!readRuntimePointer() && !this._hasNativeDaemonReady?.(vaultPath))
-      return;
+    if (!this._hasNativeDaemonReady?.(vaultPath)) return;
     void (async () => {
       const sig = await this._readZoteroFingerprint();
       if (
@@ -3240,7 +3174,6 @@ export default class PaperForgePlugin extends Plugin {
     if (this.settings?.engine_download_consented === true) return true;
     if (this.settings?._setup_complete === true) return true;
     if (this.settings?.last_seen_version) return true;
-    if (readRuntimePointer()) return true;
     const nativeBin =
       preResolvedNativeBin !== undefined
         ? preResolvedNativeBin

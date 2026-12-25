@@ -92,10 +92,6 @@ export function buildMcpDeepReadPrompt(
 import type { ActiveBackgroundTask } from "../main";
 import { formatHumanError } from "../services/feedback";
 import { classifyError } from "../services/python-bridge";
-import {
-  readRuntimePointer,
-  resolveRuntimeCommand,
-} from "../services/managed-runtime";
 import { getDisclosureState, toggleDisclosureState } from "../utils/disclosure";
 import { checkOrphanState } from "./modals";
 import { orchestrateFromSync } from "../services/next-actions-bridge";
@@ -182,10 +178,6 @@ export class PaperForgeStatusView extends ItemView {
     ).plugins?.plugins?.paperforge;
   }
 
-  _resolvePython(): { path: string; args: string[] } | null {
-    const run = resolveRuntimeCommand(readRuntimePointer());
-    return run ? { path: run.command, args: [...run.args] } : null;
-  }
   _leafChangeTimer: ReturnType<typeof setTimeout> | null = null;
   _ocrPrivacyShown = false;
   _cachedStats: any = null;

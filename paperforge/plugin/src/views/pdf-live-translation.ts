@@ -1132,7 +1132,6 @@ export class PdfLiveTranslationController {
       existing.classList.add("is-active");
       existing.classList.remove("pf-is-hidden");
       existing.hidden = false;
-      existing.style.display = "";
       return;
     }
     this._ovT.get(pageNumber)?.cancel?.();

@@ -262,23 +262,12 @@ import {
   renderUpgradeAvailableBanner,
   renderStorageMigrationMaintenanceSection,
 } from "./views/upgrade-modal";
-import {
-  readRuntimePointer,
-  resolveRuntimeCommand,
-} from "./services/managed-runtime";
-import { isEngineVersionCompatible } from "./services/setup-decision-tree";
 import type { RuntimeStatus } from "./client";
 import {
   legacyEmbeddingSecretIds,
   stripCredentialEnv,
 } from "./services/secret-storage";
 import { processProgressChunk } from "./services/progress-parser";
-import type { RuntimeInstallerAction } from "./services/runtime-installer-launcher";
-import {
-  INSTALLER_FAILED_MARKER,
-  installerLogPath,
-  runtimeInstallerSteps,
-} from "./services/runtime-installer-launcher";
 import type { ActionRequest } from "./client/action-contract";
 import {
   applyPathConfigFromList,
@@ -402,9 +391,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   private _expressFetchedModels: string[] = [];
   private _exploreChecklistDismissed = false;
   private _detectedFolderCollisionMsg: string | null = null;
-  private _autoContinueSetupAfterInstall = false;
-  private _pendingRuntimeRestartAfterDaemonSwap: RuntimeInstallerAction | null =
-    null;
+  private _nativeEngineDownloading = false;
   private _setupPhase:
     | "idle"
     | "daemon_updating"
@@ -453,12 +440,6 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   _setupStage = 1;
   /** The next runtime action rebuilds the environment instead of reusing it. */
   private _setupReinstallRequested = false;
-  /** Log of the installer launched from this panel (null before any launch). */
-  private _installerLogPath: string | null = null;
-  /** Byte offset in installer.log when this run started (-1 = attaching mid-run). */
-  private _installerLogStartOffset = 0;
-  /** True when the active install/update is owned by the native Rust daemon queue. */
-  private _daemonDrivenRuntimeInstall = false;
   /** #87: Selected optional capabilities. */
   _setupOptionals: Record<string, boolean> = {
     ocr: false,
@@ -491,10 +472,6 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   private _runtimeStatusError: string | null = null;
   private _runtimeStatusVersion: string | null = null;
   private _runtimeStatusLoading = false;
-  private _runtimePollTimer: ReturnType<typeof setInterval> | null = null;
-  private _runtimeInstallDetailEl: HTMLElement | null = null;
-  private _runtimeInstallElapsedEl: HTMLElement | null = null;
-  private _runtimeInstallStartedAt: number | null = null;
   /** Only the currently visible card owns the poller. */
   private _localEmbedPollTimer: ReturnType<typeof setInterval> | null = null;
   /** Last known status per provider/model, so a redraw keeps the last
@@ -1164,9 +1141,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         this._kernelStateCache = next;
         const nextDaemonVer = next?.engine_capabilities?.daemon?.version || "";
         if (next?.engine_capabilities?.daemon?.available === true) {
-          const changed = !this._resolveRuntimeCommand()
-            ? this._syncEnvelopesFromKernelState(next)
-            : false;
+          const changed = this._syncEnvelopesFromKernelState(next);
           if (
             (changed || !prevReady || prevDaemonVer !== nextDaemonVer) &&
             this.activeTab === "overview" &&
@@ -2259,11 +2234,6 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     return "";
   }
 
-  private _resolveRuntimeCommand(): { path: string; args: string[] } | null {
-    const run = resolveRuntimeCommand(readRuntimePointer());
-    return run ? { path: run.command, args: [...run.args] } : null;
-  }
-
   private _refreshRuntimeStatus(force = false): void {
     const expectedVersion = this.plugin.manifest.version;
     if (
@@ -2275,9 +2245,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     this._runtimeStatusVersion = expectedVersion;
     this._runtimeStatus = null;
     this._runtimeStatusError = null;
-    const pointer = readRuntimePointer();
-    if (!pointer || !fs.existsSync(pointer.pythonPath)) {
-      // No published runtime: the persisted envelope is stale by definition.
+    if (!this._isNativeEngineReady()) {
       const env = this._capabilityState?.installation;
       if (
         env &&
@@ -2290,625 +2258,99 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       return;
     }
 
-    this._runtimeStatusLoading = true;
-    // A hung status call must not leave the panel without an action: after
-    // 20s give up and surface it as an error the user can act on.
-    if (this._runtimeStatusWatchdog) clearTimeout(this._runtimeStatusWatchdog);
-    this._runtimeStatusWatchdog = setTimeout(() => {
-      if (!this._runtimeStatusLoading) return;
-      this._runtimeStatusLoading = false;
-      this._runtimeStatusError = t("runtime_status_timeout");
-      this.refreshIfOpen();
-    }, 20000);
-    void Promise.resolve()
-      .then(() => {
-        const minEngine = this._minEngineVersion();
-        return minEngine
-          ? this.getClient().runtimeStatus(expectedVersion, {
-              minEngineVersion: minEngine,
-            })
-          : this.getClient().runtimeStatus(expectedVersion);
-      })
-      .then((status) => {
-        this._runtimeStatus = status;
-        const env = this._capabilityState?.installation;
-        if (
-          env &&
-          env.activity_state !== "running" &&
-          status.runtime_ready &&
-          env.user_state === "setup_required"
-        ) {
-          // The runtime is published now; the Python probe owns the new facts.
-          this._probeModule("installation");
-        }
-      })
-      .catch((error: unknown) => {
-        this._runtimeStatusError =
-          error instanceof Error ? error.message : String(error);
-      })
-      .finally(() => {
-        if (this._runtimeStatusWatchdog) {
-          clearTimeout(this._runtimeStatusWatchdog);
-          this._runtimeStatusWatchdog = null;
-        }
-        this._runtimeStatusLoading = false;
-        // While the 3s poll updates mounted progress in place, a full
-        // display() here would reintroduce the re-render churn it avoids.
-        if (!this._runtimePollTimer) this.refreshIfOpen();
-      });
-  }
-
-  private _runtimeInstallerCommand(
-    action: "install" | "update" | "repair" = "install"
-  ): string {
-    return runtimeInstallerSteps(action, this.plugin.manifest.version)
-      .map((step) => step.replace("{{python}}", "python"))
-      .join("\n");
-  }
-
-  /** The single entry point for runtime work, derived from the pointer state. */
-  private _currentRuntimeAction(): RuntimeInstallerAction {
-    const pointer = readRuntimePointer();
-    const runtime = this._runtimeStatus;
-    return !pointer
-      ? "install"
-      : runtime?.version_matches_expected === false
-        ? "update"
-        : "repair";
+    const daemonVer =
+      this._kernelStateCache?.engine_capabilities?.daemon?.version ||
+      expectedVersion;
+    this._runtimeStatus = {
+      schema_version: 1,
+      runtime_ready: true,
+      runtime_state: "ready",
+      version_matches_expected: true,
+      paperforge_version: daemonVer,
+      vector_ready: Boolean(
+        this._kernelStateCache?.engine_capabilities?.embed?.available
+      ),
+    } as unknown as RuntimeStatus;
   }
 
   private _minEngineVersion(): string | undefined {
     return resolveMinEngineVersion(this.plugin?.manifest);
   }
 
-  private _captureInstallerLogStartOffset(logPath: string): number {
-    try {
-      return fs.statSync(logPath).size;
-    } catch {
-      return 0;
-    }
-  }
-
-  /** Detached installers hold ~/.paperforge/runtime/install.lock (Python runtime_installer.py). */
-  private _detachedRuntimeInstallRunning(home = os.homedir()): boolean {
-    const lockPath = path.join(home, ".paperforge", "runtime", "install.lock");
-    try {
-      const stat = fs.statSync(lockPath);
-      if (!Number.isFinite(stat.mtimeMs)) return false;
-      if (Date.now() - stat.mtimeMs > 3600_000) return false;
-      const pid = Number.parseInt(
-        fs.readFileSync(lockPath, "utf-8").split(/\s+/)[0] ?? "",
-        10
-      );
-      if (!Number.isInteger(pid) || !(pid > 0)) return true;
-      try {
-        process.kill(pid, 0);
-        return true;
-      } catch (e) {
-        return e instanceof Error && "code" in e && e.code === "EPERM";
-      }
-    } catch {
-      return false;
-    }
-  }
-
-  /** Attach Settings progress UI if a daemon background runtime job is already active. */
-  private _syncRuntimePollFromBackground(): boolean {
-    if (this._runtimePollTimer) return true;
-    if (!this.plugin?.isRuntimeUpdating?.()) {
-      // Reopen after "stop watching": a detached installer may still hold
-      // install.lock. Reattach the poll instead of offering a duplicate install.
-      if (!this._detachedRuntimeInstallRunning()) return false;
-      this._installerLogPath = installerLogPath();
-      this._installerLogStartOffset = -1;
-      if (this._setupOperation === "failed") {
-        this._setupFeedback = null;
-        this._setupFailureDetail = null;
-      }
-      this._setupOperation = "running";
-      this._setupPhase = "installing_engine";
-      this._pollRuntimeUntilReady();
-      return true;
-    }
-    this._daemonDrivenRuntimeInstall = true;
-    this._installerLogPath = installerLogPath();
-    this._installerLogStartOffset = -1;
-    if (this._setupOperation === "failed") {
-      this._setupFeedback = null;
-      this._setupFailureDetail = null;
-    }
-    this._setupOperation = "running";
-    this._setupPhase = "installing_engine";
-    this._pollRuntimeUntilReady();
-    return true;
-  }
-
-  /** Fast-path transition invoked by main.ts when daemon task.updated reports terminal runtime state. */
+  /** Fast-path transition invoked by main.ts when daemon task.updated reports terminal state. */
   onDaemonRuntimeJobFinished(
-    status: "succeeded" | "failed" | "cancelled" | boolean,
-    errorDetail?: string
+    _status: "succeeded" | "failed" | "cancelled" | boolean,
+    _errorDetail?: string
   ): void {
-    const normStatus: "succeeded" | "failed" | "cancelled" =
-      status === true ? "succeeded" : status === false ? "failed" : status;
-    const hasActiveObserver =
-      this._daemonDrivenRuntimeInstall ||
-      Boolean(this._runtimePollTimer) ||
-      this._autoContinueSetupAfterInstall;
-    if (!hasActiveObserver) return;
-
-    if (normStatus === "succeeded") {
-      this._pendingRuntimeRestartAfterDaemonSwap = null;
-      this._refreshRuntimeStatus(true);
-      this._stopRuntimePoll(true);
-      return;
-    }
-
-    if (normStatus === "cancelled") {
-      // Old daemon cancels in-flight runtime jobs during binary hot-swap.
-      // Preserve Express auto-chain and queue seamless resume on the new daemon.
-      if (this.plugin?.isDaemonUpdating?.()) {
-        if (this._runtimePollTimer) {
-          clearInterval(this._runtimePollTimer);
-          this._runtimePollTimer = null;
-        }
-        this._daemonDrivenRuntimeInstall = false;
-        this._pendingRuntimeRestartAfterDaemonSwap =
-          this._currentRuntimeAction();
-        this._setupOperation = "running";
-        this._setupPhase = "daemon_updating";
-        this._setupFeedback = t("runtime_daemon_swapping_resume");
-        this._setupFailureDetail = null;
-        this.display();
-        return;
-      }
-
-      const ptr = readRuntimePointer();
-      const pluginVersion = String(this.plugin?.manifest?.version ?? "");
-      if (
-        ptr &&
-        pluginVersion &&
-        isEngineVersionCompatible(
-          ptr.paperforgeVersion,
-          pluginVersion,
-          this._minEngineVersion()
-        )
-      ) {
-        this._pendingRuntimeRestartAfterDaemonSwap = null;
-        this._refreshRuntimeStatus(true);
-        this._stopRuntimePoll(true);
-        return;
-      }
-
-      this._stopRuntimePoll(false, t("runtime_install_cancelled"));
-      return;
-    }
-
-    this._stopRuntimePoll(
-      false,
-      undefined,
-      errorDetail || this._installerLogTail() || "runtime setup failed",
-      "runtime_install_step_failed"
-    );
-  }
-
-  /** Resume a runtime install/auto-chain queued while the daemon binary hot-swapped. */
-  onDaemonSwapFinished(): void {
-    const pendingAction = this._pendingRuntimeRestartAfterDaemonSwap;
-    this._pendingRuntimeRestartAfterDaemonSwap = null;
     this._refreshRuntimeStatus(true);
-    if (!pendingAction) {
-      this.display();
-      return;
-    }
-    const ptr = readRuntimePointer();
-    const pluginVersion = String(this.plugin?.manifest?.version ?? "");
-    if (
-      ptr &&
-      pluginVersion &&
-      isEngineVersionCompatible(
-        ptr.paperforgeVersion,
-        pluginVersion,
-        this._minEngineVersion()
-      )
-    ) {
-      this._stopRuntimePoll(true);
-      return;
-    }
-    this._launchRuntimeInstaller(pendingAction, {
-      autoContinueSetup: this._autoContinueSetupAfterInstall,
-    });
+    this.refreshIfOpen();
   }
 
-  /** Launch or attach to the single runtime installer owner (Rust daemon coalesced queue first). */
-  private _launchRuntimeInstaller(
-    action: RuntimeInstallerAction,
-    opts?: { autoContinueSetup?: boolean }
-  ): void {
-    if (opts?.autoContinueSetup) {
-      this._autoContinueSetupAfterInstall = true;
-    }
-    this._setupFeedback = null;
-    this._setupFailureDetail = null;
-    if (this.plugin?.isDaemonUpdating?.()) {
-      this._pendingRuntimeRestartAfterDaemonSwap = action;
-      this._setupOperation = "running";
-      this._setupPhase = "daemon_updating";
-      this._setupFeedback = t("runtime_daemon_swapping_resume");
-      this.display();
-      return;
-    }
-    if (
-      this.plugin?.isRuntimeUpdating?.() ||
-      this._detachedRuntimeInstallRunning()
-    ) {
-      this._syncRuntimePollFromBackground();
-      new Notice(t("runtime_update_already_running"), 8000);
-      this.display();
-      return;
-    }
-    const isZh = getActiveLang(this.app) === "zh";
-    const launchOpts: {
-      allowUvDownload: boolean;
-      proxyUrl?: string;
-      preferCnMirror?: boolean;
-    } = { allowUvDownload: true };
-    if (this._setupProxyUrl.trim()) {
-      launchOpts.proxyUrl = this._setupProxyUrl.trim();
-    }
-    if (isZh) {
-      launchOpts.preferCnMirror = true;
-    }
-    const client = this.getClient();
-    if (
-      typeof client.hasDaemonRpc === "function" &&
-      client.hasDaemonRpc() &&
-      typeof client.daemonSubmitRuntimeJob === "function"
-    ) {
-      const logPath = installerLogPath();
-      this._installerLogPath = logPath;
-      this._installerLogStartOffset =
-        this._captureInstallerLogStartOffset(logPath);
-      this._daemonDrivenRuntimeInstall = true;
-      this._setupOperation = "running";
-      this._setupPhase = "installing_engine";
-      this._pollRuntimeUntilReady();
-      this.display();
-      void client
-        .daemonSubmitRuntimeJob(action, this.plugin.manifest.version, {
-          proxyUrl: launchOpts.proxyUrl,
-          preferCnMirror: launchOpts.preferCnMirror,
-        })
-        .then(
-          (res) => {
-            if (res?.accepted) {
-              new Notice(
-                res.coalesced
-                  ? t("runtime_update_already_running")
-                  : t("runtime_installer_opened"),
-                8000
-              );
-              return;
-            }
-            this._daemonDrivenRuntimeInstall = false;
-            if (this._runtimePollTimer) {
-              clearInterval(this._runtimePollTimer);
-              this._runtimePollTimer = null;
-            }
-            this._launchDetachedInstallerFallback(action, launchOpts);
-          },
-          () => {
-            this._daemonDrivenRuntimeInstall = false;
-            if (this._runtimePollTimer) {
-              clearInterval(this._runtimePollTimer);
-              this._runtimePollTimer = null;
-            }
-            this._launchDetachedInstallerFallback(action, launchOpts);
-          }
-        );
-      return;
-    }
-    this._launchDetachedInstallerFallback(action, launchOpts);
-  }
-
-  private _launchDetachedInstallerFallback(
-    action: RuntimeInstallerAction,
-    launchOpts: {
-      allowUvDownload: boolean;
-      proxyUrl?: string;
-      preferCnMirror?: boolean;
-    }
-  ): void {
-    const defaultLog = installerLogPath();
-    this._installerLogStartOffset =
-      this._captureInstallerLogStartOffset(defaultLog);
-    const result = this.getClient().launchRuntimeInstaller(
-      action,
-      this.plugin.manifest.version,
-      launchOpts
-    );
-    if (!result.ok) {
-      const message = t("runtime_installer_failed").replace(
-        "{error}",
-        result.error ?? "unknown"
-      );
-      // A transient Notice is not an outcome: the wizard keeps the reason
-      // visible and stops pretending the operation is still running.
-      this._setupOperation = "failed";
-      this._setupFeedback = message;
-      new Notice(message);
-      this.display();
-      return;
-    }
-    const chosenLog = result.logPath ?? defaultLog;
-    if (chosenLog !== defaultLog) {
-      this._installerLogStartOffset =
-        this._captureInstallerLogStartOffset(chosenLog);
-    }
-    this._installerLogPath = chosenLog;
-    new Notice(t("runtime_installer_opened"), 8000);
-    if (this._setupOperation === "idle") this._setupOperation = "running";
-    this._pollRuntimeUntilReady();
+  /** Refresh Settings view after native daemon binary hot-swap completes. */
+  onDaemonSwapFinished(): void {
+    this._refreshRuntimeStatus(true);
     this.display();
   }
 
-  /** Read installer.log strictly from the start of the active run (never stale prior errors). */
-  private _readInstallerLogSinceStart(): string {
-    if (!this._installerLogPath) return "";
-    try {
-      const buf = fs.readFileSync(this._installerLogPath);
-      if (this._installerLogStartOffset < 0) {
-        const full = buf.toString("utf-8");
-        const markers = [
-          "[PaperForge] Publishing verified runtime environment",
-          "[PaperForge] Installing managed Python",
-          "[PaperForge] Downloading uv",
-        ];
-        let cutIdx = -1;
-        for (const m of markers) {
-          const idx = full.lastIndexOf(m);
-          if (idx > cutIdx) cutIdx = idx;
+  /** Trigger download/repair of the native Rust paperforge-daemon engine. */
+  private _downloadNativeEngine(opts?: { autoContinueSetup?: boolean }): void {
+    if (this._nativeEngineDownloading || this.plugin?.isDaemonUpdating?.()) {
+      return;
+    }
+    const host = this.plugin as unknown as {
+      grantEngineDownloadConsent?: (o?: {
+        triggerDownload?: boolean;
+      }) => Promise<string | null>;
+    };
+    this._nativeEngineDownloading = true;
+    this._setupOperation = "running";
+    this._setupPhase = "installing_engine";
+    this._setupFeedback = null;
+    this._setupFailureDetail = null;
+    this.display();
+    void (async () => {
+      try {
+        const bin =
+          typeof host.grantEngineDownloadConsent === "function"
+            ? await host.grantEngineDownloadConsent({ triggerDownload: true })
+            : null;
+        this._nativeEngineDownloading = false;
+        this._setupPhase = "idle";
+        if (bin || this._isNativeEngineReady()) {
+          this._setupOperation = "idle";
+          this._refreshRuntimeStatus(true);
+          this._refreshAllModules();
+          new Notice(t("runtime_install_complete"));
+          if (opts?.autoContinueSetup) {
+            this._applyLibraryConfiguration({ autoCompleteOnSuccess: true });
+          } else {
+            this.display();
+          }
+        } else {
+          this._setupOperation = "failed";
+          this._setupFeedback = t("runtime_installer_failed").replace(
+            "{error}",
+            "native engine binary unavailable"
+          );
+          this.display();
         }
-        return cutIdx >= 0 ? full.slice(cutIdx) : full.slice(-4096);
-      }
-      const slice =
-        buf.length >= this._installerLogStartOffset
-          ? buf.subarray(this._installerLogStartOffset)
-          : buf;
-      return slice.toString("utf-8");
-    } catch {
-      return "";
-    }
-  }
-
-  /** Poll while the installer window runs; stop on ready or after 25 min
-   * (a cold candidate venv resolving the vector deps can take that long). */
-  private _pollRuntimeUntilReady(): void {
-    if (this._runtimePollTimer) return;
-    const startedAt = Date.now();
-    this._runtimeInstallStartedAt = startedAt;
-    this._runtimePollTimer = setInterval(() => {
-      if (this._runtimeStatus?.runtime_ready === true) {
-        this._stopRuntimePoll(true);
-        return;
-      }
-      const logSinceStart = this._readInstallerLogSinceStart();
-      const lockContentionOnly = logSinceStart.includes(
-        "Another PaperForge runtime install is already running"
-      );
-      if (
-        logSinceStart.includes(INSTALLER_FAILED_MARKER) &&
-        !lockContentionOnly
-      ) {
-        this._stopRuntimePoll(
-          false,
-          undefined,
-          undefined,
-          "runtime_install_step_failed"
+      } catch (err: unknown) {
+        this._nativeEngineDownloading = false;
+        this._setupPhase = "idle";
+        this._setupOperation = "failed";
+        const detail = err instanceof Error ? err.message : String(err);
+        this._setupFeedback = t("runtime_installer_failed").replace(
+          "{error}",
+          detail
         );
-        return;
+        new Notice(this._setupFeedback);
+        this.display();
       }
-      if (Date.now() - startedAt > 25 * 60 * 1000) {
-        this._stopRuntimePoll(
-          false,
-          undefined,
-          undefined,
-          "runtime_install_step_failed"
-        );
-        return;
-      }
-      this._refreshRuntimeStatus(true);
-      if (!this._updateRuntimeInstallProgressInPlace())
-        this.refreshTaskProgress();
-    }, 3000);
-  }
-
-  /** Update mounted runtime-progress text in place; false when nothing is
-   * mounted (caller falls back to a full display()). */
-  private _updateRuntimeInstallProgressInPlace(): boolean {
-    const detailEl = this._runtimeInstallDetailEl;
-    const elapsedEl = this._runtimeInstallElapsedEl;
-    const detailConnected = Boolean(detailEl?.isConnected);
-    const elapsedConnected = Boolean(elapsedEl?.isConnected);
-    if (!detailConnected && !elapsedConnected) return false;
-    if (detailConnected && detailEl) {
-      detailEl.textContent =
-        this._installerProgressLine() || t("runtime_installing");
-    }
-    if (elapsedConnected && elapsedEl && this._runtimeInstallStartedAt) {
-      elapsedEl.textContent = t("live_elapsed_running").replace(
-        "{elapsed}",
-        formatElapsedDuration(this._runtimeInstallStartedAt)
-      );
-    }
-    return true;
-  }
-
-  /** The installer's current phase translated into beginner-friendly progress text. */
-  private _installerProgressLine(): string {
-    const raw = this._readInstallerLogSinceStart();
-    if (!raw) return "";
-    const lines = raw.split(/\r?\n/).filter((line) => line.trim());
-    const isZh = t("nav_close") === "关闭";
-    for (let i = lines.length - 1; i >= 0 && i > lines.length - 60; i -= 1) {
-      const line = lines[i].trim();
-      if (
-        line.includes("Installing paperforge") ||
-        (line.startsWith("Downloading ") &&
-          !line.includes("uv") &&
-          !line.includes("wheel"))
-      ) {
-        return isZh
-          ? "阶段 4/5：正在自动配置 PaperForge 核心与 AI 组件…"
-          : "Step 4/5: Installing PaperForge core & AI dependencies…";
-      }
-      if (line.includes("Downloading wheel")) {
-        return isZh
-          ? "阶段 3/5：正在下载 PaperForge 计算引擎…"
-          : "Step 3/5: Downloading PaperForge compute package…";
-      }
-      if (line.includes("Installing managed Python")) {
-        return isZh
-          ? "阶段 2/5：正在自动配置独立运行环境（无需手动安装）…"
-          : "Step 2/5: Provisioning isolated Python runtime automatically…";
-      }
-      if (line.includes("Portable uv ready")) {
-        return isZh
-          ? "阶段 1/5：自动安装器已就绪，即将配置运行环境…"
-          : "Step 1/5: Automatic bootstrapper ready…";
-      }
-      if (line.includes("Downloading uv")) {
-        return isZh
-          ? "阶段 1/5：正在准备零依赖自动安装器…"
-          : "Step 1/5: Preparing zero-dependency automatic bootstrapper…";
-      }
-      if (
-        /^\[PaperForge\]|^Collecting |^Installing collected|^Successfully installed/.test(
-          line
-        )
-      ) {
-        return isZh
-          ? "正在后台自动安装与自检组件，请稍候…"
-          : "Completing automatic background setup and verification…";
-      }
-    }
-    return "";
-  }
-
-  /** Last lines the detached installer wrote (empty when unreadable). */
-  private _installerLogTail(): string {
-    const raw = this._readInstallerLogSinceStart();
-    if (!raw) return "";
-    return raw.trim().split(/\r?\n/).slice(-6).join(" | ");
+    })();
   }
 
   isRuntimeInstallPollingActive(): boolean {
-    return Boolean(this._runtimePollTimer);
-  }
-
-  private _triggerRuntimeUpgrade(): void {
-    this._launchRuntimeInstaller("update");
-  }
-
-  private _stopRuntimePoll(
-    ready: boolean,
-    cancelReason?: string,
-    errorDetailOverride?: string,
-    templateKey:
-      | "runtime_install_step_failed"
-      | "runtime_installer_failed" = "runtime_install_step_failed"
-  ): void {
-    if (this._runtimePollTimer) {
-      clearInterval(this._runtimePollTimer);
-      this._runtimePollTimer = null;
-    }
-    if (this._localEmbedPollTimer) {
-      clearInterval(this._localEmbedPollTimer);
-      this._localEmbedPollTimer = null;
-    }
-    this._localEmbedRefresh = null;
-    ++this._localEmbedCardGen;
-    this._runtimeInstallDetailEl = null;
-    this._runtimeInstallElapsedEl = null;
-    this._runtimeInstallStartedAt = null;
-    this._daemonDrivenRuntimeInstall = false;
-    this._pendingRuntimeRestartAfterDaemonSwap = null;
-    this._setupPhase = "idle";
-    if (ready) {
-      this._setupOperation = "idle";
-      this._setupFeedback = null;
-      this._setupFailureDetail = null;
-    } else if (this._setupOperation === "running") {
-      this._setupOperation = cancelReason ? "idle" : "failed";
-      if (cancelReason) {
-        this._setupFeedback = cancelReason;
-      } else {
-        // Say why the poll gave up: a template with an empty slot tells the
-        // user nothing and hides the failing command's own message.
-        const detail =
-          errorDetailOverride ||
-          this._runtimeStatusError ||
-          this._installerLogTail() ||
-          "";
-        this._setupFeedback = t(templateKey).replace(
-          "{error}",
-          detail || "the runtime did not become ready in time"
-        );
-      }
-    } else if (cancelReason) {
-      this._setupFeedback = cancelReason;
-    }
-    if (ready) this._setupReinstallRequested = false;
-    const shouldChainSetup = ready && this._autoContinueSetupAfterInstall;
-    this._autoContinueSetupAfterInstall = false;
-    this._refreshRuntimeStatus(true);
-    this.display();
-    if (ready) {
-      new Notice(t("runtime_install_complete"));
-      if (shouldChainSetup) {
-        this._applyLibraryConfiguration({ autoCompleteOnSuccess: true });
-      }
-    } else if (cancelReason) {
-      new Notice(cancelReason);
-    }
-  }
-
-  private _activeRuntimeJobId(): string | null {
-    try {
-      const host = this.plugin as unknown as {
-        getActiveBackgroundTasks?: () => { kind?: string; jobId?: string }[];
-      };
-      const task = host
-        ?.getActiveBackgroundTasks?.()
-        ?.find(
-          (x) =>
-            x?.jobId &&
-            (x.kind === "runtime" ||
-              x.kind === "runtime.install" ||
-              x.kind === "runtime.update" ||
-              x.kind === "runtime.repair")
-        );
-      return task?.jobId ?? null;
-    } catch {
-      return null;
-    }
-  }
-
-  /** True when the daemon owns the running install, so cancelling it is
-   * real. A detached installer can only be stopped watching. */
-  private _runtimeInstallDaemonOwned(): boolean {
-    return (
-      this._daemonDrivenRuntimeInstall ||
-      Boolean(this.plugin?.isRuntimeUpdating?.()) ||
-      this._activeRuntimeJobId() !== null
-    );
-  }
-
-  private _runtimeCancelButtonLabel(): string {
-    return t(
-      this._runtimeInstallDaemonOwned()
-        ? "runtime_cancel_install_btn"
-        : "runtime_stop_watching_btn"
-    );
+    return this._nativeEngineDownloading;
   }
 
   /** Actual library facts for post-sync copy: papers imported (probe), plus
@@ -2956,89 +2398,15 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     };
   }
 
-  private async _awaitRuntimeJobTerminal(jobId: string) {
-    const client = this._tryGetClient();
-    if (typeof client?.daemonListJobs !== "function") return null;
-    for (let remaining = 40; remaining > 0; remaining -= 1) {
-      try {
-        const listed = await client.daemonListJobs(true);
-        const job = [...(listed?.active ?? []), ...(listed?.recent ?? [])].find(
-          (j) => j?.job_id === jobId
-        );
-        const status = job?.status;
-        if (
-          status === "cancelled" ||
-          status === "succeeded" ||
-          status === "failed"
-        ) {
-          return status;
-        }
-      } catch {
-        // Keep waiting for the terminal state.
-      }
-      await new Promise((resolve) => setTimeout(resolve, 250));
-    }
-    // No terminal state observed within the grace window (it may still
-    // arrive via the daemon push). Never claim "cancelled" without one.
-    return null;
-  }
-
-  private async _cancelRuntimePoll() {
-    const jobId = this._activeRuntimeJobId();
-    const client = this._tryGetClient();
-    if (!jobId || typeof client?.daemonCancelJob !== "function") {
-      // Detached installer: its child is unref'd in node-transport, so there
-      // is no cancellable job. Stop watching only; the install continues in
-      // the background and reopening reattaches via install.lock.
-      this._stopRuntimePoll(false, t("runtime_stop_watching_msg"));
-      return;
-    }
-    let res: { ok: boolean; status?: string; reason?: string } | null = null;
-    try {
-      res = await client.daemonCancelJob(jobId);
-    } catch {
-      res = null;
-    }
-    if (!res?.ok) {
-      const msg = t("runtime_cancel_rejected").replace(
-        "{reason}",
-        res?.reason ?? res?.status ?? "rpc_failed"
-      );
-      this._setupFeedback = msg;
-      new Notice(msg);
-      this.display();
-      return;
-    }
-    // Accepted means "cancelling", not yet cancelled. Await the terminal
-    // state; the daemon push may settle the UI first, in which case
-    // onDaemonRuntimeJobFinished below is a no-op (no active observer).
-    this._setupFeedback = t("runtime_cancelling");
-    this.display();
-    const terminal = await this._awaitRuntimeJobTerminal(jobId);
-    if (terminal) {
-      this.onDaemonRuntimeJobFinished(
-        terminal as "succeeded" | "failed" | "cancelled"
-      );
-    } else {
-      // Terminal state not observed yet: stay honest about it. The daemon
-      // push settles the UI via onDaemonRuntimeJobFinished when it lands.
-      this._setupFeedback = t("runtime_cancel_pending");
-      this.display();
-    }
-  }
-
-  /** Render the Installation detail view (Issue #77). */
   /** Render Foundation with the shared module-detail shell. */
   _renderInstallationDetail(
     containerEl: HTMLElement,
     opts?: InlineRenderOpts
   ): void {
     if (process.env.PF_INCLUDE_GALLERY === "0") return;
-    // The shell renders the header first, so a stale "ready" envelope must be
-    // corrected before it runs: the pointer is the fact, the envelope a cache.
-    const pointer = readRuntimePointer();
+    const nativeReady = this._isNativeEngineReady();
     if (
-      !pointer &&
+      !nativeReady &&
       this._capabilityState?.installation?.user_state === "ready"
     ) {
       this._capabilityState = this._capabilityState ?? {};
@@ -3054,10 +2422,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     new Setting(body).setName(t("md_foundation_overview")).setHeading();
     this._refreshRuntimeStatus();
     const runtime = this._runtimeStatus;
-    const runtimeReady = runtime?.runtime_ready === true;
+    const runtimeReady = nativeReady || runtime?.runtime_ready === true;
     body.createEl("p", {
-      // "Verified" needs a live status, not a cached envelope: a failed or
-      // timed-out check must not read as "installed and verified".
       text: runtimeReady
         ? t("md_foundation_ready")
         : (this._runtimeStatusError ??
@@ -3089,24 +2455,23 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       "pf-status-ok"
     );
 
-    const runtimeLabel = this._runtimeStatusLoading
-      ? t("runtime_status_checking")
-      : (runtime?.runtime_state ??
-        this._runtimeStatusError ??
-        (pointer
-          ? t("runtime_status_needs_attention")
-          : t("runtime_status_not_installed")));
+    const runtimeLabel = this._nativeEngineDownloading
+      ? t("runtime_installing")
+      : runtimeReady
+        ? this._kernelStateCache?.engine_capabilities?.daemon?.version ||
+          this.plugin.manifest.version
+        : t("runtime_status_not_installed");
     addCheck(
       t("foundation_python"),
       runtimeReady
         ? t("cc_badge_ready") || "Ready"
-        : this._runtimeStatusLoading
+        : this._nativeEngineDownloading
           ? t("cc_badge_checking") || "Checking"
           : t("cc_badge_setup_required") || "Setup Required",
-      runtime?.python_path ?? pointer?.pythonPath ?? runtimeLabel,
+      runtimeLabel,
       runtimeReady
         ? "pf-status-ok"
-        : this._runtimeStatusLoading
+        : this._nativeEngineDownloading
           ? "pf-status-checking"
           : "pf-status-warn"
     );
@@ -3154,8 +2519,6 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     // API keys — optional services use calm neutral pills (never false-red errors)
     const isZhFound = getActiveLang(this.app) === "zh";
     const hasPaddle = !!this.plugin.settings._paddleocr_configured;
-    // #173/C1: presence comes from the credential authority (auth status);
-    // process-env checks in the browser are gone.
     const hasOpenai = !!this.plugin.settings._vector_db_configured;
     const isLocalEmbed =
       Boolean(this.plugin.settings.local_embedding_enabled) &&
@@ -3195,8 +2558,6 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     );
 
     // #173 corrective: explicit SecretStorage → keyring migration bridge.
-    // Hidden by default so brand-new installs never see legacy migration jargon;
-    // revealed automatically only when actual legacy keys exist in SecretStorage.
     let legacyStorage:
       | { getSecret?: (id: string) => Promise<string | null> }
       | undefined;
@@ -3251,71 +2612,18 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       })();
     }
 
-    // Obsidian version check removed (RC UX Seam): the previous block
-    // hardcoded `obsidianOk = true` — a false green. Obsidian compatibility
-    // is enforced by the manifest's minAppVersion at plugin load; Python-side
-    // truth lives in the probe envelope, not a presentation-side constant.
-
-    addCheck(
-      t("foundation_python_packages"),
-      runtime?.vector_ready
-        ? t("cc_badge_ready") || "Ready"
-        : this._runtimeStatusLoading
-          ? t("cc_badge_checking") || "Checking"
-          : t("cc_badge_not_enabled") || "Optional",
-      runtime?.vector_ready ? t("runtime_vector_ready") : runtimeLabel,
-      runtime?.vector_ready
-        ? "pf-status-ok"
-        : this._runtimeStatusLoading
-          ? "pf-status-checking"
-          : "pf-status-warn"
-    );
-    const runtimeAction: RuntimeInstallerAction = !pointer
-      ? "install"
-      : runtime?.version_matches_expected === false
-        ? "update"
-        : "repair";
-    const runtimeInProgress =
-      this._syncRuntimePollFromBackground() || Boolean(this._runtimePollTimer);
     if (!runtimeReady) {
-      if (runtimeInProgress) {
-        this._runtimeInstallDetailEl = body.createEl("p", {
+      if (this._nativeEngineDownloading) {
+        body.createEl("p", {
           cls: "pf-setup-status",
-          text: this._installerProgressLine() || t("runtime_installing"),
-        });
-        renderActionButton(body, {
-          label: this._runtimeCancelButtonLabel(),
-          variant: "secondary",
-          onClick: () => {
-            void this._cancelRuntimePoll();
-          },
+          text: t("runtime_installing"),
         });
       } else {
         renderActionButton(body, {
-          label:
-            runtimeAction === "install"
-              ? t("runtime_install_btn")
-              : runtimeAction === "update"
-                ? t("runtime_update_btn")
-                : t("runtime_repair_btn"),
-          onClick: () => this._launchRuntimeInstaller(runtimeAction),
+          label: t("runtime_install_btn"),
+          onClick: () => this._downloadNativeEngine(),
         });
       }
-      body.createEl("p", {
-        text: t("runtime_installer_hint"),
-        cls: "setting-item-description",
-      });
-    }
-    const manual = body.createEl("details", { cls: "pf-runtime-manual" });
-    manual.createEl("summary", { text: t("runtime_manual_summary") });
-    manual.createEl("pre").createEl("code", {
-      text: this._runtimeInstallerCommand(runtimeAction),
-    });
-
-    // Sequential flow: the runtime is a hard prerequisite, so exactly one
-    // entry point is visible at a time — install first, configure the vault
-    // afterwards.
-    if (!runtimeReady) {
       body.createEl("p", {
         text: t("runtime_next_step_hint"),
         cls: "setting-item-description",
@@ -7431,9 +6739,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
 
     if (verb === "setup" || verb === "set_config") {
       if (actionId === "help.restore") {
-        // Packaged help lives inside the Python distribution, so restoring it
-        // is a runtime repair — the external installer owns that.
-        this._launchRuntimeInstaller("repair");
+        this._downloadNativeEngine();
         return;
       }
       if (mod === "library") {
@@ -7451,13 +6757,10 @@ export class PaperForgeSettingTab extends PluginSettingTab {
 
     if (verb === "update") {
       if (actionId === "foundation.update") {
-        this._launchRuntimeInstaller("update");
+        this._downloadNativeEngine();
         return;
       }
-      new Notice(
-        t("update_python_manual") ||
-          "Python 3.11+ upgrade requires a manual install (python.org or your package manager)."
-      );
+      this._probeModule(mod);
       return;
     }
 
@@ -7465,22 +6768,17 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       (verb === "install" || actionId === "installation.install_runtime") &&
       mod === "installation"
     ) {
-      this._launchRuntimeInstaller(this._currentRuntimeAction());
+      this._downloadNativeEngine();
       return;
     }
 
     if (verb === "repair" || actionId === "foundation.repair") {
-      // #223: `foundation.repair` is a REGISTERED action (the Probe emits it
-      // with verb "repair", label "Repair Runtime"), but no branch handled that
-      // verb, so it fell through to the unknown-pair re-probe. Route it like
-      // foundation.update: the confirm modal already ran (destructive +
-      // confirmation_required) and Python's policy owns the rest.
       this._runRepairAction();
       return;
     }
 
     if (verb === "install" && actionId === "memory.install_vector_deps") {
-      this._launchRuntimeInstaller("repair");
+      this._downloadNativeEngine();
       return;
     }
 
@@ -8939,14 +8237,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       this._updateCapabilityEnvelope(mod, probing);
     }
 
-    const resolved = this._resolveRuntimeCommand();
-    if (!resolved) {
+    if (!this._isNativeEngineReady()) {
       this._probing.delete(mod);
-      if (this._isNativeEngineReady() && this._kernelStateCache) {
-        this._syncEnvelopesFromKernelState(this._kernelStateCache);
-        this.refreshIfOpen();
-        return;
-      }
       if (mod === "installation") {
         this._updateCapabilityEnvelope(mod, this._setupRequiredEnvelope());
       } else if (mod === "help") {
@@ -9072,7 +8364,10 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         | { hasDaemonRpc?: () => boolean }
         | null
         | undefined;
-      return Boolean(cli?.hasDaemonRpc?.());
+      if (cli && typeof cli.hasDaemonRpc === "function") {
+        return Boolean(cli.hasDaemonRpc());
+      }
+      return Boolean(cli);
     } catch {
       return false;
     }
@@ -9521,16 +8816,15 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     const isZh = getActiveLang(this.app) === "zh";
 
     // ── Single Deterministic Decision-Tree Hero Card ──
-    const runtimePtr = readRuntimePointer();
     const nativeReady = this._isNativeEngineReady();
-    if (!runtimePtr && nativeReady && this._kernelStateCache) {
+    if (nativeReady && this._kernelStateCache) {
       this._syncEnvelopesFromKernelState(this._kernelStateCache);
     }
     const liveEnvelopes: Record<string, ProbeEnvelope> =
       this._capabilityState ?? envelopes;
     let foundationEnv =
       liveEnvelopes["installation"] ?? createUnknownEnvelope("installation");
-    if (!runtimePtr && !nativeReady && foundationEnv.user_state === "ready") {
+    if (!nativeReady && foundationEnv.user_state === "ready") {
       foundationEnv = this._setupRequiredEnvelope();
     }
     const libraryEnv =
@@ -9590,7 +8884,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           ? Object.keys(snapRowsForCount).length
           : null;
     const runtimeActive =
-      Boolean(pfState.isRuntimeUpdating?.()) || Boolean(this._runtimePollTimer);
+      Boolean(pfState.isRuntimeUpdating?.()) || this._nativeEngineDownloading;
     const syncActive = Boolean(
       this._libraryRunning ||
       this.plugin._autoSyncRunning ||
@@ -9604,7 +8898,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       : null;
     const activeSummary = runtimeActive ? runtimeSummary : syncSummary;
     const engineUpdateDetail = runtimeActive
-      ? runtimeSummary?.phaseText || this._installerProgressLine() || null
+      ? runtimeSummary?.phaseText || null
       : null;
     const activeStartedAt = activeSummary?.startedAt ?? null;
     const elapsedText = activeStartedAt
@@ -9628,14 +8922,14 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     const decision = resolveSetupDecision({
       daemonUpdating: Boolean(pfState.isDaemonUpdating?.()),
       runtimeUpdating: runtimeActive,
-      canCancelInstall: Boolean(this._runtimePollTimer),
-      installWatchOnly: !this._runtimeInstallDaemonOwned(),
+      canCancelInstall: false,
+      installWatchOnly: true,
       pdfReadableCount: landingFacts.pdfReadable,
       pdfMissingCount: landingFacts.pdfMissing,
       quarantinedBinDir: pfState.getQuarantinedBinDir?.() ?? null,
       upgradePlan: pfState.getUpgradePlanCache?.() ?? null,
       upgradeBannerDismissed: Boolean(pfState.isUpgradeBannerDismissed?.()),
-      runtimePointer: runtimePtr,
+      runtimePointer: null,
       expectedVersion,
       minEngineVersion: this._minEngineVersion(),
       installationEnv: foundationEnv,
@@ -9762,7 +9056,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     const runDecisionAction = (kind: string): void => {
       switch (kind) {
         case "cancel_install":
-          void this._cancelRuntimePoll();
+          this._nativeEngineDownloading = false;
+          this.display();
           break;
         case "open_library": {
           const host = this.plugin as unknown as {
@@ -9794,7 +9089,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           this._startSetupJourney(1);
           break;
         case "update_engine":
-          this._triggerRuntimeUpgrade();
+          this._downloadNativeEngine();
           break;
         case "refresh_status":
           this._refreshAllModules();
@@ -9953,16 +9248,11 @@ export class PaperForgeSettingTab extends PluginSettingTab {
 
     const daemonVer =
       this._kernelStateCache?.engine_capabilities?.daemon?.version || "";
-    const versionTag = nativeReady
-      ? daemonVer ||
-        this._runtimeStatusVersion ||
-        this.plugin.manifest?.version ||
-        ""
-      : runtimePtr?.paperforgeVersion ||
-        daemonVer ||
-        this._runtimeStatusVersion ||
-        this.plugin.manifest?.version ||
-        "";
+    const versionTag =
+      daemonVer ||
+      this._runtimeStatusVersion ||
+      this.plugin.manifest?.version ||
+      "";
     const coreList = cc.createDiv({ cls: "pf-cc-module-list" });
     this._renderOverviewNavRow(
       coreList,
@@ -10790,13 +10080,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       return;
     }
     this._probing.clear();
-    const resolved = this._resolveRuntimeCommand();
-    if (!resolved) {
-      if (this._isNativeEngineReady() && this._kernelStateCache) {
-        this._syncEnvelopesFromKernelState(this._kernelStateCache);
-        this.refreshIfOpen();
-        return;
-      }
+    if (!this._isNativeEngineReady()) {
       this._capabilityState ??= {};
       for (const mod of CAPABILITY_MODULES) {
         if (mod !== "installation") {
@@ -10975,21 +10259,15 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   private _openOrphanModal(orphans: { key: string; title?: string }[]): void {
     const vp = this._getVaultBasePath();
     if (!vp) return;
-    const run = this._resolveRuntimeCommand();
-    if (!run) {
+    if (!this._isNativeEngineReady()) {
       new Notice(t("next_action_runtime_unavailable"));
       return;
     }
-    const py: PythonResult = {
-      path: run.path,
-      extraArgs: [...run.args],
-      source: "auto-detected",
-    };
     new PaperForgeOrphanModal(
       this.app,
       orphans as unknown as OrphanItem[],
       vp,
-      py
+      null
     ).open();
   }
 
@@ -11000,7 +10278,6 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       this._capabilityState ?? {},
       this._lastKnownState
     );
-    const pointer = readRuntimePointer();
     // Allowlist projection: raw setup reason text and stage breadcrumbs stay
     // in memory only — the public report carries category + timestamp.
     const failure = this._lastSetupFailure;
@@ -11008,12 +10285,11 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       pluginVersion,
       modules,
       environment: {
-        managedRuntime: this._diagnosticPath(pointer?.environmentRoot ?? null),
+        managedRuntime: null,
         runtimeVersion: this._isNativeEngineReady()
           ? (this._kernelStateCache?.engine_capabilities?.daemon?.version ??
-            pointer?.paperforgeVersion ??
             null)
-          : (pointer?.paperforgeVersion ?? null),
+          : null,
         pythonSetting: null,
       },
       lastSetupFailure: failure
@@ -11406,31 +10682,9 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     }
 
     const settings = this.plugin.settings;
-    const pointer = readRuntimePointer();
     const runtime = this._runtimeStatus;
-    const nativeKernelReady =
-      this._kernelStateCache?.engine_capabilities?.daemon?.available === true &&
-      this._kernelStateCache?.engine_capabilities?.python_optional?.required !==
-        true;
-    const ptrReady = Boolean(
-      pointer &&
-      fs.existsSync(pointer.pythonPath) &&
-      !this._runtimeStatusError &&
-      isEngineVersionCompatible(
-        pointer.paperforgeVersion,
-        String(this.plugin?.manifest?.version ?? ""),
-        this._minEngineVersion()
-      )
-    );
-    const rtReady =
-      nativeKernelReady ||
-      runtime?.runtime_ready === true ||
-      (runtime === null && ptrReady);
-    const action: RuntimeInstallerAction = !pointer
-      ? "install"
-      : runtime?.version_matches_expected === false
-        ? "update"
-        : "repair";
+    const nativeKernelReady = this._isNativeEngineReady();
+    const rtReady = nativeKernelReady || runtime?.runtime_ready === true;
 
     const zoteroDir = (settings.zotero_data_dir || "").trim();
     const zoteroReady =
@@ -11681,13 +10935,9 @@ export class PaperForgeSettingTab extends PluginSettingTab {
               ? "文献"
               : " Papers";
       if (!rtReady) {
-        return action === "update"
-          ? isZh
-            ? `更新引擎并导入${scopeNoun}`
-            : `Update Engine & Import${scopeNoun}`
-          : isZh
-            ? `安装引擎并导入${scopeNoun}`
-            : `Install Engine & Import${scopeNoun}`;
+        return isZh
+          ? `安装引擎并导入${scopeNoun}`
+          : `Install Engine & Import${scopeNoun}`;
       }
       if (nativeKernelReady) {
         return isZh
@@ -11838,17 +11088,14 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     const liveSync = this.plugin?.getLiveTaskSummary?.("sync") ?? null;
     expressRuntimeInProgress =
       !rtReady &&
-      (this._syncRuntimePollFromBackground() ||
-        Boolean(this._runtimePollTimer) ||
-        Boolean(this.plugin?.isRuntimeUpdating?.()) ||
-        Boolean(this._pendingRuntimeRestartAfterDaemonSwap));
+      (this._nativeEngineDownloading ||
+        Boolean(this.plugin?.isRuntimeUpdating?.()));
     rtChecking =
       !rtReady &&
       !this._runtimeStatusError &&
       !daemonUpdating &&
       !expressRuntimeInProgress &&
-      (this._runtimeStatusLoading ||
-        (Boolean(pointer) && this._runtimeStatus === null));
+      this._runtimeStatusLoading;
     isImporting =
       this._setupOperation === "running" &&
       !expressRuntimeInProgress &&
@@ -11869,13 +11116,12 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       fill.classList.add("is-indeterminate");
     } else if (!rtReady) {
       if (expressRuntimeInProgress) {
-        const prog =
-          liveRuntime?.phaseText || this._installerProgressLine() || "";
+        const prog = liveRuntime?.phaseText || "";
         const elapsedText =
           liveRuntime?.startedAt && liveRuntime.startedAt > 0
             ? ` · ${Math.max(1, Math.floor((Date.now() - liveRuntime.startedAt) / 1000))}s`
             : "";
-        let pct = 15;
+        let pct = 35;
         if (liveRuntime && liveRuntime.total > 0 && liveRuntime.current > 0) {
           pct = Math.max(
             10,
@@ -11884,25 +11130,13 @@ export class PaperForgeSettingTab extends PluginSettingTab {
               Math.round((liveRuntime.current / liveRuntime.total) * 100)
             )
           );
-        } else if (prog.includes("4/5")) {
-          pct = 80;
-        } else if (prog.includes("3/5")) {
-          pct = 60;
-        } else if (prog.includes("2/5")) {
-          pct = 40;
-        } else if (prog.includes("1/5")) {
-          pct = 22;
         }
         const pipeBox = c1.createDiv({ cls: "pf-express-pipeline-box" });
         pipeBox.createDiv({
           cls: "pf-express-pipeline-steps",
-          text: this._autoContinueSetupAfterInstall
-            ? isZh
-              ? `① 正在安装计算引擎 (${prog || "进行中…"}${elapsedText})  →  ② 自动导入 Zotero 文献`
-              : `1. Installing compute engine (${prog || "working…"}${elapsedText})  →  2. Auto-importing Zotero`
-            : isZh
-              ? `正在后台安装 PaperForge 计算引擎 (${prog || "进行中…"}${elapsedText})`
-              : `Installing PaperForge compute engine (${prog || "working…"}${elapsedText})`,
+          text: isZh
+            ? `正在准备 PaperForge 本地计算引擎 (${prog || "进行中…"}${elapsedText})`
+            : `Preparing PaperForge native compute engine (${prog || "working…"}${elapsedText})`,
         });
         const bar = pipeBox.createDiv({ cls: "pf-runtime-stage-bar" });
         const fill = bar.createDiv({ cls: "pf-runtime-stage-fill" });
@@ -12802,7 +12036,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         variant: "secondary",
         onClick: () => {
           this._setupProxyUrl = proxyIn.value.trim();
-          this._launchRuntimeInstaller(action, { autoContinueSetup: true });
+          this._downloadNativeEngine({ autoContinueSetup: true });
         },
       });
     }
@@ -12837,13 +12071,9 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     } else if (rtChecking) {
       primaryLabel = isZh ? "正在检测运行环境…" : "Checking engine…";
     } else if (expressRuntimeInProgress) {
-      primaryLabel = this._autoContinueSetupAfterInstall
-        ? isZh
-          ? `正在安装引擎${rtStepTag}，完成后自动导入…`
-          : `Installing engine${rtStepTag}, then importing…`
-        : isZh
-          ? `正在安装 PaperForge 引擎${rtStepTag}…`
-          : `Installing PaperForge engine${rtStepTag}…`;
+      primaryLabel = isZh
+        ? `正在准备 PaperForge 引擎${rtStepTag}…`
+        : `Preparing PaperForge engine${rtStepTag}…`;
     } else if (isImporting) {
       primaryLabel =
         this._setupPhase === "configuring"
@@ -12893,7 +12123,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         }
         if (!rtReady) {
           void this.plugin.saveSettings();
-          this._launchRuntimeInstaller(action, { autoContinueSetup: true });
+          this._downloadNativeEngine({ autoContinueSetup: true });
           return;
         }
         this._applyLibraryConfiguration({ autoCompleteOnSuccess: true });
@@ -12905,16 +12135,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   _renderSetupStageFoundation(containerEl: HTMLElement): void {
     if (process.env.PF_INCLUDE_GALLERY === "0") return;
     this._refreshRuntimeStatus();
-    const pointer = readRuntimePointer();
-    const runtime = this._runtimeStatus;
-    const ready = runtime?.runtime_ready === true;
-    const action: RuntimeInstallerAction = this._setupReinstallRequested
-      ? "repair"
-      : !pointer
-        ? "install"
-        : runtime?.version_matches_expected === false
-          ? "update"
-          : "repair";
+    const ready =
+      this._isNativeEngineReady() || this._runtimeStatus?.runtime_ready === true;
 
     new Setting(containerEl).setName(t("setup_foundation_title")).setHeading();
     containerEl.createDiv({
@@ -12922,96 +12144,34 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       text: t("setup_byok_notice"),
     });
     containerEl.createEl("p", { text: t("setup_foundation_desc") });
-    // A published pointer with no status yet is still "checking": never offer
-    // repair/install before the status is known.
-    // A status we could not obtain is not "ready": treat an error as an
-    // actionable not-ready state instead of leaving the panel without a button.
     const statusUnknown =
-      !ready &&
-      !this._runtimeStatusError &&
-      (this._runtimeStatusLoading ||
-        (!!pointer && this._runtimeStatus === null));
+      !ready && !this._runtimeStatusError && this._runtimeStatusLoading;
     containerEl.createEl("p", {
       text: statusUnknown
         ? t("setup_runtime_checking")
         : ready
           ? t("setup_runtime_ready")
-          : (this._runtimeStatusError ??
-            (pointer
-              ? t("setup_runtime_attention")
-              : t("setup_runtime_missing"))),
+          : (this._runtimeStatusError ?? t("setup_runtime_missing")),
       cls: ready ? "pf-setup-ok" : "pf-setup-status",
     });
-    // A requested reinstall is an explicit action even when the runtime is
-    // healthy: the user asked to rebuild it, so the button must be there.
     if (this._setupReinstallRequested || (!ready && !statusUnknown)) {
-      containerEl.createEl("p", {
-        text: t("runtime_installer_hint"),
-        cls: "setting-item-description",
-      });
-      const stageRuntimeInProgress =
-        this._syncRuntimePollFromBackground() ||
-        Boolean(this._runtimePollTimer);
-      if (stageRuntimeInProgress) {
-        this._runtimeInstallDetailEl = containerEl.createEl("p", {
+      if (this._nativeEngineDownloading) {
+        containerEl.createEl("p", {
           cls: "pf-setup-status",
           text: t("runtime_installing"),
         });
-        const progress = this._installerProgressLine();
-        const pct = progress.includes("4/5")
-          ? 80
-          : progress.includes("3/5")
-            ? 60
-            : progress.includes("2/5")
-              ? 40
-              : progress.includes("1/5")
-                ? 22
-                : 15;
         const bar = containerEl.createDiv({ cls: "pf-runtime-stage-bar" });
         const fill = bar.createDiv({ cls: "pf-runtime-stage-fill" });
-        fill.style.width = `${pct}%`;
-        if (progress) {
-          this._runtimeInstallDetailEl = containerEl.createEl("p", {
-            cls: "setting-item-description",
-            text: progress,
-          });
-        }
-        containerEl.createEl("p", {
-          cls: "setting-item-description",
-          text:
-            t("nav_close") === "关闭"
-              ? "提示：无需等待进度条结束，可直接点击下方按钮先配置 Zotero。"
-              : "Tip: you can click Next below to configure Zotero while setup finishes in the background.",
-        });
-        renderActionButton(containerEl, {
-          label: this._runtimeCancelButtonLabel(),
-          variant: "secondary",
-          onClick: () => {
-            void this._cancelRuntimePoll();
-          },
-        });
+        fill.classList.add("is-indeterminate");
       } else {
         renderActionButton(containerEl, {
           label: this._setupReinstallRequested
             ? t("runtime_reinstall_btn")
-            : action === "install"
-              ? t("runtime_install_btn")
-              : action === "update"
-                ? t("runtime_update_btn")
-                : t("runtime_repair_btn"),
-          onClick: () => this._launchRuntimeInstaller(action),
+            : t("runtime_install_btn"),
+          onClick: () => this._downloadNativeEngine(),
         });
       }
     }
-    // Manual commands and re-check stay available even while the status is
-    // unknown: a stuck check must never leave the panel without an action.
-    const manual = containerEl.createEl("details", {
-      cls: "pf-runtime-manual",
-    });
-    manual.createEl("summary", { text: t("runtime_manual_summary") });
-    manual.createEl("pre").createEl("code", {
-      text: this._runtimeInstallerCommand(action),
-    });
     renderActionButton(containerEl, {
       label: t("setup_runtime_refresh"),
       variant: "secondary",
@@ -13034,13 +12194,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       },
     });
     renderActionButton(nav, {
-      label:
-        ready || !this._runtimePollTimer
-          ? t("setup_nav_continue")
-          : t("nav_close") === "关闭"
-            ? "边装边配置下一步 →"
-            : "Continue while installing →",
-      disabled: !ready && !this._runtimePollTimer,
+      label: t("setup_nav_continue"),
+      disabled: !ready && !this._nativeEngineDownloading,
       onClick: () => {
         this._setupStage = 2;
         this.display();
@@ -14613,10 +13768,6 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     if (this._saveTimeout) {
       clearTimeout(this._saveTimeout);
       this._saveTimeout = null;
-    }
-    if (this._runtimePollTimer) {
-      clearInterval(this._runtimePollTimer);
-      this._runtimePollTimer = null;
     }
     if (this._localEmbedPollTimer) {
       clearInterval(this._localEmbedPollTimer);

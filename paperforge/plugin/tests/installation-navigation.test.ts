@@ -1029,19 +1029,19 @@ describe("help.restore recovery through the Help tab", () => {
           mod === "help" ? missingHelp : createUnknownEnvelope(mod as any)
         )
       ),
-      launchRuntimeInstaller: vi.fn(() => ({ ok: true, python: "py" })),
     };
+    const grantEngineDownloadConsent = vi.fn().mockResolvedValue("/bin/paperforge-daemon");
     const plugin = {
       settings: { _setup_complete: true, capabilityState: { help: readyHelp } },
       manifest: { version: "2.1.0" },
       saveSettings: vi.fn().mockResolvedValue(undefined),
       getClient: () => client,
+      grantEngineDownloadConsent,
       readPaperforgeJson: () => ({}),
       savePaperforgeJson: vi.fn(),
     };
     const tab = new PaperForgeSettingTab(app as App, plugin as any);
     tab._initialDisplay = false;
-    (tab as any)._resolveRuntimeCommand = () => ({ path: "python", args: [] });
     const originalFetch = globalThis.fetch;
     globalThis.fetch = vi.fn().mockRejectedValue(new Error("offline")) as any;
 
@@ -1075,13 +1075,9 @@ describe("help.restore recovery through the Help tab", () => {
         (button) => button.textContent?.trim() === t("action_help_restore")
       );
       restoreButton?.click();
-      // Help content ships inside the Python distribution: restoring it is an
-      // external runtime repair, never an in-plugin install.
-      expect(client.launchRuntimeInstaller).toHaveBeenCalledWith(
-        "repair",
-        expect.anything(),
-        { allowUvDownload: true }
-      );
+      expect(grantEngineDownloadConsent).toHaveBeenCalledWith({
+        triggerDownload: true,
+      });
     } finally {
       globalThis.fetch = originalFetch;
     }
@@ -1089,18 +1085,19 @@ describe("help.restore recovery through the Help tab", () => {
 });
 
 describe("help.restore recovery through the Overview card", () => {
-  it("starts runtime reinstall from the visible Help card action", () => {
+  it("starts native engine restore from the visible Help card action", () => {
     const app = new App() as unknown as Record<string, unknown>;
     app.vault = { adapter: { basePath: "/test/vault" } };
     const cardClient = {
       probe: vi.fn(),
-      launchRuntimeInstaller: vi.fn(() => ({ ok: true, python: "py" })),
     };
+    const grantEngineDownloadConsent = vi.fn().mockResolvedValue("/bin/paperforge-daemon");
     const plugin = {
       settings: { _setup_complete: true, capabilityState: {} },
       manifest: { version: "2.1.0" },
       saveSettings: vi.fn().mockResolvedValue(undefined),
       getClient: () => cardClient,
+      grantEngineDownloadConsent,
       readPaperforgeJson: () => ({}),
       savePaperforgeJson: vi.fn(),
     };
@@ -1142,11 +1139,9 @@ describe("help.restore recovery through the Overview card", () => {
     expect(restoreButton).toBeTruthy();
     restoreButton!.click();
 
-    expect(cardClient.launchRuntimeInstaller).toHaveBeenCalledWith(
-      "repair",
-      expect.anything(),
-      { allowUvDownload: true }
-    );
+    expect(grantEngineDownloadConsent).toHaveBeenCalledWith({
+      triggerDownload: true,
+    });
   });
 });
 

@@ -283,12 +283,6 @@ vi.mock("../src/services/python-bridge", () => ({
   runSubprocess: () => {},
 }));
 
-vi.mock("../src/services/managed-runtime", () => ({
-  readRuntimePointer: () => runtimePointer.value,
-  resolveRuntimeCommand: (pointer: { pythonPath?: string } | null) =>
-    pointer?.pythonPath ? { command: pointer.pythonPath, args: [] } : null,
-}));
-
 vi.mock("../src/utils/disclosure", () => ({
   getDisclosureState: () => false,
   toggleDisclosureState: () => {},
@@ -803,16 +797,15 @@ it("re-renders after probeAll rejects so Hero settles out of checking", async ()
     callsBeforeProbeAllReject
   );
 });
-it("offers Setup instead of spawning probes when no runtime is published", () => {
+it("offers Setup instead of spawning probes when native daemon is unavailable", () => {
   const tab = makeTab();
   const client = {
+    hasDaemonRpc: () => false,
     invalidateCache: vi.fn(),
     probeAll: vi.fn().mockResolvedValue({ modules: {} }),
     probe: vi.fn().mockResolvedValue(createUnknownEnvelope("installation")),
   };
   (tab as any)._client = client;
-  // No published runtime: nothing can be probed, and the plugin must not spawn.
-  (tab as any)._resolveRuntimeCommand = () => null;
 
   (tab as any)._refreshAllReadModels();
 
@@ -830,20 +823,17 @@ it("offers Setup instead of spawning probes when no runtime is published", () =>
     user_visible_failure: true,
   });
 });
-it("does not spawn an individual module probe when the published interpreter is missing", () => {
+it("does not spawn an individual module probe when native daemon is unavailable", () => {
   const tab = makeTab();
   const client = {
+    hasDaemonRpc: () => false,
     probe: vi.fn().mockResolvedValue(createUnknownEnvelope("ocr")),
   };
   (tab as any)._client = client;
-  // No published runtime at all: the plugin must not probe a module.
-  (tab as any)._resolveRuntimeCommand = () => null;
 
   (tab as any)._probeModule("ocr");
 
   expect(client.probe).not.toHaveBeenCalled();
-  // A module cannot be probed before Foundation publishes a usable runtime:
-  // the envelope names that prerequisite instead of a bogus detection failure.
   const env = (tab as any)._capabilityState.ocr;
   expect(env?.reason.code).toBe("installation.required");
   expect(env?.user_state).toBe("setup_required");
@@ -1400,6 +1390,8 @@ describe("_dispatchModuleAction allowlist (Issue #78)", () => {
   it("foundation.update opens the external installer instead of dispatching an action", () => {
     const tab = makeTab();
     noticeCalls.length = 0;
+    const grantEngineDownloadConsent = vi.fn().mockResolvedValue("/bin/paperforge-daemon");
+    (tab.plugin as any).grantEngineDownloadConsent = grantEngineDownloadConsent;
     const primary = {
       action_id: "foundation.update",
       verb: "update",
@@ -1412,16 +1404,16 @@ describe("_dispatchModuleAction allowlist (Issue #78)", () => {
     (tab as any)._runAllowedDispatch("installation", primary, {} as any);
 
     expect(client.runAction).not.toHaveBeenCalled();
-    expect(client.launchRuntimeInstaller).toHaveBeenCalledWith(
-      "update",
-      (tab.plugin as any).manifest.version,
-      { allowUvDownload: true }
-    );
+    expect(grantEngineDownloadConsent).toHaveBeenCalledWith({
+      triggerDownload: true,
+    });
   });
 
-  it("foundation.update_python remains manual and executes no command", () => {
+  it("foundation.update_python executes no legacy Python command", () => {
     const tab = makeTab();
     noticeCalls.length = 0;
+    const probeSpy = vi.fn();
+    (tab as any)._probeModule = probeSpy;
     const primary = {
       action_id: "foundation.update_python",
       verb: "update",
@@ -1435,12 +1427,14 @@ describe("_dispatchModuleAction allowlist (Issue #78)", () => {
         call.args.includes("foundation.update_python")
       )
     ).toBe(false);
-    expect(noticeCalls.length).toBeGreaterThan(0);
+    expect(probeSpy).toHaveBeenCalledWith("installation");
   });
 
-  it("missing vector dependencies open the external installer in repair mode", () => {
+  it("missing vector dependencies trigger native engine download/sync", () => {
     const tab = makeTab();
     noticeCalls.length = 0;
+    const grantEngineDownloadConsent = vi.fn().mockResolvedValue("/bin/paperforge-daemon");
+    (tab.plugin as any).grantEngineDownloadConsent = grantEngineDownloadConsent;
     const primary = {
       action_id: "memory.install_vector_deps",
       verb: "install",
@@ -1453,11 +1447,9 @@ describe("_dispatchModuleAction allowlist (Issue #78)", () => {
     (tab as any)._runAllowedDispatch("memory", primary, {} as any);
 
     expect(client.runAction).not.toHaveBeenCalled();
-    expect(client.launchRuntimeInstaller).toHaveBeenCalledWith(
-      "repair",
-      (tab.plugin as any).manifest.version,
-      { allowUvDownload: true }
-    );
+    expect(grantEngineDownloadConsent).toHaveBeenCalledWith({
+      triggerDownload: true,
+    });
   });
 
   it("memory.upgrade_backend -> embed migrate (not local build)", () => {
@@ -2271,16 +2263,15 @@ describe("Setup stage separates external runtime from Vault setup", () => {
     ) as HTMLButtonElement | undefined;
   }
 
-  it("shows the external install command without starting an install or Vault probe", () => {
+  it("shows native install CTA without starting an install or Vault probe when daemon is missing", () => {
     const tab = makeTab();
+    (tab as any)._client = { hasDaemonRpc: () => false };
     const probe = vi.fn();
     (tab as any)._probeModule = probe;
     const el = renderStage1(tab);
 
-    expect(el.textContent).toContain(
-      "paperforge runtime install --expected-version 1.0.0"
-    );
     expect(buttonByText(el, "Continue")?.disabled).toBe(true);
+    expect(el.textContent).not.toContain("paperforge runtime install");
     expect(probe).not.toHaveBeenCalled();
     expect(spawnedProcesses).toHaveLength(0);
   });

@@ -19,8 +19,10 @@ import {
 } from "../src/constants";
 import { setLanguage } from "../src/i18n";
 import { PaperForgeSettingTab } from "../src/settings";
-import * as managedRuntime from "../src/services/managed-runtime";
-import { resolveSetupDecision } from "../src/services/setup-decision-tree";
+import {
+  resolveSetupDecision,
+  type RuntimeVersionPointer,
+} from "../src/services/setup-decision-tree";
 import {
   renderV21FetchTab,
   renderV21OcrEmbedTab,
@@ -312,50 +314,38 @@ describe("PaperForge permanent cross-layer release invariants", () => {
     vi.restoreAllMocks();
   });
 
-  describe("Archetype 1 — Upgraded legacy user (runtime.json v2.0.38 + native Rust daemon v2.1.x)", () => {
+  describe("Archetype 1 — Upgraded legacy user (native Rust daemon v2.1.x)", () => {
     it("shows Rust 内核 v2.1.3 in Settings Overview and never leaks legacy 2.0.38", async () => {
-      const ptrSpy = vi
-        .spyOn(managedRuntime, "readRuntimePointer")
-        .mockReturnValue({
-          paperforgeVersion: "2.0.38",
-          pythonPath: "C:/old/python.exe",
-          environmentRoot: "C:/old",
-        });
+      const { tab, root } = makeSettingsTabHarness({
+        manifestVersion: "2.1.3",
+        client: {
+          hasDaemonRpc: vi.fn(() => true),
+          kernelState: vi.fn(async () => ({
+            config_state: { status: "ok" },
+            recommended_action: "none",
+            engine_capabilities: {
+              daemon: { available: true, version: "2.1.3" },
+              python_optional: { available: false, required: false },
+              zotero: { available: true },
+              ocr_rs: { available: true },
+              embed: { available: true, running: true },
+              trans: { available: true },
+              fetch: { available: true },
+            },
+          })),
+        },
+      });
+      tab.activeTab = "overview";
+      tab.display();
 
-      try {
-        const { tab, root } = makeSettingsTabHarness({
-          manifestVersion: "2.1.3",
-          client: {
-            hasDaemonRpc: vi.fn(() => true),
-            kernelState: vi.fn(async () => ({
-              config_state: { status: "ok" },
-              recommended_action: "none",
-              engine_capabilities: {
-                daemon: { available: true, version: "2.1.3" },
-                python_optional: { available: false, required: false },
-                zotero: { available: true },
-                ocr_rs: { available: true },
-                embed: { available: true, running: true },
-                trans: { available: true },
-                fetch: { available: true },
-              },
-            })),
-          },
-        });
-        tab.activeTab = "overview";
-        tab.display();
-
-        await vi.waitFor(() => {
-          expect(root.textContent).toContain("Rust 内核 v2.1.3");
-        });
-        expect(root.textContent).not.toContain("2.0.38");
-      } finally {
-        ptrSpy.mockRestore();
-      }
+      await vi.waitFor(() => {
+        expect(root.textContent).toContain("Rust 内核 v2.1.3");
+      });
+      expect(root.textContent).not.toContain("2.0.38");
     });
 
     it("produces no engine-outdated or 2.0.38 decision banner when nativeEngineReady is true", () => {
-      const legacyPointer: managedRuntime.PointerInfo = {
+      const legacyPointer: RuntimeVersionPointer = {
         paperforgeVersion: "2.0.38",
         pythonPath: "C:/old/python.exe",
         environmentRoot: "C:/old",

@@ -6,14 +6,6 @@
  */
 import { describe, expect, it, vi, beforeEach } from "vitest";
 import "obsidian-test-mocks/jest-setup";
-const runtimePointer = vi.hoisted(() => ({
-  value: null as Record<string, string> | null,
-}));
-vi.mock("../src/services/managed-runtime", () => ({
-  readRuntimePointer: () => runtimePointer.value,
-  resolveRuntimeCommand: (pointer: { pythonPath?: string } | null) =>
-    pointer?.pythonPath ? { command: pointer.pythonPath, args: [] } : null,
-}));
 
 // Mock obsidian — minimal stubs needed to construct PaperForgeStatusView
 vi.mock("obsidian", () => {
@@ -75,56 +67,6 @@ import {
 } from "../src/constants";
 import { TFile } from "obsidian";
 import { PaperForgeClient } from "../src/client/paperforge-client";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { resolve, join } from "node:path";
-
-describe("PaperForgeStatusView runtime pointer resolution", () => {
-  let leaf: any;
-  let app: any;
-
-  function createView(): PaperForgeStatusView {
-    return new (PaperForgeStatusView as any)(leaf);
-  }
-
-  beforeEach(() => {
-    leaf = {};
-    app = { plugins: { plugins: {} } };
-    runtimePointer.value = null;
-  });
-
-  it("returns null when Python has not published a runtime pointer", () => {
-    const view = createView();
-    (view as any).app = app;
-    expect((view as any)._resolvePython()).toBeNull();
-  });
-
-  it("uses the Python-published pointer without consulting the plugin registry", () => {
-    runtimePointer.value = {
-      pythonPath: "/opt/paperforge/venv/bin/python3",
-      environmentRoot: "/opt/paperforge/venv",
-      paperforgeVersion: "1.3.0",
-    };
-    const view = createView();
-    (view as any).app = app;
-
-    expect((view as any)._resolvePython()).toEqual({
-      path: "/opt/paperforge/venv/bin/python3",
-      args: [],
-    });
-  });
-
-  it("never falls back to ambient Python", () => {
-    const view = createView();
-    (view as any).app = app;
-    const result = (view as any)._resolvePython();
-
-    expect(result).toBeNull();
-    expect(result).not.toEqual(expect.objectContaining({ path: "python" }));
-  });
-});
 
 describe("PaperForgeStatusView OCR dispatch", () => {
   it("routes dashboard OCR through the plugin's shared dispatcher", async () => {
@@ -932,46 +874,101 @@ describe("PaperForgeStatusView note opening", () => {
 
 describe("living paper memory card & research record search", () => {
   it("hides manual capture form clutter in paper mode, renders Living Paper Memory facets, and supports record search/correction", async () => {
-    const vault = mkdtempSync(join(tmpdir(), "pf-record-ui-"));
-    const run = promisify(execFile);
-    const python = process.env.PF_PYTHON || "python";
-    const cwd = resolve("../..");
-    const env = {
-      ...process.env,
-      PYTHON_KEYRING_BACKEND: "keyring.backends.fail.Keyring",
-      PAPERFORGE_KEYRING_BACKEND: "keyring.backends.fail.Keyring",
+    const storedRecords: Array<Record<string, any>> = [];
+    const argVal = (argv: string[], flag: string): string => {
+      const idx = argv.indexOf(flag);
+      return idx >= 0 && idx + 1 < argv.length ? argv[idx + 1] : "";
     };
+    const pfOk = (command: string, data: unknown) =>
+      JSON.stringify({ ok: true, command, version: "2.1.10", data });
     try {
-      await run(
-        python,
-        [
-          "-c",
-          [
-            "from pathlib import Path",
-            "import json, sys",
-            "from paperforge.config import bootstrap_config",
-            "from paperforge.services.memory_card_service import refine_memory_facet",
-            "vault = Path(sys.argv[1])",
-            "bootstrap_config(vault)",
-            "(vault / 'Resources/Literature/Ortho/PAPER001 - Test').mkdir(parents=True, exist_ok=True)",
-            "(vault / '.paperforge/indexes').mkdir(parents=True, exist_ok=True)",
-            "(vault / '.paperforge/indexes/formal-library.json').write_text(json.dumps({'version': 1, 'items': [{'zotero_key': 'PAPER001', 'title': 'Unrelated title', 'paper_root': 'Resources/Literature/Ortho/PAPER001 - Test/'}]}), encoding='utf-8')",
-            "refine_memory_facet(vault, 'PAPER001', facet='idea_logic', content='Uses 75 Hz PEMF to rescue chondrocyte osteogenesis via Ca2+ influx.')",
-          ].join("; "),
-          vault,
-        ],
-        { cwd, env }
-      );
       const client = new PaperForgeClient({
         transport: {
-          execute: async (argv) =>
-            (
-              await run(
-                python,
-                ["-m", "paperforge", "--vault", vault, ...argv],
-                { cwd, env }
-              )
-            ).stdout,
+          execute: async (argv) => {
+            if (argv[0] === "memory-card" && argv[1] === "get") {
+              return pfOk("memory-card", {
+                paper_id: argv[2],
+                updated_at: "2026-12-25T00:00:00Z",
+                facet_count: 1,
+                facets: [
+                  {
+                    facet: "idea_logic",
+                    label: "Research Idea & Logic",
+                    content:
+                      "Uses 75 Hz PEMF to rescue chondrocyte osteogenesis via Ca2+ influx.",
+                    revision: 1,
+                    updated_at: "2026-12-25T00:00:00Z",
+                  },
+                ],
+              });
+            }
+            if (argv[0] === "reading-log" && argv[1] === "--write") {
+              const paperId = argv[2];
+              const sourceRaw = argVal(argv, "--source-json");
+              if (sourceRaw) {
+                const src = JSON.parse(sourceRaw) as { path?: string };
+                if (src.path && /^https?:\/\//i.test(src.path)) {
+                  return JSON.stringify({
+                    ok: false,
+                    command: "reading-log",
+                    version: "2.1.10",
+                    error: {
+                      code: "VALIDATION_ERROR",
+                      message: "Remote URLs are not allowed for local PDF provenance",
+                    },
+                  });
+                }
+              }
+              const recId = `rln_20261225_${String(storedRecords.length + 1).padStart(4, "0")}`;
+              storedRecords.push({
+                id: recId,
+                paper_id: paperId,
+                excerpt: argVal(argv, "--excerpt"),
+                usage: argVal(argv, "--usage"),
+                context: argVal(argv, "--context"),
+                section: argVal(argv, "--section"),
+                note: argVal(argv, "--note"),
+                record_status: "active",
+                provenance: { status: "unknown" },
+                corrections: [],
+              });
+              return pfOk("reading-log", {
+                id: recId,
+                provenance: { status: "unknown" },
+              });
+            }
+            if (argv[0] === "reading-log" && argv[1] === "--search") {
+              const query = argv[2].toLowerCase();
+              const includeHistory = argv.includes("--include-history");
+              const matches = storedRecords.filter((rec) => {
+                if (!includeHistory && rec.record_status === "corrected") {
+                  return false;
+                }
+                const hay =
+                  `${rec.excerpt} ${rec.usage} ${rec.paper_id}`.toLowerCase();
+                return hay.includes(query);
+              });
+              return pfOk("reading-log", { matches });
+            }
+            if (argv[0] === "reading-log" && argv[1] === "--correct") {
+              const id = argv[2];
+              const correction = argVal(argv, "--correction");
+              const reason = argVal(argv, "--reason");
+              const rec = storedRecords.find((r) => r.id === id);
+              if (rec) {
+                rec.record_status = "corrected";
+                rec.corrections = [
+                  ...(rec.corrections || []),
+                  { correction, reason },
+                ];
+              }
+              return pfOk("reading-log", { jsonl_id: id });
+            }
+            if (argv[0] === "search") {
+              return pfOk("search", { results: [] });
+            }
+            return pfOk(argv[0] ?? "noop", {});
+          },
           stream: () => {
             throw new Error("No remote/stream operations in record capture");
           },
@@ -1088,7 +1085,6 @@ describe("living paper memory card & research record search", () => {
       expect(detail.textContent).toContain("Rechecked: do not use");
     } finally {
       document.body.innerHTML = "";
-      rmSync(vault, { recursive: true, force: true });
     }
   }, 30000);
 });

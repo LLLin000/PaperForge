@@ -46,16 +46,8 @@ const DIRECT_AUTHORITY_OWNERS: Record<string, number> = {
 
 /** Host-layer seams, listed file-by-file with their exact current shape. */
 const HOST_SEAMS: Record<string, number> = {
-  // Bootstrap/runtime adapter: imports cpExecFile/cpExecFileSync and injects
-  // them as DI defaults (opts?.execFile ?? cpExecFile); zero direct calls.
-  "services/managed-runtime.ts": 0,
-  // Stage 2 step 4 corrective: settings has ZERO child-process sites. The
-  // legacy credential migration keeps only the host side (SecretStorage
-  // read/clear) and receives a narrow `writeCredential` capability bound
-  // to `client.authSetSecret(..., {replace:false})` — the backend argv
-  // knowledge that used to hide inside secret-storage's MigrationSpawn is
-  // gone, and secret-storage no longer holds any transport/protocol
-  // surface.
+  // Stage 2 step 4 corrective: settings has ZERO child-process sites.
+  // Zero-Python cutover: managed-runtime.ts deleted (tombstone below).
 };
 
 /** Legacy debt — exact-snapshot ratchet, shrinks only. */
@@ -83,7 +75,7 @@ const LEGACY_RATCHET: Record<string, number> = {
 /** Files that must never exist again. */
 const TOMBSTONES = [
   // Ticket 07 step 5: filename→zotero-key inference deleted — canonical
-  // identity is Python authority (paper-lookup --from-path).
+  // identity is backend authority (paper-lookup --from-path).
   "utils/zotero-path.ts",
   // Ticket 07 step 6 item 3: action-client.ts tombstoned — the DTOs and
   // the single argv builder moved to client/action-contract.ts, and its
@@ -95,18 +87,21 @@ const TOMBSTONES = [
   // child-process owner may exist.
   "services/long-task-client.ts",
   // Ticket 07 step 6 item 6: version-history.ts tombstoned — version
-  // discovery/manifest/path/restore/provenance are Python authority
+  // discovery/manifest/path/restore/provenance are backend authority
   // (`paperforge versions ...`); the host keeps only the pure text diff.
   "services/version-history.ts",
   "services/ocr-maintenance-ui.ts",
   "services/config-client.ts",
   // Stage 2 step 3: the legacy OCR child-process owner — run/redo/rebuild
-  // now route through the shared client's canonical actions; Python's
-  // cooperative-stop + credential policy stay authoritative.
+  // now route through the shared client's canonical actions.
   "services/ocr-process-controller.ts",
   // Stage 2 step 5: superseded by the shared client's OperationLock embed
   // execution (T05); the controller was never constructed in production.
   "services/embed-build-controller.ts",
+  // Zero-Python Rust Core cutover (ADR-024): legacy Python runtime pointer
+  // and pip/uv external installer are retired.
+  "services/managed-runtime.ts",
+  "services/runtime-installer-launcher.ts",
 ];
 
 function* walk(dir: string): Generator<string> {

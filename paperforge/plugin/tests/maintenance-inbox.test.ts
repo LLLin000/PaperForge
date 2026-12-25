@@ -119,15 +119,6 @@ vi.mock("../src/services/runtime-paths", () => ({
   getVectorStatusText: () => "",
   getCachedPython: () => null,
 }));
-vi.mock("../src/services/managed-runtime", () => ({
-  ManagedRuntime: class {
-    current() {
-      return { status: "ready" };
-    }
-  },
-  runtimeActionsForHealth: () => [],
-  resolveRuntimeCommand: () => ({ path: "/usr/bin/python3", args: ["-u"] }),
-}));
 vi.mock("../src/utils/disclosure", () => ({
   getDisclosureState: () => false,
   toggleDisclosureState: () => {},

@@ -22,7 +22,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_SETTINGS, createUnknownEnvelope } from "../src/constants";
 import { setLanguage } from "../src/i18n";
 import { PaperForgeSettingTab } from "../src/settings";
-import * as managedRuntime from "../src/services/managed-runtime";
 import { V21_SETTINGS_TABS } from "../src/settings-v21-layout";
 
 function ensureDomHelpers(): void {
@@ -914,56 +913,49 @@ describe("PaperForge 2.1.0 Settings UI & SDK Canonical Alignment", () => {
   });
 
   it("Express Setup shows Rust-native zero-Python copy when native kernel is ready", async () => {
-    const ptrSpy = vi
-      .spyOn(managedRuntime, "readRuntimePointer")
-      .mockReturnValue(null);
-    try {
-      const { tab, root } = makeHarness({
-        settings: {
-          _setup_complete: false,
-          zotero_data_dir: "D:/zotero",
-          zotero_selected_collections: ["CERV1234"],
-        },
-        client: {
-          zoteroDetect: vi.fn(async () => ({
-            found: true,
-            zotero_dir: "D:/zotero",
-            total_papers: 42,
-            collections: [
-              {
-                key: "CERV1234",
-                name: "宫颈癌",
-                item_count: 42,
-                top_level: true,
-              },
-            ],
-          })),
-        },
-      });
-      (tab as unknown as { _kernelStateCache: unknown })._kernelStateCache = {
-        engine_capabilities: {
-          daemon: { available: true, version: "2.1.0" },
-          python_optional: { available: false, required: false },
-        },
-      };
-      (tab as unknown as { _zoteroDetectRan: boolean })._zoteroDetectRan = true;
-      (tab as unknown as { _zoteroDetectData: unknown })._zoteroDetectData = {
-        found: true,
-        zotero_dir: "D:/zotero",
-        total_papers: 42,
-        collections: [
-          { key: "CERV1234", name: "宫颈癌", item_count: 42, top_level: true },
-        ],
-      };
-      tab.display();
-      const text = root.textContent ?? "";
-      expect(text).toContain("Rust 本地内核已就绪（零 Python）");
-      expect(text).toContain("立即导入已选 1 个集合");
-      expect(text).not.toContain("无需手动装 Python");
-      expect(text).not.toContain("安装引擎并导入");
-    } finally {
-      ptrSpy.mockRestore();
-    }
+    const { tab, root } = makeHarness({
+      settings: {
+        _setup_complete: false,
+        zotero_data_dir: "D:/zotero",
+        zotero_selected_collections: ["CERV1234"],
+      },
+      client: {
+        zoteroDetect: vi.fn(async () => ({
+          found: true,
+          zotero_dir: "D:/zotero",
+          total_papers: 42,
+          collections: [
+            {
+              key: "CERV1234",
+              name: "宫颈癌",
+              item_count: 42,
+              top_level: true,
+            },
+          ],
+        })),
+      },
+    });
+    (tab as unknown as { _kernelStateCache: unknown })._kernelStateCache = {
+      engine_capabilities: {
+        daemon: { available: true, version: "2.1.0" },
+        python_optional: { available: false, required: false },
+      },
+    };
+    (tab as unknown as { _zoteroDetectRan: boolean })._zoteroDetectRan = true;
+    (tab as unknown as { _zoteroDetectData: unknown })._zoteroDetectData = {
+      found: true,
+      zotero_dir: "D:/zotero",
+      total_papers: 42,
+      collections: [
+        { key: "CERV1234", name: "宫颈癌", item_count: 42, top_level: true },
+      ],
+    };
+    tab.display();
+    const text = root.textContent ?? "";
+    expect(text).toContain("Rust 本地内核已就绪（零 Python）");
+    expect(text).toContain("立即导入已选 1 个集合");
+    expect(text).not.toContain("无需手动装 Python");
+    expect(text).not.toContain("安装引擎并导入");
   });
 
   it("Express Setup & dual-PDF translation CSS use scoped selectors and 0 !important", () => {
@@ -987,12 +979,6 @@ describe("PaperForge 2.1.0 Settings UI & SDK Canonical Alignment", () => {
   });
 
   it("QA S3: zero-Python Rust mode Overview reflects live kernel.state without engine_not_installed or detection_failed", async () => {
-    const ptrSpy = vi
-      .spyOn(managedRuntime, "readRuntimePointer")
-      .mockReturnValue(null);
-    const cmdSpy = vi
-      .spyOn(managedRuntime, "resolveRuntimeCommand")
-      .mockReturnValue(null);
     try {
       const { tab, root } = makeHarness({
         settings: { zotero_data_dir: "D:/zotero" },
@@ -1027,8 +1013,7 @@ describe("PaperForge 2.1.0 Settings UI & SDK Canonical Alignment", () => {
         expect(root.textContent).not.toContain("本地计算引擎尚未安装");
       });
     } finally {
-      ptrSpy.mockRestore();
-      cmdSpy.mockRestore();
+      // Zero-Python: no managed-runtime spies
     }
   });
 
@@ -1241,14 +1226,7 @@ describe("PaperForge 2.1.0 Settings UI & SDK Canonical Alignment", () => {
     });
   });
 
-  it("v2.1.3 fix 2: native Rust daemon version takes priority over stale Python runtime.json (2.0.38)", async () => {
-    const ptrSpy = vi
-      .spyOn(managedRuntime, "readRuntimePointer")
-      .mockReturnValue({
-        pythonPath: "/legacy/python",
-        environmentRoot: "/legacy/env",
-        paperforgeVersion: "2.0.38",
-      });
+  it("v2.1.3 fix 2: native Rust daemon version takes priority cleanly in Zero-Python mode", async () => {
     try {
       const { tab, root } = makeHarness({
         client: {
@@ -1277,7 +1255,7 @@ describe("PaperForge 2.1.0 Settings UI & SDK Canonical Alignment", () => {
         );
       });
     } finally {
-      ptrSpy.mockRestore();
+      // Zero-Python: no managed-runtime spy
     }
   });
 

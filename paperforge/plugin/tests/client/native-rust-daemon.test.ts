@@ -19,23 +19,9 @@ import * as os from "os";
 import * as path from "path";
 import { describe, expect, it, vi } from "vitest";
 
-const runtimeMock = vi.hoisted(() => ({
+const runtimeMock = {
   pythonPath: null as string | null,
-}));
-vi.mock("../../src/services/managed-runtime", () => ({
-  readRuntimePointer: () =>
-    runtimeMock.pythonPath
-      ? {
-          schemaVersion: 1,
-          pythonPath: runtimeMock.pythonPath,
-          paperforgeVersion: "2.0.0",
-        }
-      : null,
-  resolveRuntimeCommand: () =>
-    runtimeMock.pythonPath
-      ? { command: runtimeMock.pythonPath, args: [] }
-      : null,
-}));
+};
 
 function detectHostPython(): string | null {
   const candidates = [

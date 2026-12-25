@@ -3071,29 +3071,6 @@ export class PaperForgeClient {
     }
   }
 
-  /** Open the external installer in a terminal. The plugin does not install
-   * anything itself — the installer owns creation, verification and the
-   * pointer; the UI only polls `runtimeStatus` afterwards. */
-  launchRuntimeInstaller(
-    action: "install" | "update" | "repair",
-    version: string,
-    options?: {
-      allowUvDownload?: boolean;
-      proxyUrl?: string;
-      preferCnMirror?: boolean;
-    }
-  ): { ok: boolean; python?: string; error?: string; logPath?: string } {
-    if (typeof this._transport.launchRuntimeInstaller !== "function") {
-      return {
-        ok: false,
-        error: "This transport cannot launch the external installer.",
-      };
-    }
-    return options
-      ? this._transport.launchRuntimeInstaller(action, version, options)
-      : this._transport.launchRuntimeInstaller(action, version);
-  }
-
   async reconcile(
     scope: "all" | "papers" = "all",
     keys?: string[]
@@ -3840,9 +3817,9 @@ export class PaperForgeClient {
     });
   }
 
-  /** Dry-run preflight plan for unified incremental `index.run` (OCR -> Memory -> Embedding). */
+  /** Dry-run preflight plan for native Rust `ocr` pipeline (OCR -> Memory -> Auto-Embed). */
   async planIndexRun(keys?: string[]): Promise<IndexPlanDto> {
-    const argv = ["index", "--dry-run", "--json"];
+    const argv = ["ocr", "--dry-run", "--json"];
     if (Array.isArray(keys) && keys.length > 0) {
       for (const k of keys) {
         const clean = String(k || "").trim();
@@ -3852,6 +3829,70 @@ export class PaperForgeClient {
       argv.push("--all");
     }
     return this._executePfResult<IndexPlanDto>(argv, { timeoutMs: 60000 });
+  }
+
+  /**
+   * Dispatch the native Rust `ocr` indexing pipeline (`OCR -> build_memory_db ->
+   * maybe_trigger_auto_embed`) via structured streaming (`ocr --stream`).
+   */
+  async runOcrIndex(
+    scope: ActionScope = { kind: "all" },
+    options?: StreamOptions & { planToken?: string }
+  ): Promise<ActionRunResult> {
+    const argv = ["ocr", "--stream"];
+    if (scope.kind === "papers" && Array.isArray(scope.keys)) {
+      for (const k of scope.keys) {
+        const clean = String(k || "").trim();
+        if (clean) argv.push("--key", clean);
+      }
+    }
+    if (options?.planToken) {
+      argv.push("--plan-token", options.planToken);
+    }
+    try {
+      const handle = this.streamOperation("ocr", argv, options);
+      const outcome = await handle.outcome;
+      const terminalEv = outcome.events.find((event) =>
+        ["result", "error", "cancelled"].includes(event.event)
+      );
+      let payload =
+        (terminalEv?.result as Record<string, unknown> | null) ?? null;
+      if (!outcome.ok && (outcome.protocolFailure || !payload)) {
+        const code = outcome.cancelled
+          ? "action.cancelled"
+          : outcome.protocolFailure
+            ? "protocol_failure"
+            : "transport_error";
+        payload = {
+          ok: false,
+          error: {
+            code,
+            message: outcome.cancelled
+              ? "Operation cancelled"
+              : "Backend operation ended without a valid terminal result",
+          },
+        };
+      }
+      return {
+        ok: outcome.ok,
+        payload,
+        exitCode: outcome.exitCode ?? (outcome.ok ? 0 : 1),
+        cancelled: outcome.cancelled,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        payload: {
+          ok: false,
+          error: {
+            code: rejectionCode(err) ?? "transport_error",
+            message:
+              err instanceof Error ? err.message : "Operation failed to start",
+          },
+        },
+        exitCode: transportExitCode(err) ?? 1,
+      };
+    }
   }
 
   /** Fast read-only Rust paper-board projection (<5ms). */
@@ -4335,9 +4376,10 @@ export class PaperForgeClient {
         err !== null && typeof err === "object" && "code" in err
           ? err.code
           : undefined;
-      // NO_PYTHON is the expected setup state (no published runtime), not a
-      // failure: keep the machine code, suppress the Console, no new registry.
-      const isExpectedSetup = errCodeOf === "NO_PYTHON";
+      // NO_NATIVE_DAEMON / NO_PYTHON are expected setup states, not failures:
+      // keep the machine code and suppress the Console.
+      const isExpectedSetup =
+        errCodeOf === "NO_NATIVE_DAEMON" || errCodeOf === "NO_PYTHON";
       if (!isExpectedSetup) {
         traceConsoleError({
           op: `action.${actionReq.action_id}`,
@@ -4360,7 +4402,7 @@ export class PaperForgeClient {
             ? {
                 ok: false,
                 error: {
-                  code: "NO_PYTHON",
+                  code: String(errCodeOf),
                   message: err instanceof Error ? err.message : String(err),
                 },
               }
@@ -5640,38 +5682,6 @@ export class PaperForgeClient {
       return t.hasNativeDaemonRpc();
     }
     return typeof t?.rpc === "function";
-  }
-
-  async daemonSubmitRuntimeJob(
-    action: "install" | "update" | "repair",
-    version: string,
-    options?: {
-      proxyUrl?: string;
-      preferCnMirror?: boolean;
-    }
-  ): Promise<{ accepted: boolean; coalesced?: boolean; reason?: string }> {
-    if (typeof this._transport.rpc !== "function") {
-      return { accepted: false, reason: "rpc_unavailable" };
-    }
-    const payload: Record<string, unknown> = {
-      op: "job.submit",
-      kind: `runtime.${action}`,
-      version,
-    };
-    if (options?.proxyUrl?.trim()) {
-      payload.proxy_url = options.proxyUrl.trim();
-    }
-    if (options?.preferCnMirror !== undefined) {
-      payload.prefer_cn_mirror = options.preferCnMirror;
-    }
-    const raw = await this._transport.rpc(payload);
-    return JSON.parse(raw);
-  }
-
-  async daemonSubmitRuntimeUpdate(
-    version: string
-  ): Promise<{ accepted: boolean; coalesced?: boolean; reason?: string }> {
-    return this.daemonSubmitRuntimeJob("update", version);
   }
 
   /**
@@ -6993,21 +7003,6 @@ export class PaperForgeClient {
     return this._executePfResult(["ocr", "test-connection", "--json"], {
       timeoutMs: 35000,
     });
-  }
-
-  /** Deploy the packaged PaperForge agent skill into the vault. */
-  async skillDeploy(targetDir?: string, overwrite = false): Promise<string> {
-    const argv = ["skill", "deploy"];
-    if (targetDir && targetDir.trim()) argv.push("--to", targetDir.trim());
-    if (overwrite) argv.push("--overwrite");
-    return this._executeRaw(argv, { timeoutMs: 25000 });
-  }
-
-  /** Safely sync the vault PaperForge agent skill if unmodified by the user. */
-  async skillSync(targetDir?: string): Promise<string> {
-    const argv = ["skill", "sync"];
-    if (targetDir && targetDir.trim()) argv.push("--to", targetDir.trim());
-    return this._executeRaw(argv, { timeoutMs: 25000 });
   }
 
   /** Native `<5ms` Rust MCP vault config merge (`mcp-install`). */
