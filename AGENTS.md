@@ -47,6 +47,11 @@ During every design and implementation decision, explicitly weigh **disk storage
 - **Memory**: Keep working sets, batch windows, and worker pools bounded — never load full-vault corpora or unbounded image/vector buffers into RAM when streaming or chunking suffices.
 - **Performance**: Keep interactive paths (UI reads, preflight/describe, Base snapshots) free of full-library scans; prefer incremental/scoped updates over full rebuilds; and validate speed trade-offs with real wall-clock timings on a realistic corpus rather than guessing.
 
+### 6. Unified Organizer SSOT, Clean Notes & Release Discipline
+
+- **Unified `paperforge.db` Organizer SSOT**: `org_folders` and `org_memberships` live in `paperforge.db` (mirrored to `.paperforge/config/org-snapshot.json`) and never invalidate `vec_*` / `body_units` / `build_state`. Only affected `.md` notes receive read-only `projects: [...]` frontmatter projection; never auto-project Research Memory into user `.md` notes unless explicitly requested.
+- **No Machine Paths & Patch-Only Releases**: Never commit machine-identifying paths or secrets into tracked files (`python scripts/check_machine_paths.py`). Follow patch-only default bumps (`X.Y.Z -> X.Y.(Z+1)`) unless explicitly instructed otherwise.
+
 ---
 
 ## Execution Rules
@@ -90,6 +95,7 @@ The packaged `paperforge/skills/` directory is the source of the PaperForge skil
 
 | Topic                            | Location                                  |
 | -------------------------------- | ----------------------------------------- |
+| Cloud dev handoff & decision log | `docs/HANDOFF.md`                         |
 | Technical reference (compiled)   | `docs/PAPERFORGE-TECHNICAL-REFERENCE.md`  |
 | Subsystem handbook (14 chapters) | `docs/handbook/`                          |
 | Documentation index              | `docs/README.md`                          |

@@ -2,7 +2,7 @@
 
 > Maintainer-facing documentation covering the control/data/retrieval planes, provider seams, module-boundary gates, key design decisions, and extension points.
 >
-> **Last updated:** 2026-11-18 | **Version:** v2.0 | **Target audience:** maintainers and contributors
+> **Last updated:** 2026-12-25 | **Version:** v2.1 | **Target audience:** maintainers and contributors
 
 ---
 
@@ -17,7 +17,8 @@
 7. [Diagnostics & Troubleshooting](#diagnostics--troubleshooting)
 8. [Commands Package](#commands-package)
 9. [Design Decision Records (ADR)](#design-decision-records-adr)
-10. [Extension Points](#extension-points)
+10. [Multi-Repo Ecosystem & Release Policy](#multi-repo-ecosystem--release-policy)
+11. [Extension Points](#extension-points)
 
 ---
 
@@ -817,6 +818,100 @@ Any final role in `VERIFY_REQUIRED` must have `role_verification_status: ACCEPT`
 
 ---
 
+### ADR-020: Unified SQLite Literature Organizer SSOT (`paperforge.db`) & Selective Read-Only Frontmatter Projection
+
+**Status:** Accepted (v2.1)
+**Context:** Researchers need nested project/topic folders (`我的课题`, e.g., `Review/Included`) independent of Zotero's read-only collections without introducing a second competing SQLite database, triggering frontmatter write races during `sync`, or invalidating vector embeddings on every folder move.
+
+**Decision:**
+1. **Single Database Authority (`paperforge.db`)**: Store `org_folders` and `org_memberships` (indexed via `idx_org_folders_parent` and `idx_org_memberships_paper`) directly inside unified `paperforge.db` (keeping `CURRENT_SCHEMA_VERSION = 7`). Folder and membership mutations execute in `<0.5ms` ACID transactions (`crates/paperforge-daemon/src/org_ops.rs`) and **never** touch `vec_*`, `body_units`, `object_units`, `build_state`, `paper_state_hash`, or `canonical_index_hash` — guaranteeing **zero vector-rebuild invalidation** when reorganizing papers.
+2. **Shadow-Swap Preservation & Disaster-Recovery Mirror**: Register `org_folders` and `org_memberships` in `_TIER0_PRESERVED_TABLES` (`paperforge/memory/schema.py`) and mirror every mutation atomically to `.paperforge/config/org-snapshot.json`. Both Rust (`org_ops.rs`, `index_ops.rs`) and Python (`paperforge/memory/org_store.py`, wired into `builder.py`, `refresh.py`, and `services/embedding.py`) auto-restore from `org-snapshot.json` whenever `org_folders` is empty, surviving `memory build` and `embed build` shadow-DB swaps losslessly.
+3. **Single Atomic Read-Only Frontmatter Projection (`projects: [...]`)**: The Rust daemon is the single atomic writer projecting hierarchical folder paths into YAML `projects: [...]` on **only affected `.md` notes** (preserving 100% of user YAML, line endings, and body; untouched notes are never rewritten). Zotero's `collection_tags` stays a strictly read-only upstream mirror so organizer moves and Zotero sync never overwrite each other. Python `sync` reads `org_memberships` (and preserves existing `projects:` verbatim when empty).
+4. **Native SQL Filtering Across Query & MCP Surfaces**: Exposed via RPCs (`org.tree`, `org.folder.create`, `org.folder.rename`, `org.folder.delete`, `org.assign`), `memory-card base-snapshot` (`projects`, `org_folder_ids`), and native `org_memberships JOIN org_folders` filtering (`--org-folder` / `org_folder`) across `search`, `retrieve`, `try_retrieve_bm25_native`, and MCP tools (`paperforge_search`, `paperforge_retrieve`, `paperforge_library_query`). Deleting a folder cascades subfolders/memberships only and **never** deletes papers or notes.
+
+---
+
+### ADR-021: Python ↔ Rust Sync Parity Contract & Day-1 Local ONNX Metadata Embedding
+
+**Status:** Accepted (v2.1)
+**Context:** Divergent note-naming conventions between Python CLI `sync` and Rust daemon `sync` caused duplicate notes (`<KEY>.md` vs `<KEY> - <Title>.md`), broken external `[[...]]` PDF wikilinks, empty `papers`/`paper_fts` immediately after `sync`, and zero semantic search or `related` recommendations until paid cloud OCR completed.
+
+**Decision:**
+1. **Canonical Note & Frontmatter Contract (Python + Rust 1:1 Parity)**:
+   - Canonical formal note path: `<lit_dir>/<domain>/<KEY> - <slug>/<KEY>.md` (with legacy `<KEY> - *.md -> <KEY>.md` self-healing and duplicate detection in `asset_index.py`, `repair.py`, `prune.py`, and `sync_ops.rs`).
+   - Preserve full hierarchical `collection_path` (e.g. `Domain/Subtopic/Leaf`) and top-level ancestor `domain`.
+   - External OS `pdf_path` values outside the vault are **never** wrapped in `[[...]]` (only in-vault/junction files use `[[rel/path]]`), and `paper_assets.exists_on_disk` strips `[[...]]` defensively.
+   - Emit numeric YAML `impact_factor` (`float`/`null`), quoted/sanitized all-numeric tags (`"col-1"`), `journal_partition` & `impact_factor_source` in frontmatter + SQLite `papers`, and omit duplicate full `abstract:` from YAML frontmatter (kept in body `## 摘要` + SQLite `papers.abstract` to avoid ~64% Obsidian `metadataCache` bloat).
+   - `paperforge config init` stamps modern v2 `system_dir: ".paperforge"` + `.paperforge/vault-manifest.json`; `config validate` fails closed with `rc=1` on missing/corrupt JSON; corrupt `paperforge.db` self-heals via quarantine+rebuild instead of crashing `sync`/`reconcile`.
+2. **Immediate SQLite/FTS Projection & Day-1 Local ONNX Metadata Embedding**:
+   - Both Python and Rust `sync` project `papers` + `paper_fts` immediately (eliminating the sync-then-search black hole) and stamp fresh `canonical_index_hash` / `last_full_build_at`.
+   - At the end of `SyncService.run()`, when `vector_db_provider_type == "onnx_local"` and the local `potion-multilingual-128M` ONNX model is installed on disk, PaperForge runs a fail-soft single-batch local embedding of `Title + Authors + Journal + Abstract` (`unit_id="<KEY>:meta_abstract"`, `source_kind="metadata_abstract"`) into `vec_body` / `vec_body_meta` (skipped cleanly on cloud-paid providers or missing local model; never fails `sync`).
+   - Once OCR completes for a paper, incremental `embed build` (`resume=True` by default; full rebuild via `--force` / `embed rebuild`) automatically replaces `<KEY>:meta_abstract` rowids with real `body_units` + `object_units` vectors.
+   - `paperforge related` blends IDF-weighted Title+Abstract TF-IDF (2.5× title / 1.0× abstract, EN+CJK) with ONNX vector similarity so freshly synced un-OCR'd libraries deliver accurate recommendations on Day 1.
+   - `reading_log` CLI writes mirror atomically into SQLite `reading_log`; `search_papers` queries `paper_memory_cards`, `paper_annotations`, and `reading_log` alongside `paper_fts`; Rust `query_ops.rs` supports hyphenated biomedical FTS5 tokens (`PD-1`, `IL-6`), native `Author Year` fast-paths, and CJK recall.
+
+---
+
+### ADR-022: Unified API Provider Management, Honest Probing & EasyScholar 4-Layer Anti-IP-Ban Architecture
+
+**Status:** Accepted (v2.1)
+**Context:** EasyScholar lookups were failing 100% on the defunct `.cn` domain, lacked credential-status parity across Python/Rust, risked IP bans during large library syncs, and several health probes reported misleading green/ready statuses on unconfigured WebVPN, HTTP 401 auth errors, or missing Ollama models.
+
+**Decision:**
+1. **Unified Credential & Endpoint Governance**: Manage `easyscholar` alongside `ocr` and `embedding` as a first-class OS-keyring `CredentialKind` (`auth status/set/delete` in both Python and Rust daemon), targeting live `https://www.easyscholar.cc` (overridable via `PAPERFORGE_EASYSCHOLAR_BASE_URL`, never `.cn`). Fresh EasyScholar cache/API results take precedence over stale Zotero `extra` fields when `journal_metrics_mode == "easyscholar"`, with multi-ISSN parsing and ISSN → JCR canonical title fallback (e.g. `2075-1729 -> Life-Basel`).
+2. **4-Layer EasyScholar Anti-IP-Ban Architecture (`paperforge/journal_metrics.py`, `paperforge/worker/asset_index.py`)**:
+   - **Layer 1 — Dual-TTL SQLite + In-Memory Dedup Cache**: Valid hits cache for **90 days**; genuine unmatched journals (`code == 200`, empty rank) persist `impact_factor_source='easyscholar_miss'` for **7 days** (never leaked to callers, never written on transient errors/caps/429s). Both in-memory hit and miss maps index normalized journal names alongside ISSNs so duplicate papers from the same journal trigger at most 1 HTTP call.
+   - **Layer 2 — Politeness Pacing**: Thread-safe minimum interval between live HTTP requests (`PAPERFORGE_EASYSCHOLAR_MIN_INTERVAL_S`, default `0.35s`).
+   - **Layer 3 — Per-Sync Lookup Cap & Incremental Backfill**: Bounded budget per sync batch (`PAPERFORGE_EASYSCHOLAR_MAX_PER_SYNC`, default `25` unique uncached journals/sync via `easyscholar_sync_batch()`); cached hits/misses consume `0` budget and deferred journals backfill cleanly on subsequent syncs.
+   - **Layer 4 — Circuit Breaker + Cooldown**: HTTP `429`/`403` (or API code `429`/`403`) or `3` consecutive errors (`PAPERFORGE_EASYSCHOLAR_MAX_CONSECUTIVE_ERRORS`) trip the breaker with a persistent 15-minute cooldown (`PAPERFORGE_EASYSCHOLAR_COOLDOWN_S=900`).
+3. **Honest Reachability Probing (Zero Fake-Green States)**:
+   - `native.provider.test` rejects empty Cloud API keys locally (`0` HTTP calls), fails closed on non-JSON WAF/HTML EasyScholar responses, and reports `reachable: false, model_found: false` when a requested Ollama model is absent.
+   - `paperforge probe ocr` passes loaded vault config into `ocr_doctor()` and demotes readiness on HTTP 401/403; auth failures keep `ocr_status="pending"` (`pdf_only`) rather than mislabeling papers as `needs_repair`.
+   - `native.fetch.diagnostics` distinguishes unconfigured institution access (`webvpn_state: "unconfigured"` → calm `network_mode: "direct"` / `"oa_only"`, `webvpn_expired: false`) from genuinely expired WebVPN sessions (`network_mode: "webvpn_expired"`, `webvpn_expired: true`) and respects `HTTP_PROXY`/`HTTPS_PROXY`.
+
+---
+
+### ADR-023: PDF 2-Tier Tile Rendering Engine, Exact-BBox Oklab Dark Mode & Companion Binary Hygiene
+
+**Status:** Accepted (v2.1)
+**Context:** High-zoom PDF rendering (`>= 200%–400%`) suffered canvas clamping/black-half artifacts, coarse dark-mode image heuristics sliced histology/fluorescence panels, un-bundled translation risked Windows stdin deadlocks, and failed companion downloads leaked `.zip.tmp` files on Windows (`EBUSY`).
+
+**Decision:**
+1. **2-Tier PDF.js Tile Engine (`paperforge/plugin/src/views/pdf-annotator.ts`, `pdf-live-translation.ts`)**:
+   - Render via official PDF.js native `transform` matrices with explicit identity opaque white pre-fill (`blackRatio = 0` at 400% zoom).
+   - Pair Tier-1 base canvas with multi-page `260px` overscan Tier-2 Hi-Res viewport tiles (`.pf-pdf-hi-tile` at `z-index: 3`, activating at `>= 1.85x` across both original and translated overlays) backed by bounded LRU `ImageBitmap` + `OffscreenCanvas` caches.
+   - Side-by-side (`side_by_side`) mode cancels stale overlay renders on the left pane, clamps extension pages cleanly, and keeps toolbar page indicators synchronized.
+2. **Exact-BBox Dark Mode Image Protection (`paperforge/plugin/src/views/pdf-dark-mode.ts`)**:
+   - Replace coarse grid heuristics with exact PDF.js CTM-tracked raster image bounding boxes (`OPS.paintImageXObject` via `page.getOperatorList()` in `extractImageXObjectBBoxes`) merged with pixel-exact OCR `preserveRects` before applying the Oklab perceptual LUT.
+   - Histology (H&E, Safranin-O, COL-II), darkfield fluorescence, SEM, and MRI/CT panels remain pixel-exact true-color while light-gray vector Abstract boxes invert cleanly to dark neutral ink.
+3. **Companion Binary Pinning & Windows Temp Hygiene (`companion-bins.ts`, `supervisor.rs`)**:
+   - Pin verified companion releases (`paperforge-trans v0.4.3`, `paperforge-fetch v0.1.5`, `paperforge-ocr-rs v0.2.1`, `paperforge-embed v0.2.0`) with SHA-256 verification.
+   - Wait for Node `WriteStream` `'close'` before unlinking failed downloads on Windows (eliminating `EBUSY` `.zip.tmp` leaks) and sweep stale `>1h` `.*.tmp` files at startup (`sweepStaleCompanionTempFiles`).
+   - Persist translation-generated OCR bundles atomically (`persist_generated_trans_ocr_bundle`) before dropping temp workdirs, and report `status="stale", ocr_bundle_missing=true` if a bundle is ever absent.
+
+---
+
+## Multi-Repo Ecosystem & Release Policy
+
+### Companion Repository Map
+
+| Repository | Role | Pinned Version / Tag | Notes |
+| :--- | :--- | :--- | :--- |
+| **`LLLin000/PaperForge`** | Monorepo host: Python Core (`paperforge/`), Rust Daemon (`crates/paperforge-daemon`), Reconstruct SDK (`crates/paperforge-reconstruct`), Obsidian Plugin (`paperforge/plugin/`) | Base `v2.1.10` (`0822f847`) | Next patch cut: `v2.1.11` |
+| **`LLLin000/PaperForge-trans`** | Bilingual academic PDF translator (`paperforge-trans` binary + fonts + bundled OCR invocation) | **`v0.4.3`** (`f143dca`, released) | Fixes bundled OCR `--cancel-stdin` deadlock, 2-col layout/placeholder isolation, Ollama `think: false`, inline LaTeX sub/sup |
+| **`LLLin000/paperforge-fetch`** | OA / TDM / Institutional WebVPN PDF & JATS fulltext fetcher (`paperforge-fetch` binary) | **`v0.1.5`** (`e8fa05d`, released) | Fixes API-key redaction, publisher DOI-prefix TDM gating, terminal batch states, honest WebVPN diagnostics, EuropePMC JATS refs, zero CWD `./out/` side effects |
+| **`LLLin000/PaperForge-ocr`** | Standalone OCR engine & Rust native PDF/cloud OCR runner (`paperforge-ocr-rs`) | **`v0.2.1`** | 5-layer OCR IR; companion wheel/binary packaged independently |
+| **`LLLin000/PaperForge-embed`** | Standalone local ONNX embedding sidecar (`paperforge-embed`, `potion-multilingual-128M`) | **`v0.2.0`** | Zero-Python cross-lingual CN↔EN vector inference |
+| **`LLLin000/PaperForge-sdk`** | Shared Rust/Python schemas & SDK crates (`paperforge-sdk`) | `v0.3.1` | Keep as sibling directory of `PaperForge-trans` for local Cargo `path = "../PaperForge-sdk/..."` builds |
+| **`LLLin000/paperforge-dsh`** | Auxiliary dataset/helper tooling | Archived / on-demand | Independent utility repo |
+
+### Patch-Only Default Release Policy
+
+- **Patch bump only by default (`X.Y.Z` → `X.Y.(Z+1)`)**: Every release across `PaperForge` and all companion repositories increments **only** the patch version (`Z + 1`) unless the maintainer explicitly instructs a minor (`Y + 1`) or major (`X + 1`) bump.
+- **No machine-identifying paths or secrets in tracked files**: Enforced in CI by `python scripts/check_machine_paths.py` and `python scripts/check_no_evidence_tracking.py`. Always use generic placeholders (`<vault>`, `<workspace>/PaperForge`, `~/.paperforge/`).
+
+---
+
 ## Glossary
 
 - **Canonical Fact** — a fact whose single authority is a canonical storage location (paperforge.json, formal-library.json, OCR meta/artifacts, paperforge.db, build_state). Never re-derived or duplicated as a competing truth.
@@ -829,6 +924,7 @@ Any final role in `VERIFY_REQUIRED` must have `role_verification_status: ACCEPT`
 ## Cross-References
 
 - User-facing guide: [`AGENTS.md`](../AGENTS.md)
+- Cloud-dev handoff & decision log: [`docs/HANDOFF.md`](HANDOFF.md)
 - Installation instructions: [`docs/getting-started.md`](getting-started.md)
 - Command reference: [`docs/COMMANDS.md`](COMMANDS.md)
 - Migration guide: [`docs/MIGRATION-v1.2.md`](MIGRATION-v1.2.md)
