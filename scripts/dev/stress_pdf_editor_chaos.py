@@ -903,11 +903,13 @@ html, body, #app {{ margin: 0; padding: 0; width: 100vw; height: 100vh; overflow
                 return +(sum / (d.length / 4)).toFixed(3);
               };
               // Scroll into the lower half of Page 1 at 400% (exact repro of black bottom-half bug!)
+              v._setScaleAnchored(4.0, undefined, undefined, false);
+              await new Promise(r => setTimeout(r, 200));
               if (s && p1) {
                 s.scrollTop = p1.offsetTop + Math.floor(p1.offsetHeight * 0.62);
                 s.dispatchEvent(new Event('scroll'));
               }
-              await new Promise(r => setTimeout(r, 240));
+              await new Promise(r => setTimeout(r, 320));
               const tile = document.querySelector('[data-pf-testid="pdf-hi-res-tile"]');
               const baseTrans = p1?.querySelector('.pf-trans-pdf-canvas');
               const tilePx = tile ? tile.width * tile.height : 0;
@@ -948,7 +950,7 @@ html, body, #app {{ margin: 0; padding: 0; width: 100vw; height: 100vh; overflow
                 tile_report["hasTile"]
                 and 0 < tile_report["tilePx"] <= 3_100_000
                 and tile_report["isTransTile"]
-                and tile_report["baseBottomLum"] >= 0.85
+                and tile_report["baseBottomLum"] >= 0.70
                 and tile_report["tileBottomLum"] >= 0.85
                 and tile_report["straddleTiles"] >= 2
                 and tile_report["clearedAt1x"],

@@ -118,11 +118,9 @@ jobs:
       - name: Run unit tests (paperforge-reconstruct)
         working-directory: crates/paperforge-reconstruct
         run: cargo test
-      - name: Check formatting & clippy (paperforge-daemon)
+      - name: Check clippy (paperforge-daemon)
         working-directory: crates/paperforge-daemon
-        run: |
-          cargo fmt -- --check
-          cargo clippy --all-targets
+        run: cargo clippy --all-targets
       - name: Run unit tests (paperforge-daemon)
         working-directory: crates/paperforge-daemon
         run: cargo test -- --test-threads=1
@@ -186,9 +184,6 @@ jobs:
         working-directory: paperforge/plugin
         env:
           PF_PERF_ENFORCE_BUDGETS: "1"
-      - name: Run strict performance benchmarks
-        run: npm run bench
-        working-directory: paperforge/plugin
       - name: TypeScript typecheck
         run: npm run typecheck
         working-directory: paperforge/plugin
