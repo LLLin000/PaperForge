@@ -777,6 +777,55 @@ impl TranslationLookup {
         }
         None
     }
+
+    /// Probe `paperforge-trans` batched paragraph cache entries (`<p>seg1</p>\n<p>seg2</p>`).
+    /// Returns one cleaned translation per input segment when the batch key hits.
+    pub fn lookup_batch_chunk(&self, segments: &[&str], contexts: &[&str]) -> Option<Vec<String>> {
+        if self.by_sha256.is_empty() || segments.len() < 2 {
+            return None;
+        }
+        let chunk = segments
+            .iter()
+            .map(|s| format!("<p>{}</p>", s.trim()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut raw_hit: Option<String> = None;
+        for &ctx in contexts {
+            if let Some(h) = self.sha256_probe("paragraph", ctx, "", &chunk) {
+                raw_hit = Some(h);
+                break;
+            }
+        }
+        if raw_hit.is_none() {
+            raw_hit = self.sha256_probe("paragraph", "", "", &chunk);
+        }
+        let raw = raw_hit?;
+        parse_batch_segments(&raw, segments.len())
+    }
+}
+
+fn parse_batch_segments(raw: &str, expected: usize) -> Option<Vec<String>> {
+    static P_TAG_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?is)<p[^>]*>(.*?)</p>").unwrap());
+    let parts: Vec<String> = P_TAG_RE
+        .captures_iter(raw)
+        .map(|cap| clean_cached_markup(&cap[1]))
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.len() == expected {
+        return Some(parts);
+    }
+    if !raw.to_ascii_lowercase().contains("<p") && expected > 1 {
+        let alt: Vec<String> = raw
+            .split("\n\n")
+            .map(clean_cached_markup)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if alt.len() == expected {
+            return Some(alt);
+        }
+    }
+    None
 }
 
 fn clean_cached_markup(raw: &str) -> String {

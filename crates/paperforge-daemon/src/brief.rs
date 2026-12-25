@@ -13,7 +13,6 @@ use crate::config_ops::{
 };
 use crate::platform::is_pid_alive;
 use crate::query_ops::{handle_base_snapshot, open_readonly_db, read_state_seq, resolve_engine_dir};
-use crate::supervisor::NativeControlDaemon;
 use rusqlite::Connection;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -596,8 +595,6 @@ fn push_hint(
 pub fn build_agent_brief(vault: &Path, paper_key: Option<&str>) -> Value {
     let clean_vault = strip_verbatim_prefix(&fs::canonicalize(vault).unwrap_or_else(|_| vault.to_path_buf()));
     let runtime_ptr = read_runtime_pointer_info();
-    let py_exe = NativeControlDaemon::resolve_python_exe();
-    let python_available = py_exe.is_some();
 
     let mut hints: Vec<RawHint> = Vec::new();
     let mut blocked_actions: Map<String, Value> = Map::new();
@@ -766,11 +763,7 @@ pub fn build_agent_brief(vault: &Path, paper_key: Option<&str>) -> Value {
         read_vector_status(&clean_vault, conn_opt.as_ref());
 
     let safe_read = config_ok && db_exists;
-    let safe_write = config_ok
-        && db_exists
-        && python_available
-        && logs_writable
-        && exclusive_barrier.is_none();
+    let safe_write = config_ok && db_exists && logs_writable && exclusive_barrier.is_none();
     let fts_search = safe_read;
 
     if db_corrupt {
@@ -828,23 +821,6 @@ pub fn build_agent_brief(vault: &Path, paper_key: Option<&str>) -> Value {
             "barrier.exclusive_active",
             format!("Vault 正在执行独占升级切换 ({barrier})，写操作暂时锁定。"),
             None,
-        );
-    }
-
-    if !python_available {
-        for act in ["ocr", "sync", "embed", "annotate_batch", "memory_refine", "write_log"] {
-            blocked_actions.insert(
-                act.into(),
-                json!("Python compute worker not installed; native FTS5 read/search still works."),
-            );
-        }
-        push_hint(
-            &mut hints,
-            1,
-            "warn",
-            "runtime.python_missing",
-            "Python 计算引擎尚未安装：原生搜索与库查询可用，但 OCR / 同步 / 批注 / 记忆卡写入不可用。",
-            Some("paperforge-daemon install-runtime".to_string()),
         );
     }
 
@@ -1075,8 +1051,8 @@ pub fn build_agent_brief(vault: &Path, paper_key: Option<&str>) -> Value {
         json!({
             "daemon_version": PF_VERSION,
             "daemon_alive": daemon_alive,
-            "python_worker_available": python_available,
-            "python_exe": py_exe.map(|p| Value::String(p.to_string_lossy().into_owned())).unwrap_or(Value::Null),
+            "python_worker_available": false,
+            "python_exe": Value::Null,
             "pointer": runtime_ptr,
             "active_jobs": active_jobs,
             "exclusive_barrier": exclusive_barrier,
@@ -1157,6 +1133,7 @@ pub fn query_library_filtered(vault: &Path, args: &Value) -> Value {
     };
     let domain_f = opt_str("domain");
     let col_f = opt_str("collection");
+    let org_folder_f = opt_str("org_folder");
     let ocr_f = opt_str("ocr_status");
     let deep_f = opt_str("deep_reading_status");
     let query_f = opt_str("query");
@@ -1199,6 +1176,32 @@ pub fn query_library_filtered(vault: &Path, args: &Value) -> Value {
                 })
                 .unwrap_or(false);
             if !cols {
+                continue;
+            }
+        }
+        if let Some(ref of) = org_folder_f {
+            let prefix = format!("{of}/");
+            let path_hit = row
+                .get("projects")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter().any(|x| {
+                        let s = x.as_str().unwrap_or("").to_lowercase();
+                        s == *of
+                            || s.starts_with(&prefix)
+                            || s.rsplit('/').next().is_some_and(|leaf| leaf == *of)
+                    })
+                })
+                .unwrap_or(false);
+            let id_hit = row
+                .get("org_folder_ids")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .any(|x| x.as_str().unwrap_or("").to_lowercase() == *of)
+                })
+                .unwrap_or(false);
+            if !path_hit && !id_hit {
                 continue;
             }
         }

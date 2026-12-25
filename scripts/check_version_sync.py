@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""Version consistency gate script.
+"""Version consistency gate script (Zero-Python Rust Core layout).
 
 Checks that all version declarations across the codebase match
-the canonical version in paperforge.__version__.
+the canonical version in ``paperforge/plugin/manifest.json``.
 
 Declaration locations checked:
-1. paperforge/__init__.py (source of truth)
-2. paperforge/plugin/manifest.json
-3. paperforge/plugin/versions.json
-4. pyproject.toml (dynamic version config)
-5. paperforge/plugin/main.js (version fallback strings)
+1. paperforge/plugin/manifest.json (canonical source of truth)
+2. manifest.json (root Obsidian plugin manifest)
+3. paperforge/plugin/versions.json & versions.json
+4. crates/paperforge-daemon/Cargo.toml
+5. paperforge/plugin/package.json
+6. package.json (root)
+7. paperforge/plugin/main.js (version fallback strings, when built)
 
 Exit code: 0 if all match, 1 if any mismatch.
 """
@@ -25,54 +27,35 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 def get_canonical_version() -> str:
-    """Read version from paperforge.__init__."""
-    init_path = REPO_ROOT / "paperforge" / "__init__.py"
-    content = init_path.read_text(encoding="utf-8")
-    m = re.search(r'__version__\s*=\s*"([^"]+)"', content)
-    if not m:
-        print("[FAIL] Cannot parse __version__ from paperforge/__init__.py")
+    """Read canonical version from paperforge/plugin/manifest.json."""
+    manifest_path = REPO_ROOT / "paperforge" / "plugin" / "manifest.json"
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, FileNotFoundError) as exc:
+        print(f"[FAIL] Cannot read paperforge/plugin/manifest.json: {exc}")
         sys.exit(1)
-    return m.group(1)
+    ver = data.get("version") if isinstance(data, dict) else None
+    if not isinstance(ver, str) or not ver.strip():
+        print("[FAIL] Missing or invalid 'version' in paperforge/plugin/manifest.json")
+        sys.exit(1)
+    return ver.strip()
 
 
-def check_init(canonical: str) -> list[str]:
-    errors = []
-    init_path = REPO_ROOT / "paperforge" / "__init__.py"
-    content = init_path.read_text(encoding="utf-8")
-    m = re.search(r'__version__\s*=\s*"([^"]+)"', content)
-    if m and m.group(1) != canonical:
-        errors.append(f'  paperforge/__init__.py: __version__ = "{m.group(1)}" (expected "{canonical}")')
-    return errors
-
-
-def check_plugin_manifest(canonical: str) -> list[str]:
-    errors = []
-    path = REPO_ROOT / "paperforge" / "plugin" / "manifest.json"
+def check_json_version(rel_path: str, canonical: str) -> list[str]:
+    errors: list[str] = []
+    path = REPO_ROOT / rel_path
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        ver = data.get("version")
+        ver = data.get("version") if isinstance(data, dict) else None
         if ver != canonical:
-            errors.append(f'  paperforge/plugin/manifest.json: version = "{ver}" (expected "{canonical}")')
-    except (json.JSONDecodeError, FileNotFoundError) as e:
-        errors.append(f"  paperforge/plugin/manifest.json: failed to read — {e}")
-    return errors
-
-
-def check_root_manifest(canonical: str) -> list[str]:
-    errors = []
-    path = REPO_ROOT / "manifest.json"
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        ver = data.get("version")
-        if ver != canonical:
-            errors.append(f'  manifest.json: version = "{ver}" (expected "{canonical}")')
-    except (json.JSONDecodeError, FileNotFoundError) as e:
-        errors.append(f"  manifest.json: failed to read — {e}")
+            errors.append(f'  {rel_path}: version = "{ver}" (expected "{canonical}")')
+    except (json.JSONDecodeError, FileNotFoundError) as exc:
+        errors.append(f"  {rel_path}: failed to read — {exc}")
     return errors
 
 
 def check_versions_json(canonical: str) -> list[str]:
-    errors = []
+    errors: list[str] = []
     plugin_path = REPO_ROOT / "paperforge" / "plugin" / "versions.json"
     root_path = REPO_ROOT / "versions.json"
     plugin_data = None
@@ -81,35 +64,38 @@ def check_versions_json(canonical: str) -> list[str]:
         plugin_data = json.loads(plugin_path.read_text(encoding="utf-8"))
         if canonical not in plugin_data:
             errors.append(f'  paperforge/plugin/versions.json: missing entry for version "{canonical}"')
-    except (json.JSONDecodeError, FileNotFoundError) as e:
-        errors.append(f"  paperforge/plugin/versions.json: failed to read — {e}")
+    except (json.JSONDecodeError, FileNotFoundError) as exc:
+        errors.append(f"  paperforge/plugin/versions.json: failed to read — {exc}")
     try:
         root_data = json.loads(root_path.read_text(encoding="utf-8"))
         if canonical not in root_data:
             errors.append(f'  versions.json: missing entry for version "{canonical}"')
-    except (json.JSONDecodeError, FileNotFoundError) as e:
-        errors.append(f"  versions.json: failed to read — {e}")
+    except (json.JSONDecodeError, FileNotFoundError) as exc:
+        errors.append(f"  versions.json: failed to read — {exc}")
     if plugin_data is not None and root_data is not None and plugin_data != root_data:
         errors.append("  versions.json (root) disagrees with paperforge/plugin/versions.json")
     return errors
 
 
-def check_pyproject_toml() -> list[str]:
-    errors = []
-    path = REPO_ROOT / "pyproject.toml"
-    if not path.exists():
-        errors.append("  pyproject.toml: not found")
+def check_rust_daemon(canonical: str) -> list[str]:
+    errors: list[str] = []
+    cargo_path = REPO_ROOT / "crates" / "paperforge-daemon" / "Cargo.toml"
+    if not cargo_path.exists():
+        errors.append("  crates/paperforge-daemon/Cargo.toml: not found")
         return errors
-    content = path.read_text(encoding="utf-8")
-    if 'dynamic = ["version"]' not in content:
-        errors.append('  pyproject.toml: missing dynamic = ["version"]')
-    if 'version = {attr = "paperforge.__version__"}' not in content:
-        errors.append("  pyproject.toml: missing version attr reference")
+    content = cargo_path.read_text(encoding="utf-8")
+    m = re.search(r'^version\s*=\s*"([^"]+)"', content, re.MULTILINE)
+    if not m:
+        errors.append("  crates/paperforge-daemon/Cargo.toml: missing package version")
+    elif m.group(1) != canonical:
+        errors.append(
+            f'  crates/paperforge-daemon/Cargo.toml: version = "{m.group(1)}" (expected "{canonical}")'
+        )
     return errors
 
 
 def check_main_js(canonical: str) -> list[str]:
-    errors = []
+    errors: list[str] = []
     path = REPO_ROOT / "paperforge" / "plugin" / "main.js"
     if not path.exists():
         # Built at release/CI time (untracked per Obsidian community guidelines).
@@ -133,34 +119,18 @@ def check_main_js(canonical: str) -> list[str]:
     return errors
 
 
-def check_rust_daemon(canonical: str) -> list[str]:
-    errors = []
-    cargo_path = REPO_ROOT / "crates" / "paperforge-daemon" / "Cargo.toml"
-    if not cargo_path.exists():
-        return errors
-    content = cargo_path.read_text(encoding="utf-8")
-    m = re.search(r'^version\s*=\s*"([^"]+)"', content, re.MULTILINE)
-    if not m:
-        errors.append("  crates/paperforge-daemon/Cargo.toml: missing package version")
-    elif m.group(1) != canonical:
-        errors.append(
-            f'  crates/paperforge-daemon/Cargo.toml: version = "{m.group(1)}" (expected "{canonical}")'
-        )
-    return errors
-
-
 def main() -> int:
     canonical = get_canonical_version()
     print(f"Canonical version: {canonical}")
     print()
 
     checks: list[tuple[str, list[str]]] = [
-        ("paperforge/__init__.py", check_init(canonical)),
-        ("paperforge/plugin/manifest.json", check_plugin_manifest(canonical)),
-        ("manifest.json", check_root_manifest(canonical)),
-        ("paperforge/plugin/versions.json", check_versions_json(canonical)),
-        ("pyproject.toml (dynamic version config)", check_pyproject_toml()),
+        ("paperforge/plugin/manifest.json", check_json_version("paperforge/plugin/manifest.json", canonical)),
+        ("manifest.json", check_json_version("manifest.json", canonical)),
+        ("paperforge/plugin/versions.json & versions.json", check_versions_json(canonical)),
         ("crates/paperforge-daemon/Cargo.toml", check_rust_daemon(canonical)),
+        ("paperforge/plugin/package.json", check_json_version("paperforge/plugin/package.json", canonical)),
+        ("package.json", check_json_version("package.json", canonical)),
         ("paperforge/plugin/main.js (fallback strings)", check_main_js(canonical)),
     ]
 

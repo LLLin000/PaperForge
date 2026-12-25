@@ -91,6 +91,14 @@ export function formatHumanError(
     return t("err_human_config_migration_required");
   }
   if (
+    lower.includes("api key not configured") ||
+    lower.includes("api_key_not_configured") ||
+    lower.includes("missing api key") ||
+    lower.includes("no api key")
+  ) {
+    return t("err_human_api_key_missing");
+  }
+  if (
     lower.includes("401") ||
     lower.includes("unauthorized") ||
     lower.includes("invalid_api_key") ||
@@ -108,7 +116,20 @@ export function formatHumanError(
   ) {
     return t("err_human_quota_exceeded");
   }
-  if (lower.includes("404") || lower.includes("model_not_found")) {
+  const namedModelMatch = concise.match(
+    /model\s+['"`“]([^'"`”\n]{1,80})['"`”]\s+(?:not\s+found|does\s+not\s+exist)/i
+  );
+  if (namedModelMatch?.[1]) {
+    return t("err_human_model_not_found_named").replace(
+      "{model}",
+      namedModelMatch[1].trim()
+    );
+  }
+  if (
+    lower.includes("404") ||
+    lower.includes("model_not_found") ||
+    /model\b.*not\s+found/i.test(concise)
+  ) {
     return t("err_human_model_not_found");
   }
   if (
@@ -118,12 +139,21 @@ export function formatHumanError(
     return t("err_human_local_timeout");
   }
   if (
+    lower.includes("os error 10061") ||
+    lower.includes("actively refused") ||
+    (lower.includes("tcp connect error") && lower.includes("10061"))
+  ) {
+    return t("err_human_local_conn_refused");
+  }
+  if (
     lower.includes("etimedout") ||
     lower.includes("timed out") ||
     lower.includes("timeout") ||
     lower.includes("econnrefused") ||
     lower.includes("enotfound") ||
     lower.includes("econnreset") ||
+    lower.includes("os error 10060") ||
+    lower.includes("os error 10054") ||
     lower.includes("network") ||
     lower.includes("connectionerror") ||
     lower.includes("failed to fetch")

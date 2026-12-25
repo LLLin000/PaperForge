@@ -277,6 +277,208 @@ pub fn load_existing_embed_unit_ids(embed_db_path: &Path) -> (HashSet<String>, S
     (ids, provider)
 }
 
+/// Canonical `source_kind` for pre-OCR Day-1 Title+Abstract vector units.
+pub const METADATA_ABSTRACT_SOURCE_KIND: &str = "metadata_abstract";
+/// Canonical `unit_id` suffix for pre-OCR Day-1 Title+Abstract vector units (`<KEY>:meta_abstract`).
+pub const METADATA_ABSTRACT_UNIT_SUFFIX: &str = ":meta_abstract";
+
+/// Canonical synthetic `unit_id` for pre-OCR Title+Abstract vector chunks.
+pub fn metadata_abstract_unit_id(zotero_key: &str) -> String {
+    format!("{zotero_key}{METADATA_ABSTRACT_UNIT_SUFFIX}")
+}
+
+/// Return `true` when `unit_id` identifies a pre-OCR `:meta_abstract` chunk.
+pub fn is_metadata_abstract_unit_id(unit_id: &str) -> bool {
+    unit_id.ends_with(METADATA_ABSTRACT_UNIT_SUFFIX)
+}
+
+/// Build clean `Title + Authors + Journal + Abstract` text for Day-1 local ONNX search,
+/// matching `paperforge/embedding/builder.py::format_metadata_abstract_text`.
+pub fn format_metadata_abstract_text(entry: &Value) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let str_field = |k: &str| {
+        entry
+            .get(k)
+            .and_then(|v| match v {
+                Value::String(s) => Some(s.trim().to_string()),
+                Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            })
+            .filter(|s| !s.is_empty())
+    };
+
+    if let Some(title) = str_field("title") {
+        parts.push(format!("Title: {title}"));
+    }
+
+    let mut authors: Vec<String> = Vec::new();
+    if let Some(arr) = entry.get("authors").and_then(Value::as_array) {
+        for a in arr {
+            if let Some(s) = a.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                authors.push(s.to_string());
+            }
+        }
+    } else if let Some(raw_str) = entry
+        .get("authors")
+        .or_else(|| entry.get("authors_json"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(raw_str) {
+            for a in arr {
+                if let Some(s) = a.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    authors.push(s.to_string());
+                }
+            }
+        } else {
+            authors.push(raw_str.to_string());
+        }
+    }
+    if authors.is_empty() {
+        if let Some(fa) = str_field("first_author") {
+            authors.push(fa);
+        }
+    }
+    if !authors.is_empty() {
+        let joined = authors.iter().take(8).cloned().collect::<Vec<_>>().join(", ");
+        parts.push(format!("Authors: {joined}"));
+    }
+
+    let journal = str_field("journal");
+    let year = str_field("year");
+    match (journal, year) {
+        (Some(j), Some(y)) => parts.push(format!("Journal: {j} ({y})")),
+        (Some(j), None) => parts.push(format!("Journal: {j}")),
+        (None, Some(y)) => parts.push(format!("Year: {y}")),
+        (None, None) => {}
+    }
+
+    if let Some(abs) = str_field("abstract") {
+        parts.push(format!("Abstract: {abs}"));
+    }
+
+    parts.join("\n").trim().to_string()
+}
+
+/// Remove superseded `<KEY>:meta_abstract` placeholder rows from `embed.db` for papers
+/// that now have real OCR `body` or `object` vector units persisted in `embed.db`.
+/// Fail-soft: returns the count of deleted rows (0 if DB is absent/locked/unmodified).
+pub fn prune_superseded_meta_abstract_units(
+    embed_db_path: &Path,
+    ocr_paper_ids: &HashSet<String>,
+) -> usize {
+    if ocr_paper_ids.is_empty() || !embed_db_path.is_file() {
+        return 0;
+    }
+    let Ok(mut conn) = rusqlite::Connection::open(embed_db_path) else {
+        return 0;
+    };
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(5_000));
+    if !crate::query_ops::table_exists(&conn, "units") {
+        return 0;
+    }
+    let Ok(tx) = conn.transaction() else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for paper_id in ocr_paper_ids {
+        let pid = paper_id.trim();
+        if pid.is_empty() {
+            continue;
+        }
+        let meta_uid = metadata_abstract_unit_id(pid);
+        let has_real_ocr: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM units \
+                 WHERE doc_id = ?1 AND unit_id <> ?2 AND unit_id <> '' \
+                   AND vector IS NOT NULL AND dim > 0",
+                rusqlite::params![pid, meta_uid],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if has_real_ocr > 0 {
+            if let Ok(n) = tx.execute(
+                "DELETE FROM units WHERE doc_id = ?1 AND unit_id = ?2",
+                rusqlite::params![pid, meta_uid],
+            ) {
+                removed = removed.saturating_add(n);
+            }
+        }
+    }
+    if removed > 0 && tx.commit().is_err() {
+        return 0;
+    }
+    removed
+}
+
+fn query_ocr_paper_ids_in_pf_db(conn: &rusqlite::Connection) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for table in ["body_units", "object_units"] {
+        if !crate::query_ops::table_exists(conn, table) {
+            continue;
+        }
+        let sql = format!("SELECT DISTINCT paper_id FROM {table} WHERE indexable != 0");
+        if let Ok(mut stmt) = conn.prepare(&sql) {
+            if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                for pid in rows.flatten() {
+                    let t = pid.trim();
+                    if !t.is_empty() {
+                        out.insert(t.to_string());
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn load_embed_db_meta_abstract_state(
+    embed_db_path: &Path,
+) -> (HashSet<String>, HashMap<String, Option<String>>) {
+    let mut ocr_docs = HashSet::new();
+    let mut meta_units: HashMap<String, Option<String>> = HashMap::new();
+    if !embed_db_path.is_file() {
+        return (ocr_docs, meta_units);
+    }
+    let Some(conn) = crate::query_ops::open_readonly_db(embed_db_path) else {
+        return (ocr_docs, meta_units);
+    };
+    if !crate::query_ops::table_exists(&conn, "units") {
+        return (ocr_docs, meta_units);
+    }
+    let cols: HashSet<String> = crate::query_ops::table_columns(&conn, "units")
+        .into_iter()
+        .collect();
+    let has_text = cols.contains("text");
+    let sql = if has_text {
+        "SELECT unit_id, doc_id, text FROM units WHERE unit_id <> '' AND doc_id <> '' AND vector IS NOT NULL AND dim > 0"
+    } else {
+        "SELECT unit_id, doc_id, NULL FROM units WHERE unit_id <> '' AND doc_id <> '' AND vector IS NOT NULL AND dim > 0"
+    };
+    if let Ok(mut stmt) = conn.prepare(sql) {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0).unwrap_or_default(),
+                r.get::<_, String>(1).unwrap_or_default(),
+                r.get::<_, Option<String>>(2).unwrap_or(None),
+            ))
+        }) {
+            for (uid, doc_id, text_opt) in rows.flatten() {
+                if uid.is_empty() || doc_id.is_empty() {
+                    continue;
+                }
+                if is_metadata_abstract_unit_id(&uid) {
+                    meta_units.insert(uid, text_opt);
+                } else {
+                    ocr_docs.insert(doc_id);
+                }
+            }
+        }
+    }
+    (ocr_docs, meta_units)
+}
+
 fn default_models_dir() -> Option<PathBuf> {
     if let Ok(root) = std::env::var("PAPERFORGE_MODELS_DIR") {
         let trimmed = root.trim();
@@ -1215,9 +1417,16 @@ impl EmbedBridge {
             }
         }
 
-        // Fast-path: nothing pending — still sync lineage/build_state so restarts stay no-op.
+        // Fast-path: nothing pending — still prune any leftover :meta_abstract for OCR'd papers
+        // and sync lineage/build_state so restarts stay no-op.
         if total_units == 0 {
+            let ocr_papers = query_ocr_paper_ids_in_pf_db(&conn);
+            let filtered_ocr: HashSet<String> = match key_filter {
+                Some(ref f) => ocr_papers.into_iter().filter(|k| f.contains(k)).collect(),
+                None => ocr_papers,
+            };
             drop(conn);
+            let pruned_meta = prune_superseded_meta_abstract_units(&embed_db, &filtered_ocr);
             let after_snap = read_embed_db_coverage_from_path(&embed_db);
             let lineage_updated =
                 sync_paperforge_embed_state_after_run(vault, &after_snap).unwrap_or(0);
@@ -1228,6 +1437,7 @@ impl EmbedBridge {
                 "pending_units": 0,
                 "indexed_papers": 0,
                 "stale_papers_reembedded": stale_papers_reembedded,
+                "pruned_meta_abstract_units": pruned_meta,
                 "lineage_updated": lineage_updated,
                 "auto_upgraded_from_hash": auto_upgrade_from_hash,
                 "db_path": embed_db_str,
@@ -1504,7 +1714,13 @@ impl EmbedBridge {
         if indexed_units == 0 {
             on_progress(0, 0, "");
         }
+        let mut papers_to_prune = query_ocr_paper_ids_in_pf_db(&conn);
+        papers_to_prune.extend(indexed_papers.iter().cloned());
+        if let Some(ref f) = key_filter {
+            papers_to_prune.retain(|k| f.contains(k));
+        }
         drop(conn);
+        let pruned_meta = prune_superseded_meta_abstract_units(&embed_db, &papers_to_prune);
         let after_snap = read_embed_db_coverage_from_path(&embed_db);
         let lineage_updated =
             sync_paperforge_embed_state_after_run(vault, &after_snap).unwrap_or(0);
@@ -1515,6 +1731,7 @@ impl EmbedBridge {
             "pending_units": total_units,
             "indexed_papers": indexed_papers.len(),
             "stale_papers_reembedded": stale_papers_reembedded,
+            "pruned_meta_abstract_units": pruned_meta,
             "lineage_updated": lineage_updated,
             "auto_upgraded_from_hash": auto_upgrade_from_hash,
             "db_path": embed_db_str,
@@ -1529,6 +1746,220 @@ impl EmbedBridge {
             "force_rebuild": effective_force,
         }))
     }
+
+    /// Fail-soft Day-1 local ONNX `:meta_abstract` embedding hook for `sync`.
+    ///
+    /// Runs ONLY when:
+    /// 1. `vector_db_provider_type == "onnx_local"` (respecting `VECTOR_DB_PROVIDER_TYPE` env override),
+    /// 2. The local `potion-multilingual-128M` / model2vec model directory is installed on disk, AND
+    /// 3. The standalone `paperforge-embed` binary is available.
+    ///
+    /// Embeds `Title + Authors + Journal + Abstract` as `<KEY>:meta_abstract`
+    /// (`source_kind = "metadata_abstract"`) into `embed.db` for papers that do
+    /// not yet have full OCR `body_units`/`object_units`. Skips cleanly on cloud
+    /// providers or missing model/binary, and never fails `sync`.
+    pub fn sync_embed_metadata_abstracts_local(
+        &self,
+        vault: &Path,
+        cfg_doc: &Value,
+        items: &[Value],
+    ) -> Value {
+        let provider_type = std::env::var("VECTOR_DB_PROVIDER_TYPE")
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                cfg_doc
+                    .get("vector_db_provider_type")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_default();
+        if provider_type != "onnx_local" {
+            return json!({
+                "skipped": true,
+                "reason": "not_onnx_local",
+                "embedded": 0,
+                "reused": 0,
+                "skipped_ocr": 0,
+            });
+        }
+
+        if self.resolve_command().is_none() {
+            return json!({
+                "skipped": true,
+                "reason": "embed_binary_missing",
+                "embedded": 0,
+                "reused": 0,
+                "skipped_ocr": 0,
+            });
+        }
+
+        let model_dir_opt = resolve_default_model_dir();
+        let resolved_provider = resolve_default_embed_provider(model_dir_opt.as_deref());
+        let (Some(model_dir), Some(embed_provider)) = (model_dir_opt, resolved_provider) else {
+            return json!({
+                "skipped": true,
+                "reason": "model_not_ready",
+                "embedded": 0,
+                "reused": 0,
+                "skipped_ocr": 0,
+            });
+        };
+
+        if items.is_empty() {
+            return json!({
+                "skipped": true,
+                "reason": "no_items",
+                "embedded": 0,
+                "reused": 0,
+                "skipped_ocr": 0,
+            });
+        }
+
+        let pf_db = crate::query_ops::resolve_engine_dir(vault)
+            .join("indexes")
+            .join("paperforge.db");
+        let ocr_pf_papers: HashSet<String> = crate::query_ops::open_readonly_db(&pf_db)
+            .map(|c| query_ocr_paper_ids_in_pf_db(&c))
+            .unwrap_or_default();
+
+        let embed_db = resolve_embed_db_path(vault);
+        if let Some(parent) = embed_db.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let (ocr_embed_docs, existing_meta_units) = load_embed_db_meta_abstract_state(&embed_db);
+
+        let mut pending: Vec<Value> = Vec::new();
+        let mut reused = 0usize;
+        let mut skipped_ocr = 0usize;
+
+        for entry in items {
+            let Some(key) = entry
+                .get("zotero_key")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if ocr_pf_papers.contains(key) || ocr_embed_docs.contains(key) {
+                skipped_ocr = skipped_ocr.saturating_add(1);
+                continue;
+            }
+            let text = format_metadata_abstract_text(entry);
+            if text.is_empty() {
+                continue;
+            }
+            let uid = metadata_abstract_unit_id(key);
+            if let Some(stored_text_opt) = existing_meta_units.get(&uid) {
+                let unchanged = match stored_text_opt {
+                    Some(stored) => stored == &text,
+                    None => true,
+                };
+                if unchanged {
+                    reused = reused.saturating_add(1);
+                    continue;
+                }
+            }
+            let s = |k: &str| {
+                entry
+                    .get(k)
+                    .and_then(|v| match v {
+                        Value::String(st) => Some(st.trim().to_string()),
+                        Value::Number(n) => Some(n.to_string()),
+                        _ => None,
+                    })
+                    .unwrap_or_default()
+            };
+            pending.push(json!({
+                "doc_id": key,
+                "unit_id": uid,
+                "kind": "body",
+                "section_path": "Title & Abstract",
+                "page": 1,
+                "block_id": "",
+                "text": text,
+                "metadata": {
+                    "title": s("title"),
+                    "year": s("year"),
+                    "first_author": s("first_author"),
+                    "journal": s("journal"),
+                    "domain": s("domain"),
+                    "paper_id": key,
+                    "page": 1,
+                    "unit_id": metadata_abstract_unit_id(key),
+                    "unit_kind": METADATA_ABSTRACT_SOURCE_KIND,
+                    "source_kind": METADATA_ABSTRACT_SOURCE_KIND,
+                },
+            }));
+        }
+
+        if pending.is_empty() {
+            return json!({
+                "skipped": false,
+                "embedded": 0,
+                "reused": reused,
+                "skipped_ocr": skipped_ocr,
+            });
+        }
+
+        let embed_db_str = embed_db.to_string_lossy().into_owned();
+        let model_dir_str = model_dir.to_string_lossy().into_owned();
+        let mut embedded = 0usize;
+
+        for chunk in pending.chunks(EMBED_BATCH_SIZE) {
+            let mut req = Map::new();
+            req.insert("db".to_string(), Value::String(embed_db_str.clone()));
+            req.insert("units".to_string(), Value::Array(chunk.to_vec()));
+            req.insert("model_dir".to_string(), Value::String(model_dir_str.clone()));
+            req.insert(
+                "provider".to_string(),
+                Value::String(embed_provider.to_string()),
+            );
+            let resp = self.handle_index(&Value::Object(req));
+            if resp.get("ok").and_then(Value::as_bool) != Some(true) {
+                let reason = resp
+                    .get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("embed_failed");
+                return json!({
+                    "skipped": true,
+                    "reason": reason,
+                    "embedded": embedded,
+                    "reused": reused,
+                    "skipped_ocr": skipped_ocr,
+                });
+            }
+            embedded = embedded.saturating_add(chunk.len());
+        }
+
+        let after_snap = read_embed_db_coverage_from_path(&embed_db);
+        let _ = sync_paperforge_embed_state_after_run(vault, &after_snap);
+
+        json!({
+            "skipped": false,
+            "embedded": embedded,
+            "reused": reused,
+            "skipped_ocr": skipped_ocr,
+            "db_path": embed_db_str,
+        })
+    }
+}
+
+/// One-shot fail-soft Day-1 local ONNX `:meta_abstract` embed hook for CLI `sync`.
+/// Shuts down its temporary warm bridge before returning so no child process is leaked.
+pub fn sync_embed_metadata_abstracts_local_fail_soft(
+    vault: &Path,
+    cfg_doc: &Value,
+    items: &[Value],
+) -> Value {
+    let bridge = EmbedBridge::new_managed();
+    let res = bridge.sync_embed_metadata_abstracts_local(vault, cfg_doc, items);
+    bridge.shutdown();
+    res
 }
 
 #[cfg(test)]
@@ -2226,6 +2657,257 @@ for line in sys.stdin:
         assert!(!seen_provider.exists(), "must not re-invoke embed after upgrade");
 
         bridge.shutdown();
+        if let Some(v) = old_md {
+            std::env::set_var("PAPERFORGE_EMBED_MODEL_DIR", v);
+        } else {
+            std::env::remove_var("PAPERFORGE_EMBED_MODEL_DIR");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_metadata_abstract_text_builds_canonical_fields() {
+        let txt = format_metadata_abstract_text(&json!({
+            "title": "Electrical Stimulation for Cartilage Repair",
+            "authors": ["Wei Lin", "Jane Doe"],
+            "journal": "Bioactive Materials",
+            "year": "2025",
+            "abstract": "Pulsed electrical stimulation enhances chondrogenesis."
+        }));
+        assert_eq!(
+            txt,
+            "Title: Electrical Stimulation for Cartilage Repair\n\
+             Authors: Wei Lin, Jane Doe\n\
+             Journal: Bioactive Materials (2025)\n\
+             Abstract: Pulsed electrical stimulation enhances chondrogenesis."
+        );
+        assert_eq!(metadata_abstract_unit_id("KEY00001"), "KEY00001:meta_abstract");
+        assert!(is_metadata_abstract_unit_id("KEY00001:meta_abstract"));
+        assert!(!is_metadata_abstract_unit_id("KEY00001:b0"));
+    }
+
+    #[test]
+    fn sync_embed_metadata_abstracts_skips_cloud_provider_and_missing_model() {
+        let _env_guard = crate::platform::env_test_lock();
+        let dir = make_temp_dir("meta-skip");
+        let old_vt = std::env::var_os("VECTOR_DB_PROVIDER_TYPE");
+        let old_md = std::env::var_os("PAPERFORGE_EMBED_MODEL_DIR");
+        let old_fd = std::env::var_os("PAPERFORGE_FAST_EMBED_DIR");
+        let old_mdir = std::env::var_os("PAPERFORGE_MODELS_DIR");
+        std::env::remove_var("VECTOR_DB_PROVIDER_TYPE");
+        std::env::set_var("PAPERFORGE_EMBED_MODEL_DIR", dir.join("missing-model"));
+        std::env::remove_var("PAPERFORGE_FAST_EMBED_DIR");
+        std::env::set_var("PAPERFORGE_MODELS_DIR", dir.join("empty-models"));
+
+        let bridge = EmbedBridge::with_command(PathBuf::from("/bin/true"), Vec::new());
+        let items = vec![json!({
+            "zotero_key": "P1",
+            "title": "Cloud Paper",
+            "abstract": "Should skip on cloud provider."
+        })];
+
+        // 1. Cloud provider -> skipped cleanly
+        let r_cloud = bridge.sync_embed_metadata_abstracts_local(
+            &dir,
+            &json!({ "vector_db_provider_type": "openai_sdk" }),
+            &items,
+        );
+        assert_eq!(r_cloud["skipped"], true);
+        assert_eq!(r_cloud["reason"], "not_onnx_local");
+        assert_eq!(r_cloud["embedded"], 0);
+
+        // 2. onnx_local with missing model weights -> skipped cleanly
+        let r_nomodel = bridge.sync_embed_metadata_abstracts_local(
+            &dir,
+            &json!({ "vector_db_provider_type": "onnx_local" }),
+            &items,
+        );
+        assert_eq!(r_nomodel["skipped"], true);
+        assert_eq!(r_nomodel["reason"], "model_not_ready");
+        assert_eq!(r_nomodel["embedded"], 0);
+
+        // Restore env
+        for (k, v) in [
+            ("VECTOR_DB_PROVIDER_TYPE", old_vt),
+            ("PAPERFORGE_EMBED_MODEL_DIR", old_md),
+            ("PAPERFORGE_FAST_EMBED_DIR", old_fd),
+            ("PAPERFORGE_MODELS_DIR", old_mdir),
+        ] {
+            if let Some(val) = v {
+                std::env::set_var(k, val);
+            } else {
+                std::env::remove_var(k);
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn day1_meta_abstract_embeds_reuses_skips_ocr_and_prunes_on_full_ocr_embed() {
+        let _env_guard = crate::platform::env_test_lock();
+        let Some(py) = find_python() else {
+            eprintln!("skipping day1 meta_abstract test: python not found");
+            return;
+        };
+        let dir = make_temp_dir("meta-lifecycle");
+        let mdir = dir.join("potion-multilingual-128M");
+        fs::create_dir_all(&mdir).unwrap();
+        fs::write(mdir.join("embeddings.fp16.npy"), b"ok").unwrap();
+
+        let indexes = dir.join(".paperforge").join("indexes");
+        fs::create_dir_all(&indexes).unwrap();
+        let pf_db = indexes.join("paperforge.db");
+        let conn = rusqlite::Connection::open(&pf_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE papers (zotero_key TEXT PRIMARY KEY, title TEXT, year TEXT, first_author TEXT, journal TEXT, domain TEXT);
+             CREATE TABLE body_units (unit_id TEXT PRIMARY KEY, paper_id TEXT, section_path TEXT, unit_text TEXT, page_span_json TEXT, block_span_json TEXT, indexable INTEGER);
+             CREATE TABLE object_units (unit_id TEXT PRIMARY KEY, paper_id TEXT, section_path TEXT, object_label TEXT, caption_text TEXT, nearby_body_text TEXT, page_span_json TEXT, block_span_json TEXT, indexable INTEGER);
+             INSERT INTO papers VALUES ('P_NEW','Hydrogel Cartilage','2025','Lin','Biomaterials','Ortho');
+             INSERT INTO papers VALUES ('P_KEEP','Piezoelectric Scaffold','2025','Chen','Nature','Ortho');
+             INSERT INTO papers VALUES ('P_OCR','Already OCR Paper','2024','Smith','Science','Ortho');
+             INSERT INTO body_units VALUES ('P_OCR:b0','P_OCR','Intro','Full OCR body text','[1]','[\"b0\"]',1);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let old_vt = std::env::var_os("VECTOR_DB_PROVIDER_TYPE");
+        let old_md = std::env::var_os("PAPERFORGE_EMBED_MODEL_DIR");
+        std::env::remove_var("VECTOR_DB_PROVIDER_TYPE");
+        std::env::set_var("PAPERFORGE_EMBED_MODEL_DIR", &mdir);
+
+        let sent_log = dir.join("sent.jsonl");
+        let script = dir.join("mock_meta_embed.py");
+        let body = format!(
+            r#"import json, sqlite3, sys
+log_path = r"{}"
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    op = req.get("op")
+    rid = req.get("id")
+    if op == "shutdown":
+        print(json.dumps({{"id": rid, "status": "succeeded", "data": {{"shutdown": True}}}}), flush=True)
+        break
+    if op == "index":
+        db = req.get("db")
+        units_list = req.get("units") or []
+        c = sqlite3.connect(db)
+        c.execute("CREATE TABLE IF NOT EXISTS index_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        c.execute("CREATE TABLE IF NOT EXISTS units (unit_id TEXT PRIMARY KEY, doc_id TEXT NOT NULL, kind TEXT NOT NULL, text TEXT, vector BLOB, dim INTEGER NOT NULL DEFAULT 0)")
+        c.execute("INSERT OR REPLACE INTO index_meta VALUES ('provider', ?)", (req.get("provider", "model2vec"),))
+        c.execute("INSERT OR REPLACE INTO index_meta VALUES ('model', 'potion-multilingual-128M')")
+        with open(log_path, "a", encoding="utf-8") as f:
+            for u in units_list:
+                f.write(json.dumps(u) + "\n")
+                c.execute(
+                    "INSERT OR REPLACE INTO units (unit_id, doc_id, kind, text, vector, dim) VALUES (?, ?, ?, ?, ?, ?)",
+                    (u["unit_id"], u["doc_id"], u.get("kind", "body"), u.get("text", ""), b"\x01\x02\x03\x04", 256),
+                )
+        c.commit()
+        c.close()
+        print(json.dumps({{"id": rid, "status": "succeeded", "data": {{"count": len(units_list), "provider": "model2vec"}}}}), flush=True)
+"#,
+            sent_log.to_string_lossy()
+        );
+        fs::write(&script, body).unwrap();
+        let bridge = EmbedBridge::with_command(
+            PathBuf::from(py),
+            vec![script.to_string_lossy().into_owned()],
+        );
+
+        let items = vec![
+            json!({
+                "zotero_key": "P_NEW",
+                "title": "Hydrogel Cartilage",
+                "authors": ["Lin Wei"],
+                "journal": "Biomaterials",
+                "year": "2025",
+                "abstract": "Electrically conductive hydrogel for cartilage repair."
+            }),
+            json!({
+                "zotero_key": "P_KEEP",
+                "title": "Piezoelectric Scaffold",
+                "authors": ["Chen Ming"],
+                "journal": "Nature",
+                "year": "2025",
+                "abstract": "Piezoelectric nanofibers regenerate osteochondral tissue."
+            }),
+            json!({
+                "zotero_key": "P_OCR",
+                "title": "Already OCR Paper",
+                "abstract": "Should be skipped because OCR body_units exist."
+            }),
+        ];
+        let cfg = json!({ "vector_db_provider_type": "onnx_local" });
+
+        // 1. Day-1 sync embeds P_NEW:meta_abstract & P_KEEP:meta_abstract, skips P_OCR!
+        let r1 = bridge.sync_embed_metadata_abstracts_local(&dir, &cfg, &items);
+        assert_eq!(r1["skipped"], false, "r1={r1}");
+        assert_eq!(r1["embedded"], 2, "r1={r1}");
+        assert_eq!(r1["reused"], 0, "r1={r1}");
+        assert_eq!(r1["skipped_ocr"], 1, "r1={r1}");
+
+        let logged: Vec<Value> = fs::read_to_string(&sent_log)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(logged.len(), 2);
+        assert_eq!(logged[0]["unit_id"], "P_NEW:meta_abstract");
+        assert_eq!(logged[0]["metadata"]["source_kind"], "metadata_abstract");
+        assert_eq!(logged[1]["unit_id"], "P_KEEP:meta_abstract");
+
+        // 2. Second Day-1 sync reuses both unchanged :meta_abstract units (0 new embeds)
+        let _ = fs::remove_file(&sent_log);
+        let r2 = bridge.sync_embed_metadata_abstracts_local(&dir, &cfg, &items);
+        assert_eq!(r2["skipped"], false, "r2={r2}");
+        assert_eq!(r2["embedded"], 0, "r2={r2}");
+        assert_eq!(r2["reused"], 2, "r2={r2}");
+        assert_eq!(r2["skipped_ocr"], 1, "r2={r2}");
+        assert!(!sent_log.exists(), "repeat sync must not re-embed unchanged meta_abstract");
+
+        // 3. Now OCR completes for P_NEW: add real body_units to paperforge.db and run full OCR embed!
+        {
+            let c = rusqlite::Connection::open(&pf_db).unwrap();
+            c.execute(
+                "INSERT INTO body_units VALUES ('P_NEW:b0','P_NEW','Results','Real OCR body chunk','[2]','[\"b1\"]',1)",
+                [],
+            )
+            .unwrap();
+        }
+        let r3 = bridge
+            .sync_vault_units_to_embed_db(&dir, None, |_, _, _| {})
+            .expect("full OCR embed should succeed");
+        assert_eq!(r3["pruned_meta_abstract_units"], 1, "r3={r3}");
+
+        // Verify embed.db: P_NEW:meta_abstract was pruned and replaced by P_NEW:b0,
+        // while P_KEEP:meta_abstract (still awaiting OCR) survives!
+        let embed_db = resolve_embed_db_path(&dir);
+        let econn = rusqlite::Connection::open(&embed_db).unwrap();
+        let mut stmt = econn.prepare("SELECT unit_id FROM units ORDER BY unit_id").unwrap();
+        let unit_ids: Vec<String> = stmt
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert!(unit_ids.contains(&"P_NEW:b0".to_string()), "unit_ids={unit_ids:?}");
+        assert!(
+            !unit_ids.contains(&"P_NEW:meta_abstract".to_string()),
+            "P_NEW:meta_abstract must be replaced when OCR chunks arrive: {unit_ids:?}"
+        );
+        assert!(
+            unit_ids.contains(&"P_KEEP:meta_abstract".to_string()),
+            "P_KEEP:meta_abstract must remain until P_KEEP is OCR'd: {unit_ids:?}"
+        );
+
+        bridge.shutdown();
+        if let Some(v) = old_vt {
+            std::env::set_var("VECTOR_DB_PROVIDER_TYPE", v);
+        } else {
+            std::env::remove_var("VECTOR_DB_PROVIDER_TYPE");
+        }
         if let Some(v) = old_md {
             std::env::set_var("PAPERFORGE_EMBED_MODEL_DIR", v);
         } else {

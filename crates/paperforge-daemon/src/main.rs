@@ -1,10 +1,11 @@
-//! `paperforge-daemon` — Cross-platform native Rust control & query sidecar.
+//! `paperforge-daemon` — Cross-platform Zero-Python native Rust control, MCP & query sidecar.
 //!
-//! Speaks the exact `paperforge daemon --stdio` JSON-RPC + duplex NDJSON push
-//! wire protocol so Obsidian connects in `< 5ms` at `~4-6 MB` RSS with ZERO
-//! local Rust or Python prerequisite for browsing, Base tables, FTS5 search,
-//! config management, and veteran upgrade detection, while delegating heavy
-//! OCR / Embedding / Sync workers to Python on demand.
+//! Speaks the `paperforge daemon --stdio` JSON-RPC + duplex NDJSON push wire
+//! protocol so Obsidian connects in `< 5ms` at `~4-6 MB` RSS with ZERO Python
+//! runtime prerequisite: browsing, Base tables, FTS5 search, config management,
+//! sync, journal metrics, MCP tools, and companion Rust binaries (`paperforge-ocr-rs`,
+//! `paperforge-embed`, `paperforge-trans`, `paperforge-fetch`) are all orchestrated
+//! natively from Rust.
 
 mod activity_runtime;
 mod annotations_batch_ops;
@@ -18,6 +19,7 @@ mod embed_bridge;
 mod fs_arena;
 mod health_ops;
 mod index_ops;
+mod journal_metrics;
 mod kernel_router;
 mod lookup_status_ops;
 mod mcp;
@@ -27,13 +29,13 @@ mod ocr_artifact;
 mod ocr_conflicts_ops;
 mod ocr_upgrade_eval;
 mod ops_misc;
+mod org_ops;
 mod pdf_render_ops;
 mod platform;
 mod probe_ops;
 mod query_ops;
 mod reconstruct_ops;
 mod related_ops;
-mod runtime_ops;
 mod sdk_bridge;
 mod storage_ops;
 mod supervisor;
@@ -52,13 +54,13 @@ use mcp::{
     handle_mcp_config, handle_mcp_install, handle_skill_sync_all, maybe_reexec_latest_binary,
     serve_mcp,
 };
-use platform::{lock_or_recover, panic_payload_message, CountingSemaphore};
+use platform::{lock_or_recover, panic_payload_message};
 use query_ops::finalize_heavy_cutover_native;
 use serde_json::{json, Value};
 use std::env;
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -66,16 +68,7 @@ use supervisor::{NativeControlDaemon, PushSink};
 
 enum DispatchOutcome {
     Immediate(Value, bool),
-    DelegatePython {
-        id: Value,
-        trace_id: String,
-        vault_path: Option<PathBuf>,
-        argv: Vec<String>,
-        stdin_text: Option<String>,
-    },
 }
-
-const MAX_CONCURRENT_PYTHON_DELEGATIONS: usize = 4;
 
 /// Guard `dispatch_request` with `catch_unwind` so a panic in any native RPC
 /// handler returns a structured error response instead of crashing the daemon.
@@ -299,28 +292,6 @@ fn dispatch_request(
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .trim();
-            if let Some(action) = kind.strip_prefix("runtime.") {
-                let ver = req
-                    .get("version")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(PF_VERSION);
-                let opts = runtime_ops::RuntimeInstallOptions {
-                    proxy_url: req
-                        .get("proxy_url")
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(|s| s.to_string()),
-                    prefer_cn_mirror: req.get("prefer_cn_mirror").and_then(|v| v.as_bool()),
-                };
-                return DispatchOutcome::Immediate(
-                    json_ok_resp(
-                        id,
-                        daemon.submit_runtime_job_with_opts(vault_path.as_deref(), action, ver, opts),
-                    ),
-                    false,
-                );
-            }
             let Some(ref vp) = vault_path else {
                 return DispatchOutcome::Immediate(
                     json_err_resp(id, "vault and kind required", 2),
@@ -961,6 +932,56 @@ fn dispatch_request(
             let payload = reconstruct_ops::reconstruct_render(req);
             return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
         }
+        "org.tree" => {
+            let Some(vp) = vault_path.as_deref() else {
+                return DispatchOutcome::Immediate(
+                    json_err_resp(id, "org.tree requires 'vault'", 2),
+                    false,
+                );
+            };
+            let payload = org_ops::handle_org_tree(vp);
+            return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
+        }
+        "org.folder.create" => {
+            let Some(vp) = vault_path.as_deref() else {
+                return DispatchOutcome::Immediate(
+                    json_err_resp(id, "org.folder.create requires 'vault'", 2),
+                    false,
+                );
+            };
+            let payload = org_ops::handle_org_folder_create(vp, req);
+            return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
+        }
+        "org.folder.rename" => {
+            let Some(vp) = vault_path.as_deref() else {
+                return DispatchOutcome::Immediate(
+                    json_err_resp(id, "org.folder.rename requires 'vault'", 2),
+                    false,
+                );
+            };
+            let payload = org_ops::handle_org_folder_rename(vp, req);
+            return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
+        }
+        "org.folder.delete" => {
+            let Some(vp) = vault_path.as_deref() else {
+                return DispatchOutcome::Immediate(
+                    json_err_resp(id, "org.folder.delete requires 'vault'", 2),
+                    false,
+                );
+            };
+            let payload = org_ops::handle_org_folder_delete(vp, req);
+            return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
+        }
+        "org.assign" => {
+            let Some(vp) = vault_path.as_deref() else {
+                return DispatchOutcome::Immediate(
+                    json_err_resp(id, "org.assign requires 'vault'", 2),
+                    false,
+                );
+            };
+            let payload = org_ops::handle_org_assign(vp, req);
+            return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
+        }
         "kernel.state" => {
             let payload = pf_ok(
                 "kernel.state",
@@ -1061,10 +1082,9 @@ fn dispatch_request(
         );
     }
 
-    let python_available = NativeControlDaemon::resolve_python_exe().is_some();
     let stdin_text = req.get("stdin").and_then(|v| v.as_str()).map(String::from);
 
-    // 1d. Native no-vault CLI fast-paths (`auth status|set|delete`)
+    // 1d. Native no-vault CLI fast-paths (`auth status|set|delete`, `skill sync-hub`, `skill-sync-all`)
     if let Some((rc, out, err)) =
         kernel_router::try_dispatch_no_vault_native_cli(&argv, stdin_text.as_deref())
     {
@@ -1100,7 +1120,7 @@ fn dispatch_request(
             vp,
             &argv,
             stdin_text.as_deref(),
-            python_available,
+            false,
         ) {
             return DispatchOutcome::Immediate(
                 json!({ "id": id, "exit_code": rc, "stdout": out, "stderr": err }),
@@ -1109,41 +1129,36 @@ fn dispatch_request(
         }
     }
 
-    // 3. Non-blocking on-demand delegation to Python worker runtime
+    // 3. Unhandled CLI command — Zero-Python Rust core returns structured UNSUPPORTED_COMMAND
     let trace_id = daemon.next_trace_id(caller_trace);
-    DispatchOutcome::DelegatePython {
-        id,
-        trace_id,
-        vault_path,
-        argv,
-        stdin_text,
-    }
+    let cmd_name = argv.first().map(|s| s.as_str()).unwrap_or("cli");
+    let err = pf_err(
+        cmd_name,
+        "UNSUPPORTED_COMMAND",
+        &format!("Command `{cmd_name}` is not supported by the native Rust PaperForge daemon."),
+        json!({ "argv": argv, "vault_supplied": vault_path.is_some() }),
+        &[if vault_path.is_none() {
+            "Pass `--vault <path>` if this command requires an initialized vault."
+        } else {
+            "Run `paperforge-daemon --help` or `kernel.capabilities` to inspect supported commands."
+        }],
+    );
+    DispatchOutcome::Immediate(
+        json!({
+            "id": id,
+            "trace_id": trace_id,
+            "exit_code": 2,
+            "stdout": format!("{err}\n"),
+            "stderr": format!("UNSUPPORTED_COMMAND: {cmd_name}"),
+        }),
+        false,
+    )
 }
 
 #[cfg(test)]
 fn execute_request(daemon: &NativeControlDaemon, req: &Value) -> (Value, bool) {
     match dispatch_request(daemon, req, None) {
         DispatchOutcome::Immediate(resp, shutdown) => (resp, shutdown),
-        DispatchOutcome::DelegatePython {
-            id,
-            trace_id,
-            vault_path,
-            argv,
-            stdin_text,
-        } => {
-            let (rc, out, err) =
-                daemon.delegate_to_python(vault_path.as_deref(), &argv, stdin_text.as_deref());
-            (
-                json!({
-                    "id": id,
-                    "trace_id": trace_id,
-                    "exit_code": rc,
-                    "stdout": out,
-                    "stderr": err,
-                }),
-                false,
-            )
-        }
     }
 }
 
@@ -1179,8 +1194,8 @@ SUBCOMMANDS:\n\
   mcp-config         Print MCP config snippet (--vault PATH, --platform NAME)\n\
   mcp-install        Merge paperforge MCP server into vault config (--vault PATH, --platform NAME)\n\
   mcp-check          Verify MCP & Skill status (--vault PATH, --probe-mcp, --register, --json)\n\
-  skill-sync-all     Sync registered Agent Skill copies with ~/.paperforge/skills/paperforge\n\
-  install-runtime    Bootstrap managed Python runtime via uv (--action install|update|repair)\n\n\
+  skill sync-hub     Sync packaged skill files into ~/.paperforge/skills/paperforge\n\
+  skill-sync-all     Sync registered Agent Skill copies with ~/.paperforge/skills/paperforge\n\n\
 OPTIONS:\n\
   -h, --help         Show this help message and exit\n\
   -V, --version      Print daemon version and exit"
@@ -1366,6 +1381,11 @@ fn main() {
         println!("{}", serde_json::to_string_pretty(&out).unwrap());
         std::process::exit(0);
     }
+    if subcmd == Some("skill") && args.iter().any(|a| a == "sync-hub") {
+        let (rc, out) = mcp::handle_skill_sync_hub();
+        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+        std::process::exit(rc);
+    }
     if subcmd == Some("agent-sessions") {
         let vault_arg = parse_cli_kv(&args, "--vault").map(PathBuf::from);
         let resolved = match vault_arg {
@@ -1455,17 +1475,20 @@ fn main() {
                 (0, handle_agent_onboarding(&vp, &lang, bin.as_deref()))
             }
             "mcp-config" => {
-                let plat = parse_cli_kv(&args, "--platform").unwrap_or_else(|| "claude".into());
+                let plat = parse_cli_kv(&args, "--platform")
+                    .unwrap_or_else(|| mcp::resolve_default_agent_platform(&vp));
                 let bin = parse_cli_kv(&args, "--binary").map(PathBuf::from);
                 (0, handle_mcp_config(&vp, &plat, bin.as_deref()))
             }
             "mcp-install" => {
-                let plat = parse_cli_kv(&args, "--platform").unwrap_or_else(|| "claude".into());
+                let plat = parse_cli_kv(&args, "--platform")
+                    .unwrap_or_else(|| mcp::resolve_default_agent_platform(&vp));
                 let bin = parse_cli_kv(&args, "--binary").map(PathBuf::from);
                 handle_mcp_install(&vp, &plat, bin.as_deref())
             }
             "mcp-check" => {
-                let plat = parse_cli_kv(&args, "--platform").unwrap_or_else(|| "claude".into());
+                let plat = parse_cli_kv(&args, "--platform")
+                    .unwrap_or_else(|| mcp::resolve_default_agent_platform(&vp));
                 let skill_dir = parse_cli_kv(&args, "--skill-dir").map(PathBuf::from);
                 let mcp_cfg = parse_cli_kv(&args, "--mcp-config").map(PathBuf::from);
                 let probe_mcp = args.iter().any(|a| a == "--probe-mcp");
@@ -1487,58 +1510,6 @@ fn main() {
         };
         println!("{}", serde_json::to_string_pretty(&payload).unwrap());
         std::process::exit(rc);
-    }
-    if subcmd == Some("install-runtime") {
-        let mut action = "install".to_string();
-        let mut version = PF_VERSION.to_string();
-        let mut idx = 0;
-        while idx < args.len() {
-            match args[idx].as_str() {
-                "install-runtime" | "--json" => {}
-                "--action" => {
-                    idx += 1;
-                    if let Some(v) = args.get(idx) {
-                        action = v.clone();
-                    }
-                }
-                s if s.starts_with("--action=") => {
-                    action = s.trim_start_matches("--action=").to_string();
-                }
-                "--version" | "--expected-version" => {
-                    idx += 1;
-                    if let Some(v) = args.get(idx) {
-                        version = v.clone();
-                    }
-                }
-                s if s.starts_with("--version=") => {
-                    version = s.trim_start_matches("--version=").to_string();
-                }
-                s if s.starts_with("--expected-version=") => {
-                    version = s.trim_start_matches("--expected-version=").to_string();
-                }
-                "--vault" => {
-                    idx += 1;
-                }
-                s if s.starts_with("--vault=") => {}
-                other => {
-                    eprintln!("Unknown argument for install-runtime: {other}");
-                    std::process::exit(2);
-                }
-            }
-            idx += 1;
-        }
-        match runtime_ops::install_runtime_native(&action, &version, |phase, cur, tot| {
-            eprintln!("[PaperForge] {phase} ({cur}/{tot})");
-        }) {
-            Ok(log_p) => {
-                println!("{}", log_p.display());
-                return;
-            }
-            Err(e) => {
-                eprintln!("{e}");
-                std::process::exit(1);
-            }
-        }
     }
 
     let mut idle_timeout_secs: u64 = 300;
@@ -1618,15 +1589,12 @@ fn main() {
     };
 
     let daemon = NativeControlDaemon::new(parent_pid, push_sink);
-    let inflight = Arc::new(AtomicUsize::new(0));
-    let delegation_sem = CountingSemaphore::new(MAX_CONCURRENT_PYTHON_DELEGATIONS);
     let stop = Arc::new(AtomicBool::new(false));
     let start_instant = Instant::now();
     let last_activity_ms = Arc::new(AtomicU64::new(0));
 
     if idle_timeout_secs > 0 || parent_pid.is_some() {
         let d_watch = daemon.clone();
-        let inf_watch = inflight.clone();
         let s_watch = stop.clone();
         let la_watch = last_activity_ms.clone();
         thread::spawn(move || {
@@ -1646,8 +1614,7 @@ fn main() {
                         d_watch.maybe_trigger_auto_embed(&vp);
                     }
                 }
-                let is_busy =
-                    inf_watch.load(Ordering::Relaxed) > 0 || d_watch.has_active_jobs();
+                let is_busy = d_watch.has_active_jobs();
                 if !is_busy {
                     let now_ms = start_instant.elapsed().as_millis() as u64;
                     let idle_secs =
@@ -1693,95 +1660,6 @@ fn main() {
                 if should_shutdown {
                     break;
                 }
-            }
-            DispatchOutcome::DelegatePython {
-                id,
-                trace_id,
-                vault_path,
-                argv,
-                stdin_text,
-            } => {
-                // Non-blocking worker thread bounded by `delegation_sem` (max 4 concurrent
-                // Python subprocess spawns) so bursts cannot trigger fork/RSS storms while
-                // keeping the stdin loop responsive to health checks, job.cancel, and shutdown.
-                let d_worker = daemon.clone();
-                let wf = write_frame.clone();
-                let inf = inflight.clone();
-                let sem = delegation_sem.clone();
-                let la = last_activity_ms.clone();
-                inf.fetch_add(1, Ordering::Relaxed);
-                thread::spawn(move || {
-                    struct InflightGuard(Arc<AtomicUsize>);
-                    impl Drop for InflightGuard {
-                        fn drop(&mut self) {
-                            self.0.fetch_sub(1, Ordering::Relaxed);
-                        }
-                    }
-                    let _inf_guard = InflightGuard(inf);
-                    let _permit = sem.acquire();
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        let is_retrieve = argv.first().map(|s| s.as_str()) == Some("retrieve");
-                        if is_retrieve {
-                            if let Some(ref vp) = vault_path {
-                                let seq = d_worker.begin_retrieve_slot(vp);
-                                let use_warm = crate::config_ops::load_canonical_config(vp)
-                                    .ok()
-                                    .and_then(|c| {
-                                        c.doc
-                                            .get("vector_db_provider_type")
-                                            .and_then(|v| v.as_str())
-                                            .map(|s| s == "onnx_local")
-                                    })
-                                    .unwrap_or(false);
-                                if use_warm {
-                                    if let Some(res) = d_worker.execute_warm_retrieve(vp, &argv, seq) {
-                                        res
-                                    } else {
-                                        d_worker.delegate_to_python(
-                                            vault_path.as_deref(),
-                                            &argv,
-                                            stdin_text.as_deref(),
-                                        )
-                                    }
-                                } else {
-                                    d_worker.delegate_to_python(
-                                        vault_path.as_deref(),
-                                        &argv,
-                                        stdin_text.as_deref(),
-                                    )
-                                }
-                            } else {
-                                d_worker.delegate_to_python(
-                                    vault_path.as_deref(),
-                                    &argv,
-                                    stdin_text.as_deref(),
-                                )
-                            }
-                        } else {
-                            d_worker.delegate_to_python(
-                                vault_path.as_deref(),
-                                &argv,
-                                stdin_text.as_deref(),
-                            )
-                        }
-                    }));
-                    let (rc, out, err) = match result {
-                        Ok(res) => res,
-                        Err(payload) => (
-                            1,
-                            String::new(),
-                            format!("Internal delegation panic: {}", panic_payload_message(payload)),
-                        ),
-                    };
-                    la.store(start_instant.elapsed().as_millis() as u64, Ordering::Relaxed);
-                    wf(json!({
-                        "id": id,
-                        "trace_id": trace_id,
-                        "exit_code": rc,
-                        "stdout": out,
-                        "stderr": err,
-                    }));
-                });
             }
         }
     }
@@ -2025,18 +1903,6 @@ mod tests {
         assert!(!daemon.is_auto_embed_paused(&tmp));
 
         let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn native_runtime_asset_metadata_and_pep440_normalization() {
-        assert_eq!(runtime_ops::normalize_pep440("v2.0.0-rc.6"), "2.0.0rc6");
-        assert_eq!(runtime_ops::normalize_pep440("2.0.0-beta.2"), "2.0.0b2");
-        assert_eq!(runtime_ops::normalize_pep440("2.0.0"), "2.0.0");
-        assert!(runtime_ops::uv_target_asset_and_sha().is_some());
-        assert!(runtime_ops::verify_sha256_bytes(
-            b"abc",
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        ));
     }
 
     #[test]
@@ -2796,39 +2662,6 @@ mod tests {
     }
 
     #[test]
-    fn runtime_checksum_zip_validation_and_secret_redaction() {
-        let valid_hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        let txt = format!("{valid_hash}  *paperforge-2.0.7-py3-none-any.whl\n");
-        assert_eq!(
-            runtime_ops::parse_checksum_for_asset(&txt, "paperforge-2.0.7-py3-none-any.whl").as_deref(),
-            Some(valid_hash)
-        );
-        assert_eq!(
-            runtime_ops::parse_checksum_for_asset(&txt, "other.whl"),
-            None
-        );
-
-        // Corrupt zip bytes fail validation
-        assert!(!runtime_ops::is_valid_wheel_zip(b"not a zip"));
-        // Minimal valid zip archive passes validation
-        let mut cursor = std::io::Cursor::new(Vec::<u8>::new());
-        {
-            let mut zw = zip::ZipWriter::new(&mut cursor);
-            zw.start_file("METADATA", zip::write::SimpleFileOptions::default()).unwrap();
-            std::io::Write::write_all(&mut zw, b"Name: paperforge\n").unwrap();
-            zw.finish().unwrap();
-        }
-        assert!(runtime_ops::is_valid_wheel_zip(&cursor.into_inner()));
-
-        // Secret redaction in installer log lines
-        let line = "GET https://user:supersecret@mirror.example/pkg Authorization: Bearer sk-abc12345 api_key=topsecret";
-        let red = runtime_ops::redact_log_line(line);
-        assert!(!red.contains("supersecret"));
-        assert!(!red.contains("sk-abc12345"));
-        assert!(!red.contains("topsecret"));
-    }
-
-    #[test]
     fn reexec_meta_containment_sha256_and_prerelease_guards() {
         use sha2::{Digest, Sha256};
 
@@ -3202,11 +3035,8 @@ mod tests {
         assert_eq!(s0["data"]["total_active"], 0);
 
         // 2. brief.rs MUST NOT block annotate_batch when has_pdf=true && ocr_status=pending,
-        //    and MUST block annotate_batch when has_pdf=false
+        //    and MUST block annotate_batch when has_pdf=false (Zero-Python native mode)
         {
-            let fake_py = tmp.join("fake_python.exe");
-            fs::write(&fake_py, b"").unwrap();
-            let _py_guard = EnvVarGuard::set("PAPERFORGE_PYTHON_EXE", &fake_py);
             let brief_pdf = build_agent_brief(&vault, Some("NONOCR01"));
             assert!(
                 brief_pdf["data"]["capabilities"]["blocked_actions"]
@@ -4389,12 +4219,8 @@ mod tests {
             "vault": vault.to_string_lossy(),
             "relaunch_exe": outside.to_string_lossy(),
         });
-        match dispatch_request(&daemon, &req_bad, None) {
-            DispatchOutcome::Immediate(resp, _) => {
-                assert_eq!(resp["ok"], false);
-            }
-            _ => panic!("expected immediate validation rejection"),
-        }
+        let DispatchOutcome::Immediate(resp, _) = dispatch_request(&daemon, &req_bad, None);
+        assert_eq!(resp["ok"], false);
 
         // Heavy legacy directory threshold check (>= 50 top-level dirs under legacy ocr/)
         let ocr = vault.join("System").join("PaperForge").join("ocr");
@@ -4423,14 +4249,10 @@ mod tests {
         fs::create_dir_all(&idx).unwrap();
         fs::create_dir_all(ws.join("ai")).unwrap();
 
-        // 1. runtime_ops::paperforge_home_dir() honors PAPERFORGE_HOME
+        // 1. mcp::paperforge_home_dir() honors PAPERFORGE_HOME
         {
             let _pf_guard = EnvVarGuard::set("PAPERFORGE_HOME", &pf_home);
-            assert_eq!(runtime_ops::paperforge_home_dir().unwrap(), pf_home);
-            assert_eq!(
-                runtime_ops::installer_log_path_for_pf_home(&pf_home),
-                pf_home.join("runtime").join("installer.log")
-            );
+            assert_eq!(mcp::paperforge_home_dir().unwrap(), pf_home);
         }
 
         // 2. config_ops env override sets is_set=true and invalid env fails closed
@@ -4754,5 +4576,111 @@ mod tests {
             .contains("Dispatch Test Paper"));
 
         let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn zero_python_cutover_skill_sync_hub_ocr_dry_run_and_unsupported_command_contract() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let tmp = env::temp_dir().join(format!("pf-zero-py-cutover-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let pf_home = tmp.join("pf_home");
+        let src_skill = tmp.join("packaged_skill");
+        let vault = tmp.join("vault");
+        fs::create_dir_all(&pf_home).unwrap();
+        fs::create_dir_all(&src_skill).unwrap();
+        fs::create_dir_all(vault.join(".paperforge/indexes")).unwrap();
+        fs::write(src_skill.join("SKILL.md"), "# PaperForge Skill v2.1.11\n").unwrap();
+        fs::write(
+            vault.join("paperforge.json"),
+            json!({
+                "schema_version": 2,
+                "vault_config": { "system_dir": ".paperforge" },
+                "ocr_provider": "paddleocr"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let _home_guard = EnvVarGuard::set("PAPERFORGE_HOME", &pf_home);
+        let _skill_guard = EnvVarGuard::set("PAPERFORGE_SKILL_SOURCE_DIR", &src_skill);
+
+        let daemon = NativeControlDaemon::new(None, None);
+
+        // 1. `skill sync-hub --json` runs natively without Python and populates ~/.paperforge/skills/paperforge
+        let (sync_resp, _) = execute_request(
+            &daemon,
+            &json!({ "id": "z1", "argv": ["skill", "sync-hub", "--json"] }),
+        );
+        assert_eq!(sync_resp["exit_code"], 0, "sync_resp={sync_resp}");
+        let sync_body: Value = serde_json::from_str(sync_resp["stdout"].as_str().unwrap()).unwrap();
+        assert_eq!(sync_body["ok"], true);
+        assert_eq!(sync_body["hub_updated"], true);
+        assert!(pf_home.join("skills/paperforge/SKILL.md").is_file());
+        assert!(pf_home.join("skills/.skill-meta.json").is_file());
+
+        // 2. `ocr --dry-run --json --all` runs natively without Python
+        let (ocr_resp, _) = execute_request(
+            &daemon,
+            &json!({
+                "id": "z2",
+                "vault": vault.to_string_lossy(),
+                "argv": ["ocr", "--dry-run", "--json", "--all"]
+            }),
+        );
+        assert_eq!(ocr_resp["exit_code"], 0, "ocr_resp={ocr_resp}");
+        let ocr_body: Value = serde_json::from_str(ocr_resp["stdout"].as_str().unwrap()).unwrap();
+        assert_eq!(ocr_body["ok"], true);
+        assert_eq!(ocr_body["command"], "ocr");
+        assert!(ocr_body["data"]["plan_token"].is_string());
+
+        // 3. Unknown/legacy CLI command returns structured UNSUPPORTED_COMMAND (NEVER NO_PYTHON)
+        let (unk_resp, _) = execute_request(
+            &daemon,
+            &json!({
+                "id": "z3",
+                "vault": vault.to_string_lossy(),
+                "argv": ["legacy-removed-command", "--json"]
+            }),
+        );
+        assert_eq!(unk_resp["exit_code"], 2, "unk_resp={unk_resp}");
+        let unk_body: Value = serde_json::from_str(unk_resp["stdout"].as_str().unwrap()).unwrap();
+        assert_eq!(unk_body["ok"], false);
+        assert_eq!(unk_body["error"]["code"], "UNSUPPORTED_COMMAND");
+        assert!(!unk_resp["stderr"].as_str().unwrap().contains("NO_PYTHON"));
+
+        // 4. MCP `paperforge_job(action="index")` is rejected while `status` works natively
+        let idx_res = mcp::process_mcp_message(
+            &daemon,
+            Some(&vault),
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 91,
+                "method": "tools/call",
+                "params": { "name": "paperforge_job", "arguments": { "action": "index" } }
+            }),
+        )
+        .unwrap();
+        assert_eq!(idx_res["result"]["isError"], true);
+
+        let st_res = mcp::process_mcp_message(
+            &daemon,
+            Some(&vault),
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 92,
+                "method": "tools/call",
+                "params": { "name": "paperforge_job", "arguments": { "action": "status" } }
+            }),
+        )
+        .unwrap();
+        assert_eq!(st_res["result"]["isError"], false);
+        let st_text = st_res["result"]["content"][0]["text"].as_str().unwrap();
+        let st_json: Value = serde_json::from_str(st_text).unwrap();
+        assert_eq!(st_json["data"]["python_worker_available"], false);
+        assert!(st_json["data"]["vault_status"].is_object());
+        assert!(st_json["data"]["embed_status"].is_object());
+        assert!(st_json["data"]["ocr_provider_status"].is_object());
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

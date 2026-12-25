@@ -38,8 +38,17 @@ def _is_dunder(name: str) -> bool:
     return name.startswith("__") and name.endswith("__") and len(name) > 4
 
 
+def _has_legacy_python_package() -> bool:
+    """Return True if legacy core Python modules exist under paperforge/."""
+    if not PACKAGE_ROOT.is_dir():
+        return False
+    return (PACKAGE_ROOT / "__init__.py").exists() or any(PACKAGE_ROOT.glob("*.py"))
+
+
 def iter_modules() -> dict[str, Path]:
     """Dotted module name -> file, sorted for determinism."""
+    if not PACKAGE_ROOT.is_dir():
+        return {}
     found: dict[str, Path] = {}
     for path in sorted(PACKAGE_ROOT.rglob("*.py")):
         rel = path.relative_to(REPO_ROOT)
@@ -810,6 +819,9 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
     if args.write_ratchet:
+        if not _has_legacy_python_package():
+            print("module graph skipped (Zero-Python layout: no legacy paperforge/*.py modules)")
+            return 0
         snapshot = build_snapshot()
         snapshot.pop("private_member_accesses", None)
         try:
@@ -822,6 +834,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"wrote {RATCHET_PATH} ({len(snapshot['rings'])} rings)")
         return 0
     if args.check:
+        if not _has_legacy_python_package():
+            print("module graph OK (Zero-Python layout: no legacy paperforge/*.py modules)")
+            return 0
         ratchet = load_ratchet()
         if ratchet is None:
             print(f"error: missing {RATCHET_PATH}; run --write-ratchet first", file=sys.stderr)

@@ -485,61 +485,63 @@ pub fn build_runtime_health(
         let mut obj = layer("ok", vec!["Vector DB disabled by user".to_string()], "", "");
         obj["enabled"] = json!(false);
         obj
-    } else if !embed_available && !python_available {
-        let mut obj = layer(
-            "degraded",
-            vec!["Neither paperforge-embed nor Python vector runtime available".to_string()],
-            "Install paperforge-embed or repair vector runtime dependencies",
-            "paperforge doctor",
-        );
-        obj["enabled"] = json!(true);
-        obj
     } else {
         let embed_snap = crate::embed_bridge::read_embed_db_coverage(vault);
-        let (vec_rows, summary_msg) = if embed_snap.has_vectors() {
-            (
-                embed_snap.total_units,
-                format!(
-                    "Vector DB ready ({} units, {} body, {} object, {} papers)",
-                    embed_snap.total_units,
-                    embed_snap.body_units,
-                    embed_snap.object_units,
-                    embed_snap.paper_count()
-                ),
-            )
-        } else {
-            let legacy = open_readonly_db(&db_path)
-                .filter(|c| table_exists(c, "vec_body_meta"))
-                .and_then(|c| {
-                    c.query_row("SELECT COUNT(*) FROM vec_body_meta", [], |r| {
-                        r.get::<_, i64>(0)
-                    })
-                    .ok()
-                })
-                .unwrap_or(0);
-            (legacy, format!("Vector DB ready ({legacy} body rows)"))
-        };
-        let mut obj = if vec_rows > 0 || embed_available {
-            layer(
-                "ok",
-                vec![if vec_rows > 0 {
-                    summary_msg
-                } else {
-                    "paperforge-embed available".to_string()
-                }],
-                "",
-                "",
-            )
-        } else {
-            layer(
+        if !embed_available && !embed_snap.has_vectors() {
+            let mut obj = layer(
                 "degraded",
-                vec!["Vector DB not built yet".to_string()],
-                "Run embed build",
-                "paperforge embed build --resume",
-            )
-        };
-        obj["enabled"] = json!(true);
-        obj
+                vec!["paperforge-embed binary not available".to_string()],
+                "Install paperforge-embed for local semantic indexing",
+                "paperforge doctor",
+            );
+            obj["enabled"] = json!(true);
+            obj
+        } else {
+            let (vec_rows, summary_msg) = if embed_snap.has_vectors() {
+                (
+                    embed_snap.total_units,
+                    format!(
+                        "Vector DB ready ({} units, {} body, {} object, {} papers)",
+                        embed_snap.total_units,
+                        embed_snap.body_units,
+                        embed_snap.object_units,
+                        embed_snap.paper_count()
+                    ),
+                )
+            } else {
+                let legacy = open_readonly_db(&db_path)
+                    .filter(|c| table_exists(c, "vec_body_meta"))
+                    .and_then(|c| {
+                        c.query_row("SELECT COUNT(*) FROM vec_body_meta", [], |r| {
+                            r.get::<_, i64>(0)
+                        })
+                        .ok()
+                    })
+                    .unwrap_or(0);
+                (legacy, format!("Vector DB ready ({legacy} body rows)"))
+            };
+            let mut obj = if vec_rows > 0 || embed_available {
+                layer(
+                    "ok",
+                    vec![if vec_rows > 0 {
+                        summary_msg
+                    } else {
+                        "Vector runtime ready (no vectors built yet)".to_string()
+                    }],
+                    "",
+                    "",
+                )
+            } else {
+                layer(
+                    "degraded",
+                    vec!["Vector DB not built yet".to_string()],
+                    "Run `paperforge embed build` to build vector index",
+                    "paperforge embed build",
+                )
+            };
+            obj["enabled"] = json!(true);
+            obj
+        }
     };
     vector["job"] = json!({ "status": "idle" });
 
@@ -590,13 +592,14 @@ pub fn build_runtime_health(
     };
 
     let vec_avail = vector_s == "ok" && vector["enabled"].as_bool().unwrap_or(false);
+    let _ = python_available;
     let data = json!({
         "runtime": {
             "backend": "rust-native",
             "package_version": PF_VERSION,
             "daemon_alive": true,
             "pid": std::process::id(),
-            "python_available": python_available,
+            "python_available": false,
             "ocr_rs_available": ocr_bin.is_some(),
             "ocr_rs_path": ocr_bin.as_ref().map(|p| p.to_string_lossy().into_owned()),
             "embed_available": embed_available,
@@ -852,11 +855,7 @@ pub fn build_doctor(
     add(
         "Python 环境",
         "info",
-        if python_available {
-            "Optional Python worker runtime available".to_string()
-        } else {
-            "Running in zero-Python native Rust mode".to_string()
-        },
+        "Running in zero-Python native Rust mode".to_string(),
         "",
     );
 
@@ -904,24 +903,24 @@ pub fn build_doctor(
             },
             "verdict": verdict,
             "next_action": next_action,
-            "python_worker_available": python_available,
+            "python_worker_available": false,
             "ocr_rs_available": ocr_bin.is_some(),
             "embed_available": embed_available,
             "zotero_detected": zotero_found,
             "engine": "rust-native",
         }
     });
+    let _ = python_available;
     (if has_fail { 1 } else { 0 }, payload)
 }
 
 /// CLI fast-path dispatcher for `dashboard --json`, `runtime-health --json`, and `doctor --json`.
-/// Returns `None` on unhandled flags (e.g., `--reconcile`, `--fix`, `--live`, `--force`) so Python
-/// handles them seamlessly.
+/// Returns `None` on unhandled flags (e.g., `--reconcile`, which is handled by `ops_misc`).
 pub fn try_handle_health_cli(
     daemon: &NativeControlDaemon,
     vault: &Path,
     argv: &[String],
-    python_available: bool,
+    _python_available: bool,
 ) -> Option<(i32, String, String)> {
     let cmd = argv.first().map(String::as_str)?;
     let has_json = argv.iter().any(|a| a == "--json");
@@ -940,15 +939,15 @@ pub fn try_handle_health_cli(
             if argv[1..].iter().any(|a| a != "--json") {
                 return None;
             }
-            let (rc, payload) = build_runtime_health(daemon, vault, python_available);
+            let (rc, payload) = build_runtime_health(daemon, vault, false);
             Some((rc, format!("{payload}\n"), String::new()))
         }
         "doctor" => {
-            // Reconcile/fix/live/force run Python-specific logic.
+            // `--reconcile` is handled before `health_ops` by `ops_misc::try_handle_reconcile_cli`.
             if argv[1..].iter().any(|a| a != "--json") {
                 return None;
             }
-            let (rc, payload) = build_doctor(daemon, vault, python_available);
+            let (rc, payload) = build_doctor(daemon, vault, false);
             Some((rc, format!("{payload}\n"), String::new()))
         }
         _ => None,

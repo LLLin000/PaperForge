@@ -49,9 +49,13 @@ describe("i18n dictionary parity & zero-leak guards", () => {
       const full = path.join(rustDir, file);
       if (!fs.existsSync(full)) continue;
       const lines = fs.readFileSync(full, "utf-8").split(/\r?\n/);
+      let inTestMod = false;
       lines.forEach((line, idx) => {
         const s = line.trim();
-        if (s.startsWith("//")) return;
+        if (s.startsWith("#[cfg(test)]")) {
+          inTestMod = true;
+        }
+        if (inTestMod || s.startsWith("//")) return;
         if (zhRe.test(s)) {
           violations.push(`${file}:L${idx + 1}: ${s}`);
         }

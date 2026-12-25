@@ -117,7 +117,7 @@ export const COMPANION_BINARY_SPECS: Readonly<
   "paperforge-fetch": {
     name: "paperforge-fetch",
     repo: "LLLin000/paperforge-fetch",
-    defaultTag: "v0.1.4",
+    defaultTag: "v0.1.5",
     assetPrefix: "paperforge-fetch",
     stableFilenameBase: "paperforge-fetch",
     metaFilename: ".fetch-meta.json",
@@ -135,7 +135,7 @@ export const COMPANION_BINARY_SPECS: Readonly<
   "paperforge-trans": {
     name: "paperforge-trans",
     repo: "LLLin000/PaperForge-trans",
-    defaultTag: "v0.4.1",
+    defaultTag: "v0.4.3",
     assetPrefix: "PaperForge-trans",
     stableFilenameBase: "paperforge-trans",
     metaFilename: ".trans-meta.json",
@@ -292,6 +292,35 @@ function normalizeCompanionTag(raw: string): string {
   return String(raw || "").trim();
 }
 
+export function sweepStaleCompanionTempFiles(
+  home?: string,
+  maxAgeMs = 60 * 60 * 1000,
+  platform: NodeJS.Platform = process.platform
+): number {
+  const dir = companionBinDir(home, platform);
+  const cutoff = Date.now() - Math.max(0, maxAgeMs);
+  let removed = 0;
+  try {
+    for (const entry of fs.readdirSync(dir)) {
+      if (!entry.startsWith(".") || !entry.toLowerCase().endsWith(".tmp"))
+        continue;
+      const full = path.join(dir, entry);
+      try {
+        const st = fs.statSync(full);
+        if (st.isFile() && st.mtimeMs < cutoff) {
+          fs.unlinkSync(full);
+          removed++;
+        }
+      } catch {
+        // Ignore locked or vanishing files
+      }
+    }
+  } catch {
+    // Missing bin dir is fine
+  }
+  return removed;
+}
+
 /**
  * Stream an HTTPS URL directly to a local file while computing SHA-256 on the
  * fly. Preserves HTTPS-only, proxy tunneling, redirect limits, and byte caps
@@ -327,15 +356,27 @@ export async function httpsDownloadToFile(
       if (settled) return;
       settled = true;
       tunnelSocket?.destroy();
-      if (ws) {
-        try {
-          ws.destroy();
-        } catch {
-          // ignore
-        }
+      const rejectErr = err instanceof Error ? err : new Error(String(err));
+      if (!ws || ws.closed) {
+        unlinkQuiet(destFile);
+        reject(rejectErr);
+        return;
       }
-      unlinkQuiet(destFile);
-      reject(err instanceof Error ? err : new Error(String(err)));
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(guard);
+        unlinkQuiet(destFile);
+        reject(rejectErr);
+      };
+      const guard = setTimeout(finish, 500);
+      ws.once("close", finish);
+      try {
+        ws.destroy();
+      } catch {
+        finish();
+      }
     };
 
     const reqOpts: https.RequestOptions = tunnelSocket
@@ -970,6 +1011,7 @@ export async function ensureCompanionBinary(
   const plat = opts.platform ?? process.platform;
   const arch = opts.arch ?? process.arch;
   const home = opts.home;
+  sweepStaleCompanionTempFiles(home, undefined, plat);
   const destPath = managedCompanionBinaryPath(name, home, plat);
   const binDir = path.dirname(destPath);
   const targetExeName = path.basename(destPath);
@@ -1284,6 +1326,7 @@ export async function ensureAllCompanionBinaries(
   opts: EnsureAllCompanionBinariesOptions = {}
 ): Promise<Record<CompanionBinaryName, string | null>> {
   const { tags, ...rest } = opts;
+  sweepStaleCompanionTempFiles(rest.home, undefined, rest.platform);
   const results: Record<CompanionBinaryName, string | null> = {
     "paperforge-embed": null,
     "paperforge-ocr-rs": null,

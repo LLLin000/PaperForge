@@ -42,6 +42,7 @@ export function isTraceEnabled(): boolean {
 const EXPECTED_STATE_CODES: Record<string, true> = {
   cancelled: true,
   NO_PYTHON: true,
+  NO_NATIVE_DAEMON: true,
   "action.cancelled": true,
   "action.busy": true,
   "action.unavailable": true,

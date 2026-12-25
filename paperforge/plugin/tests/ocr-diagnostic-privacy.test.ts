@@ -98,10 +98,6 @@ vi.mock("../src/services/python-bridge", () => ({
   scanBbtDirectChildren: () => [],
   runSubprocess: () => {},
 }));
-vi.mock("../src/services/managed-runtime", () => ({
-  readRuntimePointer: () => runtimePointer.value,
-  resolveRuntimeCommand: () => ({ path: "/usr/bin/python3", args: [] }),
-}));
 vi.mock("../src/utils/disclosure", () => ({
   getDisclosureState: () => false,
   toggleDisclosureState: () => {},
@@ -433,7 +429,7 @@ describe("R1 OCR diagnostic privacy", () => {
     const payload = clipboardPayload as string;
     for (const s of SECRETS) expect(payload).not.toContain(s);
     expect(payload).toContain("ocr.diagnostics_requested");
-    expect(payload).toContain("managed-runtime: (inside home)");
+    expect(payload).toContain("managed-runtime: (not published)");
   });
 
   it("ocr.report_issue route drafts and links without secrets", () => {

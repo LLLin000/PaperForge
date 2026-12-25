@@ -7,20 +7,6 @@ import { EventEmitter } from "events";
 import * as os from "os";
 import { describe, expect, it, vi } from "vitest";
 
-const runtimeState = vi.hoisted(() => ({ pythonPath: "C:/py/python.exe" }));
-vi.mock("../../src/services/managed-runtime", () => ({
-  readRuntimePointer: () =>
-    runtimeState.pythonPath
-      ? {
-          pythonPath: runtimeState.pythonPath,
-          environmentRoot: "C:/managed",
-          paperforgeVersion: "1.0.0",
-        }
-      : null,
-  resolveRuntimeCommand: (pointer: { pythonPath: string } | null) =>
-    pointer ? { command: pointer.pythonPath, args: [] } : null,
-}));
-
 import { NodeProcessTransport } from "../../src/client/node-transport";
 import { PaperForgeClient } from "../../src/client/paperforge-client";
 import type { Transport } from "../../src/client/transport";
@@ -50,8 +36,9 @@ class MockChildProcess extends EventEmitter {
 
 describe("NodeProcessTransport warm daemon & scoped invalidation", () => {
   const vaultPath = "C:/mock/vault";
+  const nativeDaemonPath = "/mock/bin/paperforge-daemon";
 
-  it("reuses a single warm daemon across sequential execute calls with tmpdir cwd", async () => {
+  it("reuses a single warm native daemon across sequential execute calls with tmpdir cwd", async () => {
     const daemonChild = new MockChildProcess();
     daemonChild.stdin.write = vi.fn((chunk: string) => {
       daemonChild.writes.push(chunk);
@@ -73,6 +60,7 @@ describe("NodeProcessTransport warm daemon & scoped invalidation", () => {
     const mockSpawn = vi.fn().mockReturnValue(daemonChild);
     const transport = new NodeProcessTransport({
       vaultPath,
+      nativeDaemonPath,
       spawnFn: mockSpawn as unknown as typeof import("child_process").spawn,
       useDaemon: true,
     });
@@ -84,8 +72,8 @@ describe("NodeProcessTransport warm daemon & scoped invalidation", () => {
 
     expect(mockSpawn).toHaveBeenCalledTimes(1);
     expect(mockSpawn).toHaveBeenCalledWith(
-      "C:/py/python.exe",
-      ["-m", "paperforge", "daemon", "--stdio", "--idle-timeout", "300"],
+      nativeDaemonPath,
+      ["--stdio", "--idle-timeout", "300"],
       expect.objectContaining({
         cwd: os.tmpdir(),
         shell: false,
@@ -100,7 +88,7 @@ describe("NodeProcessTransport warm daemon & scoped invalidation", () => {
     expect(transport.executeChildren.size).toBe(0);
   });
 
-  it("falls back to one-shot spawn when daemon exits before settling any RPC", async () => {
+  it("enters bounded exponential backoff when native daemon exits before settling any RPC", async () => {
     const brokenDaemon = new MockChildProcess();
     brokenDaemon.stdin.write = vi.fn((chunk: string) => {
       brokenDaemon.writes.push(chunk);
@@ -111,39 +99,24 @@ describe("NodeProcessTransport warm daemon & scoped invalidation", () => {
       return true;
     });
 
-    const fallbackChild = new MockChildProcess();
-    fallbackChild.stdin.end = vi.fn(() => {
-      queueMicrotask(() => {
-        fallbackChild.stdout.emit("data", '{"fallback":true}');
-        fallbackChild.exitCode = 0;
-        fallbackChild.emit("close", 0);
-      });
-    });
-
-    const mockSpawn = vi
-      .fn()
-      .mockReturnValueOnce(brokenDaemon)
-      .mockReturnValueOnce(fallbackChild);
-
+    let now = 1000;
+    const mockSpawn = vi.fn().mockReturnValue(brokenDaemon);
     const transport = new NodeProcessTransport({
       vaultPath,
+      nativeDaemonPath,
       spawnFn: mockSpawn as unknown as typeof import("child_process").spawn,
       useDaemon: true,
+      clock: () => now,
+      daemonBackoffDelaysMs: [5000],
     });
 
-    const out = await transport.execute(["probe", "ocr", "--json"]);
-    expect(out).toBe('{"fallback":true}');
-    expect(mockSpawn).toHaveBeenCalledTimes(2);
-    expect(mockSpawn.mock.calls[0][1]).toContain("daemon");
-    expect(mockSpawn.mock.calls[1][1]).toEqual([
-      "-m",
-      "paperforge",
-      "--vault",
-      vaultPath,
-      "probe",
-      "ocr",
-      "--json",
-    ]);
+    await expect(
+      transport.execute(["probe", "ocr", "--json"])
+    ).rejects.toMatchObject({ daemonUnavailable: true });
+    expect(mockSpawn).toHaveBeenCalledTimes(1);
+    expect(transport.getDaemonBackoffState().inBackoff).toBe(true);
+    now += 6000;
+    expect(transport.getDaemonBackoffState().inBackoff).toBe(false);
     transport.shutdownDaemon();
   });
 
@@ -262,6 +235,7 @@ describe("NodeProcessTransport warm daemon & scoped invalidation", () => {
 
     const transport = new NodeProcessTransport({
       vaultPath,
+      nativeDaemonPath,
       spawnFn: mockSpawn as unknown as typeof import("child_process").spawn,
       useDaemon: true,
     });
@@ -336,6 +310,7 @@ describe("NodeProcessTransport warm daemon & scoped invalidation", () => {
     const mockSpawn = vi.fn().mockReturnValue(daemonChild);
     const transport = new NodeProcessTransport({
       vaultPath,
+      nativeDaemonPath,
       spawnFn: mockSpawn as unknown as typeof import("child_process").spawn,
       useDaemon: true,
     });

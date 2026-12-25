@@ -24,8 +24,199 @@ const STOPWORDS: &[&str] = &[
     "the", "and", "for", "with", "from", "that", "this", "using", "based", "study", "analysis",
     "clinical", "patients", "paper", "method", "methods", "results", "effect", "effects", "model",
     "models", "data", "between", "among", "after", "before", "into", "over", "under", "across",
-    "within",
+    "within", "are", "was", "were", "have", "has", "had", "not", "can", "may", "also", "their",
+    "these", "those", "which", "such", "more", "than", "both", "through", "during", "been",
+    "being", "its", "our", "via", "however", "background", "objective", "objectives", "purpose",
+    "conclusion", "conclusions", "findings", "review", "systematic", "meta", "compared",
+    "associated", "significantly", "group", "groups", "treatment", "role", "potential",
 ];
+
+fn normalize_lex_token(tok: &str) -> String {
+    if tok.len() > 4 && tok.ends_with("ies") {
+        return format!("{}y", &tok[..tok.len() - 3]);
+    }
+    if tok.len() > 4 && tok.ends_with("ing") {
+        return tok[..tok.len() - 3].to_string();
+    }
+    if tok.len() > 4 && tok.ends_with("ed") {
+        return tok[..tok.len() - 2].to_string();
+    }
+    if tok.len() > 3 && tok.ends_with('s') && !tok.ends_with("ss") {
+        return tok[..tok.len() - 1].to_string();
+    }
+    tok.to_string()
+}
+
+fn is_cjk_char(ch: char) -> bool {
+    ('\u{4e00}'..='\u{9fff}').contains(&ch)
+}
+
+/// Build weighted token counts from title (`2.5x`) and abstract (`1.0x`), EN + CJK.
+/// Matches `paperforge/embedding/relations.py::_tokenize_title_abstract`.
+fn tokenize_title_abstract(title: &str, abstract_text: &str) -> HashMap<String, f64> {
+    let mut weights: HashMap<String, f64> = HashMap::new();
+
+    let mut add_text = |text: &str, weight: f64| {
+        if text.is_empty() {
+            return;
+        }
+        let lower = text.to_lowercase();
+        let chars: Vec<char> = lower.chars().collect();
+        let mut i = 0usize;
+        while i < chars.len() {
+            let ch = chars[i];
+            if is_cjk_char(ch) {
+                let start = i;
+                while i < chars.len() && is_cjk_char(chars[i]) {
+                    i += 1;
+                }
+                let run = &chars[start..i];
+                if run.len() == 1 {
+                    *weights.entry(run[0].to_string()).or_insert(0.0) += weight;
+                } else {
+                    for w in run.windows(2) {
+                        let mut bigram = String::with_capacity(6);
+                        bigram.push(w[0]);
+                        bigram.push(w[1]);
+                        *weights.entry(bigram).or_insert(0.0) += weight;
+                    }
+                }
+            } else if ch.is_ascii_alphanumeric() {
+                let start = i;
+                while i < chars.len() && chars[i].is_ascii_alphanumeric() {
+                    i += 1;
+                }
+                let raw: String = chars[start..i].iter().collect();
+                if raw.len() < 3 || STOPWORDS.contains(&raw.as_str()) {
+                    continue;
+                }
+                let norm = normalize_lex_token(&raw);
+                if norm.len() >= 3 && !STOPWORDS.contains(&norm.as_str()) {
+                    *weights.entry(norm).or_insert(0.0) += weight;
+                }
+            } else {
+                i += 1;
+            }
+        }
+    };
+
+    add_text(title, 2.5);
+    add_text(abstract_text, 1.0);
+    weights
+}
+
+/// Compute IDF-weighted Title+Abstract TF-IDF cosine similarity for pre-OCR & hybrid recall.
+/// Matches `paperforge/embedding/relations.py::_compute_title_abstract_lexical_scores`.
+fn compute_title_abstract_lexical_scores(
+    conn: &Connection,
+    center: &PaperMeta,
+    max_candidates: usize,
+) -> HashMap<String, f64> {
+    let center_tf = tokenize_title_abstract(&center.title, &center.abstract_text);
+    if center_tf.is_empty() {
+        return HashMap::new();
+    }
+
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT zotero_key, COALESCE(title, ''), COALESCE(abstract, '') \
+         FROM papers WHERE zotero_key <> ?1",
+    ) else {
+        return HashMap::new();
+    };
+    let Ok(rows) = stmt.query_map([&center.zotero_key], |r| {
+        Ok((
+            r.get::<_, String>(0).unwrap_or_default(),
+            r.get::<_, String>(1).unwrap_or_default(),
+            r.get::<_, String>(2).unwrap_or_default(),
+        ))
+    }) else {
+        return HashMap::new();
+    };
+
+    let mut doc_tfs: Vec<(String, HashMap<String, f64>)> = Vec::new();
+    let mut df: HashMap<String, usize> = HashMap::new();
+    for tok in center_tf.keys() {
+        *df.entry(tok.clone()).or_insert(0) += 1;
+    }
+
+    for (pid, title, abs) in rows.flatten() {
+        if pid.is_empty() {
+            continue;
+        }
+        let tf = tokenize_title_abstract(&title, &abs);
+        if tf.is_empty() {
+            continue;
+        }
+        for tok in tf.keys() {
+            *df.entry(tok.clone()).or_insert(0) += 1;
+        }
+        doc_tfs.push((pid, tf));
+    }
+
+    if doc_tfs.is_empty() {
+        return HashMap::new();
+    }
+
+    let n_docs = (doc_tfs.len() + 1) as f64;
+    let idf: HashMap<&str, f64> = df
+        .iter()
+        .map(|(tok, &freq)| {
+            let val = ((n_docs + 1.0) / (freq as f64 + 1.0)).ln() + 1.0;
+            (tok.as_str(), val)
+        })
+        .collect();
+
+    let mut center_vec: HashMap<&str, f64> = HashMap::with_capacity(center_tf.len());
+    let mut center_norm_sq = 0.0f64;
+    for (tok, &val) in &center_tf {
+        let w = (1.0 + val.ln()) * idf.get(tok.as_str()).copied().unwrap_or(1.0);
+        center_norm_sq += w * w;
+        center_vec.insert(tok.as_str(), w);
+    }
+    let center_norm = center_norm_sq.sqrt();
+    if center_norm <= 1e-12 {
+        return HashMap::new();
+    }
+
+    let mut raw_scores: Vec<(String, f64)> = Vec::new();
+    for (pid, tf) in &doc_tfs {
+        let mut dot = 0.0f64;
+        let mut doc_norm_sq = 0.0f64;
+        for (tok, &val) in tf {
+            let w = (1.0 + val.ln()) * idf.get(tok.as_str()).copied().unwrap_or(1.0);
+            doc_norm_sq += w * w;
+            if let Some(&cw) = center_vec.get(tok.as_str()) {
+                dot += cw * w;
+            }
+        }
+        if dot <= 0.0 || doc_norm_sq <= 1e-12 {
+            continue;
+        }
+        let cos = (dot / (center_norm * doc_norm_sq.sqrt())).min(1.0);
+        if cos > 0.0 {
+            raw_scores.push((pid.clone(), cos));
+        }
+    }
+
+    if raw_scores.is_empty() {
+        return HashMap::new();
+    }
+    raw_scores.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    raw_scores.truncate(max_candidates.max(1));
+
+    let max_cos = raw_scores[0].1;
+    let mut out: HashMap<String, f64> = HashMap::with_capacity(raw_scores.len());
+    for (pid, cos) in raw_scores {
+        let rel = if max_cos > 0.0 { cos / max_cos } else { 0.0 };
+        let blended = (0.55 * cos + 0.45 * (rel * (max_cos * 2.5).min(1.0))).min(1.0);
+        out.insert(pid, round4(cos.max(blended)));
+    }
+    out
+}
 
 #[derive(Debug, Clone)]
 struct PaperMeta {
@@ -665,6 +856,7 @@ fn discover_citations(
     (outgoing, incoming, suspected_outgoing)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn score_related_internal(
     conn: &Connection,
     ocr_root: &Path,
@@ -676,7 +868,20 @@ fn score_related_internal(
     no_evidence: bool,
 ) -> Value {
     let terms = extract_lexical_terms(center, 8);
-    let (lex_map, hit_map) = collect_bm25_candidates(conn, center, &terms, limit.max(10));
+    let (mut lex_map, hit_map) = collect_bm25_candidates(conn, center, &terms, limit.max(10));
+
+    // Title + Abstract IDF-weighted TF-IDF lexical similarity (crucial for freshly synced
+    // un-OCR'd papers where `body_units_fts` is empty, and boosts topical precision in hybrid mode).
+    let ta_lex_scores = compute_title_abstract_lexical_scores(conn, center, (limit * 6).max(60));
+    for (pid, score) in ta_lex_scores {
+        if pid == center.zotero_key {
+            continue;
+        }
+        let entry = lex_map.entry(pid).or_insert(0.0);
+        if score > *entry {
+            *entry = score;
+        }
+    }
 
     let mut candidate_keys: HashSet<String> = HashSet::new();
     for k in sem_map.keys() {
@@ -751,7 +956,12 @@ fn score_related_internal(
         let (meta_score, meta_tags) = metadata_affinity(center, &cand);
 
         let total = if has_semantic {
-            0.58 * sem_score + 0.24 * cit_score + 0.18 * meta_score
+            let eff_sem = if lex_score <= 0.0 {
+                sem_score
+            } else {
+                sem_score.max(0.75 * sem_score + 0.30 * lex_score).min(1.0)
+            };
+            0.58 * eff_sem + 0.24 * cit_score + 0.18 * meta_score
         } else {
             0.50 * lex_score + 0.30 * cit_score + 0.20 * meta_score
         };
@@ -1211,5 +1421,155 @@ mod tests {
         assert_eq!(dois, vec!["10.1016/j.cell.2024.01.001"]);
         assert!(contains_author_year_proximity("As shown by Smith et al. (2023).", "smith", "2023"));
         assert!(!contains_author_year_proximity("Blacksmithing tools in 2023.", "smith", "2023"));
+    }
+
+    #[test]
+    fn tokenize_title_abstract_weights_title_2_5x_and_handles_en_stemming_and_cjk_bigrams() {
+        let tf = tokenize_title_abstract(
+            "Piezoelectric Scaffolds 电刺激软骨修复",
+            "Conductive hydrogels stimulating chondrocytes for osteochondral regeneration.",
+        );
+        // Title tokens receive 2.5x weight; abstract tokens receive 1.0x weight.
+        assert!((tf["piezoelectric"] - 2.5).abs() < 1e-6);
+        assert!((tf["scaffold"] - 2.5).abs() < 1e-6);
+        assert!((tf["hydrogel"] - 1.0).abs() < 1e-6);
+        assert!((tf["stimulat"] - 1.0).abs() < 1e-6);
+        // CJK bigrams from title receive 2.5x weight.
+        assert!((tf["电刺"] - 2.5).abs() < 1e-6);
+        assert!((tf["软骨"] - 2.5).abs() < 1e-6);
+        assert!((tf["修复"] - 2.5).abs() < 1e-6);
+        // Stopwords are filtered out.
+        assert!(!tf.contains_key("for"));
+    }
+
+    #[test]
+    fn day1_unocrd_tfidf_ranks_en_and_cjk_topical_peers_without_body_units() {
+        let vault = temp_vault("day1-tfidf");
+        let db_path = vault.join(".paperforge/indexes/paperforge.db");
+        let conn = Connection::open(&db_path).unwrap();
+        ensure_schema(&conn).unwrap();
+
+        let papers = [
+            (
+                "CENTER01",
+                "Piezoelectric Hydrogel Scaffolds for Electrical Stimulation Cartilage Repair 电刺激软骨修复",
+                "Pulsed electrical stimulation through piezoelectric hydrogels promotes chondrogenesis and hyaline cartilage regeneration.",
+                "General",
+            ),
+            (
+                "SISTER01",
+                "Electrical Stimulation of Chondrocytes in Piezoelectric Cartilage Scaffolds 软骨电刺激修复",
+                "Biodegradable piezoelectric scaffolds deliver electrical cues for articular cartilage repair.",
+                "General",
+            ),
+            (
+                "SISTER02",
+                "Conductive Hydrogel Microenvironments for Hyaline Cartilage Regeneration",
+                "Electrically conductive hydrogels enhance chondrogenesis in osteochondral defects.",
+                "General",
+            ),
+            (
+                "UNREL001",
+                "Quantum Annealing Algorithms for Financial Portfolio Optimization",
+                "Stochastic volatility hedging and cryptocurrency arbitrage using superconducting qubits.",
+                "General",
+            ),
+        ];
+        for (zk, title, abs, dom) in papers {
+            conn.execute(
+                "INSERT INTO papers (zotero_key, citation_key, title, year, doi, journal, first_author, abstract, domain, collections_json, ocr_status) \
+                 VALUES (?1, ?1, ?2, '2025', '', 'Journal', 'Author', ?3, ?4, '[]', 'pending')",
+                params![zk, title, abs, dom],
+            )
+            .unwrap();
+        }
+        // Notice: ZERO body_units and ZERO paper_fts rows (simulates un-OCR'd Day-1 vault!).
+        let center = resolve_center_paper(&conn, "CENTER01").unwrap();
+        let ocr_root = vault.join(".paperforge/ocr");
+        let res = score_related_internal(
+            &conn,
+            &ocr_root,
+            &center,
+            HashMap::new(),
+            10,
+            0.15,
+            "hybrid",
+            true,
+        );
+        let rel = res["related"].as_array().unwrap();
+        assert!(rel.len() >= 2, "expected topical sisters: {res}");
+        assert_eq!(rel[0]["zotero_key"], "SISTER01");
+        assert_eq!(rel[1]["zotero_key"], "SISTER02");
+        assert!(
+            rel[0]["signals"]["lexical"].as_f64().unwrap() > 0.3,
+            "expected strong Day-1 TF-IDF lexical score: {}",
+            rel[0]
+        );
+        assert!(
+            !rel.iter().any(|r| r["zotero_key"] == "UNREL001"
+                && r["signals"]["lexical"].as_f64().unwrap_or(0.0) > 0.0),
+            "unrelated paper must have 0 lexical overlap"
+        );
+
+        let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn hybrid_mode_blends_vector_similarity_with_title_abstract_tfidf() {
+        let vault = temp_vault("hybrid-blend");
+        let db_path = vault.join(".paperforge/indexes/paperforge.db");
+        let conn = Connection::open(&db_path).unwrap();
+        ensure_schema(&conn).unwrap();
+
+        conn.execute(
+            "INSERT INTO papers (zotero_key, citation_key, title, year, doi, journal, first_author, abstract, domain, collections_json, ocr_status) \
+             VALUES ('C1', 'c1', 'Piezoelectric Hydrogel Cartilage Repair', '2025', '', 'Nature', 'Lin', 'Electrical stimulation promotes chondrogenesis.', 'Ortho', '[]', 'pending')",
+            [],
+        )
+        .unwrap();
+        // Both candidates start with identical vector similarity (0.50), but V_LEX also matches
+        // Title+Abstract strongly via TF-IDF while V_ONLY has zero lexical overlap.
+        conn.execute(
+            "INSERT INTO papers (zotero_key, citation_key, title, year, doi, journal, first_author, abstract, domain, collections_json, ocr_status) \
+             VALUES ('V_LEX', 'vlex', 'Piezoelectric Hydrogel Cartilage Regeneration', '2025', '', 'Science', 'Chen', 'Electrical stimulation enhances chondrogenesis in cartilage.', 'Other', '[]', 'pending')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO papers (zotero_key, citation_key, title, year, doi, journal, first_author, abstract, domain, collections_json, ocr_status) \
+             VALUES ('V_ONLY', 'vonly', 'Deep Sea Hydrothermal Vent Ecosystems', '2025', '', 'Science', 'Smith', 'Thermophilic archaea metabolize sulfide near oceanic ridges.', 'Other', '[]', 'pending')",
+            [],
+        )
+        .unwrap();
+
+        let mut sem_map = HashMap::new();
+        sem_map.insert("V_LEX".to_string(), 0.50);
+        sem_map.insert("V_ONLY".to_string(), 0.50);
+
+        let center = resolve_center_paper(&conn, "C1").unwrap();
+        let ocr_root = vault.join(".paperforge/ocr");
+        let res = score_related_internal(
+            &conn,
+            &ocr_root,
+            &center,
+            sem_map,
+            10,
+            0.15,
+            "hybrid",
+            true,
+        );
+        assert_eq!(res["summary"]["mode"], "hybrid_centroid");
+        let rel = res["related"].as_array().unwrap();
+        assert_eq!(rel.len(), 2);
+        assert_eq!(rel[0]["zotero_key"], "V_LEX");
+        assert_eq!(rel[1]["zotero_key"], "V_ONLY");
+        let s_lex = rel[0]["score"].as_f64().unwrap();
+        let s_only = rel[1]["score"].as_f64().unwrap();
+        assert!(
+            s_lex > s_only,
+            "TF-IDF + Vector blend must boost V_LEX ({s_lex}) above V_ONLY ({s_only})"
+        );
+
+        let _ = fs::remove_dir_all(&vault);
     }
 }

@@ -14,7 +14,7 @@
  *   SIGKILL). shell:false everywhere.
  */
 
-import { execFile, spawn, type ChildProcess } from "child_process";
+import { spawn, type ChildProcess } from "child_process";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
@@ -30,28 +30,12 @@ import {
   RingBuffer,
 } from "./transport";
 import { stripCredentialEnv } from "../services/secret-storage";
-import {
-  readRuntimePointer,
-  resolveRuntimeCommand,
-} from "../services/managed-runtime";
 import { resolveNativeDaemonBinary } from "../services/native-daemon";
 import {
   buildProxyEnvOverlay,
   getCachedSystemProxy,
   hasExplicitProxyEnv,
 } from "../services/system-proxy";
-import {
-  bootstrapPythonSource,
-  installerLogPath,
-  installerRun,
-  installerShellCommand,
-  posixInstallerScript,
-  uvBinaryPath,
-  uvInstallerRun,
-  uvInstallerScript,
-  windowsInstallerScript,
-  type RuntimeInstallerAction,
-} from "../services/runtime-installer-launcher";
 
 const KNOWN_EVENTS: ReadonlySet<string> = new Set([
   "start",
@@ -515,36 +499,14 @@ export interface NodeProcessTransportOptions {
   vaultPath: string;
   /** Child process spawner (default: child_process.spawn). */
   spawnFn?: typeof spawn;
-  /** Async version probe (default: child_process.execFile). */
-  execFileFn?: typeof execFile;
-  /** Legacy synchronous test DI seam only (never defaults to child_process.execFileSync). */
-  execFileSyncFn?: (
-    file: string,
-    args: readonly string[],
-    options?: Record<string, unknown>
-  ) => string | Buffer;
-  /** Installer log destination (tests point this at a temp file). */
-  installerLogPath?: () => string;
-  /** Keep a warm stdio daemon alive across short execute() RPCs (default: true unless custom spawnFn is injected). */
+  /** Keep a warm stdio daemon alive across short execute() RPCs (default: true). */
   useDaemon?: boolean;
-  /** Optional explicit path to native Rust `paperforge-daemon` binary (auto-discovered when spawnFn is default). */
+  /** Optional explicit path to native Rust `paperforge-daemon` binary (auto-discovered when omitted). */
   nativeDaemonPath?: string | null;
   /** Clock provider for daemon exponential backoff recovery (default: Date.now). */
   clock?: () => number;
   /** Custom exponential backoff schedule in ms (default: [5000, 15000, 45000]). */
   daemonBackoffDelaysMs?: readonly number[];
-}
-
-/** Interpreter names to probe, most specific first. */
-export const MIN_SUPPORTED_PYTHON_MINOR = 11;
-export const MAX_SUPPORTED_PYTHON_MINOR = 14;
-
-export function basePythonCandidates(
-  platform: NodeJS.Platform = process.platform
-): string[] {
-  return platform === "win32"
-    ? ["py", "python3", "python"]
-    : ["python3", "python"];
 }
 
 export class ExecuteChildRegistry extends Set<ChildProcess> {
@@ -599,7 +561,7 @@ interface DaemonSession {
 }
 
 export class NodeProcessTransport implements Transport {
-  /** In-flight Python children from both result and stream execution. */
+  /** In-flight daemon children tracked for cleanup on unload. */
   static executeChildren: ExecuteChildRegistry = executeChildRegistry;
   static executeChildRegistry: ExecuteChildRegistry = executeChildRegistry;
   static children: ExecuteChildRegistry = executeChildRegistry;
@@ -609,13 +571,6 @@ export class NodeProcessTransport implements Transport {
 
   private readonly _vaultPath: string;
   private readonly _spawnFn: typeof spawn;
-  private readonly _execFileFn: typeof execFile;
-  private readonly _execFileSyncFn?: (
-    file: string,
-    args: readonly string[],
-    options?: Record<string, unknown>
-  ) => string | Buffer;
-  private readonly _installerLogPath: () => string;
   private readonly _useDaemon: boolean;
   private readonly _explicitNativeDaemonPath: string | null | undefined;
   private readonly _hasCustomSpawn: boolean;
@@ -625,7 +580,6 @@ export class NodeProcessTransport implements Transport {
   private _daemonBackoffUntil = 0;
   private _daemonCooldownResetPending = false;
   private _lastDaemonStderr = "";
-  private _cachedBasePython: string | null | undefined = undefined;
   private _daemon: DaemonSession | null = null;
   private _swapInFlight: Promise<void> | null = null;
   private readonly _daemonListeners = new Set<
@@ -636,10 +590,7 @@ export class NodeProcessTransport implements Transport {
     this._vaultPath = options.vaultPath;
     this._hasCustomSpawn = options.spawnFn !== undefined;
     this._spawnFn = options.spawnFn ?? spawn;
-    this._execFileFn = options.execFileFn ?? execFile;
-    this._execFileSyncFn = options.execFileSyncFn;
-    this._installerLogPath = options.installerLogPath ?? installerLogPath;
-    this._useDaemon = options.useDaemon ?? options.spawnFn === undefined;
+    this._useDaemon = options.useDaemon ?? true;
     this._explicitNativeDaemonPath = options.nativeDaemonPath;
     this._clock = options.clock ?? Date.now;
     this._daemonBackoffDelaysMs =
@@ -709,184 +660,24 @@ export class NodeProcessTransport implements Transport {
   private _resolveNativeDaemon(): string | null {
     if (this._explicitNativeDaemonPath === null) return null;
     if (this._explicitNativeDaemonPath) {
-      return resolveNativeDaemonBinary({
-        explicitPath: this._explicitNativeDaemonPath,
-        vaultPath: this._vaultPath,
-      });
+      return (
+        resolveNativeDaemonBinary({
+          explicitPath: this._explicitNativeDaemonPath,
+          vaultPath: this._vaultPath,
+        }) ?? (this._hasCustomSpawn ? this._explicitNativeDaemonPath : null)
+      );
     }
-    // Preserve unit-test mock spawn expectations unless nativeDaemonPath is explicitly requested
-    if (this._hasCustomSpawn) return null;
     return resolveNativeDaemonBinary({ vaultPath: this._vaultPath });
   }
 
-  /** Resolve the interpreter from Python's published runtime pointer. */
-  async resolvePython(): Promise<{ path: string; args: string[] }> {
-    const cmd = resolveRuntimeCommand(readRuntimePointer());
-    if (cmd) return { path: cmd.command, args: [...cmd.args] };
-
-    // Expected setup state, not a failure: tag the existing NO_PYTHON
-    // machine code (python-bridge taxonomy) so callers can suppress it from
-    // the Console and offer setup recovery without parsing this message.
+  private _requireNativeDaemon(): string {
+    const nativeBin = this._resolveNativeDaemon();
+    if (nativeBin) return nativeBin;
     const err = new Error(
-      "PaperForge compute runtime is not installed yet. Open Settings → PaperForge and click Install (one-click setup, no terminal required)."
+      "PaperForge native engine (paperforge-daemon) is not installed yet. Open Settings → PaperForge to download or restore the native engine."
     ) as Error & { code: string };
-    err.code = "NO_PYTHON";
+    err.code = "NO_NATIVE_DAEMON";
     throw err;
-  }
-
-  private _execFileAsync(
-    cmd: string,
-    args: string[],
-    env: NodeJS.ProcessEnv,
-    timeout = 2500
-  ): Promise<string> {
-    if (this._execFileSyncFn) {
-      return Promise.resolve().then(() =>
-        String(
-          this._execFileSyncFn!(cmd, args, {
-            timeout,
-            windowsHide: true,
-            encoding: "utf-8",
-            env,
-          })
-        )
-      );
-    }
-    return new Promise<string>((resolve, reject) => {
-      this._execFileFn(
-        cmd,
-        args,
-        {
-          timeout,
-          windowsHide: true,
-          encoding: "utf-8",
-          env,
-        },
-        (err, stdout) => {
-          if (err) reject(err);
-          else resolve(String(stdout ?? ""));
-        }
-      );
-    });
-  }
-
-  private _basePythonProbeList(): Array<{ cmd: string; preArgs: string[] }> {
-    const probes: Array<{ cmd: string; preArgs: string[] }> =
-      basePythonCandidates().map((cmd) => ({ cmd, preArgs: [] }));
-    if (process.platform === "win32") {
-      // If `py` defaults to an unsupported Python (<3.11 or >=3.15), probe explicit 3.11–3.14 py launcher tags.
-      probes.push(
-        { cmd: "py", preArgs: ["-3.14"] },
-        { cmd: "py", preArgs: ["-3.13"] },
-        { cmd: "py", preArgs: ["-3.12"] },
-        { cmd: "py", preArgs: ["-3.11"] }
-      );
-    }
-    return probes;
-  }
-
-  /** First schooled interpreter that reports Python >= 3.11, returned as an
-   * ABSOLUTE executable path via non-blocking async `execFile` (never freezes
-   * the Electron main thread). */
-  async discoverBasePython(): Promise<string | null> {
-    const probes = this._basePythonProbeList();
-    const probeEnv = paperforgeEnrichedEnv() as NodeJS.ProcessEnv;
-    for (const { cmd, preArgs } of probes) {
-      try {
-        const out = await this._execFileAsync(
-          cmd,
-          [...preArgs, "--version"],
-          probeEnv
-        );
-        const match = /Python\s+(\d+)\.(\d+)/.exec(String(out));
-        if (
-          !match ||
-          Number(match[1]) !== 3 ||
-          Number(match[2]) < MIN_SUPPORTED_PYTHON_MINOR ||
-          Number(match[2]) > MAX_SUPPORTED_PYTHON_MINOR
-        ) {
-          continue;
-        }
-        try {
-          const exe = String(
-            await this._execFileAsync(
-              cmd,
-              [...preArgs, "-c", "import sys;print(sys.executable)"],
-              probeEnv
-            )
-          ).trim();
-          // Skip Windows Microsoft Store app-execution aliases (they are zero-byte stubs).
-          if (exe && exe.toLowerCase().includes("\\microsoft\\windowsapps\\")) {
-            continue;
-          }
-          const resolved = exe || cmd;
-          this._cachedBasePython = resolved;
-          return resolved;
-        } catch {
-          // Version probe worked but the path probe did not: the bare name is
-          // still better than nothing (a PATH that worked for this process).
-          this._cachedBasePython = cmd;
-          return cmd;
-        }
-      } catch {
-        // candidate absent — try the next one
-      }
-    }
-    this._cachedBasePython = null;
-    return null;
-  }
-
-  /** Test-DI-only synchronous fallback used exclusively when a test explicitly supplies `execFileSyncFn`. */
-  private _discoverBasePythonFromInjectedSync(): string | null {
-    if (!this._execFileSyncFn) return null;
-    const probes = this._basePythonProbeList();
-    const probeEnv = paperforgeEnrichedEnv() as NodeJS.ProcessEnv;
-    for (const { cmd, preArgs } of probes) {
-      try {
-        const out = this._execFileSyncFn(cmd, [...preArgs, "--version"], {
-          timeout: 5000,
-          windowsHide: true,
-          encoding: "utf-8",
-          env: probeEnv,
-        });
-        const match = /Python\s+(\d+)\.(\d+)/.exec(String(out));
-        if (
-          !match ||
-          Number(match[1]) !== 3 ||
-          Number(match[2]) < MIN_SUPPORTED_PYTHON_MINOR ||
-          Number(match[2]) > MAX_SUPPORTED_PYTHON_MINOR
-        ) {
-          continue;
-        }
-        try {
-          const exe = String(
-            this._execFileSyncFn(
-              cmd,
-              [...preArgs, "-c", "import sys;print(sys.executable)"],
-              {
-                timeout: 5000,
-                windowsHide: true,
-                encoding: "utf-8",
-                env: probeEnv,
-              }
-            )
-          ).trim();
-          if (exe && exe.toLowerCase().includes("\\microsoft\\windowsapps\\")) {
-            continue;
-          }
-          const resolved = exe || cmd;
-          this._cachedBasePython = resolved;
-          return resolved;
-        } catch {
-          this._cachedBasePython = cmd;
-          return cmd;
-        }
-      } catch {
-        // candidate absent — try the next one
-      }
-    }
-    this._cachedBasePython = null;
-    return null;
   }
 
   static reapExecuteChildren(): void {
@@ -946,284 +737,14 @@ export class NodeProcessTransport implements Transport {
     reapExecuteChildrenImpl();
   }
 
-  /** Discover portable or system-installed uv binary without spawning child processes. */
-  discoverUv(): string | null {
-    const localUv = uvBinaryPath(os.homedir(), process.platform);
-    if (fs.existsSync(localUv)) return localUv;
-    const pathVar = (paperforgeEnrichedEnv().PATH ?? "").split(path.delimiter);
-    const exeName = process.platform === "win32" ? "uv.exe" : "uv";
-    for (const dir of pathVar) {
-      if (!dir) continue;
-      const candidate = path.join(dir, exeName);
-      if (fs.existsSync(candidate)) return candidate;
-    }
-    return null;
-  }
-
-  private _launchRuntimeInstallerWithPython(
-    action: RuntimeInstallerAction,
-    version: string,
-    python: string | null,
-    logPath: string,
-    extraEnv: Record<string, string>,
-    options?: {
-      allowUvDownload?: boolean;
-      proxyUrl?: string;
-      preferCnMirror?: boolean;
-    }
-  ): { ok: boolean; python?: string; error?: string; logPath?: string } {
-    if (!python) {
-      if (!options?.allowUvDownload) {
-        return {
-          ok: false,
-          error:
-            "No Python 3.11+ found. Install Python from python.org, then retry.",
-        };
-      }
-      const nativeBin = this._resolveNativeDaemon();
-      if (nativeBin) {
-        return this._spawnDetachedInstaller(
-          {
-            command: nativeBin,
-            args: ["install-runtime", "--action", action, "--version", version],
-          },
-          logPath,
-          "rust-uv",
-          extraEnv
-        );
-      }
-      const uv = this.discoverUv();
-      const scriptPath = this._writeInstallerScript(
-        uvInstallerScript({
-          action,
-          version,
-          uvPath: uv,
-          logPath,
-        }),
-        process.platform === "win32" ? "ps1" : "sh"
-      );
-      const run = uvInstallerRun(process.platform, scriptPath);
-      return this._spawnDetachedInstaller(run, logPath, uv ?? "uv", extraEnv);
-    }
-    // The bootstrap step makes the CLI exist (and skips pip when it already
-    // does); the CLI then owns the runtime. A source checkout or a private
-    // wheelhouse only needs PIP_FIND_LINKS in the environment.
-    const bootstrapPath = this._writeInstallerScript(
-      bootstrapPythonSource(version),
-      "bootstrap.py"
-    );
-    const shellCommand = installerShellCommand(
-      python,
-      action,
-      version,
-      bootstrapPath,
-      process.platform
-    );
-    const scriptPath = this._writeInstallerScript(
-      process.platform === "win32"
-        ? windowsInstallerScript(shellCommand)
-        : posixInstallerScript(shellCommand),
-      process.platform === "win32" ? "cmd" : "command"
-    );
-    const run = installerRun(process.platform, {
-      comSpec: process.env.ComSpec,
-      scriptPath,
-    });
-    return this._spawnDetachedInstaller(run, logPath, python, extraEnv);
-  }
-
-  /** Non-blocking async runtime installer launcher that awaits async Python discovery. */
-  async launchRuntimeInstallerAsync(
-    action: RuntimeInstallerAction,
-    version: string,
-    options?: {
-      allowUvDownload?: boolean;
-      proxyUrl?: string;
-      preferCnMirror?: boolean;
-    }
-  ): Promise<{
-    ok: boolean;
-    python?: string;
-    error?: string;
-    logPath?: string;
-  }> {
-    const logPath = this._installerLogPath();
-    const extraEnv: Record<string, string> = {};
-    if (options?.proxyUrl?.trim()) {
-      const p = options.proxyUrl.trim();
-      extraEnv.PAPERFORGE_PROXY = p;
-      extraEnv.HTTP_PROXY = p;
-      extraEnv.HTTPS_PROXY = p;
-    }
-    if (options?.preferCnMirror) {
-      extraEnv.PAPERFORGE_PREFER_CN_MIRROR = "1";
-    }
-    const python = await this.discoverBasePython();
-    return this._launchRuntimeInstallerWithPython(
-      action,
-      version,
-      python,
-      logPath,
-      extraEnv,
-      options
-    );
-  }
-
-  /**
-   * Open the external installer in a terminal window without ever blocking
-   * the Electron main thread on synchronous `execFileSync` probes.
-   */
-  launchRuntimeInstaller(
-    action: RuntimeInstallerAction,
-    version: string,
-    options?: {
-      allowUvDownload?: boolean;
-      proxyUrl?: string;
-      preferCnMirror?: boolean;
-    }
-  ): { ok: boolean; python?: string; error?: string; logPath?: string } {
-    const logPath = this._installerLogPath();
-    const extraEnv: Record<string, string> = {};
-    if (options?.proxyUrl?.trim()) {
-      const p = options.proxyUrl.trim();
-      extraEnv.PAPERFORGE_PROXY = p;
-      extraEnv.HTTP_PROXY = p;
-      extraEnv.HTTPS_PROXY = p;
-    }
-    if (options?.preferCnMirror) {
-      extraEnv.PAPERFORGE_PREFER_CN_MIRROR = "1";
-    }
-    let python: string | null;
-    if (this._execFileSyncFn) {
-      python = this._discoverBasePythonFromInjectedSync();
-    } else if (this._cachedBasePython !== undefined) {
-      python = this._cachedBasePython;
-    } else {
-      const nativeBin = options?.allowUvDownload
-        ? this._resolveNativeDaemon()
-        : null;
-      if (nativeBin) {
-        return this._spawnDetachedInstaller(
-          {
-            command: nativeBin,
-            args: ["install-runtime", "--action", action, "--version", version],
-          },
-          logPath,
-          "rust-uv",
-          extraEnv
-        );
-      }
-      // Check if discoverBasePython was synchronously stubbed in a unit test
-      const probeResult = this.discoverBasePython() as unknown;
-      if (probeResult === null || typeof probeResult === "string") {
-        python = probeResult;
-      } else {
-        // Real async Promise: never block the UI thread; use uv/async dispatch cleanly.
-        const maybePromise = probeResult as Promise<string | null>;
-        if (options?.allowUvDownload) {
-          const uv = this.discoverUv();
-          void maybePromise
-            .then((discovered) => {
-              this._launchRuntimeInstallerWithPython(
-                action,
-                version,
-                discovered,
-                logPath,
-                extraEnv,
-                options
-              );
-            })
-            .catch(() => {
-              this._launchRuntimeInstallerWithPython(
-                action,
-                version,
-                null,
-                logPath,
-                extraEnv,
-                options
-              );
-            });
-          return { ok: true, python: uv ?? "uv", logPath };
-        }
-        python = null;
-      }
-    }
-    return this._launchRuntimeInstallerWithPython(
-      action,
-      version,
-      python,
-      logPath,
-      extraEnv,
-      options
-    );
-  }
-
-  private _spawnDetachedInstaller(
-    run: { command: string; args: string[] },
-    logPath: string,
-    python: string,
-    extraEnv: Record<string, string> = {}
-  ): { ok: boolean; python?: string; error?: string; logPath?: string } {
-    let log: number | undefined;
-    try {
-      fs.mkdirSync(path.dirname(logPath), { recursive: true });
-      try {
-        if (fs.statSync(logPath).size > 1_048_576) {
-          fs.renameSync(logPath, `${logPath}.1`);
-        }
-      } catch {
-        // No log yet, or a rename the antivirus held open: appending still works.
-      }
-      log = fs.openSync(logPath, "a");
-      const child = this._spawnFn(run.command, run.args, {
-        // Never cwd into the vault: a leftover shell holding the vault would
-        // lock the user's notes directory.
-        cwd: os.tmpdir(),
-        shell: false,
-        detached: true,
-        stdio: ["ignore", log, log],
-        windowsHide: true,
-        env: { ...paperforgeEnrichedEnv(), ...extraEnv },
-      });
-      child.unref?.();
-      return { ok: true, python, logPath };
-    } catch (err) {
-      return { ok: false, error: `Failed to start the installer: ${err}` };
-    } finally {
-      if (log !== undefined) fs.closeSync(log);
-    }
-  }
-
-  /** A script file keeps the platform terminal free of nested quoting. */
-  private _writeInstallerScript(content: string, extension: string): string {
-    const file = path.join(
-      os.tmpdir(),
-      `paperforge-runtime-${Date.now()}-${Math.random()
-        .toString(36)
-        .slice(2, 8)}.${extension}`
-    );
-    fs.writeFileSync(file, content, { encoding: "utf-8", mode: 0o755 });
-    return file;
-  }
   private _ensureDaemonSession(target: {
     path: string;
-    args: string[];
+    args?: string[];
     nativeBin?: string | null;
-    pythonWorkerExe?: string | null;
   }): DaemonSession {
     const spawnCmd = target.nativeBin || target.path;
-    const spawnArgs = target.nativeBin
-      ? ["--stdio", "--idle-timeout", "300"]
-      : [
-          ...target.args,
-          "-m",
-          "paperforge",
-          "daemon",
-          "--stdio",
-          "--idle-timeout",
-          "300",
-        ];
-    const key = `${spawnCmd}\0${spawnArgs.join("\0")}\0${target.pythonWorkerExe ?? ""}`;
+    const spawnArgs = ["--stdio", "--idle-timeout", "300"];
+    const key = `${spawnCmd}\0${spawnArgs.join("\0")}`;
     if (
       this._daemon &&
       this._daemon.key === key &&
@@ -1237,9 +758,6 @@ export class NodeProcessTransport implements Transport {
     const env = paperforgeEnrichedEnv();
     env.PAPERFORGE_PARENT_PID = String(process.pid);
     env.PAPERFORGE_DAEMON_PUSH = "1";
-    if (target.pythonWorkerExe) {
-      env.PAPERFORGE_PYTHON_EXE = target.pythonWorkerExe;
-    }
     const child = this._spawnFn(spawnCmd, spawnArgs, {
       cwd: os.tmpdir(),
       shell: false,
@@ -1516,25 +1034,13 @@ export class NodeProcessTransport implements Transport {
   private async _resolveDaemonTarget(): Promise<{
     path: string;
     args: string[];
-    nativeBin?: string | null;
-    pythonWorkerExe?: string | null;
+    nativeBin: string;
   }> {
-    const nativeBin = this._resolveNativeDaemon();
-    const ptrCmd = resolveRuntimeCommand(readRuntimePointer());
-    if (nativeBin) {
-      return {
-        path: nativeBin,
-        args: [],
-        nativeBin,
-        pythonWorkerExe: ptrCmd?.command ?? null,
-      };
-    }
-    const py = await this.resolvePython();
+    const nativeBin = this._requireNativeDaemon();
     return {
-      path: py.path,
-      args: py.args,
-      nativeBin: null,
-      pythonWorkerExe: null,
+      path: nativeBin,
+      args: [],
+      nativeBin,
     };
   }
 
@@ -1833,9 +1339,8 @@ export class NodeProcessTransport implements Transport {
   private async _executeDaemon(
     target: {
       path: string;
-      args: string[];
+      args?: string[];
       nativeBin?: string | null;
-      pythonWorkerExe?: string | null;
     },
     argv: string[],
     options?: ExecuteOptions
@@ -1861,7 +1366,7 @@ export class NodeProcessTransport implements Transport {
           ) as Error & { timedOut: boolean };
           timeoutErr.timedOut = true;
           // Kill the warm daemon so the wedged in-process request cannot leak state,
-          // UNLESS a protected background job (runtime.*/ocr/embed/stream) is active.
+          // UNLESS a protected background job (ocr/embed/stream) is active.
           if (!this._hasProtectedDaemonWork(session)) {
             this.shutdownDaemon();
           }
@@ -1887,191 +1392,57 @@ export class NodeProcessTransport implements Transport {
   }
 
   async execute(argv: string[], options?: ExecuteOptions): Promise<string> {
-    const canUseDaemon =
-      this._canAttemptDaemon() &&
-      !options?.pythonExe &&
-      !options?.env &&
-      argv[0] !== "runtime" &&
-      argv[0] !== "daemon";
-
-    if (canUseDaemon) {
-      if (this._swapInFlight) {
-        await this._swapInFlight.catch(() => undefined);
-      }
-      const nativeBin = this._resolveNativeDaemon();
-      if (nativeBin) {
-        const ptrCmd = resolveRuntimeCommand(readRuntimePointer());
-        const runNative = () => {
-          const freshBin = this._resolveNativeDaemon() || nativeBin;
-          return this._executeDaemon(
-            {
-              path: freshBin,
-              args: [],
-              nativeBin: freshBin,
-              pythonWorkerExe: ptrCmd?.command ?? null,
-            },
-            argv,
-            options
-          );
-        };
-        try {
-          return await runNative();
-        } catch (err: unknown) {
-          if (
-            err instanceof Error &&
-            err.message === "PaperForge daemon shut down" &&
-            this._swapInFlight
-          ) {
-            await this._swapInFlight.catch(() => undefined);
-            return await runNative();
-          }
-          const unavailable =
-            err !== null &&
-            typeof err === "object" &&
-            "daemonUnavailable" in err &&
-            Boolean((err as { daemonUnavailable?: unknown }).daemonUnavailable);
-          if (!unavailable) {
-            throw err;
-          }
-          this._recordDaemonUnavailable();
-        }
-      }
+    if (this._swapInFlight) {
+      await this._swapInFlight.catch(() => undefined);
     }
-
-    const py = options?.pythonExe
-      ? { path: options.pythonExe, args: [] as string[] }
-      : await this.resolvePython();
-
-    if (canUseDaemon && this._canAttemptDaemon()) {
-      try {
-        return await this._executeDaemon(py, argv, options);
-      } catch (err: unknown) {
-        const unavailable =
-          err !== null &&
-          typeof err === "object" &&
-          "daemonUnavailable" in err &&
-          Boolean((err as { daemonUnavailable?: unknown }).daemonUnavailable);
-        if (!unavailable) {
-          throw err;
-        }
-        // Bounded exponential backoff recovery (5s -> 15s -> 45s) before next probe.
+    if (!this._canAttemptDaemon()) {
+      const err = new Error(
+        "PaperForge native daemon is temporarily in backoff; please retry shortly."
+      ) as Error & { daemonUnavailable: boolean };
+      err.daemonUnavailable = true;
+      throw err;
+    }
+    const nativeBin = this._requireNativeDaemon();
+    const runNative = () => {
+      const freshBin = this._resolveNativeDaemon() || nativeBin;
+      return this._executeDaemon(
+        {
+          path: freshBin,
+          args: [],
+          nativeBin: freshBin,
+        },
+        argv,
+        options
+      );
+    };
+    try {
+      return await runNative();
+    } catch (err: unknown) {
+      if (
+        err instanceof Error &&
+        err.message === "PaperForge daemon shut down" &&
+        this._swapInFlight
+      ) {
+        await this._swapInFlight.catch(() => undefined);
+        return await runNative();
+      }
+      const unavailable =
+        err !== null &&
+        typeof err === "object" &&
+        "daemonUnavailable" in err &&
+        Boolean((err as { daemonUnavailable?: unknown }).daemonUnavailable);
+      if (unavailable) {
         this._recordDaemonUnavailable();
       }
+      throw err;
     }
-    return this._executeSpawn(py, argv, options);
-  }
-
-  private _executeSpawn(
-    py: { path: string; args: string[] },
-    argv: string[],
-    options?: ExecuteOptions
-  ): Promise<string> {
-    const env = options?.env ?? paperforgeEnrichedEnv();
-    const timeout = options?.timeoutMs ?? 120000;
-
-    const fullArgs = [
-      ...py.args,
-      "-m",
-      "paperforge",
-      "--vault",
-      this._vaultPath,
-      ...argv,
-    ];
-
-    return new Promise<string>((resolve, reject) => {
-      let child: ChildProcess;
-      try {
-        child = this._spawnFn(py.path, fullArgs, {
-          cwd: this._vaultPath,
-          shell: false,
-          windowsHide: true,
-          env,
-          stdio: ["pipe", "pipe", "pipe"],
-        });
-      } catch (err) {
-        return reject(new Error(`Failed to spawn Python process: ${err}`));
-      }
-
-      executeChildRegistry.set(child, null);
-
-      const stdoutChunks: string[] = [];
-      const stderrChunks: string[] = [];
-      if (typeof child.stdout?.setEncoding === "function") {
-        child.stdout.setEncoding("utf-8");
-      }
-      child.stdout?.on("data", (chunk: string | Buffer) => {
-        stdoutChunks.push(chunk.toString());
-      });
-
-      if (typeof child.stderr?.setEncoding === "function") {
-        child.stderr.setEncoding("utf-8");
-      }
-      child.stderr?.on("data", (chunk: string | Buffer) => {
-        stderrChunks.push(chunk.toString());
-      });
-
-      let timer: ReturnType<typeof setTimeout> | null = null;
-      if (timeout > 0) {
-        timer = setTimeout(() => {
-          try {
-            hardKill(child);
-          } catch {
-            // ignore
-          }
-          const stderrSnap = stderrChunks.join("").trim();
-          const stderrTail = stderrSnap.slice(-2000);
-          const timeoutErr = new Error(
-            `PaperForge command timed out after ${timeout}ms: ${argv.join(" ")}` +
-              (stderrTail ? `\n\nstderr:\n${stderrTail}` : "")
-          ) as Error & { stderr: string; timedOut: boolean };
-          timeoutErr.stderr = stderrSnap;
-          timeoutErr.timedOut = true;
-          reject(timeoutErr);
-        }, timeout);
-      }
-
-      if (options?.stdin) {
-        try {
-          child.stdin?.write(options.stdin);
-          child.stdin?.end();
-        } catch (err) {
-          // ignore stdin write errors
-        }
-      } else {
-        child.stdin?.end();
-      }
-
-      child.on("close", (code: number | null) => {
-        clearTimeout(timer!);
-        executeChildRegistry.delete(child);
-        if (code === 0) {
-          resolve(stdoutChunks.join(""));
-        } else {
-          const stderr = stderrChunks.join("").trim();
-          const err: any = new Error(
-            `PaperForge command failed (exit code ${code}): ${stderr || argv.join(" ")}`
-          );
-          err.exitCode = code ?? 1;
-          err.stderr = stderr;
-          err.stdout = stdoutChunks.join("");
-          reject(err);
-        }
-      });
-
-      child.on("error", (err: Error) => {
-        clearTimeout(timer!);
-        executeChildRegistry.delete(child);
-        reject(err);
-      });
-    });
   }
 
   private async _streamViaDaemon(
     target: {
       path: string;
-      args: string[];
+      args?: string[];
       nativeBin?: string | null;
-      pythonWorkerExe?: string | null;
     },
     argv: string[],
     options: StreamOptions | undefined,
@@ -2216,124 +1587,77 @@ export class NodeProcessTransport implements Transport {
   stream(argv: string[], options?: StreamOptions): StreamHandle {
     const queue = new AsyncEventQueue<NdjsonEvent>();
     let stopped = false;
-    let longTaskHandle: {
-      stop: () => void;
-      promise: Promise<LongTaskOutcome>;
-    } | null = null;
     let daemonStreamCancel: (() => void) | null = null;
 
     const outcomePromise = (async (): Promise<LongTaskOutcome> => {
       if (this._swapInFlight) {
         await this._swapInFlight.catch(() => undefined);
       }
-      const canUseNativeDaemon =
-        this._canAttemptDaemon() &&
-        !options?.pythonExe &&
-        !options?.env &&
-        Boolean(this._resolveNativeDaemon());
-
-      if (canUseNativeDaemon) {
-        const nativeBin = this._resolveNativeDaemon()!;
-        let workerExe: string | null = null;
-        const ptrCmd = resolveRuntimeCommand(readRuntimePointer());
-        if (ptrCmd && ptrCmd.args.length === 0) {
-          workerExe = ptrCmd.command;
-        } else {
-          try {
-            const py = await this.resolvePython();
-            if (py.args.length === 0) {
-              workerExe = py.path;
-            }
-          } catch {
-            workerExe = null;
-          }
-        }
-
-        if (stopped) {
-          queue.finish();
-          return { ok: false, exitCode: null, cancelled: true, events: [] };
-        }
-
-        try {
-          const outcome = await this._streamViaDaemon(
-            {
-              path: nativeBin,
-              args: [],
-              nativeBin,
-              pythonWorkerExe: workerExe,
-            },
-            argv,
-            options,
-            queue,
-            (cancelFn) => {
-              daemonStreamCancel = cancelFn;
-              if (stopped) {
-                cancelFn();
-              }
-            }
-          );
-          queue.finish();
-          return outcome;
-        } catch (err: unknown) {
-          const unavailable =
-            err !== null &&
-            typeof err === "object" &&
-            "daemonUnavailable" in err &&
-            Boolean((err as { daemonUnavailable?: unknown }).daemonUnavailable);
-          if (!unavailable) {
-            const e = err instanceof Error ? err : new Error(String(err));
-            queue.fail(e);
-            throw e;
-          }
-          this._recordDaemonUnavailable();
-        }
-      }
-
-      let py: { path: string; args: string[] };
-      try {
-        py = options?.pythonExe
-          ? { path: options.pythonExe, args: [] }
-          : await this.resolvePython();
-      } catch (err: any) {
-        const failure = err?.message || String(err);
+      if (!this._canAttemptDaemon()) {
+        const err = new Error(
+          "PaperForge native daemon is temporarily in backoff; please retry shortly."
+        ) as Error & { daemonUnavailable: boolean };
+        err.daemonUnavailable = true;
         queue.fail(err);
         return {
           ok: false,
           exitCode: -1,
           cancelled: false,
           events: [],
-          protocolFailure: failure,
+          protocolFailure: err.message,
+        };
+      }
+      let nativeBin: string;
+      try {
+        nativeBin = this._requireNativeDaemon();
+      } catch (err: unknown) {
+        const e = err instanceof Error ? err : new Error(String(err));
+        queue.fail(e);
+        return {
+          ok: false,
+          exitCode: -1,
+          cancelled: false,
+          events: [],
+          protocolFailure: e.message,
         };
       }
 
-      // Stop arrived while the runtime was still resolving: never spawn.
       if (stopped) {
         queue.finish();
         return { ok: false, exitCode: null, cancelled: true, events: [] };
       }
 
-      longTaskHandle = runLongTask(py.path, py.args, this._vaultPath, argv, {
-        graceMs: options?.graceMs,
-        env: options?.env,
-        closeStdin: argv[0] === "setup",
-        spawnFn: this._spawnFn,
-        onEvent: (ev) => {
-          queue.push(ev);
-          options?.onEvent?.(ev);
-        },
-      });
-
-      if (stopped) {
-        longTaskHandle.stop();
-      }
-
       try {
-        const outcome = await longTaskHandle.promise;
+        const outcome = await this._streamViaDaemon(
+          {
+            path: nativeBin,
+            args: [],
+            nativeBin,
+          },
+          argv,
+          options,
+          queue,
+          (cancelFn) => {
+            daemonStreamCancel = cancelFn;
+            if (stopped) {
+              cancelFn();
+            }
+          }
+        );
         queue.finish();
         return outcome;
-      } catch (err) {
-        queue.fail(err instanceof Error ? err : new Error(String(err)));
-        throw err;
+      } catch (err: unknown) {
+        const unavailable =
+          err !== null &&
+          typeof err === "object" &&
+          "daemonUnavailable" in err &&
+          Boolean((err as { daemonUnavailable?: unknown }).daemonUnavailable);
+        if (unavailable) {
+          this._recordDaemonUnavailable();
+        }
+        const e = err instanceof Error ? err : new Error(String(err));
+        queue.fail(e);
+        throw e;
       }
     })();
 
@@ -2343,9 +1667,6 @@ export class NodeProcessTransport implements Transport {
         stopped = true;
         if (daemonStreamCancel) {
           daemonStreamCancel();
-        }
-        if (longTaskHandle) {
-          longTaskHandle.stop();
         }
       },
       outcome: outcomePromise,

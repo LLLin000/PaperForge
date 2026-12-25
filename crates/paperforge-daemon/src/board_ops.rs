@@ -13,6 +13,16 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
+/// Returns true only when `ocr_status` claims OCR has already completed.
+/// Used to distinguish missing OCR artifacts on a claimed-done paper (`needs_repair`)
+/// from a freshly synced un-OCR'd paper (`ocr_status == "pending"` -> `pdf_only`).
+pub(crate) fn is_ocr_claimed_complete(ocr_status: &str) -> bool {
+    matches!(
+        ocr_status.trim().to_ascii_lowercase().as_str(),
+        "done" | "done_degraded" | "completed" | "indexed"
+    )
+}
+
 /// Unified product-layer index status derived deterministically from DB/OCR state.
 pub fn derive_index_status(
     has_pdf: bool,
@@ -2604,7 +2614,14 @@ pub fn build_paper_board_native(vault: &Path, key: &str) -> Result<Value, String
     } else {
         0
     };
-    let effective_ocr_status = if !validity.usable && matches!(validity.state, "pdf_replaced" | "corrupt" | "stale" | "missing") {
+    // Freshly synced healthy `pdf_only` (`ocr_status == "pending"` / `""`) has no OCR dir
+    // yet (`validity.state == "missing"`). NEVER misclassify it as `done_incomplete`/`needs_repair`!
+    let missing_ocr_is_incomplete =
+        validity.state == "missing" && is_ocr_claimed_complete(&resolved.ocr_status);
+    let effective_ocr_status = if !validity.usable
+        && (matches!(validity.state, "pdf_replaced" | "corrupt" | "stale")
+            || missing_ocr_is_incomplete)
+    {
         "done_incomplete"
     } else {
         resolved.ocr_status.as_str()
@@ -3513,8 +3530,14 @@ fn run_body_fts_query(
     fts_expr: &str,
     paper_id: Option<&str>,
     domain: Option<&str>,
+    org_folder_ids: Option<&[String]>,
     limit: usize,
 ) -> Option<Vec<Value>> {
+    if let Some(fids) = org_folder_ids {
+        if fids.is_empty() {
+            return Some(Vec::new());
+        }
+    }
     let mut sql = String::from(
         "SELECT b.unit_id, b.paper_id, b.section_path, b.unit_text, b.page_span_json, \
          COALESCE(p.title,''), COALESCE(p.citation_key,''), COALESCE(p.domain,''), \
@@ -3536,6 +3559,19 @@ fn run_body_fts_query(
         sql.push_str(&format!(" AND LOWER(COALESCE(p.domain,'')) = LOWER(?{next_idx})"));
         params.push(SqlValue::from(dom.to_string()));
         next_idx += 1;
+    }
+    if let Some(fids) = org_folder_ids {
+        let mut placeholders = Vec::with_capacity(fids.len());
+        for fid in fids {
+            placeholders.push(format!("?{next_idx}"));
+            params.push(SqlValue::from(fid.clone()));
+            next_idx += 1;
+        }
+        sql.push_str(&format!(
+            " AND EXISTS (SELECT 1 FROM org_memberships om JOIN org_folders ofld ON ofld.id = om.folder_id \
+             WHERE om.paper_key = b.paper_id AND om.folder_id IN ({}))",
+            placeholders.join(",")
+        ));
     }
     sql.push_str(&format!(" ORDER BY rank LIMIT ?{next_idx}"));
     params.push(SqlValue::from(limit as i64));
@@ -3568,8 +3604,14 @@ fn run_body_like_query(
     query: &str,
     paper_id: Option<&str>,
     domain: Option<&str>,
+    org_folder_ids: Option<&[String]>,
     limit: usize,
 ) -> Vec<Value> {
+    if let Some(fids) = org_folder_ids {
+        if fids.is_empty() {
+            return Vec::new();
+        }
+    }
     let mut tokens = tokenize_fts_terms(query);
     if tokens.is_empty() && !query.trim().is_empty() {
         tokens.push(query.trim().to_string());
@@ -3604,6 +3646,19 @@ fn run_body_like_query(
         sql.push_str(&format!(" AND LOWER(COALESCE(p.domain,'')) = LOWER(?{idx})"));
         params.push(SqlValue::from(dom.to_string()));
         idx += 1;
+    }
+    if let Some(fids) = org_folder_ids {
+        let mut placeholders = Vec::with_capacity(fids.len());
+        for fid in fids {
+            placeholders.push(format!("?{idx}"));
+            params.push(SqlValue::from(fid.clone()));
+            idx += 1;
+        }
+        sql.push_str(&format!(
+            " AND EXISTS (SELECT 1 FROM org_memberships om JOIN org_folders ofld ON ofld.id = om.folder_id \
+             WHERE om.paper_key = b.paper_id AND om.folder_id IN ({}))",
+            placeholders.join(",")
+        ));
     }
     sql.push_str(&format!(" LIMIT ?{idx}"));
     params.push(SqlValue::from(limit as i64));
@@ -3772,6 +3827,7 @@ pub fn try_retrieve_bm25_native(
     limit: usize,
     paper_key: Option<&str>,
     domain: Option<&str>,
+    org_folder: Option<&str>,
     force_bm25: bool,
 ) -> Option<Result<Value, String>> {
     let vault_root = strip_verbatim_prefix(&fs::canonicalize(vault).ok()?);
@@ -3868,13 +3924,24 @@ pub fn try_retrieve_bm25_native(
         }
     }
     let resolved_pk = resolved_paper.map(|r| r.zotero_key);
+    let org_folder_ids: Option<Vec<String>> = org_folder
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|f| crate::org_ops::resolve_matching_folder_ids(&conn, f));
     let lim = limit.clamp(1, 50);
     let fetch_lim = if resolved_pk.is_some() { lim } else { (lim * 4).max(40) };
 
-    let mut matches = run_body_fts_query(&conn, clean_q, resolved_pk.as_deref(), domain, fetch_lim)
-        .filter(|v| !v.is_empty())
-        .map(|v| filter_valid_retrieval_hits(&conn, &vault_root, &ocr_root, v, lim))
-        .unwrap_or_default();
+    let mut matches = run_body_fts_query(
+        &conn,
+        clean_q,
+        resolved_pk.as_deref(),
+        domain,
+        org_folder_ids.as_deref(),
+        fetch_lim,
+    )
+    .filter(|v| !v.is_empty())
+    .map(|v| filter_valid_retrieval_hits(&conn, &vault_root, &ocr_root, v, lim))
+    .unwrap_or_default();
 
     if matches.is_empty() {
         let tokens = tokenize_fts_terms(clean_q);
@@ -3884,15 +3951,29 @@ pub fn try_retrieve_bm25_native(
                 .map(|t| format!("\"{t}\""))
                 .collect::<Vec<_>>()
                 .join(" OR ");
-            matches = run_body_fts_query(&conn, &quoted_expr, resolved_pk.as_deref(), domain, fetch_lim)
-                .filter(|v| !v.is_empty())
-                .map(|v| filter_valid_retrieval_hits(&conn, &vault_root, &ocr_root, v, lim))
-                .unwrap_or_default();
+            matches = run_body_fts_query(
+                &conn,
+                &quoted_expr,
+                resolved_pk.as_deref(),
+                domain,
+                org_folder_ids.as_deref(),
+                fetch_lim,
+            )
+            .filter(|v| !v.is_empty())
+            .map(|v| filter_valid_retrieval_hits(&conn, &vault_root, &ocr_root, v, lim))
+            .unwrap_or_default();
         }
     }
 
     if matches.is_empty() {
-        let raw_like = run_body_like_query(&conn, clean_q, resolved_pk.as_deref(), domain, fetch_lim);
+        let raw_like = run_body_like_query(
+            &conn,
+            clean_q,
+            resolved_pk.as_deref(),
+            domain,
+            org_folder_ids.as_deref(),
+            fetch_lim,
+        );
         matches = filter_valid_retrieval_hits(&conn, &vault_root, &ocr_root, raw_like, lim);
     }
 
@@ -3913,6 +3994,9 @@ pub fn try_retrieve_bm25_native(
         }
         if let Some(dom) = domain.filter(|s| !s.is_empty()) {
             obj.insert("domain".into(), json!(dom));
+        }
+        if let Some(of) = org_folder.map(str::trim).filter(|s| !s.is_empty()) {
+            obj.insert("org_folder".into(), json!(of));
         }
     }
     Some(Ok(out))
@@ -4482,6 +4566,80 @@ mod tests {
         assert_eq!(body.get("K2").copied(), Some(1));
         assert_eq!(load_embed_db_unit_counts_for_paper(&db, "K1"), (2, 1));
         assert_eq!(load_embed_db_unit_counts_for_paper(&db, "MISSING"), (0, 0));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn freshly_synced_pending_pdf_paper_returns_pdf_only_never_needs_repair() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pf-board-pdf-only-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(tmp.join(".paperforge").join("indexes")).unwrap();
+        fs::create_dir_all(tmp.join(".paperforge").join("config")).unwrap();
+        fs::create_dir_all(tmp.join(".paperforge").join("ocr").join("BROKEN1")).unwrap();
+        fs::create_dir_all(tmp.join("Literature").join("FRESH1")).unwrap();
+        fs::create_dir_all(tmp.join("Literature").join("BROKEN1")).unwrap();
+        fs::write(
+            tmp.join("paperforge.json"),
+            serde_json::to_string(&json!({
+                "schema_version": 2,
+                "vault_config": {
+                    "system_dir": ".paperforge",
+                    "resources_dir": "Resources",
+                    "literature_dir": "Literature",
+                    "control_dir": "LiteratureControl",
+                    "base_dir": "Bases"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let pdf1 = tmp.join("Literature").join("FRESH1").join("paper.pdf");
+        let pdf2 = tmp.join("Literature").join("BROKEN1").join("paper.pdf");
+        fs::write(&pdf1, b"%PDF-1.4\n%fresh\n").unwrap();
+        fs::write(&pdf2, b"%PDF-1.4\n%broken\n").unwrap();
+
+        let db_path = tmp.join(".paperforge").join("indexes").join("paperforge.db");
+        let conn = Connection::open(&db_path).unwrap();
+        crate::index_ops::ensure_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO papers (zotero_key, title, has_pdf, ocr_status, pdf_path, paper_root)
+             VALUES ('FRESH1', 'Fresh Synced Paper', 1, 'pending', 'Literature/FRESH1/paper.pdf', 'Literature/FRESH1')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO papers (zotero_key, title, has_pdf, ocr_status, pdf_path, paper_root)
+             VALUES ('BROKEN1', 'Claimed Done Missing OCR', 1, 'done', 'Literature/BROKEN1/paper.pdf', 'Literature/BROKEN1')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        // Paper Board: FRESH1 -> pdf_only (NEVER needs_repair!), BROKEN1 -> needs_repair
+        let fresh_board = build_paper_board_native(&tmp, "FRESH1").expect("fresh paper board");
+        assert_eq!(fresh_board["paper"]["index_status"], "pdf_only");
+        assert_eq!(fresh_board["tier1_inventory"]["index_status"], "pdf_only");
+
+        let broken_board = build_paper_board_native(&tmp, "BROKEN1").expect("broken paper board");
+        assert_eq!(broken_board["paper"]["index_status"], "needs_repair");
+
+        // Base snapshot: parity with Paper Board
+        let (rc, out, _err) = crate::query_ops::handle_base_snapshot(&tmp);
+        assert_eq!(rc, 0);
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["data"]["rows"]["FRESH1"]["index_status"], "pdf_only");
+        assert_eq!(parsed["data"]["rows"]["FRESH1"]["needs_diagnostic"], false);
+        assert_eq!(
+            parsed["data"]["rows"]["BROKEN1"]["index_status"],
+            "needs_repair"
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

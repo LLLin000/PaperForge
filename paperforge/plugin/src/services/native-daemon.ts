@@ -20,7 +20,8 @@ import * as net from "net";
 import * as os from "os";
 import * as path from "path";
 import * as tls from "tls";
-import { PAPERFORGE_GITHUB_REPO } from "./runtime-installer-launcher";
+import { PAPERFORGE_GITHUB_REPO } from "../constants";
+export { PAPERFORGE_GITHUB_REPO };
 
 export function nativeDaemonTargetTriple(
   platform: NodeJS.Platform = process.platform,

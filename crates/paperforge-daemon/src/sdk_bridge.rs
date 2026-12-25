@@ -7,7 +7,6 @@
 //! until an explicit `sdk.ocr.*` RPC (or caller method) runs and is cached
 //! lazily inside `PaperForgeClient` until invalidated or refreshed.
 
-use crate::supervisor::NativeControlDaemon;
 use paperforge_sdk::{
     ClientConfig, Event, PaperForgeClient, RunOptions, RunResult, ToolCapability, ToolCommand,
     ToolRequest, EVENT_STATE_CANCELLED, EVENT_STATE_DONE, EVENT_STATE_FAILED, EVENT_STATE_PROGRESS,
@@ -21,15 +20,6 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub struct SdkBridge {
     client: Arc<PaperForgeClient>,
-}
-
-/// Candidate sibling binary names to check next to the managed Python executable.
-fn sibling_ocr_binary_names() -> &'static [&'static str] {
-    if cfg!(windows) {
-        &["paperforge-ocr.exe", "paperforge-ocr"]
-    } else {
-        &["paperforge-ocr", "paperforge-ocr.exe"]
-    }
 }
 
 /// Candidate standalone Rust `paperforge-ocr-rs` sibling binary names next to
@@ -59,35 +49,16 @@ fn is_existing_executable(path: &Path) -> bool {
     }
 }
 
-/// Resolve the managed `paperforge-ocr` command from a Python executable path.
-///
-/// Prefers a sibling `paperforge-ocr.exe` / `paperforge-ocr` binary in the same
-/// directory as `py_exe` when present; otherwise falls back to
-/// `<py_exe> -m paperforge_ocr`.
-fn resolve_ocr_command_from_python(py_exe: &Path) -> ToolCommand {
-    if let Some(dir) = py_exe.parent() {
-        for name in sibling_ocr_binary_names() {
-            let candidate = dir.join(name);
-            if is_existing_executable(&candidate) {
-                return ToolCommand::new(candidate);
-            }
-        }
-    }
-    ToolCommand::new(py_exe).with_args(["-m", "paperforge_ocr"])
-}
-
-/// Pure resolver implementing the OCR command priority order:
+/// Pure resolver implementing the Zero-Python OCR command priority order:
 /// 1. `PAPERFORGE_OCR_BIN` env var (if non-empty and points to an existing executable)
 /// 2. Sibling `paperforge-ocr-rs(.exe)` next to `current_exe` (if it exists)
-/// 3. Fallback to Python `paperforge-ocr` resolution (or bare `paperforge-ocr`).
+/// 3. Bare `paperforge-ocr-rs` fallback (lets lazy capability probe report `available: false`).
 ///
 /// Standalone binaries are invoked directly with empty prefix args so `paperforge-sdk`
-/// passes subcommand args (`--version`, `doctor --json`, `providers --json`) without
-/// Python `-m` flags.
+/// passes subcommand args (`--version`, `doctor --json`, `providers --json`) directly.
 fn resolve_managed_ocr_command_with(
     env_ocr_bin: Option<&str>,
     current_exe: Option<&Path>,
-    python_exe: Option<&Path>,
 ) -> ToolCommand {
     if let Some(raw) = env_ocr_bin.map(str::trim).filter(|s| !s.is_empty()) {
         let candidate = Path::new(raw);
@@ -103,13 +74,10 @@ fn resolve_managed_ocr_command_with(
             }
         }
     }
-    match python_exe {
-        Some(py_exe) => resolve_ocr_command_from_python(py_exe),
-        None => ToolCommand::new("paperforge-ocr"),
-    }
+    ToolCommand::new("paperforge-ocr-rs")
 }
 
-/// Resolve a standalone `paperforge-ocr-rs` binary (NOT Python fallback) in priority order:
+/// Resolve a standalone `paperforge-ocr-rs` binary in priority order:
 /// 1. `PAPERFORGE_OCR_BIN` env var (existing executable)
 /// 2. Sibling `paperforge-ocr-rs.exe` / `paperforge-ocr-rs` next to `current_exe()`.
 pub fn resolve_standalone_ocr_rs_bin() -> Option<std::path::PathBuf> {
@@ -131,22 +99,17 @@ pub fn resolve_standalone_ocr_rs_bin() -> Option<std::path::PathBuf> {
     None
 }
 
-/// Resolve the managed `paperforge-ocr` command in priority order:
+/// Resolve the managed `paperforge-ocr-rs` command in priority order:
 /// 1. `PAPERFORGE_OCR_BIN` env var (existing executable)
 /// 2. Sibling `paperforge-ocr-rs.exe` / `paperforge-ocr-rs` next to `current_exe()`
-/// 3. [`NativeControlDaemon::resolve_python_exe`] fallback (or bare `"paperforge-ocr"`).
+/// 3. Bare `"paperforge-ocr-rs"` fallback.
 ///
 /// Performs no subprocess spawning; the lazy capability probe will cleanly
 /// report `available: false` if absent.
 pub fn resolve_managed_ocr_command() -> ToolCommand {
     let env_ocr_bin = std::env::var("PAPERFORGE_OCR_BIN").ok();
     let current_exe = std::env::current_exe().ok();
-    let python_exe = NativeControlDaemon::resolve_python_exe();
-    resolve_managed_ocr_command_with(
-        env_ocr_bin.as_deref(),
-        current_exe.as_deref(),
-        python_exe.as_deref(),
-    )
+    resolve_managed_ocr_command_with(env_ocr_bin.as_deref(), current_exe.as_deref())
 }
 
 fn build_ocr_only_client(command: ToolCommand) -> Arc<PaperForgeClient> {
@@ -204,6 +167,7 @@ impl SdkBridge {
 
     /// Re-resolve the managed Python runtime / sibling `paperforge-ocr` binary,
     /// swap the SDK's OCR command, and invalidate the cached capability.
+    #[allow(dead_code)]
     pub fn refresh_ocr_command(&self) {
         let cmd = resolve_managed_ocr_command();
         let _ = self.client.set_tool_command("ocr", cmd);
@@ -491,12 +455,10 @@ sys.exit(2)
     }
 
     #[test]
-    fn resolve_managed_ocr_command_priority_env_sibling_rs_python_fallback() {
+    fn resolve_managed_ocr_command_priority_env_sibling_rs_zero_python() {
         let dir = make_temp_dir("resolve-priority");
         let daemon_dir = dir.join("daemon");
-        let py_dir = dir.join("py");
         fs::create_dir_all(&daemon_dir).expect("create daemon dir");
-        fs::create_dir_all(&py_dir).expect("create py dir");
 
         let fake_daemon = daemon_dir.join(if cfg!(windows) {
             "paperforge-daemon.exe"
@@ -504,13 +466,6 @@ sys.exit(2)
             "paperforge-daemon"
         });
         write_fake_executable(&fake_daemon);
-
-        let fake_py = py_dir.join(if cfg!(windows) {
-            "python.exe"
-        } else {
-            "python3"
-        });
-        write_fake_executable(&fake_py);
 
         let env_bin = dir.join(if cfg!(windows) {
             "custom-ocr-rs.exe"
@@ -526,11 +481,10 @@ sys.exit(2)
         });
         write_fake_executable(&sibling_rs);
 
-        // 1. PAPERFORGE_OCR_BIN wins over sibling paperforge-ocr-rs and Python.
+        // 1. PAPERFORGE_OCR_BIN wins over sibling paperforge-ocr-rs.
         let cmd_env = resolve_managed_ocr_command_with(
             Some(&env_bin.to_string_lossy()),
             Some(&fake_daemon),
-            Some(&fake_py),
         );
         assert_eq!(cmd_env.program, env_bin);
         assert!(
@@ -546,8 +500,7 @@ sys.exit(2)
             Some("   "),
             Some(missing_env.to_str().unwrap()),
         ] {
-            let cmd_rs =
-                resolve_managed_ocr_command_with(bad_env, Some(&fake_daemon), Some(&fake_py));
+            let cmd_rs = resolve_managed_ocr_command_with(bad_env, Some(&fake_daemon));
             assert_eq!(cmd_rs.program, sibling_rs, "failed for env={bad_env:?}");
             assert!(
                 cmd_rs.args.is_empty(),
@@ -555,44 +508,11 @@ sys.exit(2)
             );
         }
 
-        // 3. Without PAPERFORGE_OCR_BIN or sibling paperforge-ocr-rs, falls back to Python.
+        // 3. Without PAPERFORGE_OCR_BIN or sibling paperforge-ocr-rs, falls back to bare `paperforge-ocr-rs`.
         fs::remove_file(&sibling_rs).expect("remove sibling rs bin");
-        let cmd_py = resolve_managed_ocr_command_with(None, Some(&fake_daemon), Some(&fake_py));
-        assert_eq!(cmd_py.program, fake_py);
-        assert_eq!(cmd_py.args, vec!["-m", "paperforge_ocr"]);
-
-        // 4. Without Python too, falls back to bare `paperforge-ocr`.
-        let cmd_bare = resolve_managed_ocr_command_with(None, Some(&fake_daemon), None);
-        assert_eq!(cmd_bare.program, PathBuf::from("paperforge-ocr"));
+        let cmd_bare = resolve_managed_ocr_command_with(None, Some(&fake_daemon));
+        assert_eq!(cmd_bare.program, PathBuf::from("paperforge-ocr-rs"));
         assert!(cmd_bare.args.is_empty());
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn resolve_ocr_command_prefers_sibling_binary_over_module() {
-        let dir = make_temp_dir("resolve");
-        let fake_py = dir.join(if cfg!(windows) {
-            "python.exe"
-        } else {
-            "python3"
-        });
-        write_fake_executable(&fake_py);
-
-        let module_cmd = resolve_ocr_command_from_python(&fake_py);
-        assert_eq!(module_cmd.program, fake_py);
-        assert_eq!(module_cmd.args, vec!["-m", "paperforge_ocr"]);
-
-        let sibling = dir.join(if cfg!(windows) {
-            "paperforge-ocr.exe"
-        } else {
-            "paperforge-ocr"
-        });
-        write_fake_executable(&sibling);
-
-        let bin_cmd = resolve_ocr_command_from_python(&fake_py);
-        assert_eq!(bin_cmd.program, sibling);
-        assert!(bin_cmd.args.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

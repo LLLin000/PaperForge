@@ -1,6 +1,6 @@
 # PaperForge 文档总导航（Documentation Index）
 
-> PaperForge v2.0 面向**研究者 / 终态用户**、**系统维护者**与 **AI Agent** 的权威文档入口。关于快速上手与内置引导，请直接参阅 [新手入门指南](getting-started.md) 与 [中文使用引导](help/zh/guide.md)。
+> PaperForge v2.1 面向**研究者 / 终态用户**、**系统维护者**与 **AI Agent** 的权威文档入口。关于快速上手与内置引导，请直接参阅 [新手入门指南](getting-started.md) 与 [中文使用引导](help/zh/guide.md)；云端环境接手开发请直达 [云端开发交接指南（Cloud Dev Handoff）](HANDOFF.md)。
 
 ---
 
@@ -47,8 +47,9 @@ PaperForge 的完整工程实现细节采用 **“15 篇专题源码核对分册
 
 | 文档                                                                                     | 说明                                                                    |
 | :--------------------------------------------------------------------------------------- | :---------------------------------------------------------------------- |
-| [系统架构概览](ARCHITECTURE.md)                                                          | 控制系统控制面、数据面、检索面与插件薄客户端的高层架构                  |
-| [Obsidian UI 与 Base 视图设计规范](OBSIDIAN-UI-AND-BASE-DESIGN.md)                       | 苹果预览 / Minimal 风格 UI 交互规范、v4 多态视觉回归基线                |
+| [系统架构概览](ARCHITECTURE.md)                                                          | 控制系统控制面、数据面、检索面、统一 SQLite 课题整理 SSOT、EasyScholar 防封禁与伴随仓库生态架构 |
+| [云端开发交接指南（Cloud Dev Handoff）](HANDOFF.md)                                      | 当前发布快照、全量决策日志（Decision Log）、模块验证矩阵、云端环境一键验收命令与后续优先级清单 |
+| [Obsidian UI 与 Base 视图设计规范](OBSIDIAN-UI-AND-BASE-DESIGN.md)                       | AsterLab C1 + 混合原生 UI 交互宪法、Dedicated Literature Organizer、PDF/Reconstruct 与视觉门禁 |
 | [跨平台安装与热更架构设计](INSTALL-AND-UPDATE-ARCHITECTURE.md)                           | 全平台 `uv` + `python-build-standalone` 与四维解耦升级设计蓝图 |
  | [OCR 对象生命周期契约](OBJECT-LIFECYCLE-CONTRACT.md)                                     | Figure / Table / Provenance 状态迁移契约                                |
  | [Reconcile 扩展契约](RECONCILE-EXTENSION-CONTRACT.md)                                    | Reconcile 只读发现者与冻结变更通道约定                                  |

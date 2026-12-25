@@ -39,6 +39,7 @@ export const VIEW_TYPE_UI_GALLERY = "paperforge-ui-gallery";
 // Built-in Lucide id: a custom addIcon(<svg>) string renders a nested SVG
 // inside Obsidian's wrapper and collapses to a tiny box in the ribbon.
 export const PF_ICON_ID = "book-open";
+export const PAPERFORGE_GITHUB_REPO = "LLLin000/PaperForge";
 export const DEFAULT_MIN_ENGINE_VERSION = "2.0.0";
 
 /** Resolve minimum compatible engine version from manifest override or build-time metadata. */

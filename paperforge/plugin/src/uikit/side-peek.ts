@@ -197,6 +197,12 @@ export class SidePeekController {
 
     // Focus trap inside modal side-peek drawer so Tab / Shift+Tab cannot escape behind scrim
     panel.addEventListener("keydown", (ev: KeyboardEvent) => {
+      if (ev.key === "Escape" && !this._opts.layerStack) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        this.close();
+        return;
+      }
       if (ev.key !== "Tab") return;
       const focusables = Array.from(
         panel.querySelectorAll<HTMLElement>(focusableSelector)

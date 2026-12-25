@@ -8,6 +8,7 @@
 import { Platform } from "obsidian";
 import type {
   AnnotationColor,
+  AnnotationKind,
   NativeReconstructRenderDto,
   PaperForgeClient,
   PdfAnnotationDto,
@@ -15,6 +16,8 @@ import type {
   ReconstructLayoutMode,
   ReconstructThemeMode,
 } from "../client/paperforge-client";
+import type { LayerStack } from "../uikit/layer-stack";
+import { setPfIcon } from "./icons";
 
 export interface ReconstructHighlightItem {
   id: string;
@@ -32,15 +35,18 @@ export interface ReconstructSelectionPayload {
   quote: string;
   anchor_lang: string;
   color: AnnotationColor;
+  kind?: AnnotationKind;
   comment?: string;
 }
 
 export interface ReconstructMountOptions {
   client: Pick<PaperForgeClient, "reconstructRender">;
+  layerStack?: LayerStack;
   layout?: ReconstructLayoutMode;
   langMode?: ReconstructLangMode;
   targetLang?: string;
   theme?: ReconstructThemeMode;
+  fontScale?: number;
   force?: boolean;
   embed?: boolean;
   isZh?: boolean;
@@ -51,10 +57,20 @@ export interface ReconstructMountOptions {
     | Promise<ReconstructHighlightItem[] | void>
     | ReconstructHighlightItem[]
     | void;
+  onCopyCitation?: (sel: {
+    page: number;
+    quote: string;
+    block_id: string;
+  }) => void | Promise<void>;
+  onAskAi?: (sel: {
+    page: number;
+    quote: string;
+    block_id: string;
+  }) => void | Promise<void>;
   onRenderMeta?: (res: NativeReconstructRenderDto) => void;
 }
 
-const HIGHLIGHT_SWATCHES: ReadonlyArray<{
+export const RECONSTRUCT_HIGHLIGHT_SWATCHES: ReadonlyArray<{
   id: AnnotationColor;
   labelZh: string;
   labelEn: string;
@@ -63,6 +79,7 @@ const HIGHLIGHT_SWATCHES: ReadonlyArray<{
   { id: "green", labelZh: "绿", labelEn: "Green" },
   { id: "blue", labelZh: "蓝", labelEn: "Blue" },
   { id: "pink", labelZh: "粉", labelEn: "Pink" },
+  { id: "purple", labelZh: "紫", labelEn: "Purple" },
 ];
 
 export function ensureObsidianEmbedHtml(html: string): string {
@@ -120,19 +137,27 @@ export function annotationsToReconstructHighlights(
   return out;
 }
 
+let reconstructCtrlSeq = 0;
+
 export class ReconstructReaderController {
   private _hostEl: HTMLElement | null = null;
   private _iframeEl: HTMLIFrameElement | null = null;
   private _popoverEl: HTMLElement | null = null;
+  private _lightboxEl: HTMLElement | null = null;
+  private _layerStack: LayerStack | null = null;
+  private _layerPrefix = `pf-reconstruct-${++reconstructCtrlSeq}`;
   private _mounted = false;
   private _paperKey = "";
   private _layout: ReconstructLayoutMode = "zen";
   private _langMode: ReconstructLangMode = "zh";
   private _theme: ReconstructThemeMode = "system";
+  private _fontScale = 1.0;
   private _hasTranslation = false;
   private _renderMeta: NativeReconstructRenderDto | null = null;
   private _highlights: ReconstructHighlightItem[] = [];
   private _onCreateAnnotation: ReconstructMountOptions["onCreateAnnotation"];
+  private _onCopyCitation: ReconstructMountOptions["onCopyCitation"];
+  private _onAskAi: ReconstructMountOptions["onAskAi"];
   private _isZh = true;
   private _doc: Document | null = null;
   private _win: Window | null = null;
@@ -154,12 +179,19 @@ export class ReconstructReaderController {
     const win = doc.defaultView || window;
     this._doc = doc;
     this._win = win;
+    this._layerStack = opts.layerStack ?? null;
     this._paperKey = String(paperKey ?? "").trim();
     this._layout = opts.layout ?? "zen";
     this._langMode = opts.langMode ?? "zh";
     this._theme = opts.theme ?? "system";
+    this._fontScale =
+      typeof opts.fontScale === "number" && Number.isFinite(opts.fontScale)
+        ? Math.max(0.8, Math.min(1.5, opts.fontScale))
+        : 1.0;
     this._isZh = opts.isZh ?? true;
     this._onCreateAnnotation = opts.onCreateAnnotation;
+    this._onCopyCitation = opts.onCopyCitation;
+    this._onAskAi = opts.onAskAi;
     this._highlights = opts.initialHighlights
       ? [...opts.initialHighlights]
       : [];
@@ -215,6 +247,7 @@ export class ReconstructReaderController {
     iframe.addEventListener("load", () => {
       if (seq === this._mountSeq && this._mounted) {
         this._syncIframeState();
+        this._bindIframeInteractions(iframe);
       }
     });
     host.appendChild(iframe);
@@ -236,8 +269,19 @@ export class ReconstructReaderController {
     doc.addEventListener("pointerdown", this._onDocPointerDown);
 
     this._onDocKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === "Escape" && this._popoverEl) {
-        this._dismissPopover();
+      if (this._layerStack) return;
+      if (ev.key === "Escape") {
+        if (this._lightboxEl) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          this.closeLightbox();
+          return;
+        }
+        if (this._popoverEl) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          this._dismissPopover();
+        }
       }
     };
     doc.addEventListener("keydown", this._onDocKeyDown);
@@ -262,6 +306,7 @@ export class ReconstructReaderController {
   unmount(): void {
     this._mountSeq += 1;
     this._dismissPopover();
+    this.closeLightbox();
     if (this._onMessage && this._win) {
       this._win.removeEventListener("message", this._onMessage);
     }
@@ -281,6 +326,7 @@ export class ReconstructReaderController {
     this._iframeEl = null;
     this._renderMeta = null;
     this._pendingScrollId = null;
+    this._layerStack = null;
     this._mounted = false;
   }
 
@@ -298,6 +344,190 @@ export class ReconstructReaderController {
 
   getTheme(): ReconstructThemeMode {
     return this._theme;
+  }
+
+  getFontScale(): number {
+    return this._fontScale;
+  }
+
+  setFontScale(scale: number): number {
+    const clamped = Math.max(0.8, Math.min(1.5, Math.round(scale * 100) / 100));
+    this._fontScale = clamped;
+    this._applyFontScaleToIframe();
+    this._post({ type: "pf:set-font-scale", scale: clamped });
+    return clamped;
+  }
+
+  adjustFontScale(delta: number): number {
+    return this.setFontScale(this._fontScale + delta);
+  }
+
+  private _applyFontScaleToIframe(): void {
+    try {
+      const idoc = this._iframeEl?.contentDocument;
+      if (idoc?.documentElement) {
+        idoc.documentElement.style.fontSize = `${Math.round(this._fontScale * 100)}%`;
+      }
+    } catch {
+      // Cross-origin or detached iframe fallback uses postMessage
+    }
+  }
+
+  private _bindIframeInteractions(iframe: HTMLIFrameElement): void {
+    try {
+      const idoc = iframe.contentDocument;
+      if (!idoc) return;
+      this._applyFontScaleToIframe();
+      idoc.addEventListener("click", (ev) => {
+        const target = ev.target as HTMLElement | null;
+        const img =
+          target?.tagName === "IMG"
+            ? (target as HTMLImageElement)
+            : (target?.closest?.("img") as HTMLImageElement | null);
+        if (!img || !img.src) return;
+        if (
+          img.naturalWidth > 0 &&
+          img.naturalWidth < 48 &&
+          img.naturalHeight < 48
+        ) {
+          return;
+        }
+        ev.preventDefault();
+        ev.stopPropagation();
+        const figure = img.closest?.("figure");
+        const cap =
+          figure?.querySelector?.("figcaption")?.textContent?.trim() ||
+          img.alt ||
+          "";
+        this.openLightbox(img.src, cap);
+      });
+    } catch {
+      // Non-fatal if sandbox blocks contentDocument access
+    }
+  }
+
+  openLightbox(src: string, caption = ""): void {
+    const cleanSrc = String(src ?? "").trim();
+    if (!cleanSrc || !this._hostEl || !this._doc) return;
+    this.closeLightbox();
+    const doc = this._doc;
+    let zoom = 1;
+
+    const backdrop = doc.createElement("div");
+    backdrop.className = "pf-reconstruct-lightbox";
+    backdrop.setAttribute("role", "dialog");
+    backdrop.setAttribute("aria-modal", "true");
+    backdrop.setAttribute("data-pf-testid", "reconstruct-lightbox");
+    backdrop.setAttribute(
+      "aria-label",
+      caption || (this._isZh ? "图表暗房预览" : "Figure Darkroom Lightbox")
+    );
+
+    const bar = doc.createElement("div");
+    bar.className = "pf-reconstruct-lightbox-bar";
+    const capEl = doc.createElement("span");
+    capEl.className = "pf-reconstruct-lightbox-caption";
+    capEl.textContent =
+      caption || (this._isZh ? "图表暗房查看" : "Figure Preview");
+    bar.appendChild(capEl);
+
+    const ctrls = doc.createElement("div");
+    ctrls.className = "pf-reconstruct-lightbox-controls";
+    const zoomLabel = doc.createElement("span");
+    zoomLabel.className = "pf-reconstruct-lightbox-zoom pf-tnum";
+    zoomLabel.textContent = "100%";
+
+    const imgWrap = doc.createElement("div");
+    imgWrap.className = "pf-reconstruct-lightbox-stage";
+    const img = doc.createElement("img");
+    img.className = "pf-reconstruct-lightbox-img";
+    img.src = cleanSrc;
+    img.alt = caption || "Figure";
+    img.setAttribute("data-pf-testid", "reconstruct-lightbox-img");
+
+    const applyZoom = (next: number) => {
+      zoom = Math.max(0.5, Math.min(3.0, Math.round(next * 100) / 100));
+      img.style.transform = zoom === 1 ? "" : `scale(${zoom})`;
+      img.classList.toggle("is-zoomed", zoom > 1);
+      zoomLabel.textContent = `${Math.round(zoom * 100)}%`;
+    };
+
+    const mkBtn = (
+      icon: "minus" | "plus" | "x",
+      label: string,
+      testid: string,
+      onClick: () => void
+    ) => {
+      const b = doc.createElement("button");
+      b.type = "button";
+      b.className = "pf-reconstruct-lightbox-btn";
+      b.setAttribute("aria-label", label);
+      b.title = label;
+      b.setAttribute("data-pf-testid", testid);
+      setPfIcon(b, icon, 14);
+      b.addEventListener("click", (e) => {
+        e.stopPropagation();
+        onClick();
+      });
+      return b;
+    };
+
+    ctrls.appendChild(
+      mkBtn(
+        "minus",
+        this._isZh ? "缩小" : "Zoom out",
+        "reconstruct-lightbox-zoom-out",
+        () => applyZoom(zoom - 0.25)
+      )
+    );
+    ctrls.appendChild(zoomLabel);
+    ctrls.appendChild(
+      mkBtn(
+        "plus",
+        this._isZh ? "放大" : "Zoom in",
+        "reconstruct-lightbox-zoom-in",
+        () => applyZoom(zoom + 0.25)
+      )
+    );
+    ctrls.appendChild(
+      mkBtn(
+        "x",
+        this._isZh ? "关闭 (Esc)" : "Close (Esc)",
+        "reconstruct-lightbox-close",
+        () => this.closeLightbox()
+      )
+    );
+    bar.appendChild(ctrls);
+
+    img.addEventListener("click", (e) => {
+      e.stopPropagation();
+      applyZoom(zoom > 1.05 ? 1 : 2);
+    });
+    imgWrap.appendChild(img);
+
+    backdrop.addEventListener("click", (e) => {
+      if (e.target === backdrop || e.target === imgWrap) {
+        this.closeLightbox();
+      }
+    });
+
+    backdrop.appendChild(bar);
+    backdrop.appendChild(imgWrap);
+    this._hostEl.appendChild(backdrop);
+    this._lightboxEl = backdrop;
+    this._layerStack?.register(`${this._layerPrefix}:lightbox`, () => {
+      this.closeLightbox();
+    });
+  }
+
+  closeLightbox(): void {
+    this._layerStack?.unregister(`${this._layerPrefix}:lightbox`);
+    this._lightboxEl?.remove();
+    this._lightboxEl = null;
+  }
+
+  isLightboxOpen(): boolean {
+    return this._lightboxEl !== null;
   }
 
   hasTranslation(): boolean {
@@ -373,7 +603,16 @@ export class ReconstructReaderController {
     if (!this._mounted || !this._iframeEl) return;
     if (ev.source && ev.source !== this._iframeEl.contentWindow) return;
     const d = ev.data as Record<string, unknown> | null;
-    if (!d || typeof d !== "object" || d.type !== "pf:selection") return;
+    if (!d || typeof d !== "object") return;
+
+    if (d.type === "pf:figure-zoom") {
+      const src = String(d.src ?? "").trim();
+      const caption = String(d.caption ?? d.alt ?? "").trim();
+      if (src) this.openLightbox(src, caption);
+      return;
+    }
+
+    if (d.type !== "pf:selection") return;
 
     const quote = String(d.quote ?? "").trim();
     if (!quote) {
@@ -420,14 +659,15 @@ export class ReconstructReaderController {
   ): void {
     this._dismissPopover();
     if (!this._hostEl || !this._doc) return;
+    const doc = this._doc;
 
-    const bar = this._doc.createElement("div");
-    bar.className = "pf-reconstruct-bar";
+    const bar = doc.createElement("div");
+    bar.className = "pf-reconstruct-bar pf-elev-floating";
     bar.setAttribute("role", "toolbar");
     bar.setAttribute("data-pf-testid", "reconstruct-selection-bar");
     bar.setAttribute(
       "aria-label",
-      this._isZh ? "添加高亮批注" : "Create highlight"
+      this._isZh ? "选段工具栏" : "Selection toolbar"
     );
 
     const hostW = this._hostEl.clientWidth || 640;
@@ -446,7 +686,10 @@ export class ReconstructReaderController {
           : undefined;
     const rawLeft =
       rectLeft !== undefined ? rectLeft + (rect?.width ?? 0) / 2 : hostW / 2;
-    const clampedLeft = Math.max(92, Math.min(hostW - 92, Math.round(rawLeft)));
+    const clampedLeft = Math.max(
+      148,
+      Math.min(Math.max(148, hostW - 148), Math.round(rawLeft))
+    );
     const preferredTop =
       rectTop !== undefined
         ? rectTop < 56
@@ -460,15 +703,21 @@ export class ReconstructReaderController {
     bar.style.left = `${clampedLeft}px`;
     bar.style.top = `${clampedTop}px`;
 
-    for (const sw of HIGHLIGHT_SWATCHES) {
-      const btn = this._doc.createElement("button");
+    const row = doc.createElement("div");
+    row.className = "pf-reconstruct-bar-row";
+    bar.appendChild(row);
+
+    // 5 highlight color swatches (yellow, green, blue, pink, purple)
+    for (const sw of RECONSTRUCT_HIGHLIGHT_SWATCHES) {
+      const btn = doc.createElement("button");
       btn.type = "button";
       btn.className = `pf-reconstruct-swatch is-${sw.id}`;
       btn.setAttribute("data-pf-testid", `reconstruct-hl-${sw.id}`);
-      btn.setAttribute(
-        "aria-label",
-        this._isZh ? `高亮（${sw.labelZh}）` : `Highlight (${sw.labelEn})`
-      );
+      const tip = this._isZh
+        ? `高亮（${sw.labelZh}）`
+        : `Highlight (${sw.labelEn})`;
+      btn.setAttribute("aria-label", tip);
+      btn.title = tip;
       btn.addEventListener("click", (e) => {
         e.stopPropagation();
         void this._commitSelection({
@@ -480,11 +729,160 @@ export class ReconstructReaderController {
           color: sw.id,
         });
       });
-      bar.appendChild(btn);
+      row.appendChild(btn);
     }
+
+    const sep = doc.createElement("span");
+    sep.className = "pf-reconstruct-bar-sep";
+    row.appendChild(sep);
+
+    const addAction = (
+      icon: "underline" | "sticky-note" | "quote" | "sparkles",
+      labelZh: string,
+      labelEn: string,
+      testid: string,
+      onClick: (e: MouseEvent) => void
+    ) => {
+      const btn = doc.createElement("button");
+      btn.type = "button";
+      btn.className = "pf-reconstruct-tool-btn";
+      btn.setAttribute("data-pf-testid", testid);
+      const label = this._isZh ? labelZh : labelEn;
+      btn.setAttribute("aria-label", label);
+      btn.title = label;
+      setPfIcon(btn, icon, 14);
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        onClick(e);
+      });
+      row.appendChild(btn);
+      return btn;
+    };
+
+    // Tool 6: Underline
+    addAction(
+      "underline",
+      "下划线",
+      "Underline",
+      "reconstruct-sel-underline",
+      () => {
+        void this._commitSelection({
+          anchor_kind: "block_text",
+          block_id: sel.block_id,
+          page: sel.page,
+          quote: sel.quote,
+          anchor_lang: sel.anchor_lang,
+          color: "yellow",
+          kind: "underline",
+        });
+      }
+    );
+
+    // Tool 7: Add Note (inline note drawer inside selection bar)
+    let noteRowEl: HTMLElement | null = null;
+    addAction(
+      "sticky-note",
+      "添加批注笔记",
+      "Add Note",
+      "reconstruct-sel-note",
+      () => {
+        if (noteRowEl) {
+          noteRowEl.querySelector<HTMLInputElement>("input")?.focus();
+          return;
+        }
+        noteRowEl = doc.createElement("div");
+        noteRowEl.className = "pf-reconstruct-note-row";
+        noteRowEl.setAttribute("data-pf-testid", "reconstruct-note-editor");
+        const input = doc.createElement("input");
+        input.type = "text";
+        input.className = "pf-reconstruct-note-input";
+        input.placeholder = this._isZh
+          ? "输入批注内容，回车保存…"
+          : "Add a note, Enter to save…";
+        input.setAttribute("data-pf-testid", "reconstruct-note-input");
+        const saveBtn = doc.createElement("button");
+        saveBtn.type = "button";
+        saveBtn.className = "pf-reconstruct-note-save";
+        saveBtn.textContent = this._isZh ? "保存" : "Save";
+        saveBtn.setAttribute("data-pf-testid", "reconstruct-note-save");
+        const submitNote = () => {
+          const comment = input.value.trim();
+          void this._commitSelection({
+            anchor_kind: "block_text",
+            block_id: sel.block_id,
+            page: sel.page,
+            quote: sel.quote,
+            anchor_lang: sel.anchor_lang,
+            color: "yellow",
+            kind: "highlight",
+            comment,
+          });
+        };
+        saveBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          submitNote();
+        });
+        input.addEventListener("keydown", (ev) => {
+          if (ev.key === "Enter") {
+            ev.preventDefault();
+            ev.stopPropagation();
+            submitNote();
+          }
+        });
+        noteRowEl.appendChild(input);
+        noteRowEl.appendChild(saveBtn);
+        bar.appendChild(noteRowEl);
+        input.focus();
+      }
+    );
+
+    // Tool 8: Copy Quote / Citation
+    addAction(
+      "quote",
+      "复制引用",
+      "Copy Quote / Citation",
+      "reconstruct-sel-cite",
+      () => {
+        if (this._onCopyCitation) {
+          void this._onCopyCitation({
+            page: sel.page,
+            quote: sel.quote,
+            block_id: sel.block_id,
+          });
+        } else {
+          const cite = `> "${sel.quote}"\n— [[${this._paperKey} p.${sel.page}]]`;
+          void navigator.clipboard?.writeText?.(cite).catch(() => {});
+        }
+        this._dismissPopover();
+      }
+    );
+
+    // Tool 9: Ask AI
+    addAction(
+      "sparkles",
+      "向 AI 提问该选段",
+      "Ask AI about selection",
+      "reconstruct-sel-ask-ai",
+      () => {
+        if (this._onAskAi) {
+          void this._onAskAi({
+            page: sel.page,
+            quote: sel.quote,
+            block_id: sel.block_id,
+          });
+        } else {
+          const prompt = `Analyze this passage from paper ${this._paperKey || "CURRENT_PAPER"} (p.${sel.page}):\n> "${sel.quote}"`;
+          void navigator.clipboard?.writeText?.(prompt).catch(() => {});
+        }
+        this._dismissPopover();
+      }
+    );
 
     this._hostEl.appendChild(bar);
     this._popoverEl = bar;
+    this._layerStack?.register(`${this._layerPrefix}:selection-bar`, () => {
+      this._dismissPopover();
+    });
   }
 
   private async _commitSelection(
@@ -511,6 +909,7 @@ export class ReconstructReaderController {
   }
 
   private _dismissPopover(): void {
+    this._layerStack?.unregister(`${this._layerPrefix}:selection-bar`);
     this._popoverEl?.remove();
     this._popoverEl = null;
   }

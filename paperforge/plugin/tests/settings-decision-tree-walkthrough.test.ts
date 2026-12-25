@@ -27,15 +27,6 @@ import { classifyVaultUpgradeSyncError } from "../src/services/feedback";
 const pointer = vi.hoisted(() => ({
   value: null as Record<string, string> | null,
 }));
-vi.mock("../src/services/managed-runtime", async (importOriginal) => {
-  const orig = (await importOriginal()) as Record<string, unknown>;
-  return {
-    ...orig,
-    readRuntimePointer: () => pointer.value,
-    resolveRuntimeCommand: (ptr: { pythonPath?: string } | null) =>
-      ptr?.pythonPath ? { command: ptr.pythonPath, args: [] } : null,
-  };
-});
 
 // ── DOM polyfills (Obsidian HTMLElement extensions) ─────────────────────────
 function polyfillHTMLElement() {
@@ -236,7 +227,10 @@ function makeTab(w: World) {
     },
     manifest: { version: "2.0.4" },
     saveSettings: vi.fn().mockResolvedValue(undefined),
-    getClient: vi.fn(() => w.client),
+    getClient: vi.fn(() => ({
+      ...w.client,
+      hasDaemonRpc: () => pointer.value !== null,
+    })),
     getActiveBackgroundTasks: vi.fn().mockReturnValue([]),
     isDaemonUpdating: () => w.daemonUpdating,
     isRuntimeUpdating: () => w.runtimeUpdating,
@@ -273,10 +267,8 @@ function makeTab(w: World) {
   // click itself still travels button -> runDecisionAction -> these.
   t.display = vi.fn();
   t._maybeAutoDetectZotero = vi.fn();
-  t._installerProgressLine = vi.fn().mockReturnValue("");
-  t._cancelRuntimePoll = vi.fn();
   t._startSetupJourney = vi.fn();
-  t._triggerRuntimeUpgrade = vi.fn();
+  t._downloadNativeEngine = vi.fn();
   t._refreshAllModules = vi.fn();
   t._runManualSync = vi.fn();
   t._handleCardNavigation = vi.fn();
@@ -350,7 +342,7 @@ afterEach(() => {
 // ── 16-state matrix × 2 languages ───────────────────────────────────────────
 for (const lang of ["zh", "en"] as const) {
   describe(`decision matrix (${lang})`, () => {
-    it("engine_updating: progress + cancel_install click", () => {
+    it("engine_updating: progress renders cleanly without raw i18n keys", () => {
       const w = makeWorld(lang);
       w.runtimeUpdating = true;
       const startedAt = Date.now() - 4000;
@@ -361,33 +353,12 @@ for (const lang of ["zh", "en"] as const) {
         startedAt,
       };
       const { tab, t } = makeTab(w);
-      t._runtimePollTimer = { dummyPollHandle: true };
       const { hero, buttons } = renderHero(w, tab, t);
       expect(hero?.getAttribute("data-pf-decision")).toBe("engine_updating");
       expectCleanHero(hero);
       expect(hero?.textContent).toContain(w.summaries.runtime.phaseText);
       expect(t._liveElapsedStartedAt).toBe(startedAt);
-      expect(buttons).toHaveLength(1);
-      expect(() => buttons[0].click()).not.toThrow();
-      expect(t._cancelRuntimePoll).toHaveBeenCalledOnce();
-      t._runtimePollTimer = null;
-    });
-
-    it("engine_updating (detached installer): stop-watching label, click stops watching", () => {
-      const w = makeWorld(lang);
-      w.runtimeUpdating = false; // no daemon job → watch-only
-      const { tab, t } = makeTab(w);
-      t._runtimePollTimer = { dummyPollHandle: true };
-      const { hero, buttons } = renderHero(w, tab, t);
-      expect(hero?.getAttribute("data-pf-decision")).toBe("engine_updating");
-      expectCleanHero(hero);
-      expect(buttons).toHaveLength(1);
-      expect(buttons[0].textContent).toContain(
-        lang === "zh" ? "停止" : "Stop watching"
-      );
-      expect(() => buttons[0].click()).not.toThrow();
-      expect(t._cancelRuntimePoll).toHaveBeenCalledOnce();
-      t._runtimePollTimer = null;
+      expect(buttons).toHaveLength(0);
     });
 
     it("engine_updating (daemon hot-swap): no cancel button, no throw", () => {
@@ -446,21 +417,6 @@ for (const lang of ["zh", "en"] as const) {
       expect(buttons).toHaveLength(1);
       expect(() => buttons[0].click()).not.toThrow();
       expect(t._startSetupJourney).toHaveBeenCalledWith(1);
-    });
-
-    it("engine_version_mismatch: update_engine click", () => {
-      pointer.value = { ...OLD_PTR };
-      const w = makeWorld(lang);
-      const { tab, t } = makeTab(w);
-      const { hero, buttons } = renderHero(w, tab, t);
-      expect(hero?.getAttribute("data-pf-decision")).toBe(
-        "engine_version_mismatch"
-      );
-      expectCleanHero(hero);
-      expect(hero?.textContent).toContain("0.9.0");
-      expect(buttons).toHaveLength(1);
-      expect(() => buttons[0].click()).not.toThrow();
-      expect(t._triggerRuntimeUpgrade).toHaveBeenCalledOnce();
     });
 
     it("engine_probe_failed: refresh_status + repair_engine clicks", () => {
@@ -773,7 +729,7 @@ for (const lang of ["zh", "en"] as const) {
       r.buttons[0].click();
       expect(t._startSetupJourney).toHaveBeenCalledWith(1);
 
-      // engine_updating with cancel, then completion
+      // engine_updating, then completion
       pointer.value = { ...COMPAT_PTR };
       w.runtimeUpdating = true;
       w.summaries.runtime = {
@@ -782,14 +738,9 @@ for (const lang of ["zh", "en"] as const) {
         total: 5,
         startedAt: Date.now() - 1000,
       };
-      t._runtimePollTimer = { dummyPollHandle: true };
       r = renderHero(w, tab, t);
       expect(r.hero?.getAttribute("data-pf-decision")).toBe("engine_updating");
       expectCleanHero(r.hero);
-      r.buttons[0].click();
-      expect(t._cancelRuntimePoll).toHaveBeenCalledOnce();
-      t._runtimePollTimer = null;
-      t._runtimePollTimer = null;
       w.runtimeUpdating = false;
       w.summaries.runtime = null;
       w.inst = readyEnv("installation");
@@ -828,7 +779,7 @@ for (const lang of ["zh", "en"] as const) {
       expect(decision()).toBe("ready");
     });
 
-    it("J2 plugin update: hot-swap -> mismatch -> update -> updating -> ready", () => {
+    it("J2 plugin update: daemon hot-swap -> updating -> ready", () => {
       const w = makeWorld(lang);
       const { tab, t } = makeTab(w);
       const decision = () =>
@@ -837,14 +788,6 @@ for (const lang of ["zh", "en"] as const) {
       w.daemonUpdating = true;
       expect(decision()).toBe("engine_updating");
       w.daemonUpdating = false;
-
-      pointer.value = { ...OLD_PTR };
-      let r = renderHero(w, tab, t);
-      expect(r.hero?.getAttribute("data-pf-decision")).toBe(
-        "engine_version_mismatch"
-      );
-      r.buttons[0].click();
-      expect(t._triggerRuntimeUpgrade).toHaveBeenCalledOnce();
 
       pointer.value = { ...COMPAT_PTR };
       w.runtimeUpdating = true;

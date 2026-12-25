@@ -24,13 +24,14 @@ use crate::index_ops::try_handle_memory_cli;
 use crate::lookup_status_ops::try_handle_lookup_status_cli;
 use crate::mcp::{
     handle_agent_onboarding, handle_mcp_check_with_options, handle_mcp_config, handle_mcp_install,
-    handle_skill_sync_all,
+    handle_skill_sync_all, handle_skill_sync_hub,
 };
 use crate::memory_log_ops::{try_handle_log_cli, try_handle_memory_card_mutation_cli};
 use crate::native_engines::handle_native_zotero_discover;
 use crate::ocr_conflicts_ops::try_handle_ocr_conflicts_cli;
 use crate::ops_misc::{
-    try_handle_action_cli, try_handle_reconcile_cli, try_handle_render_cli, try_handle_repair_cli,
+    try_handle_action_cli, try_handle_ocr_dry_run_cli, try_handle_reconcile_cli,
+    try_handle_render_cli, try_handle_repair_cli,
 };
 use crate::pdf_render_ops::try_handle_view_pdf_cli;
 use crate::probe_ops::try_handle_probe_cli;
@@ -88,7 +89,13 @@ pub const KERNEL_ROUTES: &[KernelRoute] = &[
         command: "ocr.parse",
         tier: "companion",
         requires_vault: true,
-        description: "Background PDF OCR via standalone `paperforge-ocr-rs` (with Python fallback if absent).",
+        description: "Background PDF OCR via standalone `paperforge-ocr-rs` (`OCR -> build_memory_db -> maybe_trigger_auto_embed`).",
+    },
+    KernelRoute {
+        command: "ocr.plan",
+        tier: "native",
+        requires_vault: true,
+        description: "Native Zero-Python `ocr --dry-run --json` preflight planner.",
     },
     KernelRoute {
         command: "embed.probe",
@@ -421,10 +428,40 @@ pub const KERNEL_ROUTES: &[KernelRoute] = &[
         description: "In-process JATS XML / reflowable bilingual HTML reconstruction via `paperforge-reconstruct`.",
     },
     KernelRoute {
-        command: "python.worker",
-        tier: "fallback",
+        command: "org.tree",
+        tier: "native",
+        requires_vault: true,
+        description: "Unified SQLite literature organizer tree, memberships, and smart-view counts.",
+    },
+    KernelRoute {
+        command: "org.folder.create",
+        tier: "native",
+        requires_vault: true,
+        description: "Create a literature organizer folder or subfolder in `paperforge.db` (zero vector impact).",
+    },
+    KernelRoute {
+        command: "org.folder.rename",
+        tier: "native",
+        requires_vault: true,
+        description: "Rename/recolor an organizer folder and atomically project `projects:` to affected notes.",
+    },
+    KernelRoute {
+        command: "org.folder.delete",
+        tier: "native",
+        requires_vault: true,
+        description: "Delete an organizer folder (cascades memberships, never deletes papers/notes).",
+    },
+    KernelRoute {
+        command: "org.assign",
+        tier: "native",
+        requires_vault: true,
+        description: "ACID batch add/remove papers in an organizer folder with atomic `projects:` frontmatter projection.",
+    },
+    KernelRoute {
+        command: "skill.sync_hub",
+        tier: "native",
         requires_vault: false,
-        description: "Optional Python CLI delegation for commands not yet migrated to Rust.",
+        description: "Sync packaged PaperForge skill files into `~/.paperforge/skills/paperforge` and propagate updates.",
     },
 ];
 
@@ -613,9 +650,6 @@ pub fn build_vault_runtime_state(daemon: &NativeControlDaemon, vault: Option<&Pa
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
-    let python_exe = NativeControlDaemon::resolve_python_exe();
-    let python_available = python_exe.is_some();
-
     let mut credentials = Map::new();
     for kind in VALID_KINDS {
         credentials.insert((*kind).to_string(), credential_status_json(kind, None));
@@ -669,7 +703,7 @@ pub fn build_vault_runtime_state(daemon: &NativeControlDaemon, vault: Option<&Pa
                 "available": true,
             },
             "python_optional": {
-                "available": python_available,
+                "available": false,
                 "required": false,
             },
         },
@@ -680,23 +714,32 @@ pub fn build_vault_runtime_state(daemon: &NativeControlDaemon, vault: Option<&Pa
     })
 }
 
-/// Dispatch native CLI commands that do NOT require a vault (currently `auth`).
+/// Dispatch native CLI commands that do NOT require a vault (`auth`, `skill sync-hub`, `skill-sync-all`).
 pub fn try_dispatch_no_vault_native_cli(
     argv: &[String],
     stdin_text: Option<&str>,
 ) -> Option<(i32, String, String)> {
+    if argv.first().map(|s| s.as_str()) == Some("skill")
+        && argv.get(1).map(|s| s.as_str()) == Some("sync-hub")
+    {
+        let (rc, out) = handle_skill_sync_hub();
+        return Some((rc, format!("{out}\n"), String::new()));
+    }
+    if argv.first().map(|s| s.as_str()) == Some("skill-sync-all") {
+        let out = handle_skill_sync_all();
+        return Some((0, format!("{out}\n"), String::new()));
+    }
     try_handle_auth_cli(Path::new(""), argv, stdin_text)
 }
 
-/// Centralized native CLI fast-path dispatcher for vault-scoped requests.
-/// Returns `Some((exit_code, stdout, stderr))` if handled natively, or `None`
-/// to fall through to optional Python delegation.
+/// Centralized native CLI dispatcher for vault-scoped requests (100% Zero-Python Rust core).
+/// Returns `Some((exit_code, stdout, stderr))` if handled natively, or `None` if unsupported.
 pub fn try_dispatch_native_cli(
     daemon: &NativeControlDaemon,
     vault: &Path,
     argv: &[String],
     stdin_text: Option<&str>,
-    python_available: bool,
+    _python_available: bool,
 ) -> Option<(i32, String, String)> {
     if let Some(res) = try_handle_auth_cli(vault, argv, stdin_text) {
         return Some(res);
@@ -742,7 +785,11 @@ pub fn try_dispatch_native_cli(
         return Some((rc, out, err));
     }
 
-    if let Some(res) = try_handle_probe_cli(vault, argv, python_available) {
+    if let Some(res) = try_handle_ocr_dry_run_cli(vault, argv) {
+        return Some(res);
+    }
+
+    if let Some(res) = try_handle_probe_cli(vault, argv, false) {
         return Some(res);
     }
 
@@ -767,6 +814,13 @@ pub fn try_dispatch_native_cli(
         return Some((rc, format!("{out}\n"), String::new()));
     }
 
+    if argv.first().map(|s| s.as_str()) == Some("skill")
+        && argv.get(1).map(|s| s.as_str()) == Some("sync-hub")
+    {
+        let (rc, out) = handle_skill_sync_hub();
+        return Some((rc, format!("{out}\n"), String::new()));
+    }
+
     if argv.first().map(|s| s.as_str()) == Some("skill-sync-all") {
         let out = handle_skill_sync_all();
         return Some((0, format!("{out}\n"), String::new()));
@@ -775,7 +829,7 @@ pub fn try_dispatch_native_cli(
     if let Some(cmd @ ("mcp-config" | "mcp-install" | "mcp-check" | "agent-onboarding")) =
         argv.first().map(|s| s.as_str())
     {
-        let mut platform_arg = "claude";
+        let mut explicit_platform: Option<&str> = None;
         let mut lang_arg = "zh";
         let mut bin_arg: Option<PathBuf> = None;
         let mut skill_arg: Option<PathBuf> = None;
@@ -786,11 +840,11 @@ pub fn try_dispatch_native_cli(
         while idx < argv.len() {
             if argv[idx] == "--platform" {
                 if let Some(v) = argv.get(idx + 1) {
-                    platform_arg = v.as_str();
+                    explicit_platform = Some(v.as_str());
                     idx += 1;
                 }
             } else if let Some(v) = argv[idx].strip_prefix("--platform=") {
-                platform_arg = v;
+                explicit_platform = Some(v);
             } else if argv[idx] == "--lang" {
                 if let Some(v) = argv.get(idx + 1) {
                     lang_arg = v.as_str();
@@ -826,6 +880,10 @@ pub fn try_dispatch_native_cli(
             }
             idx += 1;
         }
+        let resolved_plat = explicit_platform
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| crate::mcp::resolve_default_agent_platform(vault));
+        let platform_arg = resolved_plat.as_str();
         let (rc, out) = match cmd {
             "mcp-config" => (0, handle_mcp_config(vault, platform_arg, bin_arg.as_deref())),
             "mcp-install" => handle_mcp_install(vault, platform_arg, bin_arg.as_deref()),
@@ -859,19 +917,19 @@ pub fn try_dispatch_native_cli(
     if let Some(res) = try_handle_reconcile_cli(vault, argv) {
         return Some(res);
     }
-    if let Some(res) = try_handle_health_cli(daemon, vault, argv, python_available) {
+    if let Some(res) = try_handle_health_cli(daemon, vault, argv, false) {
         return Some(res);
     }
     if let Some(res) = try_handle_memory_cli(vault, argv) {
         return Some(res);
     }
-    if let Some(res) = try_handle_sync_cli(vault, argv, python_available) {
+    if let Some(res) = try_handle_sync_cli(vault, argv, false) {
         return Some(res);
     }
     if let Some(res) = try_handle_retrieve_cli(daemon, vault, argv) {
         return Some(res);
     }
-    if let Some(res) = try_handle_search_cli(vault, argv, python_available) {
+    if let Some(res) = try_handle_search_cli(vault, argv, false) {
         return Some(res);
     }
     if let Some(res) = try_handle_annotations_agent_apply_cli(vault, argv, stdin_text) {
@@ -926,8 +984,7 @@ pub fn try_dispatch_native_cli(
         return Some(res);
     }
 
-    if !python_available
-        && argv.first().map(|s| s.as_str()) == Some("upgrade")
+    if argv.first().map(|s| s.as_str()) == Some("upgrade")
         && argv.iter().any(|a| a == "--plan")
         && argv.iter().any(|a| a == "--json")
     {
@@ -1061,6 +1118,59 @@ mod tests {
 
         assert_eq!(state["config_state"]["status"], "missing");
         assert_eq!(state["recommended_action"], "setup.wizard");
+
+        let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn mcp_check_reads_default_agent_platform_from_paperforge_json() {
+        let vault = make_temp_vault("mcp_check_opencode");
+        let cfg = json!({
+            "schema_version": 2,
+            "vault_config": {
+                "system_dir": ".paperforge",
+                "resources_dir": "Resources",
+                "literature_dir": "Literature"
+            },
+            "agent_platform": "opencode"
+        });
+        fs::write(
+            vault.join("paperforge.json"),
+            serde_json::to_string_pretty(&cfg).unwrap(),
+        )
+        .unwrap();
+
+        let daemon = NativeControlDaemon::new(None, None);
+        let (rc, stdout, _stderr) = try_dispatch_native_cli(
+            &daemon,
+            &vault,
+            &["mcp-check".to_string(), "--json".to_string()],
+            None,
+            false,
+        )
+        .expect("mcp-check handled natively");
+        assert_eq!(rc, 0);
+        let parsed: Value = serde_json::from_str(stdout.trim()).expect("valid json");
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["data"]["platform"], "opencode");
+
+        // Explicit --platform flag still overrides paperforge.json default.
+        let (rc2, stdout2, _) = try_dispatch_native_cli(
+            &daemon,
+            &vault,
+            &[
+                "mcp-check".to_string(),
+                "--platform".to_string(),
+                "cursor".to_string(),
+                "--json".to_string(),
+            ],
+            None,
+            false,
+        )
+        .expect("mcp-check with explicit platform");
+        assert_eq!(rc2, 0);
+        let parsed2: Value = serde_json::from_str(stdout2.trim()).expect("valid json");
+        assert_eq!(parsed2["data"]["platform"], "cursor");
 
         let _ = fs::remove_dir_all(&vault);
     }

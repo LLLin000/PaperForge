@@ -5,7 +5,6 @@
    - AsterLab Pure Obsidian Preset (body.pf-theme-asterlab)
    - AsterLab Classic Warm Paper Preset (body.pf-theme-warm)
 */
-
 :root,
 body.pf-theme-asterlab:not(.theme-dark),
 .pf-scope-asterlab:not(.theme-dark) {
@@ -21,16 +20,16 @@ body.pf-theme-asterlab:not(.theme-dark),
   --pf-text-muted: #525766;
   --pf-text-subtle: #666d7e;
   --pf-text-faint: #666d7e;
-  --pf-accent: #5b4bd6;
-  --pf-accent-hover: #4b3bc4;
+  --pf-accent: #18181b;
+  --pf-accent-hover: #27272a;
   --pf-accent-fg: #ffffff;
   --pf-accent-text: var(--pf-accent-fg);
   --pf-well-bg: #eff1f5;
-  --pf-accent-soft: #eeebff;
-  --pf-accent-tint: #f7f5ff;
-  --pf-accent-line: #c9bffa;
+  --pf-accent-soft: rgba(24, 24, 27, 0.08);
+  --pf-accent-tint: rgba(24, 24, 27, 0.04);
+  --pf-accent-line: rgba(24, 24, 27, 0.22);
   --pf-success: #2f7a4f;
-  --pf-warning: #7a6233;
+  --pf-warning: #c87010;
   --pf-danger: #c4383b;
   --pf-font-ui: var(
     --font-interface,
@@ -50,7 +49,7 @@ body.pf-theme-asterlab:not(.theme-dark),
     Consolas,
     monospace
   );
-  /* Native Obsidian Radii Sync (fallback to AsterLab 6 / 10 / 12px) */
+
   --pf-radius-control: var(--input-radius, var(--radius-s, 6px));
   --pf-radius-btn: var(--button-radius, var(--radius-s, 6px));
   --pf-radius-panel: var(--radius-m, 10px);
@@ -58,7 +57,7 @@ body.pf-theme-asterlab:not(.theme-dark),
   --pf-radius: var(--pf-radius-panel);
   --pf-control-h: 30px;
   --pf-row-h: 32px;
-  /* Liquid Glass Light Material */
+
   --pf-glass-bg: color-mix(in srgb, var(--pf-surface) 76%, transparent);
   --pf-glass-panel: color-mix(in srgb, var(--pf-surface) 86%, transparent);
   --pf-glass-border: color-mix(
@@ -73,15 +72,15 @@ body.pf-theme-asterlab:not(.theme-dark),
     inset 0 1px 0 rgba(255, 255, 255, 0.85),
     inset 0 -1px 0 rgba(20, 21, 26, 0.05), 0 1px 2px rgba(20, 21, 26, 0.05);
   --pf-primary-lift:
-    inset 0 1px 0 rgba(255, 255, 255, 0.24), inset 0 -1px 0 rgba(0, 0, 0, 0.14),
-    0 1px 2px rgba(108, 92, 231, 0.28);
+    inset 0 1px 0 rgba(255, 255, 255, 0.18), inset 0 -1px 0 rgba(0, 0, 0, 0.18),
+    0 1px 2px rgba(24, 24, 27, 0.22);
   --pf-btn-press:
     inset 0 1px 2px rgba(20, 21, 26, 0.16), inset 0 0 0 transparent,
     0 0 0 transparent;
   --pf-well-inset:
     inset 0 1px 2px rgba(20, 21, 26, 0.05),
     inset 0 0 0 1px rgba(20, 21, 26, 0.04);
-  /* Four-Tier AsterLab Oklab Physical Motion Curves */
+
   --pf-ease-out: cubic-bezier(0.22, 1, 0.36, 1);
   --pf-ease-in-out: cubic-bezier(0.45, 0, 0.55, 1);
   --pf-ease-overshoot: cubic-bezier(0.22, 1, 0.36, 1);
@@ -107,18 +106,18 @@ body.theme-dark.pf-theme-asterlab,
   --pf-text-muted: #a6adbd;
   --pf-text-subtle: #8e96a8;
   --pf-text-faint: #8e96a8;
-  --pf-accent: #a596ff;
-  --pf-accent-hover: #b8acff;
+  --pf-accent: #f4f4f5;
+  --pf-accent-hover: #e4e4e7;
   --pf-accent-fg: #111215;
   --pf-accent-text: var(--pf-accent-fg);
   --pf-well-bg: #1f2229;
-  --pf-accent-soft: #2a2645;
-  --pf-accent-tint: rgba(165, 150, 255, 0.1);
-  --pf-accent-line: rgba(165, 150, 255, 0.36);
+  --pf-accent-soft: rgba(244, 244, 245, 0.12);
+  --pf-accent-tint: rgba(244, 244, 245, 0.07);
+  --pf-accent-line: rgba(244, 244, 245, 0.28);
   --pf-success: #84c9a4;
-  --pf-warning: #d9b878;
+  --pf-warning: #f0a52b;
   --pf-danger: #e79a9c;
-  /* Liquid Glass Dark Smoked Clear (never raises dark blacks into muddy gray) */
+
   --pf-glass-bg: rgba(20, 22, 28, 0.86);
   --pf-glass-panel: rgba(20, 22, 28, 0.92);
   --pf-glass-border: rgba(255, 255, 255, 0.14);
@@ -146,7 +145,6 @@ body.theme-dark.pf-theme-asterlab,
   color-scheme: dark;
 }
 
-/* Warm Paper Preset */
 body.pf-theme-warm:not(.theme-dark),
 .pf-scope-warm:not(.theme-dark) {
   --pf-canvas: #f7f6f3;
@@ -252,7 +250,6 @@ body.pf-theme-obsidian,
   --pf-radius-dialog: var(--modal-radius, var(--radius-l, 12px));
 }
 
-/* Scoped UI typography & box-sizing consistency across every PaperForge view/modal */
 :is(
   .pf-settings-shell,
   .pf-gallery-root,
@@ -289,8 +286,6 @@ body.pf-theme-obsidian,
   box-sizing: border-box;
 }
 
-/* Narrow right-sidebar (~360px): dashboard grids collapse to 2 columns,
-   header/search never overflow, and the search mode chip never wraps. */
 .workspace-split.mod-right-split
   .paperforge-status-panel
   .paperforge-ocr-counts.paperforge-ocr-counts.paperforge-ocr-counts,
@@ -329,9 +324,7 @@ body.pf-theme-obsidian,
 .workspace-split.mod-right-split .paperforge-status-panel .pf-search-seg-btn {
   min-width: 0;
 }
-/* Search drawer: the dock shrink-wraps to the 44px orb, so the drawer's
-   cqw width collapses and the segmented labels clip. Stretching the open
-   dock lets the drawer take 100% of the panel width instead. */
+
 .workspace-split.mod-right-split
   .paperforge-status-panel
   .pf-search-dock.is-open {
@@ -350,8 +343,7 @@ body.pf-theme-obsidian,
   overflow: hidden;
   text-overflow: ellipsis;
 }
-/* Snapshot pills: the triple-class flex rule (~line 10157) outranks the
-   @container 2-col grid, squeezing 4 pills across at 300px. */
+
 .workspace-split.mod-right-split
   .paperforge-status-panel
   .paperforge-snapshot-pills.paperforge-snapshot-pills.paperforge-snapshot-pills {
@@ -379,7 +371,6 @@ body.pf-theme-obsidian,
   border-bottom: 1px solid var(--pf-border);
 }
 
-/* ── Shared AsterLab Structural Primitives ── */
 .pf-tnum {
   font-variant-numeric: tabular-nums;
 }
@@ -595,7 +586,6 @@ body.pf-theme-obsidian,
   flex-shrink: 0;
 }
 
-/* ── Root Panel ── */
 .paperforge-status-panel {
   font-family: inherit;
   font-size: 13px;
@@ -613,7 +603,6 @@ body.pf-theme-obsidian,
   --pf-surface-alt: var(--pf-elevated);
 }
 
-/* ── Typography tokens ── */
 .pf-title {
   font-size: 16px;
   font-weight: 600;
@@ -630,19 +619,10 @@ body.pf-theme-obsidian,
   letter-spacing: 0.04em;
 }
 
-/* ── Base card (only for primary content modules) ── */
-
-/* ── Pill ── */
-
-/* ── Complete state row ── */
-
-/* ── Disclosure row (technical details) ── */
-
 .pf-disclosure-body {
   padding: 8px 0 4px 0;
 }
 
-/* ── Buttons ── */
 .pf-btn-secondary {
   display: inline-flex;
   align-items: center;
@@ -668,13 +648,6 @@ body.pf-theme-obsidian,
   pointer-events: none;
 }
 
-/* ── Section Label ── */
-
-/* ── Spacing utilities ── */
-
-/*
-   SECTION 1 — Header
-*/
 .paperforge-header {
   display: flex;
   align-items: center;
@@ -686,20 +659,6 @@ body.pf-theme-obsidian,
   display: flex;
   align-items: center;
   gap: 10px;
-}
-
-.paperforge-header-logo {
-  width: 28px;
-  height: 28px;
-  border-radius: var(--radius-s);
-  background: var(--interactive-accent);
-  color: var(--text-on-accent);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 16px;
-  font-weight: var(--font-bold);
-  flex-shrink: 0;
 }
 
 .paperforge-header-title {
@@ -749,173 +708,11 @@ body.pf-theme-obsidian,
   transform: rotate(180deg);
 }
 
-/*
-   SECTION 2 — Metric Cards
-*/
-.paperforge-metrics {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(100px, 1fr));
-  gap: 10px;
-}
-
-.paperforge-metric-card {
-  background: var(--background-secondary);
-  border: 1px solid var(--background-modifier-border);
-  border-radius: var(--radius-m);
-  padding: 16px 12px 14px;
-  text-align: center;
-  position: relative;
-  overflow: hidden;
-  transition:
-    border-color 120ms,
-    opacity 0.3s;
-}
-
-.paperforge-metric-card::before {
-  content: "";
-  position: absolute;
-  left: 0;
-  top: 0;
-  bottom: 0;
-  width: 3px;
-  background: var(--metric-color, var(--interactive-accent));
-  border-radius: 0 2px 2px 0;
-}
-
-.paperforge-metric-card:hover {
-  border-color: var(--interactive-accent);
-}
-
-.paperforge-metric-value {
-  font-size: clamp(18px, 4vw, 28px);
-  font-weight: var(--font-bold);
-  line-height: 1.1;
-  color: var(--text-normal);
-  letter-spacing: -0.5px;
-  transition: opacity 0.3s;
-}
-
-.paperforge-metric-label {
-  font-size: var(--font-ui-smaller);
-  color: var(--text-muted);
-  margin-top: 4px;
-  text-transform: uppercase;
-  letter-spacing: 0.5px;
-  font-weight: var(--font-medium);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-/* Optional progress bar inside metric card (D-05) */
-.paperforge-metric-progress {
-  margin-top: 10px;
-  height: 4px;
-  border-radius: 2px;
-  background: var(--background-modifier-border);
-  overflow: hidden;
-}
-
-.paperforge-metric-progress-fill {
-  height: 100%;
-  border-radius: 2px;
-  background: var(--metric-color, var(--interactive-accent));
-  transition: width 0.3s;
-}
-
-/*
-   SECTION 3 — OCR Pipeline
-*/
 .paperforge-ocr-section {
   background: var(--background-secondary);
   border: 1px solid var(--background-modifier-border);
   border-radius: var(--radius-m);
   padding: 16px;
-}
-
-.paperforge-ocr-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin-bottom: 14px;
-}
-
-.paperforge-ocr-title {
-  font-size: var(--font-ui-small);
-  font-weight: var(--font-semibold);
-  color: var(--text-normal);
-  margin: 0;
-  text-transform: uppercase;
-  letter-spacing: 0.5px;
-}
-
-.paperforge-ocr-badge {
-  font-size: 11px;
-  font-weight: var(--font-semibold);
-  padding: 3px 10px;
-  border-radius: var(--pf-radius-panel);
-  line-height: 1.4;
-}
-
-.paperforge-ocr-badge.idle {
-  background: var(--background-modifier-hover);
-  color: var(--text-muted);
-}
-
-.paperforge-ocr-badge.active {
-  background: var(--interactive-accent);
-  color: var(--text-on-accent);
-}
-
-.paperforge-progress-track {
-  display: flex;
-  height: 10px;
-  border-radius: var(--pf-radius-control);
-  overflow: hidden;
-  background: var(--background-modifier-border);
-  gap: 2px;
-}
-
-.paperforge-progress-seg {
-  height: 100%;
-  transition: width 0.5s ease;
-  min-width: 0;
-}
-
-.paperforge-progress-seg:first-child {
-  border-radius: var(--pf-radius-control) 0 0 var(--pf-radius-control);
-}
-
-.paperforge-progress-seg:last-child {
-  border-radius: 0 5px 5px 0;
-}
-
-.paperforge-progress-seg:only-child {
-  border-radius: var(--pf-radius-control);
-}
-.paperforge-progress-seg.pending {
-  background: var(--background-modifier-border);
-}
-
-.theme-dark .paperforge-progress-seg.pending {
-  background: var(--background-modifier-border);
-}
-
-.paperforge-progress-seg.active {
-  background: var(--interactive-accent);
-  animation: paperforge-pulse 1.5s ease-in-out infinite;
-}
-
-.paperforge-progress-seg.done {
-  background: var(--interactive-accent);
-}
-
-.theme-dark .paperforge-progress-seg.done {
-  background: var(--interactive-accent);
-}
-
-.paperforge-progress-seg.failed {
-  background: var(--text-error);
 }
 
 @keyframes paperforge-pulse {
@@ -928,127 +725,6 @@ body.pf-theme-obsidian,
   }
 }
 
-.paperforge-ocr-counts {
-  display: flex;
-  justify-content: space-between;
-  margin-top: 12px;
-  gap: 4px;
-}
-
-.paperforge-ocr-count {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  flex: 1;
-  min-width: 0;
-}
-
-.paperforge-ocr-count-value {
-  font-size: 18px;
-  font-weight: 600;
-  color: var(--text-normal);
-  line-height: 1.2;
-}
-
-.paperforge-ocr-count-label {
-  font-size: 10px;
-  color: var(--text-muted);
-  text-transform: uppercase;
-  letter-spacing: 0.3px;
-  margin-top: 2px;
-}
-
-.paperforge-ocr-empty {
-  text-align: center;
-  padding: 24px 12px;
-  color: var(--text-muted);
-  font-size: var(--font-ui-small);
-}
-
-/*
-   SECTION 4 — Quick Actions
-*/
-.paperforge-actions-section {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.paperforge-actions-title {
-  font-size: var(--font-ui-small);
-  font-weight: var(--font-semibold);
-  color: var(--text-normal);
-  margin: 0;
-  text-transform: uppercase;
-  letter-spacing: 0.5px;
-}
-
-.paperforge-actions-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
-  gap: 10px;
-}
-
-.paperforge-action-card {
-  background: var(--background-secondary);
-  border: 1px solid var(--background-modifier-border);
-  border-radius: var(--radius-m);
-  padding: 14px;
-  cursor: pointer;
-  transition:
-    background 120ms,
-    border-color 120ms,
-    transform 0.1s;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  position: relative;
-}
-
-.paperforge-action-card:hover {
-  background: var(--background-modifier-hover);
-  border-color: var(--interactive-accent);
-}
-
-.paperforge-action-card:active {
-  transform: scale(0.98);
-}
-
-.paperforge-action-card.running {
-  opacity: 0.6;
-  pointer-events: none;
-}
-
-.paperforge-action-card-icon {
-  font-size: 18px;
-  color: var(--interactive-accent);
-  line-height: 1;
-}
-
-.paperforge-action-card-title {
-  font-size: var(--font-ui-small);
-  font-weight: var(--font-semibold);
-  color: var(--text-normal);
-  line-height: 1.3;
-}
-
-.paperforge-action-card-desc {
-  font-size: var(--font-ui-smaller);
-  color: var(--text-muted);
-  line-height: 1.4;
-}
-
-.paperforge-action-card-hint {
-  font-size: 10px;
-  color: var(--text-faint);
-  text-transform: uppercase;
-  letter-spacing: 0.5px;
-  align-self: flex-end;
-}
-
-/*
-   Misc
-*/
 .paperforge-message {
   padding: 8px 12px;
   border-radius: var(--radius-s);
@@ -1087,205 +763,8 @@ body.pf-theme-obsidian,
   color: var(--text-error);
 }
 
-.paperforge-status-error {
-  color: var(--text-error);
-  font-size: var(--font-ui-small);
-  padding: 12px;
-  background: var(--background-secondary);
-  border: 1px solid var(--background-modifier-border);
-  border-radius: var(--radius-m);
-  text-align: center;
-}
-
-.paperforge-status-loading {
-  text-align: center;
-  padding: 24px 12px;
-  color: var(--text-muted);
-  font-size: var(--font-ui-small);
-}
-
-/*
-   SECTION 5 — Settings Tab: Guide & Summary
-*/
-.paperforge-settings-desc {
-  font-size: var(--font-ui-small);
-  color: var(--text-muted);
-  line-height: 1.6;
-  margin: var(--size-4-1) 0 var(--size-4-4);
-  padding: 0;
-  background: none;
-  border-radius: var(--radius-m);
-  border: none;
-}
-
-.paperforge-guide {
-  margin: 8px 0 16px;
-}
-
-.paperforge-guide-item {
-  padding: 8px 14px;
-  margin-bottom: 6px;
-  background: var(--background-secondary);
-  border-radius: var(--radius-s);
-  border: 1px solid var(--background-modifier-border);
-  font-size: var(--font-ui-small);
-  line-height: 1.5;
-}
-
-.paperforge-setup-bar {
-  margin: 8px 0 12px;
-  padding: 10px 14px;
-  border-radius: var(--radius-m);
-  font-size: var(--font-ui-small);
-  border: 1px solid var(--background-modifier-border);
-}
-
-.paperforge-setup-label {
-  font-weight: var(--font-semibold);
-}
-.paperforge-setup-done {
-  color: var(--text-success);
-}
-.paperforge-setup-pending {
-  color: var(--text-muted);
-}
-
-.paperforge-summary {
-  margin: 8px 0;
-  border: 1px solid var(--background-modifier-border);
-  border-radius: var(--radius-m);
-  overflow: hidden;
-}
-
-.paperforge-summary-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  padding: 6px 14px;
-  font-size: var(--font-ui-smaller);
-  border-bottom: 1px solid var(--background-modifier-border);
-  background: var(--background-primary);
-  gap: 4px;
-}
-
-.paperforge-summary-row:last-child {
-  border-bottom: none;
-}
-.paperforge-summary-label {
-  flex: 0 0 auto;
-  min-width: 80px;
-  color: var(--text-muted);
-  white-space: nowrap;
-}
-.paperforge-summary-value {
-  flex: 1 1 200px;
-  word-break: break-all;
-  font-family: var(--font-monospace);
-  font-size: 11px;
-}
-
-/*
-   SECTION 6 — Setup Wizard Modal
-*/
 .paperforge-modal {
   padding: 0 20px 20px;
-}
-
-.paperforge-modal .paperforge-step-bar {
-  display: flex;
-  justify-content: center;
-  gap: 0;
-  margin: 20px 0 24px;
-  padding: 0 10px;
-  position: relative;
-}
-
-.paperforge-step-dot {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 4px;
-  flex: 1;
-  position: relative;
-}
-
-.paperforge-step-dot::before {
-  content: "";
-  position: absolute;
-  top: 12px;
-  left: -50%;
-  right: 50%;
-  height: 2px;
-  background: var(--background-modifier-border);
-  z-index: 0;
-}
-
-.paperforge-step-dot:first-child::before {
-  display: none;
-}
-.paperforge-step-dot.done::before,
-.paperforge-step-dot.active::before {
-  background: var(--interactive-accent);
-}
-
-.paperforge-step-num {
-  width: 24px;
-  height: 24px;
-  border-radius: 50%;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 12px;
-  font-weight: var(--font-bold);
-  background: var(--background-secondary);
-  border: 2px solid var(--background-modifier-border);
-  color: var(--text-muted);
-  z-index: 1;
-  transition:
-    opacity 0.2s ease,
-    transform 0.2s ease,
-    border-color 0.2s ease;
-}
-
-.paperforge-step-dot.active .paperforge-step-num {
-  background: var(--interactive-accent);
-  border-color: var(--interactive-accent);
-  color: var(--text-on-accent);
-}
-.paperforge-step-dot.done .paperforge-step-num {
-  background: var(--text-success);
-  border-color: var(--text-success);
-  color: var(--text-on-accent);
-}
-
-.paperforge-step-label {
-  font-size: 11px;
-  color: var(--text-muted);
-}
-.paperforge-step-dot.active .paperforge-step-label {
-  color: var(--text-normal);
-  font-weight: var(--font-semibold);
-}
-.paperforge-step-dot.done .paperforge-step-label {
-  color: var(--text-success);
-}
-
-.paperforge-step-content {
-  min-height: 260px;
-  margin-bottom: 20px;
-}
-
-.paperforge-step-content h2 {
-  font-size: var(--font-ui-large);
-  margin-bottom: 8px;
-}
-
-.paperforge-step-nav {
-  display: flex;
-  justify-content: space-between;
-  gap: 12px;
-  padding-top: 16px;
-  border-top: 1px solid var(--background-modifier-border);
 }
 
 .paperforge-step-btn {
@@ -1311,79 +790,6 @@ body.pf-theme-obsidian,
   opacity: 0.9;
 }
 
-.paperforge-apikey-status {
-  margin-left: 8px;
-  font-size: var(--font-ui-smaller);
-}
-.paperforge-apikey-status.ok {
-  color: var(--text-success);
-}
-.paperforge-apikey-status.error {
-  color: var(--text-error);
-}
-
-.paperforge-modal-hint {
-  font-size: var(--font-ui-smaller);
-  color: var(--text-muted);
-  margin-top: 12px;
-  padding: 6px 10px;
-  background: var(--background-secondary);
-  border-radius: var(--radius-s);
-}
-
-/* ── Modal Form Fields ── */
-.paperforge-modal-field {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  margin-bottom: 14px;
-}
-
-.paperforge-modal-label {
-  font-size: var(--font-ui-small);
-  font-weight: var(--font-semibold);
-  color: var(--text-normal);
-}
-
-.paperforge-modal-input {
-  width: 100%;
-  padding: 7px 10px;
-  font-size: var(--font-ui-small);
-  font-family: var(--font-monospace);
-  border: 1px solid var(--background-modifier-border);
-  border-radius: var(--radius-s);
-  background: var(--background-primary);
-  color: var(--text-normal);
-}
-
-.paperforge-modal-input:focus {
-  border-color: var(--interactive-accent);
-  outline: none;
-  box-shadow: 0 0 0 1px var(--interactive-accent);
-}
-
-.paperforge-modal-input:disabled {
-  opacity: 0.6;
-  cursor: not-allowed;
-}
-
-.paperforge-modal-select {
-  width: 100%;
-  padding: 7px 10px;
-  font-size: var(--font-ui-small);
-  border: 1px solid var(--background-modifier-border);
-  border-radius: var(--radius-s);
-  background: var(--background-primary);
-  color: var(--text-normal);
-  cursor: pointer;
-}
-
-.paperforge-modal-select:focus {
-  border-color: var(--interactive-accent);
-  outline: none;
-}
-
-/* ── Description box token ── */
 .paperforge-desc-box {
   padding: 10px 14px;
   margin: 0 0 12px;
@@ -1398,7 +804,6 @@ body.pf-theme-obsidian,
   opacity: 0.7;
 }
 
-/* ── Skills container ── */
 .paperforge-skills-box {
   background: var(--background-secondary);
   border-radius: var(--pf-radius-panel);
@@ -1407,7 +812,6 @@ body.pf-theme-obsidian,
   border: 1px solid var(--background-modifier-border);
 }
 
-/* ── Skills arrow ── */
 .paperforge-skills-arrow,
 .paperforge-collapsible-arrow {
   display: inline-block;
@@ -1422,78 +826,6 @@ body.pf-theme-obsidian,
   font-weight: 600;
 }
 
-/* ── Collapsible header ── */
-.paperforge-collapsible-header {
-  cursor: pointer;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 10px 0;
-  user-select: none;
-  border-radius: 6px;
-  transition: background 120ms;
-}
-.paperforge-collapsible-header:hover {
-  background: var(--background-modifier-hover);
-  padding-left: 6px;
-  padding-right: 6px;
-}
-.paperforge-collapsible-title {
-  font-size: 15px;
-  font-weight: 700;
-  line-height: 1.4;
-}
-.paperforge-collapsible-sub {
-  font-size: 12px;
-  color: var(--text-muted);
-  margin-left: 8px;
-}
-
-/* ── Memory status row ── */
-.paperforge-memory-status {
-  display: flex;
-  align-items: center;
-  padding: 10px 14px;
-  margin: 10px 0;
-  background: var(--background-primary);
-  border: 1px solid var(--background-modifier-border);
-  border-radius: var(--pf-radius-panel);
-  box-shadow: 0 1px 1px rgba(0, 0, 0, 0.03);
-  transition: border-color 120ms;
-}
-.paperforge-memory-status:hover {
-  border-color: var(--background-modifier-border-hover);
-}
-
-/* ── Memory / embed status text ── */
-.paperforge-memory-text {
-  flex: 1;
-}
-.paperforge-sync-status {
-  opacity: 0.7;
-  margin-right: 8px;
-  font-size: 12px;
-}
-
-/* ── Rebuild / refresh buttons ── */
-.paperforge-rebuild-btn {
-  margin-left: auto;
-  border: 1px solid var(--background-modifier-border);
-  background: var(--background-secondary);
-  cursor: pointer;
-  font-size: 11px;
-  padding: 4px 8px;
-  border-radius: 6px;
-  margin-right: 6px;
-  color: var(--text-normal);
-  transition:
-    background 120ms,
-    border-color 120ms;
-}
-.paperforge-rebuild-btn:hover {
-  background: var(--background-modifier-hover);
-  border-color: var(--background-modifier-border-hover);
-}
 .paperforge-refresh-btn {
   border: none;
   background: none;
@@ -1509,26 +841,6 @@ body.pf-theme-obsidian,
   background: var(--background-modifier-hover);
 }
 
-/* ── Vector config ── */
-.paperforge-vec-header {
-  display: flex;
-  align-items: center;
-  cursor: pointer;
-  padding: 6px 6px 4px;
-  margin: 0;
-  border-radius: 6px;
-  transition: background 120ms;
-}
-.paperforge-vec-header:hover {
-  background: var(--background-modifier-hover);
-}
-.paperforge-vec-header-label {
-  font-size: 12px;
-  color: var(--text-muted);
-}
-.paperforge-vector-config {
-  margin: 4px 0;
-}
 .paperforge-embed-status-text {
   font-size: 12px;
   color: var(--text-muted);
@@ -1542,7 +854,6 @@ body.pf-theme-obsidian,
   color: var(--text-faint);
 }
 
-/* ── Embed rebuild section ── */
 .paperforge-embed-section {
   padding: 4px 0;
 }
@@ -1558,81 +869,6 @@ body.pf-theme-obsidian,
   gap: 8px;
 }
 
-/* ── Progress track in features ── */
-.paperforge-progress-track {
-  flex: 1;
-}
-.paperforge-progress-track .paperforge-progress-seg.done {
-  background: var(--interactive-accent);
-}
-
-.theme-dark .paperforge-progress-track .paperforge-progress-seg.done {
-  background: var(--interactive-accent);
-}
-
-/* ── Step 1: Directory Tree ── */
-.paperforge-dir-tree {
-  margin: 16px 0;
-  font-size: var(--font-ui-small);
-  line-height: 1.8;
-  font-family: var(--font-monospace);
-}
-
-.paperforge-dir-node.root {
-  font-weight: var(--font-bold);
-  padding: 6px 10px;
-  background: var(--background-secondary);
-  border-radius: var(--radius-s);
-  border: 1px solid var(--background-modifier-border);
-  margin-bottom: 4px;
-}
-
-.paperforge-dir-node.folder {
-  padding: 4px 12px;
-  color: var(--text-normal);
-}
-.paperforge-dir-node.file {
-  padding: 3px 10px;
-  color: var(--text-muted);
-}
-.paperforge-dir-children {
-  padding-left: 24px;
-}
-
-/* ── Step 4: Install Log ── */
-.paperforge-install-log {
-  margin: 12px 0;
-  padding: 14px;
-  background: var(--background-secondary);
-  color: var(--text-muted);
-  border-radius: var(--radius-m);
-  font-family: var(--font-monospace);
-  font-size: 12px;
-  line-height: 1.6;
-  max-height: 300px;
-  overflow-y: auto;
-  white-space: pre-wrap;
-}
-
-/* ── Step 5: Next Steps ── */
-.paperforge-nextsteps {
-  margin: 8px 0;
-}
-
-.paperforge-nextstep-item {
-  padding: 8px 14px;
-  margin-bottom: 6px;
-  background: var(--background-secondary);
-  border-radius: var(--radius-s);
-  border: 1px solid var(--background-modifier-border);
-  font-size: var(--font-ui-small);
-  line-height: 1.5;
-}
-
-/* ── OCR Processing Animation ── */
-.paperforge-processing .paperforge-progress-seg.pending {
-  animation: paperforge-pulse 1.5s ease-in-out infinite;
-}
 @keyframes paperforge-pulse {
   0%,
   100% {
@@ -1643,9 +879,6 @@ body.pf-theme-obsidian,
   }
 }
 
-/*
-   SECTION 7 — Loading Skeleton & Empty States
-*/
 .paperforge-loading {
   position: relative;
   overflow: hidden;
@@ -1680,7 +913,6 @@ body.pf-theme-obsidian,
   }
 }
 
-/* Dark mode adjustment: lighter shimmer is slightly dimmer */
 .theme-dark .paperforge-loading::after {
   background: linear-gradient(
     90deg,
@@ -1699,97 +931,6 @@ body.pf-theme-obsidian,
   font-style: italic;
 }
 
-/*
-   SECTION 9 — Lifecycle Stepper
-*/
-.paperforge-lifecycle-stepper {
-  display: flex;
-  flex-direction: column;
-  gap: 0;
-  padding: 8px 0;
-  position: relative;
-}
-
-.paperforge-lifecycle-stepper .step {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 10px 12px;
-  position: relative;
-  min-height: 36px;
-}
-
-.paperforge-lifecycle-stepper .step-indicator {
-  width: 24px;
-  height: 24px;
-  border-radius: 50%;
-  flex-shrink: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 12px;
-  font-weight: var(--font-bold);
-  position: relative;
-  z-index: 1;
-  background: var(--background-modifier-border);
-  color: var(--text-muted);
-  border: 2px solid var(--background-modifier-border);
-  transition:
-    background 0.2s,
-    border-color 0.2s,
-    color 0.2s;
-}
-
-/* Connecting line between steps via ::before on each step (D-09) */
-.paperforge-lifecycle-stepper .step::before {
-  content: "";
-  position: absolute;
-  left: 22px; /* centers under the 24px indicator circle */
-  top: 32px; /* below the indicator */
-  bottom: -8px;
-  width: 2px;
-  background: var(--background-modifier-border);
-  z-index: 0;
-}
-
-.paperforge-lifecycle-stepper .step:last-child::before {
-  display: none;
-}
-
-.paperforge-lifecycle-stepper .step-label {
-  font-size: var(--font-ui-small);
-  color: var(--text-muted);
-  font-weight: var(--font-medium);
-  line-height: 1.3;
-}
-
-/* -- State: completed (D-10) -- */
-.paperforge-lifecycle-stepper .step.completed .step-indicator {
-  background: var(--text-success);
-  border-color: var(--text-success);
-  color: var(--text-on-accent);
-}
-
-.paperforge-lifecycle-stepper .step.completed .step-indicator::after {
-  content: "\2713"; /* checkmark */
-}
-
-.paperforge-lifecycle-stepper .step.completed .step-label {
-  color: var(--text-normal);
-}
-
-.paperforge-lifecycle-stepper .step.completed::before {
-  background: var(--text-success);
-}
-
-/* -- State: current (D-10) -- */
-.paperforge-lifecycle-stepper .step.current .step-indicator {
-  background: var(--interactive-accent);
-  border-color: var(--interactive-accent);
-  color: var(--text-on-accent);
-  animation: paperforge-step-pulse 2s ease-in-out infinite;
-}
-
 @keyframes paperforge-step-pulse {
   0%,
   100% {
@@ -1800,255 +941,6 @@ body.pf-theme-obsidian,
   }
 }
 
-.paperforge-lifecycle-stepper .step.current .step-label {
-  color: var(--text-normal);
-  font-weight: var(--font-semibold);
-}
-
-/* -- State: pending (D-10) -- */
-.paperforge-lifecycle-stepper .step.pending .step-indicator {
-  opacity: 0.4;
-}
-
-.paperforge-lifecycle-stepper .step.pending .step-label {
-  opacity: 0.5;
-}
-
-/*
-   SECTION 10 — Health Matrix
-*/
-.paperforge-health-matrix {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 8px;
-}
-
-.paperforge-health-cell {
-  background: var(--background-secondary);
-  border: 1px solid var(--background-modifier-border);
-  border-radius: var(--radius-m);
-  padding: 14px 12px;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 8px;
-  cursor: help;
-  transition: border-color 120ms;
-  position: relative;
-}
-
-.paperforge-health-cell:hover {
-  border-color: var(--interactive-accent);
-}
-
-.paperforge-health-cell-icon {
-  font-size: 18px;
-  line-height: 1;
-}
-
-.paperforge-health-cell-label {
-  font-size: var(--font-ui-smaller);
-  font-weight: var(--font-medium);
-  color: var(--text-normal);
-  text-transform: uppercase;
-  letter-spacing: 0.3px;
-}
-
-/* Status coloring (D-14) */
-.paperforge-health-cell.ok {
-  border-color: color-mix(in srgb, var(--text-success) 32%, transparent);
-}
-
-.paperforge-health-cell.ok .paperforge-health-cell-icon {
-  color: var(--text-success);
-}
-
-.paperforge-health-cell.warn {
-  border-color: color-mix(in srgb, var(--text-warning) 36%, transparent);
-}
-
-.paperforge-health-cell.warn .paperforge-health-cell-icon {
-  color: var(--text-warning);
-}
-
-.paperforge-health-cell.fail {
-  border-color: color-mix(in srgb, var(--text-error) 36%, transparent);
-}
-
-.paperforge-health-cell.fail .paperforge-health-cell-icon {
-  color: var(--text-error);
-}
-
-/* Tooltip on hover (D-16) */
-.paperforge-health-cell[title]:hover::after {
-  content: attr(title);
-  position: absolute;
-  bottom: calc(100% + 6px);
-  left: 50%;
-  transform: translateX(-50%);
-  background: var(--background-modifier-hover);
-  color: var(--text-normal);
-  font-size: 11px;
-  padding: 4px 12px;
-  border-radius: var(--radius-s);
-  white-space: nowrap;
-  pointer-events: none;
-  z-index: 100;
-  border: 1px solid var(--background-modifier-border);
-  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.1);
-}
-
-.paperforge-health-cell[title]:hover::before {
-  content: "";
-  position: absolute;
-  bottom: calc(100% + 2px);
-  left: 50%;
-  transform: translateX(-50%);
-  border: 6px solid transparent;
-  border-top-color: var(--background-modifier-border);
-  pointer-events: none;
-  z-index: 100;
-}
-
-/*
-   SECTION 11 — Maturity Gauge
-*/
-.paperforge-maturity-gauge {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-
-.paperforge-maturity-gauge .gauge-track {
-  display: flex;
-  gap: 4px;
-  height: 16px;
-  border-radius: var(--pf-radius-panel);
-  overflow: hidden;
-  background: var(--background-modifier-border);
-}
-
-.paperforge-maturity-gauge .gauge-segment {
-  flex: 1;
-  height: 100%;
-  border-radius: 2px;
-  background: var(--background-modifier-border);
-  transition: background 0.3s;
-}
-
-.paperforge-maturity-gauge .gauge-segment.filled {
-  background: var(--interactive-accent);
-}
-
-/* Gradient variant: each filled segment gets progressively richer color */
-.paperforge-maturity-gauge .gauge-segment.filled.level-1 {
-  background: var(--text-accent);
-}
-.paperforge-maturity-gauge .gauge-segment.filled.level-2 {
-  background: var(--interactive-accent);
-}
-.paperforge-maturity-gauge .gauge-segment.filled.level-3 {
-  background: var(--text-accent);
-}
-.paperforge-maturity-gauge .gauge-segment.filled.level-4 {
-  background: var(--text-success);
-}
-.paperforge-maturity-gauge .gauge-segment.filled.level-5 {
-  background: var(--text-warning);
-}
-.paperforge-maturity-gauge .gauge-segment.filled.level-6 {
-  background: var(--text-error);
-}
-
-.paperforge-maturity-gauge .gauge-level {
-  font-size: var(--font-ui-medium);
-  font-weight: var(--font-bold);
-  color: var(--text-normal);
-  text-align: center;
-}
-
-.paperforge-maturity-gauge .gauge-blockers {
-  list-style: disc;
-  padding-left: 20px;
-  margin: 4px 0 0;
-}
-
-.paperforge-maturity-gauge .gauge-blockers li {
-  font-size: var(--font-ui-smaller);
-  color: var(--text-muted);
-  line-height: 1.5;
-}
-
-/*
-   SECTION 12 — Bar Chart
-*/
-.paperforge-bar-chart {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 4px 0;
-}
-
-.paperforge-bar-chart .bar-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-
-.paperforge-bar-chart .bar-label {
-  font-size: var(--font-ui-smaller);
-  color: var(--text-muted);
-  flex: 0 0 90px;
-  text-align: right;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  font-weight: var(--font-medium);
-}
-
-.paperforge-bar-chart .bar-track {
-  flex: 1;
-  height: 20px;
-  border-radius: 4px;
-  background: var(--background-modifier-border);
-  overflow: hidden;
-  position: relative;
-}
-
-.paperforge-bar-chart .bar-fill {
-  height: 100%;
-  border-radius: 4px;
-  background: var(--interactive-accent);
-  transition: width 0.3s;
-  min-width: 2px;
-}
-
-.paperforge-bar-chart .bar-count {
-  font-size: var(--font-ui-smaller);
-  font-weight: var(--font-bold);
-  color: var(--text-normal);
-  flex: 0 0 30px;
-  text-align: left;
-  font-variant-numeric: tabular-nums;
-}
-
-/* Color variants for bar fills based on lifecycle stage */
-.paperforge-bar-chart .bar-fill.stage-indexed {
-  background: var(--interactive-accent);
-}
-.paperforge-bar-chart .bar-fill.stage-pdf-ready {
-  background: var(--text-accent);
-}
-.paperforge-bar-chart .bar-fill.stage-fulltext-ready {
-  background: var(--text-success);
-}
-.paperforge-bar-chart .bar-fill.stage-deep-read {
-  background: var(--text-warning);
-}
-
-/*
-   SECTION 13 — Mode-Aware Content Area
-*/
 .paperforge-content-area {
   display: flex;
   flex-direction: column;
@@ -2072,9 +964,6 @@ body.pf-theme-obsidian,
   font-style: italic;
 }
 
-/*
-   SECTION 14 — Mode-Aware Header Context
-*/
 .paperforge-mode-context {
   display: flex;
   align-items: center;
@@ -2154,9 +1043,6 @@ body.pf-theme-obsidian,
   margin-left: auto;
 }
 
-/*
-   SECTION 15 — Per-Paper View Layout
-*/
 .paperforge-paper-view {
   display: flex;
   flex-direction: column;
@@ -2253,16 +1139,6 @@ body.pf-theme-obsidian,
   overflow-wrap: anywhere;
 }
 
-.paperforge-paper-actions {
-  display: flex;
-  flex-direction: row;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-/*
-   SECTION 16 — Next-Step Recommendation Card
-*/
 .paperforge-next-step-card {
   background: var(--background-secondary);
   border: 1px solid var(--background-modifier-border);
@@ -2326,9 +1202,6 @@ body.pf-theme-obsidian,
   pointer-events: none;
 }
 
-/*
-   SECTION 17 — Collection View Layout
-*/
 .paperforge-collection-view {
   display: flex;
   flex-direction: column;
@@ -2337,194 +1210,6 @@ body.pf-theme-obsidian,
   margin: 0 auto;
 }
 
-.paperforge-collection-metrics {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
-  gap: 10px;
-}
-
-.paperforge-collection-health {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 8px;
-}
-
-.paperforge-collection-health-cell {
-  background: var(--background-secondary);
-  border: 1px solid var(--background-modifier-border);
-  border-radius: var(--radius-m);
-  padding: 14px 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  position: relative;
-}
-
-.paperforge-collection-health-cell-label {
-  font-size: var(--font-ui-smaller);
-  font-weight: var(--font-semibold);
-  color: var(--text-normal);
-  text-transform: uppercase;
-  letter-spacing: 0.3px;
-}
-
-.paperforge-collection-health-counts {
-  font-size: var(--font-ui-small);
-  color: var(--text-muted);
-  line-height: 1.6;
-}
-
-.paperforge-collection-health-counts .ok {
-  color: var(--text-success);
-}
-
-.paperforge-collection-health-counts .warn {
-  color: var(--text-warning);
-}
-
-.paperforge-collection-health-counts .fail {
-  color: var(--text-error);
-}
-
-/*
-   SECTION 33 — Deep-Reading Dashboard Mode
-*/
-.paperforge-mode-deepreading {
-  display: flex;
-  flex-direction: column;
-  gap: var(--size-4-4, 16px);
-}
-
-.paperforge-deepreading-card {
-  background: var(--background-primary-alt);
-  border-radius: var(--radius-m, 8px);
-  padding: var(--size-4-4, 16px);
-}
-
-.paperforge-deepreading-card-title {
-  font-weight: 600;
-  font-size: var(--font-ui-medium);
-  margin-bottom: var(--size-4-2, 8px);
-}
-
-.paperforge-deepreading-card-header.collapsible {
-  cursor: pointer;
-  user-select: none;
-}
-
-.paperforge-deepreading-card-header:hover {
-  opacity: 0.8;
-}
-
-.paperforge-deepreading-card-body.collapsed {
-  display: none;
-}
-
-.paperforge-deepreading-status-list {
-  display: flex;
-  flex-direction: column;
-}
-
-.paperforge-deepreading-status-row {
-  display: flex;
-  justify-content: space-between;
-  padding: var(--size-4-1, 4px) 0;
-  border-bottom: 1px solid var(--background-modifier-border);
-}
-
-.paperforge-deepreading-status-row:last-child {
-  border-bottom: none;
-}
-
-.paperforge-deepreading-status-label {
-  color: var(--text-muted);
-  font-size: var(--font-ui-small);
-}
-
-.paperforge-deepreading-status-value {
-  font-size: var(--font-ui-small);
-}
-
-.paperforge-deepreading-pass1-content {
-  line-height: 1.6;
-}
-
-.paperforge-deepreading-pass1-subheading {
-  margin: var(--size-4-2, 8px) 0 var(--size-4-1, 4px);
-  color: var(--text-accent);
-}
-
-.paperforge-deepreading-pass1-marker {
-  font-weight: 600;
-  color: var(--text-normal);
-  margin: var(--size-4-2, 8px) 0;
-}
-
-.paperforge-deepreading-pass1-text {
-  color: var(--text-muted);
-  margin: var(--size-4-1, 4px) 0;
-}
-
-.paperforge-deepreading-empty {
-  color: var(--text-faint);
-  font-size: var(--font-ui-small);
-  padding: var(--size-4-2, 8px);
-  text-align: center;
-}
-
-/* Session grouping */
-.paperforge-deepreading-session {
-  margin-bottom: var(--size-4-3, 12px);
-}
-
-.paperforge-deepreading-session-header {
-  display: flex;
-  justify-content: space-between;
-  font-size: var(--font-ui-small);
-  color: var(--text-faint);
-  margin-bottom: var(--size-4-2, 8px);
-  padding-bottom: var(--size-4-1, 4px);
-  border-bottom: 1px dashed var(--background-modifier-border);
-}
-
-.paperforge-deepreading-session-date {
-  color: var(--text-muted);
-}
-
-/* Dialog bubbles */
-.paperforge-deepreading-bubble {
-  padding: var(--size-4-2, 8px) var(--size-4-3, 12px);
-  border-radius: var(--radius-s, 6px);
-  margin-bottom: var(--size-4-2, 8px);
-  max-width: 90%;
-}
-
-.paperforge-deepreading-bubble.question {
-  background: var(--interactive-accent);
-  color: var(--text-on-accent);
-  margin-right: auto;
-}
-
-.paperforge-deepreading-bubble.answer {
-  background: var(--background-secondary-alt);
-  color: var(--text-normal);
-  margin-left: auto;
-}
-
-.paperforge-deepreading-bubble .bubble-label {
-  font-size: var(--font-smallest, 10px);
-  opacity: 0.7;
-  margin-bottom: 2px;
-}
-
-.paperforge-deepreading-bubble .bubble-text {
-  font-size: var(--font-ui-small);
-  line-height: 1.5;
-}
-
-/*
-   SECTION 34 — Runtime Health
-*/
 .paperforge-runtime-badge {
   display: inline-block;
   padding: 2px 8px;
@@ -2546,50 +1231,6 @@ body.pf-theme-obsidian,
   color: var(--text-on-accent);
 }
 
-/*
-   SECTION 35 — Dashboard Drift Banner
-*/
-.paperforge-drift-banner {
-  background: var(--text-warning);
-  color: var(--background-primary);
-  padding: 8px 14px;
-  border-radius: 6px;
-  font-size: 0.9em;
-  margin-bottom: 16px;
-  cursor: pointer;
-}
-.paperforge-drift-banner:hover {
-  opacity: 0.9;
-}
-
-/*
-   SECTION 36 — Copy Diagnostic Button
-*/
-.paperforge-copy-diag-btn {
-  margin-top: 8px;
-  padding: 4px 12px;
-  font-size: 0.85em;
-  background: var(--interactive-normal);
-  color: var(--text-normal);
-  border: 1px solid var(--background-modifier-border);
-  border-radius: 4px;
-  cursor: pointer;
-}
-.paperforge-copy-diag-btn:hover {
-  background: var(--interactive-hover);
-}
-
-/*
-   SECTION 37 — DASH-01: OCR Queue Hint (per-paper)
-*/
-.paperforge-ocr-queue-hint {
-  font-size: var(--font-ui-smaller);
-  color: var(--text-muted);
-  font-style: italic;
-  margin-left: 8px;
-}
-
-/* ── DASH-02: Agent Platform Label ── */
 .paperforge-agent-platform-label {
   font-size: var(--font-ui-smaller);
   color: var(--text-muted);
@@ -2597,11 +1238,6 @@ body.pf-theme-obsidian,
   font-style: italic;
 }
 
-/*
-   SECTION 39 — Dashboard Visual System
-*/
-
-/* Shared tokens */
 .paperforge-section-label {
   font-size: 12px;
   font-weight: 600;
@@ -2659,11 +1295,6 @@ body.pf-theme-obsidian,
   outline-offset: 2px;
 }
 
-/*
-   SECTION 39b — Dashboard Global & Paper & Collection Vercel Polish
-*/
-
-/* Click-to-copy indicator */
 .pf-copy {
   cursor: copy;
   padding: 0 2px;
@@ -2677,7 +1308,6 @@ body.pf-theme-obsidian,
   background: color-mix(in srgb, var(--interactive-accent) 20%, transparent);
 }
 
-/* Snapshot pills */
 .paperforge-snapshot-pills {
   display: flex;
   gap: 10px;
@@ -2716,7 +1346,6 @@ body.pf-theme-obsidian,
   margin-top: 2px;
 }
 
-/* Status grid */
 .paperforge-status-grid {
   display: flex;
   flex-direction: column;
@@ -2756,7 +1385,6 @@ body.pf-theme-obsidian,
   color: var(--text-muted);
 }
 
-/* Issue summary */
 .paperforge-issue-summary {
   padding: 16px;
   background: color-mix(
@@ -2793,14 +1421,12 @@ body.pf-theme-obsidian,
   margin-top: 8px;
 }
 
-/* Global actions */
 .paperforge-global-actions-row {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
 }
 
-/* Technical details */
 .paperforge-technical-details {
   margin: 12px 0;
 }
@@ -2872,52 +1498,12 @@ body.pf-theme-obsidian,
   word-break: break-all;
 }
 
-/* Collection funnel */
-.paperforge-workflow-funnel {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 12px 0;
-}
-.paperforge-workflow-stage {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  padding: 10px 16px;
-  background: var(--background-secondary);
-  border-radius: var(--pf-radius-panel);
-  min-width: 60px;
-  transition: border-color 120ms;
-  border: 1px solid transparent;
-}
-.paperforge-workflow-stage:hover {
-  border-color: var(--background-modifier-border);
-}
-.paperforge-workflow-stage-value {
-  font-size: 20px;
-  font-weight: 700;
-  line-height: 1.2;
-  letter-spacing: -0.5px;
-}
-.paperforge-workflow-stage-label {
-  font-size: 10px;
-  color: var(--text-muted);
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  margin-top: 2px;
-}
-.paperforge-workflow-arrow {
-  font-size: 16px;
-  color: var(--text-faint);
-}
-
 .paperforge-collection-title {
   font-size: 16px;
   font-weight: 600;
   line-height: 1.35;
 }
 
-/* Collection OCR header */
 .paperforge-collection-ocr-header {
   display: flex;
   align-items: center;
@@ -2925,75 +1511,6 @@ body.pf-theme-obsidian,
   margin-bottom: 14px;
 }
 
-/*
-   SECTION 40 — Maintenance Tab (Vercel-inspired)
-*/
-
-/* ── Maintenance filter tabs ── */
-
-/* ── OCR batch progress bar ── */
-
-/* ── Batch action bar ── */
-
-/* ── Per-row action buttons ── */
-
-/* ── Paper info cell ── */
-
-/* ── Status reason cell ── */
-
-/*
-   SECTION 41 — Global Settings Tab Polish (Vercel-inspired)
-*/
-.paperforge-settings-tabs.paperforge-settings-tabs.paperforge-settings-tabs {
-  gap: 0;
-  margin-bottom: 20px;
-}
-.paperforge-settings-tab.paperforge-settings-tab.paperforge-settings-tab {
-  padding: 8px 20px;
-  font-size: 13px;
-  font-weight: 500;
-  transition:
-    color 120ms,
-    border-color 120ms;
-}
-.paperforge-settings-tab:hover {
-  color: var(--text-normal);
-}
-
-.paperforge-guide-item.paperforge-guide-item.paperforge-guide-item,
-.paperforge-nextstep-item.paperforge-nextstep-item.paperforge-nextstep-item {
-  border-radius: 6px;
-  transition:
-    border-color 120ms,
-    box-shadow 120ms;
-}
-.paperforge-guide-item:hover,
-.paperforge-nextstep-item:hover {
-  border-color: var(--background-modifier-border-hover);
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.04);
-}
-
-.paperforge-summary-row {
-  transition: background 120ms;
-}
-.paperforge-summary-row.paperforge-summary-row.paperforge-summary-row:hover {
-  background: var(--background-secondary);
-}
-
-.paperforge-release-card.paperforge-release-card.paperforge-release-card {
-  border-radius: var(--pf-radius-panel);
-  transition:
-    border-color 120ms,
-    box-shadow 120ms;
-}
-.paperforge-release-card:hover {
-  border-color: var(--background-modifier-border-hover);
-  box-shadow:
-    0 1px 3px rgba(0, 0, 0, 0.04),
-    0 4px 8px rgba(0, 0, 0, 0.02);
-}
-
-/* Collapsible sections */
 .paperforge-collapsible-header.paperforge-collapsible-header.paperforge-collapsible-header,
 .paperforge-skills-collapse-header.paperforge-skills-collapse-header.paperforge-skills-collapse-header {
   border-radius: 6px;
@@ -3006,81 +1523,16 @@ body.pf-theme-obsidian,
   background: var(--background-modifier-hover);
 }
 
-/* Clean up desc boxes */
-.paperforge-settings-desc.paperforge-settings-desc.paperforge-settings-desc {
-  border-radius: var(--pf-radius-panel);
-  font-size: 13px;
-}
-
-/* Runtime badge */
 .paperforge-runtime-badge.paperforge-runtime-badge.paperforge-runtime-badge {
   border-radius: 6px;
 }
 
-/* CTA button for install */
-.paperforge-setup-bar.paperforge-setup-bar.paperforge-setup-bar {
-  border-radius: var(--pf-radius-panel);
-}
-
-.paperforge-setup-label {
-  font-size: 14px;
-}
-
-/* Modal step bar polish */
-.paperforge-step-dot .paperforge-step-num {
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
-}
 .paperforge-step-btn.paperforge-step-btn.paperforge-step-btn {
   border-radius: var(--pf-radius-panel);
 }
 
 .paperforge-contextual-btn-icon {
   font-size: 14px;
-  line-height: 1;
-}
-
-.paperforge-status-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 2px 10px;
-  border: 1px solid var(--pf-border);
-  border-radius: 999px;
-  font-size: 12px;
-  font-weight: 500;
-  line-height: 1.5;
-  background: var(--background-primary-alt);
-  color: var(--text-muted);
-}
-
-.paperforge-status-pill.pending {
-  background: color-mix(
-    in srgb,
-    var(--interactive-accent) 9%,
-    var(--background-primary)
-  );
-  border-color: color-mix(
-    in srgb,
-    var(--interactive-accent) 20%,
-    var(--pf-border)
-  );
-  color: var(--interactive-accent);
-}
-
-.paperforge-status-pill.ok {
-  background: rgba(var(--background-modifier-success-rgb, 0, 200, 100), 0.12);
-  border-color: rgba(var(--background-modifier-success-rgb, 0, 200, 100), 0.2);
-  color: var(--text-success);
-}
-
-.paperforge-status-pill.fail {
-  background: rgba(var(--background-modifier-error-rgb, 255, 80, 80), 0.12);
-  border-color: rgba(var(--background-modifier-error-rgb, 255, 80, 80), 0.22);
-  color: var(--text-error);
-}
-
-.paperforge-status-pill-icon {
-  font-size: 11px;
   line-height: 1;
 }
 
@@ -3118,7 +1570,6 @@ body.pf-theme-obsidian,
     0 14px 28px rgba(20, 18, 14, 0.06);
 }
 
-/* Paper mode */
 .paperforge-status-strip {
   display: flex;
   align-items: center;
@@ -3219,7 +1670,7 @@ body.pf-theme-obsidian,
   display: flex;
   align-items: center;
   justify-content: center;
-  pointer-events: none; /* Let container handle clicks */
+  pointer-events: none;
   opacity: 0.6;
   transition: opacity 0.2s ease;
 }
@@ -3348,12 +1799,6 @@ body.pf-theme-obsidian,
 
 .paperforge-discussion-viewall:hover {
   text-decoration: underline;
-}
-
-.paperforge-paper-files {
-  display: flex;
-  gap: 8px;
-  margin: 10px 0;
 }
 
 .paperforge-status-strip-right .paperforge-contextual-btn {
@@ -3498,7 +1943,6 @@ body.pf-theme-obsidian,
   font-size: 11px;
 }
 
-/* Collection mode */
 .paperforge-collection-header {
   padding: 10px 0 0 0;
   margin-bottom: -12px;
@@ -3554,13 +1998,6 @@ body.pf-theme-obsidian,
     0 14px 28px rgba(20, 18, 14, 0.06);
 }
 
-.paperforge-workflow-funnel {
-  display: grid;
-  grid-template-columns: 1fr auto 1fr auto 1fr auto 1fr;
-  gap: 10px 6px;
-  align-items: stretch;
-}
-
 @container pfpanel (max-width: 380px) {
   .paperforge-workflow-funnel {
     grid-template-columns: 1fr auto 1fr;
@@ -3585,51 +2022,6 @@ body.pf-theme-obsidian,
     max-width: none;
     justify-self: stretch;
   }
-}
-
-.paperforge-workflow-stage {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  padding: 14px 16px;
-  background: color-mix(
-    in srgb,
-    var(--background-primary-alt) 86%,
-    var(--background-primary) 14%
-  );
-  border: 1px solid
-    color-mix(in srgb, var(--interactive-accent) 22%, var(--pf-border));
-  border-radius: var(--pf-radius-panel);
-  min-width: 0;
-  width: 100%;
-  max-width: 160px;
-  justify-self: center;
-}
-
-.paperforge-workflow-stage-value {
-  font-size: 26px;
-  font-weight: 700;
-  color: var(--interactive-accent);
-  line-height: 1.2;
-  letter-spacing: -0.5px;
-}
-
-.paperforge-workflow-stage-label {
-  font-size: 11px;
-  color: var(--text-muted);
-  text-transform: uppercase;
-  letter-spacing: 0.3px;
-  margin-top: 4px;
-  text-align: center;
-  word-break: break-word;
-}
-
-.paperforge-workflow-arrow {
-  color: var(--text-faint);
-  font-size: 11px;
-  flex-shrink: 0;
-  align-self: center;
 }
 
 .paperforge-collection-ocr-header {
@@ -3690,7 +2082,6 @@ body.pf-theme-obsidian,
     color-mix(in srgb, var(--pf-border) 82%, var(--interactive-accent));
 }
 
-/* Global mode */
 .paperforge-snapshot-pills {
   display: flex;
   gap: 10px;
@@ -3770,8 +2161,7 @@ body.pf-theme-obsidian,
 
 .paperforge-status-detail {
   font-size: 13px;
-  /* --pf-text-muted: >=6:1 on light/dark preset surfaces (see tokens);
-     --text-faint was 3.04:1 light / failed axe color-contrast. */
+
   color: var(--pf-text-muted);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -3831,25 +2221,12 @@ body.pf-theme-obsidian,
     0 8px 20px rgba(20, 18, 14, 0.04);
 }
 
-.paperforge-collection-view .paperforge-ocr-count-label {
-  font-size: 11px;
-}
-
 .theme-dark .paperforge-collection-view .paperforge-ocr-section,
 .theme-dark .paperforge-library-snapshot,
 .theme-dark .paperforge-system-status,
 .theme-dark .paperforge-global-actions,
 .theme-dark .paperforge-workflow-overview {
   box-shadow: 0 2px 12px rgba(0, 0, 0, 0.3);
-}
-
-/* Dark theme overrides */
-.theme-dark .paperforge-status-pill.ok {
-  background: color-mix(in srgb, var(--text-success) 15%, transparent);
-}
-
-.theme-dark .paperforge-status-pill.fail {
-  background: color-mix(in srgb, var(--text-error) 15%, transparent);
 }
 
 .theme-dark .paperforge-library-snapshot:hover,
@@ -3885,7 +2262,6 @@ body.pf-theme-obsidian,
   font-family: var(--font-monospace);
 }
 
-/* ── Orphan Modal ── */
 .paperforge-modal-desc {
   font-size: 13px;
   color: var(--text-muted);
@@ -4002,11 +2378,6 @@ body.pf-theme-obsidian,
   justify-content: flex-end;
 }
 
-/* ── OCR Maintenance UX (actionability-first) ── */
-
-/*
-   Search Section (Collection Mode)
-*/
 .paperforge-search-section {
   margin-top: 16px;
   border-top: 1px solid var(--background-modifier-border);
@@ -4600,23 +2971,12 @@ label.pf-kit-switch
   }
 }
 
-.paperforge-search-error {
-  text-align: center;
-  padding: 16px;
-  color: var(--text-error);
-  font-size: 13px;
-}
-
 .paperforge-search-empty {
   text-align: center;
   padding: 16px;
   color: var(--text-muted);
   font-size: 13px;
 }
-
-/*
-   SECTION 9 — Version History Panel (File Recovery-style)
-*/
 
 .paperforge-version-panel {
   display: flex;
@@ -4630,7 +2990,6 @@ label.pf-kit-switch
   background: var(--pf-surface);
 }
 
-/* ── Left Panel ── */
 .paperforge-version-left {
   width: 240px;
   min-width: 200px;
@@ -4698,7 +3057,6 @@ label.pf-kit-switch
   white-space: nowrap;
 }
 
-/* ── Right Panel ── */
 .paperforge-version-right {
   flex: 1;
   display: flex;
@@ -4716,7 +3074,6 @@ label.pf-kit-switch
   margin-bottom: 12px;
 }
 
-/* ── Timeline ── */
 .paperforge-version-timeline {
   display: flex;
   flex-direction: column;
@@ -4794,16 +3151,6 @@ label.pf-kit-switch
   margin-top: 4px;
 }
 
-/* ── Bottom Action Bar ── */
-.paperforge-version-actions-bar {
-  display: flex;
-  gap: 8px;
-  padding: 10px 12px;
-  border-top: 1px solid var(--pf-border);
-  background: var(--pf-surface);
-}
-
-/* ── Comparison / Diff Preview ── */
 .paperforge-version-compare {
   border: 1px solid var(--pf-border);
   border-radius: var(--pf-radius);
@@ -4866,18 +3213,11 @@ label.pf-kit-switch
   overflow-y: auto;
 }
 
-/*
-   SECTION 14 — Control Center (Issue #76) — Capability state cards
-   Vercel-inspired status dashboard. Self-contained under .pf-control-center.
-   CSS tokens bridge Obsidian variables; no dependency on .paperforge-status-panel.
-*/
-
 .pf-control-center {
   container-type: inline-size;
   container-name: pfcc;
 }
 
-/* ── Summary Card ── */
 .pf-control-center .pf-cc-summary {
   background: var(--setting-items-background);
   border: 1px solid var(--background-modifier-border);
@@ -4889,9 +3229,6 @@ label.pf-kit-switch
   gap: 8px;
 }
 
-/* ── Module Grid ── */
-
-/* ── Module Card ── */
 .pf-control-center .pf-cc-card {
   background: var(--background-primary);
   border: 1px solid var(--background-modifier-border);
@@ -4979,7 +3316,6 @@ label.pf-kit-switch
   margin: 0;
 }
 
-/* ── Activity / Progress ── */
 .pf-control-center .pf-cc-card-activity {
   display: flex;
   align-items: center;
@@ -5005,7 +3341,6 @@ label.pf-kit-switch
   transition: width 0.3s;
 }
 
-/* ── Card Footer ── */
 .pf-control-center .pf-cc-card-footer {
   display: flex;
   align-items: center;
@@ -5081,7 +3416,6 @@ label.pf-kit-switch
   white-space: pre-wrap;
 }
 
-/* ── Reduced Motion ── */
 @media (prefers-reduced-motion: reduce) {
   .pf-control-center .pf-cc-card-progress-fill {
     transition: none;
@@ -5091,12 +3425,6 @@ label.pf-kit-switch
   }
 }
 
-/*
-   SECTION 15 — Installation Navigation (Issue #77)
-   Navigation button on card headers, module detail selector, back button
-*/
-
-/* ── Card header with navigation entry ── */
 .pf-control-center .pf-cc-card-name-area {
   display: flex;
   align-items: center;
@@ -5123,7 +3451,6 @@ label.pf-kit-switch
   border-radius: 2px;
 }
 
-/* ── Module Detail Selector ── */
 .pf-module-detail-selector {
   display: flex;
   gap: 4px;
@@ -5154,7 +3481,6 @@ label.pf-kit-switch
   cursor: not-allowed;
 }
 
-/* ── Back Button ── */
 .pf-back-btn {
   background: transparent;
   border: 1px solid transparent;
@@ -5181,7 +3507,6 @@ label.pf-kit-switch
   border-radius: 2px;
 }
 
-/* ── Installation Detail ── */
 .pf-installation-detail-heading,
 .pf-library-detail-heading,
 .pf-ocr-detail-heading,
@@ -5190,8 +3515,6 @@ label.pf-kit-switch
   font-weight: 600;
   margin: 0 0 12px 0;
 }
-
-/* ── Module Detail Controls ── */
 
 .pf-runtime-actions {
   display: flex;
@@ -5244,7 +3567,6 @@ label.pf-kit-switch
   font-style: italic;
 }
 
-/* ── Module Detail heading responsive wrap ── */
 .pf-module-detail-heading {
   font-size: var(--font-ui-medium);
   font-weight: var(--font-semibold);
@@ -5255,9 +3577,6 @@ label.pf-kit-switch
   max-width: 100%;
 }
 
-/* ═══════════════════════════ #85: Shared UI Primitives ═══════════════════════════ */
-
-/* ── Status Badge (6 variants) ── */
 .pf-badge {
   display: inline-block;
   font-size: 11px;
@@ -5292,7 +3611,6 @@ label.pf-kit-switch
   color: var(--text-error);
 }
 
-/* ── Activity Row ── */
 .pf-activity-row {
   display: flex;
   align-items: center;
@@ -5366,9 +3684,6 @@ label.pf-kit-switch
   color: var(--text-error);
 }
 
-/* ── Action Button ── */
-/* Buttons inside a module body keep their natural width — a flex column
-   stretches children by default, which made every action full-bleed. */
 .pf-module-body > .pf-action-btn,
 .pf-module-body > button {
   align-self: flex-start;
@@ -5408,7 +3723,6 @@ label.pf-kit-switch
   }
 }
 
-/* ── Disclosure ── */
 .pf-disclosure {
   margin-bottom: 12px;
 }
@@ -5457,7 +3771,6 @@ label.pf-kit-switch
   display: block;
 }
 
-/* ── Error Anatomy (User-visible Problem) ── */
 .pf-error-anatomy {
   padding: 14px 16px;
   border: 1px solid
@@ -5523,7 +3836,6 @@ label.pf-kit-switch
   border-color: var(--pf-border-hover, #cfd4de);
 }
 
-/* ── Configuration Summary ── */
 .pf-config-summary {
   padding: 8px 0;
 }
@@ -5567,7 +3879,6 @@ label.pf-kit-switch
   color: var(--interactive-accent);
 }
 
-/* ── Impact Confirmation ── */
 .pf-impact-confirm {
   padding: 12px;
   border: 1px solid var(--text-warning);
@@ -5634,11 +3945,6 @@ label.pf-kit-switch
   opacity: 0.85;
 }
 
-/* ── Global Refresh ── */
-
-/* ── Last Known Status ── */
-
-/* ═══════════════ #86: Overview Cards ═══════════════ */
 .pf-cc-card {
   display: flex;
   flex-direction: column;
@@ -5671,7 +3977,6 @@ label.pf-kit-switch
   flex-wrap: wrap;
 }
 
-/* ═══════════════ #87: Setup Journey ═══════════════ */
 .pf-setup-journey {
   max-width: none;
   margin: 0;
@@ -5718,8 +4023,6 @@ label.pf-kit-switch
   font-size: var(--font-ui-smaller);
   color: var(--text-faint);
 }
-/* A configured Python path that does not exist is called out inline instead
-   of only after a failed install. */
 
 .pf-setup-failure-detail {
   font-size: var(--font-ui-smaller);
@@ -5921,7 +4224,6 @@ label.pf-kit-switch
   }
 }
 
-/* Control Center cutover: Obsidian-native page composition. */
 .pf-control-center .pf-cc-card {
   width: 100%;
   min-height: 140px;
@@ -6095,47 +4397,6 @@ label.pf-kit-switch
   }
 }
 
-/* ── OCR Workspace (Issue #95) ── */
-
-/* ── Filters bar ── */
-
-/* ── Status badge ── */
-
-/* ── Empty state ── */
-
-/* ── Bottom bar ── */
-
-/* ── Detail panel ── */
-
-/*
-   OCR Workspace — prototype-matching ItemView
-*/
-
-/* ── Header ── */
-
-/* ── Activity section ── */
-
-/* ── Toolbar ── */
-
-/* ── Search bar ── */
-
-/* ── Version chips ── */
-
-/* ── Pagination ── */
-
-/* ── Table ── */
-
-/* ── Status badges (table) ── */
-
-/* ── Empty state ── */
-
-/* ── Batch bar ── */
-
-/* ── Detail panel ── */
-
-/* ── info-box / impact-box patterns ── */
-
-/* ── Button hierarchy ── */
 .pf-btn {
   min-height: 30px;
   padding: 6px 12px;
@@ -6185,29 +4446,11 @@ label.pf-kit-switch
   box-shadow: 0 0 0 1px var(--text-warning);
 }
 
-/* ── CC module card numbering ── */
-.pf-cc-num {
-  font-family: var(--font-monospace);
-  font-size: var(--font-ui-smaller);
-  font-weight: 500;
-  color: var(--interactive-accent);
-  min-width: 24px;
-}
-
-/* ── Responsive ── */
-
-/*
-   Control Center — DESIGN.md compliant
-   Borders-only, Obsidian variables, 4px spacing, full-width editorial list
-*/
-
-/* ── Shell ── */
 .pf-control-center {
   container-type: inline-size;
   container-name: pfcc;
 }
 
-/* ── Topbar ── */
 .modal-content .pf-cc-topbar.pf-cc-topbar.pf-cc-topbar,
 .pf-cc-topbar.pf-cc-topbar.pf-cc-topbar {
   display: flex;
@@ -6219,44 +4462,12 @@ label.pf-kit-switch
   margin-bottom: var(--size-4-4);
   flex-wrap: wrap;
 }
-.pf-cc-topbar-home {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--size-4-1);
-  min-height: 26px;
-  padding: 0 var(--size-4-2);
-  margin-right: var(--size-4-2);
-  border: 1px solid var(--background-modifier-border);
-  border-radius: var(--radius-s);
-  background: none;
-  color: var(--text-muted);
-  font-size: var(--font-ui-small);
-  cursor: pointer;
-}
-.pf-cc-topbar-home:hover {
-  color: var(--text-normal);
-  background: var(--background-modifier-hover);
-}
+
 .pf-cc-topbar-left {
   display: flex;
   align-items: center;
   gap: var(--size-4-2);
   flex-wrap: wrap;
-}
-.pf-cc-topbar-brand {
-  display: flex;
-  align-items: baseline;
-  gap: var(--size-4-2);
-}
-.pf-cc-topbar-brand strong {
-  font-size: var(--font-ui-small);
-  font-weight: var(--font-semibold);
-  color: var(--text-normal);
-}
-.pf-cc-topbar-version {
-  font-size: var(--font-ui-smaller);
-  color: var(--text-faint);
-  font-family: var(--font-monospace-theme);
 }
 
 .pf-cc-topbar-tab {
@@ -6278,16 +4489,12 @@ label.pf-kit-switch
   color: var(--interactive-accent);
 }
 
-/* ── Page heading ── */
-/* ── Refresh row ── */
-
 .pf-cc-section-title {
   font-size: var(--setting-group-heading-size);
   font-weight: var(--setting-group-heading-weight);
   color: var(--setting-group-heading-color);
 }
 
-/* ── Lede ── */
 .pf-cc-lede {
   max-width: 560px;
   color: var(--text-muted);
@@ -6297,7 +4504,6 @@ label.pf-kit-switch
   padding: 0 var(--size-4-4);
 }
 
-/* ── Summary Card ── */
 .pf-cc-summary {
   background: var(--background-secondary);
   border: 1px solid var(--background-modifier-border);
@@ -6377,7 +4583,6 @@ label.pf-kit-switch
   background: var(--interactive-hover);
 }
 
-/* ── Section Head ── */
 .pf-cc-section-head {
   display: flex;
   align-items: baseline;
@@ -6397,7 +4602,6 @@ label.pf-kit-switch
   font-size: var(--font-ui-smaller);
 }
 
-/* ── Module List — full-width editorial list ── */
 .pf-cc-module-list {
   border-top: 1px solid var(--background-modifier-border);
   display: flex;
@@ -6405,8 +4609,6 @@ label.pf-kit-switch
   gap: var(--size-4-2);
 }
 
-/* ── Module Card — full-width row ── */
-/* Override Obsidian button defaults */
 .modal-content .pf-cc-module-card.pf-cc-module-card.pf-cc-module-card {
   display: flex;
   align-items: flex-start;
@@ -6428,15 +4630,7 @@ label.pf-kit-switch
 .modal-content .pf-cc-module-card.pf-cc-module-card.pf-cc-module-card:hover {
   background: var(--background-modifier-hover);
 }
-.pf-cc-num {
-  flex-shrink: 0;
-  width: 24px;
-  padding-top: 2px;
-  color: var(--interactive-accent);
-  font-family: var(--font-monospace-theme);
-  font-size: var(--font-ui-smaller);
-  font-weight: 500;
-}
+
 .pf-cc-card-name {
   font-size: var(--font-ui-small);
   font-weight: var(--font-semibold);
@@ -6456,7 +4650,6 @@ label.pf-kit-switch
   font-size: var(--font-ui-smaller);
 }
 
-/* ── Module Badge ── */
 .pf-badge {
   display: inline-flex;
   align-items: center;
@@ -6509,7 +4702,6 @@ label.pf-kit-switch
     color-mix(in srgb, var(--pf-danger, #c4383b) 36%, var(--pf-border));
 }
 
-/* ── Buttons — DESIGN.md hierarchy ── */
 .pf-btn {
   display: inline-flex;
   align-items: center;
@@ -6556,10 +4748,6 @@ label.pf-kit-switch
   border: 1px solid var(--pf-warning, #a16207);
 }
 
-/* ── info-box / impact-box ── */
-
-/* ── Progress ── */
-
 .pf-progress-fill {
   height: 100%;
   background: var(--interactive-accent);
@@ -6567,7 +4755,6 @@ label.pf-kit-switch
   transition: transform 180ms ease-in-out;
 }
 
-/* ── Help page expandable sections ── */
 .pf-help-section {
   margin-bottom: var(--size-4-3);
   border: 1px solid var(--background-modifier-border);
@@ -6717,7 +4904,6 @@ label.pf-kit-switch
   background: var(--interactive-hover);
 }
 
-/* ── Config rows ── */
 .pf-config {
   background: var(--setting-items-background);
   border: 1px solid var(--background-modifier-border);
@@ -6786,8 +4972,6 @@ label.pf-kit-switch
   }
 }
 
-/* ── BBT JSON Import (Setup Stage 2) ── */
-
 .pf-setup-path-row {
   display: flex;
   align-items: center;
@@ -6813,7 +4997,6 @@ label.pf-kit-switch
   }
 }
 
-/* ── Smart Retrieval: info card (prototype match) ── */
 .pf-sr-info-card {
   background: var(--background-secondary);
   border: 1px solid var(--background-modifier-border);
@@ -6863,7 +5046,6 @@ label.pf-kit-switch
   margin: 0;
 }
 
-/* ── Smart Retrieval: diagnostic details ── */
 .pf-sr-diagnostics {
   margin-top: 16px;
 }
@@ -6882,7 +5064,6 @@ label.pf-kit-switch
   color: var(--text-faint);
 }
 
-/* ── Smart Retrieval: unified configuration ── */
 .pf-sr-cfg {
   margin-top: 12px;
 }
@@ -6936,7 +5117,6 @@ label.pf-kit-switch
   border-color: var(--interactive-accent);
 }
 
-/* ── Version Restore Timeline & Modal Surface ── */
 .pf-vr-layout {
   display: flex;
   gap: 0;
@@ -7158,10 +5338,6 @@ label.pf-kit-switch
   padding: var(--size-4-3);
 }
 
-/*
-   Setup flow polish (install → library) — typographic hierarchy + cards.
-   Theme-driven: every color comes from Obsidian variables.
-*/
 .pf-setup-progress {
   display: flex;
   gap: 6px;
@@ -7432,7 +5608,6 @@ label.pf-kit-switch
   color: var(--text-faint);
 }
 
-/* Control-center summary: one statement, one action. */
 .pf-control-center .pf-cc-summary {
   display: flex;
   flex-direction: column;
@@ -7518,9 +5693,6 @@ label.pf-kit-switch
   color: var(--pf-text-muted, var(--text-muted));
 }
 
-/* ── Setup flow: strict indentation + type scale ─────────────────────────
-   Body content aligns under the step title (32px), not under the badge.
-   Sizes: title 15/600 · state 11.5 · body 13 · meta 12.5 · code 12. */
 .pf-setup-flow-step {
   padding: 14px 16px;
 }
@@ -7628,7 +5800,7 @@ label.pf-kit-switch
   line-height: 1.5;
   color: var(--text-faint);
 }
-/* Stage 1 keeps the same rhythm. */
+
 .pf-setup-body > h3 {
   font-size: 17px;
   margin-bottom: 6px;
@@ -7652,7 +5824,6 @@ label.pf-kit-switch
   line-height: 1.6;
 }
 
-/* Optional features (stage 3): card rows, honest state chips. */
 .pf-setup-optional {
   display: flex;
   gap: 12px;
@@ -7725,10 +5896,6 @@ label.pf-kit-switch
   color: var(--text-faint);
 }
 
-/* ── Dashboard responsiveness ────────────────────────────────────────────
-   Flex children default to min-width:auto, so long status rows and pill
-   groups forced a ~380px min-content width and the panel could not shrink.
-*/
 .paperforge-status-panel > * {
   min-width: 0;
 }
@@ -7775,7 +5942,7 @@ label.pf-kit-switch
   min-width: 0;
   overflow-wrap: anywhere;
 }
-/* Contextual research records; keep quotes and controls within the host modal. */
+
 .paperforge-record-modal label {
   display: flex;
   flex-direction: column;
@@ -7806,7 +5973,6 @@ label.pf-kit-switch
   margin-inline: var(--size-4-2);
 }
 
-/* Built-in PaperForge macOS Preview Two-Tier PDF Reader & AsterLab Annotation Chrome */
 .pf-pdf-view {
   display: flex;
   flex-direction: column;
@@ -8051,12 +6217,18 @@ label.pf-kit-switch
   border: 0;
   background: transparent;
   box-shadow: none;
+  outline: none;
   font-size: 12px;
   padding: 0;
   color: var(--pf-text, var(--text-normal));
 }
+.pf-pdf-search-input.pf-pdf-search-input.pf-pdf-search-input:focus,
+.pf-pdf-search-input.pf-pdf-search-input.pf-pdf-search-input:focus-visible {
+  outline: none;
+  box-shadow: none;
+}
 .pf-pdf-search-count {
-  font-size: 11px;
+  font-size: 12px;
   font-variant-numeric: tabular-nums;
   color: var(--pf-text-subtle, var(--text-faint));
 }
@@ -8245,6 +6417,12 @@ label.pf-kit-switch
   box-shadow: none;
   border: 0;
 }
+.pf-pdf-toc-list button.pf-pdf-toc-row.is-active,
+.pf-pdf-toc-row.is-active {
+  background: var(--pf-accent-soft, rgba(124, 92, 255, 0.14));
+  color: var(--pf-accent, #7c5cff);
+  font-weight: 600;
+}
 .pf-pdf-toc-list button.pf-pdf-toc-row.is-depth-0,
 .pf-pdf-toc-row.is-depth-0 {
   font-weight: 600;
@@ -8400,10 +6578,6 @@ label.pf-kit-switch
   background-color: rgba(250, 219, 95, 0.78);
 }
 
-/* Restored annotation colors/kinds (purge dropped these dynamic-class
-   rules). Order matters: kind rules follow color rules at equal
-   specificity so transparent underline/strike and textbox/note/area
-   fills win; hl-agent color variants carry higher specificity. */
 .pf-pdf-ann-box.pf-pdf-ann--yellow {
   background: rgba(255, 232, 117, 0.62);
 }
@@ -8830,7 +7004,6 @@ label.pf-kit-switch
   color: var(--pf-text-muted, var(--text-muted));
 }
 
-/* ── AsterLab Native Bases Literature Workbench (Consolidated) ── */
 .pf-base-view-root {
   display: flex;
   flex-direction: column;
@@ -8872,18 +7045,7 @@ label.pf-kit-switch
   background: var(--pf-accent-tint);
   border: 1px solid var(--pf-accent-line);
 }
-.pf-base-selection-left,
-.pf-base-selection-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-}
-.pf-base-selection-count {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--pf-text);
-}
+
 .pf-base-dot {
   width: 6px;
   height: 6px;
@@ -8910,7 +7072,6 @@ label.pf-kit-switch
   font-size: 13px;
 }
 
-/* ── AsterLab Living Paper Memory Card (Inspector section) ── */
 .pf-living-memory-card {
   margin: 4px 0;
   padding: 14px 16px;
@@ -8977,15 +7138,6 @@ label.pf-kit-switch
   color: var(--pf-text-muted);
 }
 
-.paperforge-status-pill-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: currentColor;
-  flex-shrink: 0;
-}
-
-/* ── AsterLab Soft AI PDF Annotation Layer & Margin Bracket ── */
 .pf-pdf-ann-box.pf-pdf-hl-agent {
   outline: none;
   background: rgba(212, 198, 255, 0.38);
@@ -9025,9 +7177,6 @@ label.pf-kit-switch
   font-size: 11.5px;
 }
 
-/*
-   AsterLab Alignment Overrides — Dashboard, Control Center, OCR Workspace, Modals
-*/
 .paperforge-status-panel .paperforge-library-snapshot,
 .paperforge-status-panel .paperforge-system-status,
 .paperforge-status-panel .paperforge-global-actions,
@@ -9072,36 +7221,6 @@ label.pf-kit-switch
 .paperforge-status-panel .paperforge-snapshot-value {
   font-variant-numeric: tabular-nums;
   color: var(--pf-text);
-}
-
-.paperforge-status-panel .paperforge-status-pill {
-  background: var(--pf-surface);
-  border: 1px solid var(--pf-border);
-  color: var(--pf-text-muted);
-  border-radius: 999px;
-  padding: 1px 9px;
-  font-size: 11.5px;
-  gap: 5px;
-}
-.paperforge-status-panel .paperforge-status-pill.ok {
-  background: var(--pf-surface);
-  border-color: var(--pf-border);
-  color: var(--pf-text-muted);
-}
-.paperforge-status-panel
-  .paperforge-status-pill.ok
-  .paperforge-status-pill-dot {
-  color: var(--pf-success);
-}
-.paperforge-status-panel .paperforge-status-pill.pending {
-  background: var(--pf-surface);
-  border-color: var(--pf-border);
-  color: var(--pf-text-muted);
-}
-.paperforge-status-panel .paperforge-status-pill.fail {
-  background: var(--pf-surface);
-  border-color: color-mix(in srgb, var(--pf-danger) 40%, var(--pf-border));
-  color: var(--pf-danger);
 }
 
 .paperforge-status-panel .paperforge-contextual-btn,
@@ -9161,10 +7280,7 @@ label.pf-kit-switch
   .pf-cc-module-card.pf-cc-module-card.pf-cc-module-card:last-child {
   border-bottom: 0;
 }
-.pf-cc-num {
-  color: var(--pf-text-subtle);
-  font-variant-numeric: tabular-nums;
-}
+
 .pf-badge {
   display: inline-flex;
   align-items: center;
@@ -9225,11 +7341,6 @@ label.pf-kit-switch
   border-radius: var(--pf-radius-dialog, 12px);
 }
 
-/*
-   VibeDesign Micro-Craft Polish (#001 / #004 / #007 / #009 / #015)
-*/
-
-/* 1. Continuous Squircle Corners (#004) + Global Typography Switches (#007) */
 @supports (corner-shape: superellipse(1.25)) {
   .pf-badge.pf-badge.pf-badge,
   .pf-badge-outline.pf-badge-outline.pf-badge-outline,
@@ -9282,7 +7393,6 @@ label.pf-kit-switch
   white-space: nowrap;
 }
 
-/* 2. Five-Layer Top-Lit Tactile Buttons & Variants (#001) */
 .pf-btn,
 .pf-action-btn,
 .paperforge-contextual-btn,
@@ -9396,7 +7506,6 @@ label.pf-kit-switch
   box-shadow: var(--pf-btn-press);
 }
 
-/* 3. Segmented Recessed Wells (#015) */
 .pf-segmented.pf-segmented.pf-segmented {
   background: var(--pf-rail);
   padding: 3px;
@@ -9430,7 +7539,6 @@ label.pf-kit-switch
   box-shadow: var(--pf-btn-lift);
 }
 
-/* 4. Dashboard Companion Inspector Micro-Polish (03 / 04 / 05 / 06) */
 .paperforge-status-panel .paperforge-header {
   height: 40px;
   padding: 0 2px 8px;
@@ -9442,16 +7550,6 @@ label.pf-kit-switch
   flex: 1 1 auto;
   min-width: 0;
   gap: 8px;
-}
-
-.paperforge-status-panel .paperforge-header-logo {
-  width: 26px;
-  height: 26px;
-  border-radius: 6px;
-  background: var(--pf-elevated);
-  border: 1px solid var(--pf-border);
-  color: var(--pf-text-muted);
-  box-shadow: var(--pf-btn-lift);
 }
 
 .paperforge-status-panel .paperforge-mode-context {
@@ -9485,7 +7583,6 @@ label.pf-kit-switch
   color: var(--pf-text);
 }
 
-/* Eliminate duplicated "Paper" / "Collection" header titles */
 .paperforge-status-panel
   .paperforge-header-left.is-mode-paper
   .paperforge-header-title,
@@ -9523,7 +7620,6 @@ label.pf-kit-switch
   margin-bottom: 8px;
 }
 
-/* Recovery / Issue card: replace curved left accent border artifacts */
 .paperforge-status-panel .paperforge-issue-summary {
   background: var(--pf-surface);
   border: 1px solid var(--pf-border);
@@ -9552,41 +7648,6 @@ label.pf-kit-switch
   flex-shrink: 0;
 }
 
-/* Collection funnel & pipeline spacing */
-.paperforge-status-panel .paperforge-workflow-stage-value,
-.paperforge-status-panel .paperforge-ocr-count-value {
-  color: var(--pf-text);
-  font-variant-numeric: tabular-nums;
-}
-
-.paperforge-status-panel .paperforge-ocr-badge {
-  background: var(--pf-surface);
-  border: 1px solid var(--pf-border-strong);
-  color: var(--pf-text-muted);
-  border-radius: 999px;
-}
-
-.paperforge-status-panel .paperforge-ocr-badge.active {
-  background: var(--pf-accent-tint);
-  border-color: var(--pf-accent-line);
-  color: var(--pf-accent);
-}
-
-.paperforge-status-panel
-  .paperforge-ocr-counts.paperforge-ocr-counts.paperforge-ocr-counts {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 8px;
-  margin-top: 12px;
-}
-
-.paperforge-status-panel .paperforge-ocr-count-label {
-  font-size: 10.5px;
-  color: var(--pf-text-subtle);
-  white-space: nowrap;
-}
-
-/* Unified Recessed Search Field */
 .paperforge-status-panel .paperforge-search-input-row {
   display: flex;
   align-items: center;
@@ -9703,7 +7764,6 @@ label.pf-kit-switch
     0 0 0 4px var(--pf-accent, #5b45c9);
 }
 
-/* 5. PDF Sidebar & Swatches Polish (07 / 08) */
 .pf-pdf-filter-bar.pf-pdf-filter-bar.pf-pdf-filter-bar {
   flex-wrap: nowrap;
   justify-content: space-between;
@@ -9750,7 +7810,6 @@ label.pf-kit-switch
     0 0 0 3.5px var(--pf-accent, #5b45c9);
 }
 
-/* 6. Control Center & Setup Wizard Micro-Craft (09 / 10 / 11) */
 .pf-control-center .pf-cc-summary {
   padding: 16px 18px;
 }
@@ -9822,13 +7881,6 @@ label.pf-kit-switch
   border-top: 1px solid var(--pf-border);
 }
 
-/*
-   v3 Global Craft Layer — macOS Preview / System Settings & VibeDesign Skills
-*/
-
-/* ── 1. Zero Raw Browser Form Controls (Checkbox / Switch / Select / Input / Details) ── */
-
-/* Custom macOS Toggle Switch (.pf-switch) */
 input[type="checkbox"].pf-switch.pf-switch.pf-switch {
   appearance: none;
   -webkit-appearance: none;
@@ -9887,11 +7939,6 @@ input[type="checkbox"].pf-switch.pf-switch.pf-switch:checked::after {
   mask-image: none;
 }
 
-/* Custom macOS Pop-Up Selects */
-
-/* Recessed Text Inputs Across Setup / Settings / OCR Workspace */
-
-/* Custom Rotating Chevron Disclosures on <details> */
 :is(.pf-control-center, .pf-module-detail, .pf-setup-journey)
   details
   > summary {
@@ -9932,7 +7979,6 @@ input[type="checkbox"].pf-switch.pf-switch.pf-switch:checked::after {
   transform: rotate(90deg);
 }
 
-/* ── 2. macOS Preview Reader — Borderless Frosted Chrome & Inspector (07 / 08) ── */
 .pf-pdf-toolbar.pf-pdf-toolbar.pf-pdf-toolbar {
   flex: 0 0 auto;
   height: auto;
@@ -10088,7 +8134,6 @@ input[type="checkbox"].pf-switch.pf-switch.pf-switch:checked::after {
   box-shadow: 0 0 0 2.5px var(--pf-accent-soft);
 }
 
-/* Stroke weight graphic capsule & font-size pill */
 .pf-pdf-width-group {
   display: inline-flex;
   align-items: center;
@@ -10149,7 +8194,6 @@ input[type="checkbox"].pf-switch.pf-switch.pf-switch:checked::after {
     0 2px 6px rgba(28, 27, 24, 0.06);
 }
 
-/* PDF Inspector Cards: clean single color bar, right-aligned page, quiet micro actions */
 .pf-pdf-ann-card.pf-pdf-ann-card.pf-pdf-ann-card {
   padding: 11px 13px;
   gap: 6px;
@@ -10205,7 +8249,6 @@ input[type="checkbox"].pf-switch.pf-switch.pf-switch:checked::after {
   background: color-mix(in srgb, var(--pf-accent) 18%, transparent);
 }
 
-/* ── 3. Control Center, Module Detail & Setup Wizard (09 / 10 / 11) ── */
 .pf-control-center .pf-cc-summary.pf-cc-summary.pf-cc-summary {
   padding: 18px 20px;
   border-radius: 12px;
@@ -10291,7 +8334,6 @@ input[type="checkbox"].pf-switch.pf-switch.pf-switch:checked::after {
   gap: 16px;
 }
 
-/* Segmented Module Switcher inside Module Detail */
 .pf-module-detail
   .pf-module-detail-selector.pf-module-detail-selector.pf-module-detail-selector {
   display: inline-flex;
@@ -10361,7 +8403,6 @@ input[type="checkbox"].pf-switch.pf-switch.pf-switch:checked::after {
   gap: 8px;
 }
 
-/* Inset Grouped Cards for Settings Rows (.pf-sr-info-card & .pf-sr-cfg) */
 .pf-module-detail .pf-sr-info-card.pf-sr-info-card.pf-sr-info-card,
 .pf-module-detail .pf-sr-cfg.pf-sr-cfg.pf-sr-cfg {
   background: var(--pf-surface);
@@ -10424,7 +8465,6 @@ input[type="checkbox"].pf-switch.pf-switch.pf-switch:checked::after {
   max-width: 340px;
 }
 
-/* Setup Wizard Stepper & Optional Switch Cards */
 .pf-setup-journey .pf-setup-progress.pf-setup-progress.pf-setup-progress {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -10549,7 +8589,6 @@ input[type="checkbox"].pf-switch.pf-switch.pf-switch:checked::after {
   background: var(--pf-elevated);
 }
 
-/* ── 4. Companion Sidebar & Base Workbench Polish (01–06) ── */
 .paperforge-status-panel
   .paperforge-snapshot-pills.paperforge-snapshot-pills.paperforge-snapshot-pills {
   display: flex;
@@ -10673,30 +8712,6 @@ input[type="checkbox"].pf-switch.pf-switch.pf-switch:checked::after {
   color: var(--pf-text-muted);
 }
 
-.paperforge-status-panel
-  .paperforge-workflow-funnel.paperforge-workflow-funnel.paperforge-workflow-funnel {
-  background: var(--pf-elevated);
-  border: 1px solid var(--pf-border);
-  border-radius: var(--pf-radius-panel);
-  padding: 8px 6px;
-  gap: 0;
-}
-
-.paperforge-status-panel
-  .paperforge-workflow-stage.paperforge-workflow-stage.paperforge-workflow-stage {
-  background: transparent;
-  border: none;
-  padding: 4px;
-}
-
-.paperforge-status-panel
-  .paperforge-workflow-stage-value.paperforge-workflow-stage-value.paperforge-workflow-stage-value {
-  font-size: 20px;
-  font-weight: 600;
-  color: var(--pf-text);
-}
-
-/* Flush Base table inside workspace frame (zero double border) */
 .pf-ob-bases-view-mount {
   padding: 0;
 }
@@ -10719,9 +8734,6 @@ input[type="checkbox"].pf-switch.pf-switch.pf-switch:checked::after {
   margin: 12px;
 }
 
-/* ── 5. OCR Workspace & Safety Modals (12) ── */
-
-/* VersionRestoreModal compact balanced proportions */
 .pf-vr-layout.pf-vr-layout.pf-vr-layout {
   min-height: 200px;
   height: auto;
@@ -10736,7 +8748,6 @@ input[type="checkbox"].pf-switch.pf-switch.pf-switch:checked::after {
   line-height: 1.65;
 }
 
-/* Orphan Modal selectable squircle rows & Crimson Danger CTA */
 .paperforge-orphan-row.paperforge-orphan-row.paperforge-orphan-row {
   position: relative;
   padding: 11px 14px 11px 38px;
@@ -10805,10 +8816,6 @@ input[type="checkbox"].pf-switch.pf-switch.pf-switch:checked::after {
   }
 }
 
-/*
-   v4 Obsidian-Native Unification & Scoped Settings / Minimal Sidebar Layer
-*/
-
 .pf-sr-only {
   position: absolute;
   width: 1px;
@@ -10823,29 +8830,6 @@ input[type="checkbox"].pf-switch.pf-switch.pf-switch:checked::after {
 
 .pf-is-filtered-out.pf-is-filtered-out.pf-is-filtered-out.pf-is-filtered-out {
   display: none;
-}
-
-/* ── 1. Scoped Settings & Modal Styles (zero host container leaks) ── */
-.pf-settings-scope .paperforge-settings-tabs {
-  display: flex;
-  gap: 4px;
-  margin-bottom: 16px;
-  border-bottom: 1px solid var(--background-modifier-border);
-}
-
-.pf-settings-scope .paperforge-settings-tab {
-  padding: 6px 16px;
-  border: none;
-  background: none;
-  cursor: pointer;
-  border-bottom: 2px solid transparent;
-  font-size: 14px;
-  color: var(--text-muted);
-}
-
-.pf-settings-scope .paperforge-settings-tab--active {
-  color: var(--text-accent);
-  border-bottom-color: var(--text-accent);
 }
 
 .pf-settings-scope .paperforge-tab-content {
@@ -10879,33 +8863,6 @@ input[type="checkbox"].pf-switch.pf-switch.pf-switch:checked::after {
 
 .pf-settings-scope .paperforge-skills-group:last-child {
   margin-bottom: 0;
-}
-
-.pf-settings-scope .paperforge-release-card {
-  border: 1px solid var(--background-modifier-border);
-  border-radius: var(--pf-radius-panel);
-  padding: 12px;
-  margin-bottom: 12px;
-}
-
-.pf-settings-scope .paperforge-release-header {
-  margin-bottom: 8px;
-}
-
-.pf-settings-scope .paperforge-release-date {
-  color: var(--text-muted);
-  font-size: 12px;
-}
-
-.pf-settings-scope .paperforge-release-section {
-  margin-bottom: 6px;
-}
-
-.pf-settings-scope .paperforge-release-label {
-  font-weight: 600;
-  color: var(--text-accent);
-  margin-bottom: 2px;
-  font-size: 13px;
 }
 
 .pf-settings-scope .paperforge-release-item {
@@ -11110,14 +9067,12 @@ input[type="checkbox"].pf-switch.pf-switch.pf-switch:checked::after {
   max-width: 100%;
 }
 
-/* ── 2. Control Center Topbar Quick-Filter Search (Obsidian Search Field) ── */
 .pf-cc-topbar .pf-cc-quick-filter {
   margin-left: 0;
   flex: 0 1 156px;
   min-width: 112px;
 }
 
-/* ── 3. Companion Sidebar: Native .nav-header & Flat Minimal Hairline Sections ── */
 .paperforge-status-panel .paperforge-header.nav-header {
   display: flex;
   align-items: center;
@@ -11160,7 +9115,6 @@ input[type="checkbox"].pf-switch.pf-switch.pf-switch:checked::after {
   color: var(--pf-text);
 }
 
-/* Flat Minimal-Theme sidebar rhythm (replaces nested stacked boxes) */
 .paperforge-status-panel.paperforge-status-panel.paperforge-status-panel
   :is(
     .paperforge-paper-overview,
@@ -11384,7 +9338,6 @@ input[type="checkbox"].pf-switch.pf-switch.pf-switch:checked::after {
   background: var(--pf-surface);
 }
 
-/* ── Living Paper Memory Interactive Editing & History Modal ── */
 .pf-living-memory-facet-meta {
   display: inline-flex;
   align-items: center;
@@ -11533,12 +9486,6 @@ input[type="checkbox"].pf-switch.pf-switch.pf-switch:checked::after {
   color: var(--pf-text);
 }
 
-/*
-   ADR-016: AsterLab UX Contract Alignment (Activity Strip, Recovery Banner,
-   Memory <-> PDF DeepLinks, & Narrow Split-Pane PDF Responsive Toolbar)
-*/
-
-/* Zero-idle cross-surface background activity strip */
 .pf-global-activity-strip:empty {
   display: none;
   padding: 0;
@@ -11606,7 +9553,6 @@ input[type="checkbox"].pf-switch.pf-switch.pf-switch:checked::after {
   color: var(--pf-accent);
 }
 
-/* Inline recoverable banner (replaces toast-only failures) */
 .pf-recovery-banner-host:empty {
   display: none;
 }
@@ -11672,7 +9618,6 @@ input[type="checkbox"].pf-switch.pf-switch.pf-switch:checked::after {
   margin-top: 2px;
 }
 
-/* Memory <-> PDF inline DeepLink chips */
 .pf-memory-deeplink {
   display: inline-flex;
   align-items: center;
@@ -11696,7 +9641,6 @@ input[type="checkbox"].pf-switch.pf-switch.pf-switch:checked::after {
   border-color: var(--pf-accent);
 }
 
-/* Companion single-primary discipline & narrow sidebar wrap safety */
 .paperforge-status-panel .paperforge-global-actions-row,
 .paperforge-status-panel .paperforge-status-strip,
 .paperforge-status-panel .paperforge-status-strip-right {
@@ -11715,7 +9659,6 @@ input[type="checkbox"].pf-switch.pf-switch.pf-switch:checked::after {
   border-color: var(--pf-accent-hover);
 }
 
-/* Narrow split-pane PDF responsive toolbar (<= 680px) */
 .pf-pdf-view.is-narrow,
 .pf-gallery-canvas.is-narrow .pf-pdf-view {
   min-width: 0;
@@ -11826,12 +9769,6 @@ input[type="checkbox"].pf-switch.pf-switch.pf-switch:checked::after {
   height: auto;
 }
 
-/*
-   AsterLab Handbook v2 Polish: Native Button Radii Sync, Liquid Glass v2,
-   Anti-XP-Box Surfaces, Solid Dark Modals, & Four-Tier Physical Motion System
-*/
-
-/* 1. Native Obsidian Button & Modal Radii Inheritance */
 :is(
   .pf-btn,
   .pf-action-btn,
@@ -11843,7 +9780,6 @@ input[type="checkbox"].pf-switch.pf-switch.pf-switch:checked::after {
   border-radius: var(--pf-radius-btn, var(--pf-radius-control, 6px));
 }
 
-/* Inset grouped appearance settings rows without nested box chrome */
 .pf-cc-appearance-group {
   margin-top: 16px;
   border: 1px solid var(--pf-border);
@@ -11863,7 +9799,6 @@ input[type="checkbox"].pf-switch.pf-switch.pf-switch:checked::after {
   border-top: 1px solid var(--pf-border);
 }
 
-/* 2. Anti-XP-Box: calm solid elevation without nested borders in Companion */
 .paperforge-status-panel
   .paperforge-snapshot-pill.paperforge-snapshot-pill.paperforge-snapshot-pill {
   border: none;
@@ -11877,14 +9812,12 @@ input[type="checkbox"].pf-switch.pf-switch.pf-switch:checked::after {
   background: var(--pf-elevated);
 }
 
-/* Solid Dark Mode Modals (explicit class, zero expensive global :has() DOM scan) */
 .theme-dark .modal.pf-modal.pf-modal.pf-modal {
   background: var(--pf-surface);
   border: 1px solid var(--pf-border-strong);
   border-radius: var(--pf-radius-dialog, 12px);
 }
 
-/* 3. Lightweight Opt-In Liquid Glass (disabled by default via body.pf-no-glass for max FPS) */
 body:not(.pf-no-glass.pf-no-glass)
   :is(.pf-pdf-toolbar.pf-pdf-toolbar, .pf-pdf-markup-bar.pf-pdf-markup-bar) {
   background: var(--pf-glass-bg);
@@ -11922,7 +9855,6 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
   background: var(--pf-surface);
 }
 
-/* 4. Four-Tier Physical Micro-Motion System */
 @keyframes pf-float-up {
   from {
     opacity: 0;
@@ -11964,10 +9896,6 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
   }
 }
 
-/* MotionMicro: 100ms tactile press scale(0.97) */
-
-/* MotionSnappy: smooth segmented tab lift + bar emergence */
-
 .pf-base-selection-bar,
 .pf-global-activity-strip > .pf-activity-strip-item,
 .pf-recovery-banner,
@@ -11975,20 +9903,17 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
   animation: pf-float-up var(--pf-motion-snappy) both;
 }
 
-/* MotionFluid: spring popovers & rotating chevrons */
 .pf-pdf-highlight-dropdown,
 .pf-pdf-popover {
   transform-origin: top center;
   animation: pf-pop-in var(--pf-motion-fluid) both;
 }
 
-/* ApplyNudge: validation shake */
 .pf-nudge.pf-nudge.pf-nudge {
   animation: pf-nudge 260ms var(--pf-ease-out) both;
   border-color: var(--pf-danger);
 }
 
-/* 5. Iceberg Non-Blocking Vault Upgrade & Maintenance UI (ADR-018) */
 .pf-upgrade-banner {
   display: flex;
   flex-wrap: wrap;
@@ -12671,14 +10596,12 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
   color: var(--pf-text-muted);
 }
 
-/* ── IF Provenance & Quick Filter Consolidation ── */
 .pf-if-approx {
   margin-left: 2px;
   font-size: 11px;
   color: var(--pf-text-subtle, var(--pf-text-muted));
 }
 
-/* ── Live Domain Mapping Diagram & Beginner Onboarding Controls ── */
 .pf-runtime-stage-bar {
   width: 100%;
   height: 6px;
@@ -13022,7 +10945,6 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
   margin-bottom: 6px;
 }
 
-/* ── 1-Screen Express Setup Flow ── */
 .pf-express-header {
   display: flex;
   align-items: flex-start;
@@ -13108,7 +11030,6 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
   min-width: 240px;
 }
 
-/* ── Control Center Inline Accordion (Single-Screen Settings) ── */
 .pf-cc-accordion-item {
   border-bottom: 1px solid var(--pf-border);
 }
@@ -13144,7 +11065,6 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
   margin-top: 4px;
 }
 
-/* Express onboarding helper links, proxy recovery & Base missing-PDF banner */
 .pf-express-label-row {
   display: flex;
   align-items: center;
@@ -13257,11 +11177,6 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
   gap: 10px;
 }
 
-/*
-   v2.0.5 Precision Polish — High-FPS Base Workbench & Serene Multi-Page Settings
-*/
-
-/* 1. Base Workbench: zero button chrome on titles, tight proportional columns, 60fps isolation */
 .pf-base-view-root {
   gap: 10px;
   padding: 6px 2px 12px;
@@ -13301,31 +11216,6 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
   outline: none;
 }
 
-.pf-base-view-root .pf-base-filter-select {
-  height: var(--pf-control-h, 28px);
-  min-height: var(--pf-control-h, 28px);
-  max-width: 150px;
-  padding: 0 22px 0 var(--pf-sp-2, 8px);
-  border-radius: var(--pf-radius-control, 6px);
-  border: 1px solid var(--pf-border);
-  background: var(--pf-surface);
-  color: var(--pf-text);
-  font-size: var(--pf-kit-font-sm, 12px);
-  box-shadow: none;
-}
-
-.pf-base-view-root .pf-base-filter-pills {
-  display: inline-flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 3px;
-  padding: 2px;
-  max-width: 100%;
-  border-radius: 10px;
-  background: var(--pf-elevated, var(--background-secondary));
-  border: 1px solid var(--pf-border);
-}
-
 .pf-base-view-root button.pf-base-filter-pill {
   height: calc(var(--pf-control-h, 28px) - 6px);
   min-height: calc(var(--pf-control-h, 28px) - 6px);
@@ -13361,15 +11251,6 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
   font-size: 11.5px;
 }
 
-.pf-base-filter-count {
-  margin-left: auto;
-  font-size: 11.5px;
-  font-variant-numeric: tabular-nums;
-  color: var(--pf-text-subtle, var(--pf-text-muted));
-  white-space: nowrap;
-  padding-left: 6px;
-}
-
 .pf-base-table-wrap {
   overflow-x: auto;
   border: 1px solid var(--pf-border);
@@ -13380,7 +11261,7 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
 
 .pf-base-table {
   width: 100%;
-  min-width: 720px;
+  min-width: 780px;
   table-layout: fixed;
   border-collapse: collapse;
   border-spacing: 0;
@@ -13605,7 +11486,6 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
   color: var(--pf-text-muted);
 }
 
-/* Embedded Bases in Markdown notes & sidebars */
 .bases-embed .pf-base-view-root {
   padding: 2px 0 6px;
   gap: 6px;
@@ -13630,9 +11510,51 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
 
 .pf-base-col-check input,
 .pf-base-cell-check input {
+  appearance: none;
+  -webkit-appearance: none;
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
   margin: 0;
-  accent-color: var(--pf-accent);
+  border-radius: 4px;
+  border: 1.5px solid var(--pf-border-strong);
+  background: var(--pf-surface);
   cursor: pointer;
+  vertical-align: middle;
+  transition:
+    background-color var(--pf-motion-micro, 100ms ease),
+    border-color var(--pf-motion-micro, 100ms ease);
+}
+
+.pf-base-col-check input:checked,
+.pf-base-cell-check input:checked,
+.pf-base-col-check input:indeterminate,
+.pf-base-cell-check input:indeterminate {
+  background: var(--pf-accent);
+  border-color: var(--pf-accent);
+}
+
+.pf-base-col-check input:checked::after,
+.pf-base-cell-check input:checked::after {
+  content: "";
+  position: absolute;
+  width: 4px;
+  height: 8px;
+  border-right: 2px solid var(--pf-accent-fg);
+  border-bottom: 2px solid var(--pf-accent-fg);
+  transform: translateY(-1px) rotate(42deg);
+}
+
+.pf-base-col-check input:indeterminate::after {
+  content: "";
+  position: absolute;
+  width: 7px;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--pf-accent-fg);
 }
 
 .pf-base-title-cell {
@@ -13644,7 +11566,6 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
   overflow: hidden;
 }
 
-/* Strip ALL Obsidian button box-shadow/background/border chrome from PDF trigger & title link */
 .pf-base-table button.pf-base-pdf-trigger {
   flex: 0 0 20px;
   width: 20px;
@@ -13760,7 +11681,6 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
   box-shadow: none;
 }
 
-/* Status bar & Control Center quick filter */
 .pf-status-bar-item {
   display: inline-flex;
   align-items: center;
@@ -14201,7 +12121,6 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
   outline: none;
 }
 
-/* 2. Settings Multi-Page Serenity, CJK Typography & Balanced Rhythm */
 .vertical-tab-content.pf-settings-scope.pf-settings-scope.pf-settings-scope,
 .pf-settings-scope.pf-settings-scope.pf-settings-scope {
   max-width: none;
@@ -14249,25 +12168,6 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
   white-space: nowrap;
 }
 
-.pf-settings-scope .pf-cc-topbar-brand {
-  font-size: 15px;
-  font-weight: 650;
-  letter-spacing: -0.015em;
-  color: var(--pf-text);
-  white-space: nowrap;
-}
-
-.pf-settings-scope .pf-cc-topbar-version {
-  font-size: 11px;
-  font-weight: 500;
-  color: var(--pf-text-muted);
-  padding: 1px 6px;
-  border-radius: 999px;
-  background: var(--pf-elevated, var(--background-secondary));
-  border: 1px solid var(--pf-border);
-  white-space: nowrap;
-}
-
 .pf-settings-scope .pf-cc-topbar-center {
   display: inline-flex;
   align-items: center;
@@ -14312,25 +12212,6 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
 }
 
-.pf-settings-scope .pf-cc-topbar-home.pf-cc-topbar-home.pf-cc-topbar-home {
-  height: 26px;
-  min-height: 26px;
-  padding: 0 9px;
-  font-size: 12px;
-  border-radius: 6px;
-  background: transparent;
-  border: 1px solid var(--pf-border);
-  box-shadow: none;
-  color: var(--pf-text-muted);
-}
-
-.pf-settings-scope
-  .pf-cc-topbar-home.pf-cc-topbar-home.pf-cc-topbar-home:hover {
-  color: var(--pf-text);
-  background: var(--pf-elevated);
-}
-
-/* Decision Tree Hero Card — crisp visual hierarchy + inline horizontal footer */
 .pf-control-center .pf-cc-summary.pf-cc-summary.pf-cc-summary {
   display: flex;
   flex-direction: column;
@@ -14410,7 +12291,6 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
   border-color: var(--pf-border-strong);
 }
 
-/* Section Labels & Navigation Rows on Overview */
 .pf-control-center .pf-cc-section-head {
   display: flex;
   align-items: baseline;
@@ -14446,8 +12326,6 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
   cursor: pointer;
 }
 
-/* Panel-relative breakpoint: the settings panel can be narrow while the
-   window is wide, so the row layout follows the panel, not the viewport. */
 @container pfcc (max-width: 720px) {
   .pf-control-center
     .pf-cc-nav-row.pf-cc-nav-row.pf-cc-nav-row:not(.pf-filter-hidden),
@@ -14487,7 +12365,7 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
     grid-column: 1 / -1;
     grid-row: 3;
   }
-  /* The blocking reason must stay readable: wrap instead of truncating. */
+
   .pf-control-center .pf-cc-card-sentence {
     white-space: normal;
     overflow: visible;
@@ -14666,7 +12544,6 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
   display: none;
 }
 
-/* Appearance Dedicated Tab */
 .pf-settings-page-head {
   margin: 0 0 16px;
 }
@@ -14754,7 +12631,6 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
   color: var(--pf-text-muted);
 }
 
-/* Module Detail Typography & Spacing Polish */
 .pf-module-detail .pf-module-detail-nav {
   display: flex;
   flex-wrap: wrap;
@@ -14793,7 +12669,6 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
   line-height: 1.5;
 }
 
-/* ── Base Keyboard Focus & Floating Hover Row Actions*/
 .pf-base-table-wrap:focus {
   outline: none;
 }
@@ -14845,7 +12720,6 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
   border-color: var(--pf-border, var(--background-modifier-border));
 }
 
-/* ── PDF Reading Progress Hairline*/
 .pf-pdf-progress-track {
   position: relative;
   width: 100%;
@@ -14863,7 +12737,6 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
   transition: width 0.16s ease;
 }
 
-/* ── PaperForge Quick Switcher Modal*/
 .pf-qs-gallery-shell {
   border: 1px solid var(--pf-border);
   border-radius: var(--pf-radius-panel, 10px);
@@ -14978,7 +12851,6 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
   border-color: rgba(59, 111, 216, 0.35);
 }
 
-/* Accessibility ReduceMotion — strictly scoped to PaperForge containers so Obsidian workspace never suffers global * matching */
 body.pf-reduce-motion .pf-control-center.pf-control-center.pf-control-center,
 body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion .pf-control-center *,
 body.pf-reduce-motion .pf-qs-modal.pf-qs-modal.pf-qs-modal,
@@ -15005,9 +12877,6 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion .pf-gallery-root *,
   }
 }
 
-/* ══ UIKit Framework (CellPlanner-aligned: 4th Zinc Preset, 3-Tier Density, 5-Tier Elevation, 6 Engines & Gallery) ══ */
-
-/* Zinc preset is strictly scoped to PaperForge containers — never hijacks Obsidian host themes */
 body.pf-theme-zinc
   :is(
     .pf-settings-shell,
@@ -15117,14 +12986,15 @@ body.pf-theme-asterlab,
   --pf-text-muted: #585c67;
   --pf-text-faint: #666d7e;
   --pf-text-subtle: #666d7e;
-  --pf-accent: #5b4bd6;
-  --pf-accent-hover: #4b3bc4;
+  --pf-accent: #18181b;
+  --pf-accent-hover: #27272a;
   --pf-accent-fg: #ffffff;
   --pf-accent-text: var(--pf-accent-fg);
-  --pf-accent-soft: rgba(91, 75, 214, 0.11);
-  --pf-accent-tint: rgba(91, 75, 214, 0.07);
-  --pf-accent-border: rgba(91, 75, 214, 0.28);
-  --pf-focus-ring: rgba(91, 75, 214, 0.3);
+  --pf-accent-soft: rgba(24, 24, 27, 0.08);
+  --pf-accent-tint: rgba(24, 24, 27, 0.04);
+  --pf-accent-border: rgba(24, 24, 27, 0.22);
+  --pf-focus-ring: rgba(24, 24, 27, 0.24);
+  --pf-warning: #c87010;
 }
 
 body.theme-dark.pf-theme-asterlab,
@@ -15142,14 +13012,15 @@ body.theme-dark.pf-theme-asterlab,
   --pf-text-muted: #9fa3ad;
   --pf-text-faint: #8e96a8;
   --pf-text-subtle: #8e96a8;
-  --pf-accent: #a596ff;
-  --pf-accent-hover: #b8acff;
+  --pf-accent: #f4f4f5;
+  --pf-accent-hover: #e4e4e7;
   --pf-accent-fg: #111215;
   --pf-accent-text: var(--pf-accent-fg);
-  --pf-accent-soft: rgba(165, 150, 255, 0.15);
-  --pf-accent-tint: rgba(165, 150, 255, 0.09);
-  --pf-accent-border: rgba(165, 150, 255, 0.34);
-  --pf-focus-ring: rgba(165, 150, 255, 0.34);
+  --pf-accent-soft: rgba(244, 244, 245, 0.12);
+  --pf-accent-tint: rgba(244, 244, 245, 0.07);
+  --pf-accent-border: rgba(244, 244, 245, 0.28);
+  --pf-focus-ring: rgba(244, 244, 245, 0.28);
+  --pf-warning: #f0a52b;
 }
 
 body.pf-theme-warm,
@@ -15295,7 +13166,6 @@ body.theme-dark.pf-theme-obsidian,
   );
 }
 
-/* Three-tier density tokens */
 .pf-density-compact {
   --pf-sp-1: 3px;
   --pf-sp-2: 6px;
@@ -15326,7 +13196,6 @@ body.theme-dark.pf-theme-obsidian,
   --pf-kit-font-sm: 13px;
 }
 
-/* Five-tier Elevation */
 .pf-elev-canvas {
   background: var(--pf-surface-sunken, var(--background-secondary));
   border: none;
@@ -15382,7 +13251,6 @@ body.theme-dark.pf-theme-obsidian,
   animation: pf-kit-nudge-kf 260ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-/* UIKit Primitive Components */
 .pf-kit-section-head {
   display: flex;
   align-items: center;
@@ -15456,7 +13324,6 @@ body.theme-dark.pf-theme-obsidian,
   background: var(--background-modifier-hover, rgba(0, 0, 0, 0.04));
 }
 
-/* Non-interactive rows (action hosts) are containers, not buttons. */
 .pf-kit-list-item:not(button) {
   cursor: default;
   text-align: left;
@@ -16043,9 +13910,6 @@ body.theme-dark.pf-theme-obsidian,
   white-space: nowrap;
 }
 
-/* FilterBar Engine */
-
-/* ScrubNumber Engine */
 .pf-kit-scrub {
   display: inline-flex;
   align-items: center;
@@ -16089,7 +13953,6 @@ body.theme-dark.pf-theme-obsidian,
   padding: 0 4px;
 }
 
-/* ToastQueue Engine — Sonner-style stacked depth deck + hover fan-out + swipe */
 @keyframes pf-kit-toast-in {
   from {
     opacity: 0;
@@ -16236,7 +14099,6 @@ body.theme-dark.pf-theme-obsidian,
   color: var(--pf-text-muted);
 }
 
-/* Context Menu Engine */
 .pf-kit-menu {
   position: fixed;
   z-index: 120;
@@ -16299,9 +14161,6 @@ body.theme-dark.pf-theme-obsidian,
   background: var(--pf-border);
 }
 
-/* SidePeek Drawer Engine */
-
-/* Gallery Shell & Sections */
 .pf-gallery-view-host.pf-gallery-view-host.pf-gallery-view-host {
   padding: 0;
   overflow: hidden;
@@ -16588,7 +14447,6 @@ body.theme-dark.pf-theme-obsidian,
   box-shadow: var(--pf-shadow-sm);
 }
 
-/* Orphan Modal Typography & Action Consistency */
 .paperforge-orphan-modal {
   font-family: var(--pf-font-ui);
   color: var(--pf-text);
@@ -16615,7 +14473,6 @@ body.theme-dark.pf-theme-obsidian,
   gap: 6px;
 }
 
-/* Unified select controls inside Base toolbar & Setup */
 :is(.pf-base-toolbar, .pf-setup-journey) select {
   font-family: var(--pf-font-ui);
   font-size: 12.5px;
@@ -16626,8 +14483,6 @@ body.theme-dark.pf-theme-obsidian,
   background-color: var(--pf-surface);
   color: var(--pf-text);
 }
-
-/* ── Redesigned Setup Readiness Strip, Scenario Switcher & Cherry-Style AI Tabs ── */
 
 .pf-express-card-sub {
   margin: 0 0 6px;
@@ -16797,7 +14652,6 @@ body.theme-dark.pf-theme-obsidian,
   margin-left: auto;
 }
 
-/* ── 10-Second Capability Map & User-Mental-Model Onboarding ── */
 .pf-setup-cap-map {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -16946,43 +14800,6 @@ body.theme-dark.pf-theme-obsidian,
   margin-bottom: 6px;
 }
 
-/* Dismissible Control Center Exploration Checklist */
-.pf-cc-explore-card {
-  margin-top: 14px;
-  padding: 12px 14px;
-  border-radius: var(--pf-radius-panel, 10px);
-  border: 1px solid var(--pf-border);
-  background: var(--pf-surface);
-}
-
-.pf-cc-explore-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin-bottom: 8px;
-}
-
-.pf-cc-explore-title {
-  font-size: 12.5px;
-  font-weight: 600;
-  color: var(--pf-text);
-}
-
-.pf-cc-explore-head .pf-btn-ghost.pf-btn-ghost.pf-btn-ghost {
-  height: auto;
-  min-height: 26px;
-  padding: 4px 8px;
-  box-shadow: none;
-  font-size: 12px;
-}
-
-.pf-cc-explore-list {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
-  gap: 8px;
-}
-
 .pf-cc-explore-item.pf-cc-explore-item.pf-cc-explore-item {
   display: flex;
   flex-direction: column;
@@ -17018,20 +14835,6 @@ body.theme-dark.pf-theme-obsidian,
   outline-offset: 1px;
 }
 
-.pf-cc-explore-item-title {
-  font-size: 13px;
-  font-weight: 600;
-  line-height: 1.4;
-  color: var(--pf-text);
-}
-
-.pf-cc-explore-item-desc {
-  font-size: 12px;
-  color: var(--pf-text-muted);
-  line-height: 1.45;
-}
-
-/* ── Uncluttered Hybrid Embedding Configuration ── */
 .pf-embed-meta-bar {
   display: flex;
   align-items: center;
@@ -17122,7 +14925,6 @@ body.theme-dark.pf-theme-obsidian,
   background: var(--pf-surface-sunken);
 }
 
-/* Explicit font inheritance across UIKit buttons & inputs (prevents Chromium UA Arial fallback) */
 :is(
   .pf-kit-list-item,
   .pf-kit-btn,
@@ -17141,7 +14943,6 @@ body.theme-dark.pf-theme-obsidian,
   font-family: inherit;
 }
 
-/* Overlay enter / exit motion lifecycles + collision flip */
 @keyframes pf-kit-scrim-in {
   from {
     opacity: 0;
@@ -17240,15 +15041,12 @@ body.theme-dark.pf-theme-obsidian,
   bottom: calc(var(--pf-control-h, 28px) + 6px);
 }
 
-/* Scoped fine scrollbars + sticky scrolled table hairline */
-
 .pf-base-table-wrap.is-scrolled thead th {
   box-shadow:
     0 1px 0 var(--pf-border-strong),
     0 4px 10px rgba(0, 0, 0, 0.06);
 }
 
-/* Double-buffered PDF Canvas Zoom + Instant Selection Mini-Bar */
 .pf-pdf-canvas {
   display: block;
   transition: opacity 110ms var(--pf-ease-out, cubic-bezier(0.22, 1, 0.36, 1));
@@ -17326,7 +15124,6 @@ body.theme-dark.pf-theme-obsidian,
   color: var(--pf-text);
 }
 
-/* Quick Switcher Unified Command Mode + Match Highlighting */
 .pf-qs-hl {
   background: var(--pf-accent-soft);
   color: var(--pf-accent);
@@ -17341,7 +15138,6 @@ body.theme-dark.pf-theme-obsidian,
   background: var(--pf-accent-soft);
 }
 
-/* Base Table Virtualization Spacer & Inline Frontmatter Cell Editor */
 .pf-base-virtual-spacer.pf-base-virtual-spacer.pf-base-virtual-spacer td {
   padding: 0;
   border: none;
@@ -17427,7 +15223,6 @@ body.theme-dark.pf-theme-obsidian,
   }
 }
 
-/* ── Real-Time Poki Agent Presence & 4-State Onboarding UI ── */
 @keyframes pf-agent-pulse {
   0%,
   100% {
@@ -17632,13 +15427,6 @@ body.theme-dark.pf-theme-obsidian,
   background: var(--background-secondary);
 }
 
-.pf-agent-onboarding-hint {
-  margin: 0;
-  font-size: 12.5px;
-  font-weight: 500;
-  color: var(--text-normal);
-}
-
 .pf-agent-prompt-preview {
   width: 100%;
   box-sizing: border-box;
@@ -17690,7 +15478,6 @@ body.theme-dark.pf-theme-obsidian,
   animation: pf-agent-pulse 1.8s ease-in-out infinite;
 }
 
-/* ── PDF Interactive Hover Callout, Margin Notes Rail & Rich/Visual Rendering ── */
 .pf-pdf-ann-card.is-clickable {
   cursor: pointer;
 }
@@ -18021,7 +15808,6 @@ body.theme-dark.pf-theme-obsidian,
   height: auto;
 }
 
-/* ── Wave 2B: BYOK Compute Onboarding + Paper Board PDF Outline ── */
 .pf-setup-byok-note {
   margin: 8px 0 12px;
   padding: 8px 12px;
@@ -18190,7 +15976,6 @@ body.theme-dark.pf-theme-obsidian,
   background: var(--text-error, #dc2626);
 }
 
-/* ── Settings: Storage & Trash (UIKit-native flat integration using --pf-* tokens) ── */
 .pf-storage-section {
   margin-top: 20px;
   padding-top: 16px;
@@ -18477,7 +16262,6 @@ body.theme-dark.pf-theme-obsidian,
   animation: pf-storage-indeterminate 1.25s ease-in-out infinite;
 }
 
-/* ── Storage Explorer (RustyFiles-inspired) ── */
 .pf-storage-explorer {
   display: flex;
   flex-direction: column;
@@ -18793,8 +16577,6 @@ body.theme-dark.pf-theme-obsidian,
   gap: 4px;
 }
 
-/* Narrow storage panel: keep the file name/path readable and let the
-   action buttons drop to their own line instead of being clipped. */
 @container pfstorage (max-width: 560px) {
   .pf-trash-list .pf-kit-list-item-title,
   .pf-trash-list .pf-kit-list-item-sub {
@@ -18824,7 +16606,6 @@ body.theme-dark.pf-theme-obsidian,
   word-break: break-all;
 }
 
-/* ── DS-2: Deep Search Evidence List & PDF Focus Anchor ── */
 .pf-ev-header-right {
   display: inline-flex;
   align-items: center;
@@ -19177,7 +16958,6 @@ body.theme-dark.pf-theme-obsidian,
   }
 }
 
-/* ── DS-3: Related Papers Network (AsterLab Tokens, Scoped) ── */
 .paperforge-related-section {
   margin: 12px 0;
   border: 1px solid var(--pf-border, var(--background-modifier-border));
@@ -19863,7 +17643,6 @@ body.theme-dark.pf-theme-obsidian,
   );
 }
 
-/* ── DS-4 Local Asset Upgrade Card*/
 .pf-asset-upgrade-card {
   display: flex;
   flex-direction: column;
@@ -20115,8 +17894,6 @@ body.theme-dark.pf-theme-obsidian,
   border-top: 1px dashed var(--pf-border, var(--background-modifier-border));
 }
 
-/* ── Deep Search Evidence-First UX & Inline Comparison ── */
-
 .paperforge-search-header {
   display: flex;
   align-items: center;
@@ -20281,8 +18058,6 @@ body.theme-dark.pf-theme-obsidian,
   gap: 6px;
 }
 
-/* ── Inline Companion Comparison Drawer & Single-Paper OCR Diagnostic Modal ── */
-
 .pf-ev-compare-drawer {
   margin-bottom: 12px;
   padding: 10px;
@@ -20396,7 +18171,6 @@ body.theme-dark.pf-theme-obsidian,
   margin-top: 8px;
 }
 
-/* ── Floating Search Orb & Persistent Drawer + Unified Research Memory ── */
 .paperforge-status-panel {
   position: relative;
 }
@@ -20620,10 +18394,6 @@ body.theme-dark.pf-theme-obsidian,
   color: var(--pf-text-muted, var(--text-muted));
 }
 
-/*
-   Utility & State Classes (Obsidian no-static-styles-assignment compliance)
-*/
-
 .pf-is-hidden.pf-is-hidden {
   display: none;
 }
@@ -20684,8 +18454,6 @@ body.theme-dark.pf-theme-obsidian,
 .pf-zoom-origin-top {
   transform-origin: 50% 0%;
 }
-
-/* ── v2 VirtualList & Grouped Trash Cards*/
 
 .pf-vlist-viewport {
   position: relative;
@@ -20788,8 +18556,6 @@ body.theme-dark.pf-theme-obsidian,
   min-width: 64px;
   text-align: right;
 }
-
-/* ── Minimalist UI Gallery Storage Explorer*/
 
 .pf-storage-card {
   background: var(--pf-surface, var(--background-secondary));
@@ -21045,9 +18811,6 @@ body.theme-dark.pf-theme-obsidian,
   gap: 4px;
 }
 
-/*
-   Inline Citation Suggest ([@...)
-*/
 .pf-cite-suggest-item {
   display: flex;
   flex-direction: column;
@@ -21067,8 +18830,7 @@ body.theme-dark.pf-theme-obsidian,
   font-family: var(--font-monospace);
   font-size: 0.78em;
   font-weight: 600;
-  /* Accent-on-accent-tint failed axe contrast with runtime accents;
-     --text-normal on the tint is >=13:1 in light and dark. */
+
   color: var(--text-normal);
   background: color-mix(in srgb, var(--interactive-accent) 12%, transparent);
   border: 1px solid
@@ -21095,13 +18857,6 @@ body.theme-dark.pf-theme-obsidian,
   white-space: nowrap;
 }
 
-/* ── Restored native form controls (dead-CSS purge dropped these scoped
-   :is() rules; .pf-ocr-workspace scope dropped as prototypes-only,
-   .pf-module-detail kept: live in settings.ts). Doubled class patterns
-   match the base checkbox rule's specificity so :hover/:checked/
-   :indeterminate actually win the cascade; checked/indeterminate use
-   the background shorthand so the accent fill is not shadowed by the
-   base `background: var(--pf-surface)` shorthand. ── */
 :is(
     .pf-base-view-root.pf-base-view-root,
     .paperforge-status-panel.paperforge-status-panel,
@@ -21180,7 +18935,6 @@ body.theme-dark.pf-theme-obsidian,
   box-shadow: var(--pf-primary-lift);
 }
 
-/* Custom macOS Pop-Up Selects */
 :is(
     .pf-control-center.pf-control-center,
     .pf-module-detail.pf-module-detail,
@@ -21216,7 +18970,6 @@ body.theme-dark.pf-theme-obsidian,
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%23a9a49a' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3.5 4.5L6 2l2.5 2.5M3.5 7.5L6 10l2.5-2.5'/%3E%3C/svg%3E");
 }
 
-/* Recessed Text Inputs */
 :is(.pf-setup-journey.pf-setup-journey, .pf-module-detail.pf-module-detail)
   :is(input[type="text"], input[type="password"], input[type="search"]) {
   height: 30px;
@@ -21242,10 +18995,6 @@ body.theme-dark.pf-theme-obsidian,
   box-shadow: 0 0 0 3px var(--pf-accent-soft);
 }
 
-/* Button press feedback group. .pf-btn/.pf-action-btn/contextual keep
-   the existing translateY(1px) rule (~.pf-btn:active and the doubled
-   :is() group), so the scale group excludes them; the dead
-   .pf-segmented-item selector is dropped. */
 :is(
   .pf-btn,
   .pf-action-btn,
@@ -21276,7 +19025,6 @@ body.theme-dark.pf-theme-obsidian,
   transform: scale(0.97);
 }
 
-/* Scoped fine scrollbars (live selectors only) */
 :is(.pf-kit-sidepeek-body, .pf-base-table-wrap)::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -21287,7 +19035,6 @@ body.theme-dark.pf-theme-obsidian,
   border-radius: 999px;
 }
 
-/* ── Wave 0+1 Calm UX Components (Welcome Modal, Inline OCR Key, Recovery Lists, Inline Confirm) ── */
 .pf-welcome-modal .modal-content {
   padding: 24px 28px;
   font-family: var(--pf-font-ui);
@@ -21573,17 +19320,6 @@ button.pf-recovery-title-btn:hover {
   cursor: pointer;
 }
 
-/*
-   PaperForge Reading & Knowledge Workspace — Human-Centered UX Layer
-   Semantic --pf-* tokens ONLY. Appended into styles.css by integrator.
-   Covers: PDF Reading Themes, On-Page Search Highlights, Figures Inspector,
-   Companion Header Search & Relevance Meter, Living Memory Markdown,
-   Base Table Single-Line 34px Rhythm + SidePeek + FilterBar, Quick Switcher.
-*/
-
-/*
-   1. PDF Reader — Reading Themes (Paper / Sepia / Dark) & Smart Inversion
-*/
 .pf-pdf-theme-toggle-btn {
   display: inline-flex;
   align-items: center;
@@ -21635,12 +19371,10 @@ button.pf-recovery-title-btn:hover {
   pointer-events: none;
 }
 
-/* Paper (default crisp page) */
 .pf-pdf-view.pf-pdf-theme-paper .pf-pdf-page .pf-pdf-canvas {
   filter: none;
 }
 
-/* Sepia (warm eye-care paper tint) */
 .pf-pdf-view.pf-pdf-theme-sepia .pf-pdf-scroll {
   background: color-mix(in srgb, var(--pf-canvas) 92%, var(--pf-warning));
 }
@@ -21653,7 +19387,6 @@ button.pf-recovery-title-btn:hover {
   filter: sepia(0.24) contrast(0.97) brightness(0.98);
 }
 
-/* Dark (late-night reading: Oklab pixel pass by default; CSS filter fallback when readback unavailable) */
 .pf-pdf-view.pf-pdf-theme-dark .pf-pdf-scroll {
   background: var(--pf-canvas);
 }
@@ -21663,7 +19396,6 @@ button.pf-recovery-title-btn:hover {
   box-shadow: 0 2px 14px color-mix(in srgb, var(--pf-canvas) 75%, transparent);
 }
 
-/* CSS fallback when canvas pixel pass is unavailable (headless/mock or before transform finishes) */
 .pf-pdf-view.pf-pdf-theme-dark
   .pf-pdf-page
   .pf-pdf-canvas:not([data-pf-dark-mode="oklab"]):not(
@@ -21672,21 +19404,18 @@ button.pf-recovery-title-btn:hover {
   filter: invert(0.88) hue-rotate(180deg) contrast(0.95) brightness(0.98);
 }
 
-/* Oklab lightness-reflected canvas: hues are already preserved in pixel buffer */
 .pf-pdf-view.pf-pdf-theme-dark
   .pf-pdf-page
   .pf-pdf-canvas[data-pf-dark-mode="oklab"] {
   filter: none;
 }
 
-/* Embedded photo / histology stain page preserved from inversion with mild eye-comfort dimming */
 .pf-pdf-view.pf-pdf-theme-dark
   .pf-pdf-page
   .pf-pdf-canvas[data-pf-dark-mode="preserved"] {
   filter: brightness(0.9) contrast(0.98);
 }
 
-/* Smart counter-inversion: keep embedded figure crops, inline cards & lightboxes natural */
 .pf-pdf-view.pf-pdf-theme-dark .pf-pdf-fig-img,
 .pf-pdf-view.pf-pdf-theme-dark .pf-pdf-inline-visual-card img,
 .pf-pdf-view.pf-pdf-theme-dark .pf-pdf-visual-lightbox img,
@@ -21694,7 +19423,6 @@ button.pf-recovery-title-btn:hover {
   filter: none;
 }
 
-/* Calibrated dark-canvas highlight contrast (Oklab L~0.43 target vs L~0.82 light ink) */
 .pf-pdf-view.pf-pdf-theme-dark .pf-pdf-ann-box.pf-pdf-ann-kind--highlight {
   mix-blend-mode: screen;
   opacity: 0.3;
@@ -21736,7 +19464,6 @@ button.pf-recovery-title-btn:hover {
   opacity: 0.42;
 }
 
-/* 150ms hold-before-placeholder: subtle shimmer only after slow render exceeds threshold */
 .pf-pdf-page.is-loading-hold::before {
   content: "";
   position: absolute;
@@ -21762,7 +19489,6 @@ button.pf-recovery-title-btn:hover {
   }
 }
 
-/* Persistent, dismissible inline/bottom error pill (never auto-dismisses) */
 .pf-pdf-error-pill {
   position: absolute;
   left: 50%;
@@ -21882,9 +19608,6 @@ button.pf-recovery-title-btn:hover {
   color: #f87171;
 }
 
-/*
-   2. PDF Reader — Real On-Page Search Highlighting & Navigation Controls
-*/
 .pf-pdf-search-nav {
   display: inline-flex;
   align-items: center;
@@ -21934,7 +19657,6 @@ button.pf-recovery-title-btn:hover {
   z-index: 1;
 }
 
-/* Persistent area marquee until user confirms or cancels */
 .pf-pdf-marquee.is-confirmed-draft {
   border-style: solid;
   border-color: var(--pf-accent);
@@ -21949,9 +19671,6 @@ button.pf-recovery-title-btn:hover {
   background: var(--pf-accent-soft);
 }
 
-/*
-   3. Visual Figures & Tables Inspector (PDF Sidebar Tab + Companion Section)
-*/
 .pf-pdf-figures-header {
   display: flex;
   align-items: center;
@@ -22103,9 +19822,6 @@ button.pf-recovery-title-btn:hover {
   padding: 0;
 }
 
-/*
-   4. Companion Header Search Dock (Replaces Overlapping Bottom FAB)
-*/
 .pf-header-search-btn {
   position: relative;
 }
@@ -22160,9 +19876,6 @@ button.pf-recovery-title-btn:hover {
   background: var(--pf-elevated);
 }
 
-/*
-   5. Companion Authors Pill, Relevance Meter, Living Memory MD & Undo Toast
-*/
 .paperforge-paper-authors-wrap {
   display: block;
   line-height: 1.5;
@@ -22297,9 +20010,6 @@ button.pf-recovery-title-btn:hover {
   cursor: pointer;
 }
 
-/*
-   6. Research Record Modals (AsterLab v2 Clean Layout)
-*/
 .pf-record-modal-v2 .pf-record-modal-head {
   display: flex;
   align-items: center;
@@ -22480,10 +20190,6 @@ button.pf-recovery-title-btn:hover {
   word-break: break-word;
 }
 
-/*
-   7. Base Table — 34px Single-Line Status, Quartile Pill, Floating Actions,
-      UIKit FilterBar & SidePeek Integration
-*/
 .pf-base-status-stack.pf-base-status-singleline {
   display: inline-flex;
   flex-wrap: nowrap;
@@ -22528,7 +20234,6 @@ button.pf-recovery-title-btn:hover {
   color: var(--pf-accent);
 }
 
-/* Floating hover quick actions — zero title width theft at rest */
 .pf-base-title-cell {
   position: relative;
 }
@@ -22574,12 +20279,8 @@ tr.pf-base-row:focus-within .pf-base-row-actions.pf-base-row-actions--floating {
   pointer-events: auto;
 }
 
-/* UIKit FilterBar neatly integrated inside Base Table */
-.pf-base-kit-filter-host {
-  margin-top: 6px;
-}
-
-.pf-base-uikit-filterbar .pf-kit-filterbar-search {
+.pf-base-uikit-filterbar .pf-kit-filterbar-search,
+.pf-base-uikit-filterbar .pf-kit-filterbar-sep {
   display: none;
 }
 
@@ -22589,7 +20290,6 @@ tr.pf-base-row:focus-within .pf-base-row-actions.pf-base-row-actions--floating {
   border-radius: var(--pf-radius-control);
 }
 
-/* SidePeek Preview Content */
 .pf-sidepeek-meta-strip {
   display: flex;
   flex-wrap: wrap;
@@ -22637,9 +20337,6 @@ tr.pf-base-row:focus-within .pf-base-row-actions.pf-base-row-actions--floating {
   color: var(--pf-text);
 }
 
-/*
-   8. Quick Switcher — Refined Localized Semantic Status Badges
-*/
 .pf-qs-badge-deep {
   background: var(--pf-accent-soft);
   color: var(--pf-accent);
@@ -22683,33 +20380,31 @@ tr.pf-base-row:focus-within .pf-base-row-actions.pf-base-row-actions--floating {
   border: 1px solid var(--pf-border);
 }
 
-/*
-   9. Reduced Motion Coverage across Reading Workspace
-*/
-body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion .pf-pdf-view *,
-body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion .pf-base-view-root *,
 body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
-  .paperforge-status-panel
-  * {
+  :is(.pf-pdf-view, .pf-base-view-root, .paperforge-status-panel)
+  :is(
+    div,
+    span,
+    button,
+    a,
+    input,
+    select,
+    textarea,
+    svg,
+    img,
+    canvas,
+    article,
+    section,
+    aside,
+    header,
+    footer,
+    details,
+    summary
+  ) {
   transition-duration: 0.01ms;
   animation-duration: 0.01ms;
 }
 
-/*
-   PaperForge 2.1.0 Minimalist UI
-   Merged from Phase B fragments (zero bang-important).
-*/
-
-/* --- source: v21-orb-base.css.fragment --- */
-/*
-   PaperForge 2.1.0 — Base Frozen-Px Column Resize + Precision Halo Orb
-   Temporary CSS fragment merged into paperforge/plugin/styles.css.
-   STRICT RULE: ZERO bang-important declarations anywhere in this file.
-*/
-
-/*
-   1. Base Table Frozen-Pixel Column Resizing
-*/
 .pf-base-table-wrap {
   position: relative;
 }
@@ -22753,9 +20448,6 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   color: #14151a;
 }
 
-/*
-   2. Precision Halo Floating Action Orb (38px frosted orb + 42px SVG ring)
-*/
 .pf-orb-root {
   position: fixed;
   right: 20px;
@@ -22997,9 +20689,6 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   opacity: 0.72;
 }
 
-/*
-   3. Hover Peek Pill (glides LEFT of the orb)
-*/
 .pf-orb-hover-peek {
   position: absolute;
   right: 50px;
@@ -23042,9 +20731,6 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   background: var(--pf-text-subtle, #666d7d);
 }
 
-/*
-   4. Click Fan-Out Menu (staggers UPWARD)
-*/
 .pf-orb-fanout {
   display: flex;
   flex-direction: column-reverse;
@@ -23226,9 +20912,6 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   animation: pf-trans-dot-pulse 1.2s ease-in-out infinite;
 }
 
-/*
-   5. Popovers (Fetch / Queue / Search — glides LEFT of Orb, zero card nesting)
-*/
 .pf-orb-popover {
   position: absolute;
   right: 54px;
@@ -23260,7 +20943,6 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   pointer-events: none;
 }
 
-/* 34px High-Craft Liquid-Glass Horizontal Capsule anchored at tool circle Y */
 .pf-orb-popover.pf-orb-capsule-popover {
   right: 44px;
   bottom: var(--pf-orb-cap-bottom, 52px);
@@ -23454,7 +21136,6 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   border-color: rgba(255, 255, 255, 0.34);
 }
 
-/* Rich upward-floating hover detail tooltip inside 34px capsules */
 .pf-orb-capsule [data-tip] {
   position: relative;
 }
@@ -23966,7 +21647,6 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   color: var(--pf-text-subtle, #666d7d);
 }
 
-/* Floating Rust Search Card above Orb (Alt+K / Search button) */
 .pf-orb-root.is-morph-search .pf-orb-fanout,
 .pf-orb-root.is-morph-search .pf-orb-hover-peek,
 .pf-orb-root.is-morph-search .pf-orb-popover {
@@ -24104,6 +21784,28 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   flex-shrink: 0;
 }
 
+.pf-orb-root button.pf-orb-morph-clear {
+  height: 22px;
+  min-height: 0;
+  padding: 0 7px;
+  border: 1px solid var(--pf-border, rgba(0, 0, 0, 0.1));
+  border-radius: 9999px;
+  background: transparent;
+  color: var(--pf-text-subtle, #666d7d);
+  font-size: 11px;
+  line-height: 1;
+  box-shadow: none;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.pf-orb-root button.pf-orb-morph-clear:hover,
+.pf-orb-root button.pf-orb-morph-clear:focus-visible {
+  background: var(--pf-elevated, rgba(0, 0, 0, 0.07));
+  color: var(--pf-text, #14151a);
+  box-shadow: none;
+}
+
 .pf-orb-root button.pf-orb-morph-close {
   width: 24px;
   height: 24px;
@@ -24219,7 +21921,6 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   text-overflow: ellipsis;
 }
 
-/* Translation Leftward Extension Popover (zero nested cards, strict 4/6/10px radii) */
 .pf-orb-popover.pf-orb-trans-popover {
   width: 340px;
 }
@@ -24498,7 +22199,6 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   box-shadow: none;
 }
 
-/* Context-Aware Adaptive Toolbox Drawers (strict 4/6/10px radii, zero Obsidian bleed) */
 .pf-orb-popover.pf-orb-toolbox-popover {
   width: 288px;
 }
@@ -24690,9 +22390,6 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   box-shadow: none;
 }
 
-/*
-   6. Animations, Reduced Motion & Narrow Viewports
-*/
 @keyframes pf-orb-breathe {
   0%,
   100% {
@@ -24797,9 +22494,9 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
 .pf-reduce-motion .pf-orb-root.is-indeterminate .pf-orb-halo-arc,
 .pf-reduce-motion .pf-orb-popover,
 .pf-reduce-motion .pf-orb-popover.pf-orb-capsule-popover,
-.pf-reduce-motion .pf-orb-morph-bar,
+.pf-reduce-motion .pf-orb-morph-wrap,
 .pf-reduce-motion .pf-orb-morph-results,
-.pf-reduce-motion .pf-orb-root.is-morph-closing .pf-orb-morph-bar,
+.pf-reduce-motion .pf-orb-root.is-morph-closing .pf-orb-morph-wrap,
 .pf-reduce-motion .pf-orb-root.is-morph-closing .pf-orb-morph-results,
 .pf-reduce-motion
   .pf-orb-root
@@ -24828,9 +22525,9 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   .pf-orb-root.is-indeterminate .pf-orb-halo-svg,
   .pf-orb-root.is-indeterminate .pf-orb-halo-arc,
   .pf-orb-popover,
-  .pf-orb-morph-bar,
+  .pf-orb-morph-wrap,
   .pf-orb-morph-results,
-  .pf-orb-root.is-morph-closing .pf-orb-morph-bar,
+  .pf-orb-root.is-morph-closing .pf-orb-morph-wrap,
   .pf-orb-root.is-morph-closing .pf-orb-morph-results,
   .pf-orb-root
     button.pf-orb-tool-btn.is-translating
@@ -24878,16 +22575,6 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   }
 }
 
-/* --- source: v21-settings.css.fragment --- */
-/* PaperForge 2.1.1 — Calm 4-Tier Settings Hierarchy (macOS Sonoma / Linear / Darkline)
- * Tier 0: Header (16px/650) + Flat Underline Nav (13px, 2px active bar)
- * Tier 1: Quiet System Pulse Strip (11.5px tabular-nums pill)
- * Tier 2: Section Heading (12px/650, breathing space, no bottom rule)
- * Tier 3: Single-Layer Grouped Inset Surface (.pf-set-group, 10px radius, 16px inset dividers)
- * Tier 4: Row Label (14px/550) vs Recessed Desc (12px --text-faint) vs 30px Controls
- * Zero bang-important overrides. Zero nested card borders.
- */
-
 .pf-settings-scope {
   --pf-set-group-bg: rgba(20, 21, 26, 0.024);
   --pf-set-group-border: rgba(20, 21, 26, 0.095);
@@ -24903,18 +22590,6 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   --pf-set-strip-bg: rgba(255, 255, 255, 0.04);
   --pf-set-ctrl-bg: rgba(255, 255, 255, 0.045);
 }
-
-.pf-settings-scope .pf-set-shell {
-  display: flex;
-  flex-direction: column;
-  gap: 0;
-  color: var(--pf-text, var(--text-normal));
-  font-family:
-    "Inter", "PingFang SC", "Microsoft YaHei UI", "Noto Sans CJK SC", system-ui,
-    sans-serif;
-}
-
-/* ── Tier 0: Header & Flat Underline Nav Bar (overrides legacy .pf-cc-topbar pill chrome) ── */
 
 .pf-settings-scope .pf-set-topbar.pf-cc-topbar.pf-cc-topbar,
 .modal-content .pf-settings-scope .pf-set-topbar.pf-cc-topbar.pf-cc-topbar {
@@ -25053,8 +22728,6 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   box-shadow: none;
 }
 
-/* ── Tier 1: Quiet System Pulse Strip (single-line pill) ── */
-
 .pf-settings-scope .pf-set-kernel-strip {
   display: inline-flex;
   align-items: center;
@@ -25090,8 +22763,6 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   font-weight: 500;
 }
 
-/* ── Micro Status Dots (Geometry-as-State) ── */
-
 .pf-settings-scope .pf-set-dot {
   display: inline-block;
   width: 6px;
@@ -25120,8 +22791,6 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
 .pf-settings-scope .pf-set-dot.is-idle {
   background: var(--pf-border-strong, rgba(128, 128, 128, 0.45));
 }
-
-/* ── Tier 2: Section Heading (breathing space, NO bottom rule) ── */
 
 .pf-settings-scope .pf-set-panel {
   display: flex;
@@ -25164,8 +22833,6 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   color: var(--pf-text-muted, var(--text-muted));
 }
 
-/* ── Tier 3: Single-Layer Grouped Inset Surface (macOS / Linear) ── */
-
 .pf-settings-scope .pf-set-group {
   display: flex;
   flex-direction: column;
@@ -25189,8 +22856,6 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   background: var(--pf-set-divider);
   pointer-events: none;
 }
-
-/* ── Tier 4: Row Copy (14px/550 vs 12px faint) & Control Alignment ── */
 
 .pf-settings-scope .pf-set-row {
   display: flex;
@@ -25264,8 +22929,8 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
 }
 
 .pf-settings-scope .pf-set-fetch-school {
-  min-width: 124px;
-  max-width: 170px;
+  min-width: 150px;
+  max-width: 260px;
 }
 
 .pf-settings-scope .pf-set-fetch-status {
@@ -25347,17 +23012,18 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   margin-top: 2px;
 }
 
-/* ── Inline Status Slot (aria-live, zero double-toast) ── */
-
 .pf-settings-scope .pf-set-inline-status {
   display: inline-flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 6px;
   font-size: 12px;
-  line-height: 1.35;
+  line-height: 1.4;
   color: var(--pf-text-muted, var(--text-muted));
   font-variant-numeric: tabular-nums;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  max-width: 100%;
+  min-width: 0;
 }
 
 .pf-settings-scope .pf-set-inline-status.is-ok {
@@ -25371,8 +23037,6 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
 .pf-settings-scope .pf-set-inline-status.is-err {
   color: var(--pf-danger, #c4383b);
 }
-
-/* ── Flat Segmented Control (30px height) ── */
 
 .pf-settings-scope .pf-set-seg {
   display: inline-flex;
@@ -25422,8 +23086,6 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   font-weight: 600;
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
 }
-
-/* ── Inputs, Selects & Buttons (unified 30px height) ── */
 
 .pf-settings-scope .pf-set-input,
 .pf-settings-scope .pf-set-select {
@@ -25519,15 +23181,6 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   box-shadow: none;
 }
 
-/* ── Minimal Preset Chips & Swatches ── */
-
-.pf-settings-scope .pf-set-chips {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-
 .pf-settings-scope button.pf-set-chip {
   appearance: none;
   height: 24px;
@@ -25589,8 +23242,6 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   background: #a58bff;
 }
 
-/* ── Collapsible Disclosure inside Single-Layer Group ── */
-
 .pf-settings-scope .pf-set-disclosure {
   border-bottom: none;
   margin: 0;
@@ -25649,8 +23300,6 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   pointer-events: none;
 }
 
-/* ── Unify Legacy Embedded Views inside .pf-settings-scope (Overview / Appearance / Storage) ── */
-
 .pf-settings-scope .pf-control-center .pf-cc-section-head {
   margin: 26px 4px 8px;
   border-bottom: none;
@@ -25688,7 +23337,6 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   color: var(--pf-text-muted, var(--text-muted));
 }
 
-/* Appearance mounted inside Reading & Trans disclosure — zero double heading or nested box */
 .pf-settings-scope .pf-set-disclosure-body .pf-appearance-page {
   padding: 0;
 }
@@ -25790,7 +23438,6 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   color: var(--pf-text-muted, var(--text-muted));
 }
 
-/* Storage mounted inside Kernel & Storage disclosure — strip nested boxes & unify rows */
 .pf-settings-scope .pf-set-disclosure-body .pf-storage-tab {
   gap: 0;
   padding: 4px 16px 10px;
@@ -25827,8 +23474,6 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   line-height: 1.45;
   color: var(--pf-text-muted, var(--text-muted));
 }
-
-/* ── Zotero Collection Checkbox List ── */
 
 .pf-settings-scope .pf-set-col-list {
   display: flex;
@@ -25871,16 +23516,12 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   font-variant-numeric: tabular-nums;
 }
 
-/* ── Quiet Hairline Notice Row ── */
-
 .pf-settings-scope .pf-set-note {
   padding: 10px 12px;
   font-size: 12px;
   line-height: 1.45;
   color: var(--pf-text-faint, var(--text-muted));
 }
-
-/* ── Responsive Narrow Viewport (< 720px) ── */
 
 @media (max-width: 720px) {
   .pf-settings-scope .pf-set-topbar-row1 {
@@ -25927,8 +23568,6 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
     transition: none;
   }
 }
-
-/* ── First-Run / Express Setup v2.1 Linear/macOS 4-Tier Visual Overhaul ── */
 
 .vertical-tab-content.pf-settings-scope.pf-settings-scope.pf-settings-scope:has(
     .pf-setup-journey
@@ -26019,7 +23658,6 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   color: var(--pf-text-muted, var(--text-muted));
 }
 
-/* 2×2 Capability Map — single-layer inset cards */
 .pf-setup-journey .pf-setup-cap-map {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -26064,7 +23702,6 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   background: transparent;
 }
 
-/* Step 1 & Step 2 sleek single-layer inset surfaces */
 .pf-setup-journey .pf-express-card {
   padding: 15px 16px;
   margin-bottom: 12px;
@@ -26149,7 +23786,6 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   flex-shrink: 0;
 }
 
-/* Zotero Scope Box — clean recessed grouped checklist, zero double heavy borders */
 .pf-setup-journey .pf-zotero-scope-box {
   margin: 8px 0 6px;
   padding: 10px 12px;
@@ -26220,7 +23856,6 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   color: var(--pf-text, var(--text-normal));
 }
 
-/* Inputs inside Express Setup match v2.1 30px height */
 .pf-setup-journey input.pf-setup-input {
   height: 30px;
   padding: 0 10px;
@@ -26239,7 +23874,6 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   box-shadow: none;
 }
 
-/* Systemic Obsidian <button> bleed fix for ALL Express Setup buttons (>= (0,2,1), zero bang-important) */
 .pf-setup-journey button.pf-express-ai-head-btn {
   appearance: none;
   display: flex;
@@ -26481,10 +24115,19 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
 }
 
 .pf-setup-journey button.pf-btn:disabled,
-.pf-setup-journey button.pf-action-btn:disabled {
-  opacity: 0.55;
+.pf-setup-journey button.pf-action-btn:disabled,
+.pf-setup-journey button.pf-action-btn.is-muted-cta,
+.pf-setup-journey .pf-express-footer-actions button.pf-action-btn.is-muted-cta {
+  background: var(--pf-elevated, var(--background-secondary));
+  border-color: var(--pf-border, var(--background-modifier-border));
+  color: var(--pf-text-muted, var(--text-muted));
+  opacity: 0.72;
   cursor: default;
   box-shadow: none;
+}
+
+.pf-setup-journey {
+  padding-bottom: 88px;
 }
 
 .pf-setup-journey .pf-express-footer {
@@ -26526,13 +24169,6 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   margin-left: auto;
 }
 
-/* --- source: v21-reader-sidebar.css.fragment --- */
-/* PaperForge 2.1.0 — Phase B Track 3 CSS fragment
- * Unified Reader, Live Bilingual Layer & Minimalist Companion Sidebar
- * Contract: zero bang-important overrides.
- */
-
-/* ── Live Bilingual Mode Segmented Control in Slim PDF Toolbar ── */
 .pf-trans-mode-toggle {
   display: inline-flex;
   align-items: center;
@@ -26714,114 +24350,6 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
     0 0 0 1px var(--pf-border-subtle, rgba(0, 0, 0, 0.05));
 }
 
-/* ── Live Overlay Layer (0 ms Alt Reveal + Preserve Figures/Equations) ── */
-.pf-trans-overlay-layer,
-.pf-trans-anchor-layer {
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-  z-index: 6;
-}
-
-.pf-trans-overlay-block {
-  position: absolute;
-  box-sizing: border-box;
-  overflow-x: hidden;
-  overflow-y: auto;
-  overflow-wrap: anywhere;
-  padding: 2px 3px;
-  line-height: 1.32;
-  color: var(--pf-text, var(--text-normal, #14151a));
-  background: var(--pf-canvas, var(--background-primary, #ffffff));
-  border-radius: 2px;
-  box-shadow: 0 0 0 1px var(--pf-border-subtle, transparent);
-  pointer-events: auto;
-  cursor: default;
-  transition:
-    opacity 80ms ease,
-    box-shadow 100ms ease;
-}
-
-.pf-trans-overlay-block:hover,
-.pf-trans-overlay-block.is-cross-active {
-  box-shadow: 0 0 0 1px var(--pf-accent, #7c5cff);
-  z-index: 8;
-}
-
-[data-alt-reveal="true"] .pf-trans-overlay-block,
-.is-alt-reveal .pf-trans-overlay-block {
-  opacity: 0.06;
-}
-
-/* ── Bilingual Inline Companion Cards ── */
-.pf-trans-bilingual-layer {
-  position: relative;
-  width: 100%;
-  box-sizing: border-box;
-  padding: 12px 14px 16px;
-  margin-top: 8px;
-  border-top: 1px solid
-    var(--pf-border-subtle, var(--background-modifier-border));
-  background: var(--pf-surface, var(--background-secondary));
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.pf-trans-bilingual-head {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--pf-text-subtle, var(--text-faint));
-  font-variant-numeric: tabular-nums;
-}
-
-.pf-trans-bilingual-card {
-  padding: 8px 10px;
-  border-left: 2px solid
-    var(--pf-border-subtle, var(--background-modifier-border));
-  background: var(--pf-canvas, var(--background-primary));
-  border-radius: 4px;
-  transition:
-    border-color 120ms ease,
-    background-color 120ms ease;
-}
-
-.pf-trans-bilingual-card.is-cross-active,
-.pf-trans-bilingual-card:hover {
-  border-left-color: var(--pf-accent, #7c5cff);
-  background: var(--pf-accent-soft, rgba(124, 92, 255, 0.08));
-}
-
-.pf-trans-bilingual-src {
-  font-size: 12px;
-  line-height: 1.45;
-  color: var(--pf-text-muted, var(--text-muted));
-  margin-bottom: 4px;
-}
-
-.pf-trans-bilingual-dst {
-  font-size: 13px;
-  line-height: 1.55;
-  color: var(--pf-text, var(--text-normal));
-}
-
-/* ── Side-by-Side Synced Translation Stream ── */
-.pf-trans-source-anchor {
-  position: absolute;
-  border-radius: 2px;
-  pointer-events: auto;
-  background: transparent;
-  transition:
-    background-color 100ms ease,
-    box-shadow 100ms ease;
-}
-
-.pf-trans-source-anchor.is-cross-active,
-.pf-trans-source-anchor:hover {
-  background: var(--pf-accent-soft, rgba(124, 92, 255, 0.14));
-  box-shadow: 0 0 0 1px var(--pf-accent, #7c5cff);
-}
-
 .pf-trans-side-by-side-pane {
   flex: 1 1 0;
   min-width: 0;
@@ -26848,50 +24376,6 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   padding: 12px 16px;
 }
 
-.pf-trans-sbs-stream {
-  padding: 12px 14px 28px;
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-}
-
-.pf-trans-sbs-page-label {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--pf-text-subtle, var(--text-faint));
-  padding-bottom: 4px;
-  border-bottom: 1px solid
-    var(--pf-border-subtle, var(--background-modifier-border));
-  margin-bottom: 8px;
-}
-
-.pf-trans-sbs-block {
-  font-size: 13px;
-  line-height: 1.6;
-  color: var(--pf-text, var(--text-normal));
-  padding: 6px 8px;
-  border-left: 2px solid transparent;
-  border-radius: 4px;
-  cursor: pointer;
-  transition:
-    border-color 100ms ease,
-    background-color 100ms ease;
-}
-
-.pf-trans-sbs-block:hover,
-.pf-trans-sbs-block.is-cross-active {
-  border-left-color: var(--pf-accent, #7c5cff);
-  background: var(--pf-accent-soft, rgba(124, 92, 255, 0.1));
-}
-
-.pf-trans-sbs-empty {
-  padding: 20px 10px;
-  font-size: 12px;
-  color: var(--pf-text-muted, var(--text-muted));
-  text-align: center;
-}
-
-/* ── Real Dual-PDF Translation Canvas Overlay & Side-by-Side Spread ── */
 .pf-trans-pdf-canvas {
   position: absolute;
   inset: 0;
@@ -26941,9 +24425,22 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
 
 .pf-pdf-hi-tile {
   position: absolute;
-  z-index: 2;
+  z-index: 3;
   pointer-events: none;
   display: block;
+}
+.pf-pdf-view.is-trans-side-by-side .pf-trans-pdf-canvas,
+.pf-pdf-view.is-trans-side-by-side .pf-pdf-hi-tile.is-trans-tile {
+  display: none;
+}
+
+.pf-pdf-scroll.is-hand-ready {
+  cursor: grab;
+}
+
+.pf-pdf-scroll.is-hand-panning {
+  cursor: grabbing;
+  user-select: none;
 }
 
 .pf-trans-sbs-pane {
@@ -27014,7 +24511,6 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   color: var(--pf-danger, #c4383b);
 }
 
-/* Dark / Sepia / Oklab filter parity for translated PDF canvases */
 .pf-pdf-view.pf-pdf-theme-sepia .pf-trans-pdf-canvas,
 .pf-pdf-view.pf-pdf-theme-sepia .pf-trans-sbs-canvas {
   filter: sepia(0.24) contrast(0.97) brightness(0.98);
@@ -27063,7 +24559,6 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   }
 }
 
-/* ── Unified Companion Sidebar: Paper Pulse Strip + Single-Focus Lenses ── */
 .pf-companion-pulse-strip {
   position: sticky;
   top: 0;
@@ -27097,7 +24592,8 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   gap: 4px;
 }
 
-.pf-companion-lens-chips button.pf-companion-lens-chip {
+.pf-companion-lens-chips button.pf-companion-lens-chip,
+.pf-companion-ann-filter button.pf-companion-lens-chip {
   appearance: none;
   height: auto;
   min-height: 0;
@@ -27107,7 +24603,7 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   color: var(--pf-text-muted, var(--text-muted));
   font-size: 12px;
   font-weight: 500;
-  padding: 5px 4px;
+  padding: 5px 8px;
   border-radius: 6px;
   cursor: pointer;
   white-space: nowrap;
@@ -27122,13 +24618,16 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
 }
 
 .pf-companion-lens-chips button.pf-companion-lens-chip:hover,
-.pf-companion-lens-chips button.pf-companion-lens-chip:focus-visible {
+.pf-companion-lens-chips button.pf-companion-lens-chip:focus-visible,
+.pf-companion-ann-filter button.pf-companion-lens-chip:hover,
+.pf-companion-ann-filter button.pf-companion-lens-chip:focus-visible {
   background: var(--pf-elevated, var(--background-modifier-hover));
   color: var(--pf-text, var(--text-normal));
   box-shadow: none;
 }
 
-.pf-companion-lens-chips button.pf-companion-lens-chip.is-active {
+.pf-companion-lens-chips button.pf-companion-lens-chip.is-active,
+.pf-companion-ann-filter button.pf-companion-lens-chip.is-active {
   background: var(--pf-accent-soft, rgba(124, 92, 255, 0.12));
   color: var(--pf-accent, #7c5cff);
   font-weight: 600;
@@ -27144,7 +24643,6 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   display: none;
 }
 
-/* ── Auto-Yield Compact State during Side-by-Side Translation ── */
 .pf-companion-yield-bar {
   display: none;
   align-items: center;
@@ -27167,7 +24665,6 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   display: none;
 }
 
-/* ── Figure Leftward Floating Zoom Peek ── */
 .pf-companion-fig-zoom-peek {
   position: fixed;
   z-index: 60;
@@ -27205,7 +24702,6 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   color: var(--pf-text-subtle, var(--text-faint));
 }
 
-/* ── Companion Annotations Lens: 3px Left Color Bar + Hover Micro-Actions ── */
 .pf-companion-ann-filter {
   display: inline-flex;
   gap: 4px;
@@ -27311,7 +24807,6 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   box-shadow: none;
 }
 
-/* ── Companion Outline Lens: Active-Page Highlight Dot ── */
 .pf-companion-lens-panel button.pf-companion-outline-row {
   display: flex;
   align-items: center;
@@ -27379,7 +24874,6 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   font-variant-numeric: tabular-nums;
 }
 
-/* Library Mode Companion */
 .pf-lib-unified-card {
   display: flex;
   flex-direction: column;
@@ -27673,6 +25167,1823 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
 .pf-reconstruct-bar button.pf-reconstruct-swatch.is-pink {
   background: #f9a8d4;
 }
+
+.pf-settings-scope .pf-set-kernel-alert {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  margin: 0 0 12px;
+  border-radius: var(--pf-radius-control, 6px);
+  border: 1px solid color-mix(in srgb, var(--pf-warning) 36%, var(--pf-border));
+  background: color-mix(in srgb, var(--pf-warning) 9%, var(--pf-surface));
+  color: var(--pf-text);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.pf-settings-scope .pf-set-kernel-alert.pf-is-hidden,
+.pf-settings-scope .pf-set-kernel-alert[hidden] {
+  display: none;
+}
+
+.pf-settings-scope .pf-set-col-filter {
+  width: 100%;
+  margin-bottom: 6px;
+  font-size: 12px;
+}
+
+.pf-settings-scope .pf-set-col-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 28px;
+  padding: 4px 8px;
+  border-radius: var(--pf-radius-control, 6px);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.pf-settings-scope .pf-set-col-item:hover {
+  background: var(--pf-hover);
+}
+
+.pf-settings-scope .pf-set-col-item.is-nested .pf-set-col-name {
+  color: var(--pf-text-muted);
+}
+
+.pf-settings-scope .pf-set-col-count {
+  font-size: 12px;
+  color: var(--pf-text-subtle);
+  flex-shrink: 0;
+}
+
+.pf-settings-scope .pf-set-disclosure-body .pf-settings-page-head {
+  display: none;
+}
+
+[data-pf-testid="v21-panel-kernel-storage"] .pf-storage-opt-row:nth-child(2) {
+  display: none;
+}
+
+.paperforge-status-panel .paperforge-paper-header.is-compact {
+  padding: 10px 12px 6px;
+  gap: 4px;
+}
+
+.paperforge-status-panel
+  .paperforge-paper-header.is-compact
+  .paperforge-paper-title {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  font-size: 14px;
+  line-height: 1.4;
+  margin: 0;
+}
+
+.paperforge-status-panel
+  .paperforge-paper-header.is-compact
+  .paperforge-paper-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--pf-text-muted);
+}
+
+.paperforge-status-panel
+  .paperforge-paper-header.is-compact
+  .paperforge-paper-meta-authors,
+.paperforge-status-panel
+  .paperforge-paper-header.is-compact
+  .paperforge-paper-meta-venue,
+.paperforge-status-panel
+  .paperforge-paper-header.is-compact
+  .paperforge-paper-meta-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin: 0;
+  font-size: 12px;
+}
+
+.paperforge-status-panel .paperforge-contextual-btn.is-icon-only {
+  width: 28px;
+  min-width: 28px;
+  height: 28px;
+  padding: 0;
+  justify-content: center;
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--pf-text-muted);
+}
+
+.paperforge-status-panel .paperforge-contextual-btn.is-icon-only:hover {
+  background: var(--pf-hover);
+  border-color: var(--pf-border);
+  color: var(--pf-text);
+}
+
+.paperforge-status-panel .pf-lib-row-unread {
+  font-size: 12px;
+  color: var(--pf-text-subtle);
+}
+
+.pf-living-memory-facet-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-height: 24px;
+}
+
+.pf-living-memory-facet-label {
+  min-width: 0;
+  flex: 1 1 auto;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--pf-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pf-living-memory-facet-meta.pf-hover-end-slot {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-shrink: 0;
+  min-width: 72px;
+  height: 24px;
+}
+
+.pf-living-memory-facet-meta.pf-hover-end-slot .pf-hover-end-rest {
+  font-size: 12px;
+  color: var(--pf-text-subtle);
+  white-space: nowrap;
+  transition: opacity var(--pf-motion-micro, 100ms ease);
+}
+
+.pf-living-memory-facet-meta.pf-hover-end-slot .pf-hover-end-actions {
+  position: absolute;
+  inset: 0 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--pf-motion-micro, 100ms ease);
+}
+
+.pf-living-memory-facet:hover .pf-hover-end-slot .pf-hover-end-rest,
+.pf-living-memory-facet:focus-within .pf-hover-end-slot .pf-hover-end-rest {
+  opacity: 0;
+}
+
+.pf-living-memory-facet:hover .pf-hover-end-slot .pf-hover-end-actions,
+.pf-living-memory-facet:focus-within .pf-hover-end-slot .pf-hover-end-actions {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.pf-living-memory-action-btn.is-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  min-width: 22px;
+  padding: 0;
+  border-radius: var(--pf-radius-control, 6px);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--pf-text-muted);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.pf-living-memory-action-btn.is-icon:hover {
+  background: var(--pf-hover);
+  border-color: var(--pf-border);
+  color: var(--pf-text);
+}
+
+.pf-living-memory-action-btn.is-icon.pf-living-memory-action-btn--danger:hover {
+  color: var(--pf-danger);
+}
+
+button.pf-wikilink-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: auto;
+  min-height: 20px;
+  padding: 0 6px;
+  margin: 0 2px;
+  border-radius: var(--pf-radius-control, 6px);
+  border: 1px solid var(--pf-border);
+  background: var(--pf-elevated);
+  color: var(--pf-text);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.45;
+  vertical-align: baseline;
+  cursor: pointer;
+  box-shadow: none;
+  transition:
+    background var(--pf-motion-micro, 100ms ease),
+    border-color var(--pf-motion-micro, 100ms ease);
+}
+
+button.pf-wikilink-pill:hover {
+  background: var(--pf-hover);
+  border-color: var(--pf-border-strong);
+}
+
+body.theme-dark .pf-companion-fig-thumb {
+  background: #0b0c0e;
+  border-color: rgba(255, 255, 255, 0.08);
+}
+
+body.theme-dark .pf-companion-fig-img {
+  opacity: 0.86;
+  transition: opacity 150ms ease;
+}
+
+body.theme-dark .pf-companion-fig-card:hover .pf-companion-fig-img,
+body.theme-dark .pf-companion-fig-img:hover {
+  opacity: 1;
+}
+
+.pf-base-view-root .pf-base-meta,
+.pf-base-view-root .pf-base-sub,
+.pf-base-view-root .pf-base-quartile-pill,
+.paperforge-status-panel .pf-badge-outline,
+.paperforge-status-panel .pf-companion-lens-chip,
+.paperforge-status-panel .pf-companion-ann-meta,
+.paperforge-status-panel .pf-companion-fig-caption,
+.paperforge-status-panel .pf-companion-fig-page,
+.paperforge-status-panel .pf-companion-fig-tag,
+.paperforge-status-panel .paperforge-next-step-label,
+.paperforge-status-panel .paperforge-next-step-text,
+.pf-settings-scope .pf-set-row-desc,
+.pf-settings-scope .pf-set-section-meta,
+.pf-settings-scope .pf-set-note,
+.pf-orb-root .pf-orb-morph-meta,
+.pf-orb-root .pf-orb-morph-footer,
+.pf-orb-root .pf-orb-popover-sub {
+  font-size: 12px;
+}
+
+.pf-orb-root .pf-orb-halo-idle {
+  animation: none;
+  stroke: var(--pf-border-strong, rgba(128, 128, 138, 0.28));
+}
+
+.pf-orb-root.is-busy .pf-orb-halo-idle {
+  animation: pf-orb-breathe 2.4s ease-in-out infinite;
+}
+
+.pf-orb-root .pf-orb-btn {
+  background: var(--pf-glass-bg, var(--pf-surface));
+  border-color: var(--pf-glass-border, var(--pf-border));
+  color: var(--pf-text);
+}
+
+.pf-orb-root .pf-orb-peek-text,
+.pf-orb-root .pf-orb-tool-tip,
+.pf-orb-root .pf-orb-fetch-row-stage,
+.pf-orb-root .pf-orb-fetch-col-label,
+.pf-orb-root .pf-orb-empty {
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.pf-orb-webvpn-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px;
+  border-radius: var(--radius-s, 6px);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.4;
+}
+
+.pf-orb-webvpn-badge.is-warning {
+  background: color-mix(in srgb, var(--pf-warning, #c87010) 14%, transparent);
+  color: var(--pf-warning, #c87010);
+  border: 1px solid
+    color-mix(in srgb, var(--pf-warning, #c87010) 34%, transparent);
+}
+
+.pf-orb-root button.pf-orb-webvpn-login-btn {
+  padding: 1px 6px;
+  border-radius: var(--radius-s, 4px);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--pf-warning, #c87010);
+  background: color-mix(in srgb, var(--pf-warning, #c87010) 12%, transparent);
+  border: 1px solid
+    color-mix(in srgb, var(--pf-warning, #c87010) 38%, transparent);
+  cursor: pointer;
+}
+
+.pf-orb-root button.pf-orb-webvpn-login-btn:hover {
+  background: color-mix(in srgb, var(--pf-warning, #c87010) 22%, transparent);
+}
+
+.pf-orb-root .pf-orb-morph-wrap {
+  animation: pf-orb-morph-in 95ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.pf-orb-root.is-morph-closing .pf-orb-morph-wrap {
+  animation: pf-orb-morph-out 75ms cubic-bezier(0.4, 0, 1, 1) both;
+}
+
+.pf-orb-root .pf-orb-morph-results {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.pf-orb-root .pf-orb-morph-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.pf-orb-root .pf-orb-morph-footer {
+  flex-shrink: 0;
+  font-size: 12px;
+  line-height: 1.4;
+  padding: 6px 12px;
+}
+
+.pf-orb-root .pf-orb-morph-meta,
+.pf-orb-root .pf-orb-morph-snippet,
+.pf-orb-root .pf-orb-morph-badge {
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.pf-pdf-view {
+  container-type: inline-size;
+  container-name: pf-pdf;
+}
+
+.pf-pdf-view .pf-pdf-toolbar {
+  height: 40px;
+  min-height: 40px;
+  flex-wrap: nowrap;
+  gap: 8px;
+  overflow: hidden;
+}
+
+.pf-pdf-mode-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--button-radius, 7px);
+  background: var(--pf-elevated, var(--background-secondary));
+  border: 1px solid var(--pf-border, var(--background-modifier-border));
+  flex-shrink: 0;
+}
+
+.pf-pdf-view button.pf-pdf-mode-pill-btn {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--pf-text-muted, var(--text-muted));
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: calc(var(--button-radius, 7px) - 2px);
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background-color 110ms ease,
+    color 110ms ease,
+    border-color 110ms ease;
+}
+
+.pf-pdf-view button.pf-pdf-mode-pill-btn:hover {
+  color: var(--pf-text, var(--text-normal));
+  background: var(--pf-hover, var(--background-modifier-hover));
+}
+
+.pf-pdf-view button.pf-pdf-mode-pill-btn.is-active {
+  background: var(--pf-surface, var(--background-primary));
+  color: var(--pf-text, var(--text-normal));
+  border-color: var(--pf-border-strong, var(--background-modifier-border));
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+}
+
+.pf-pdf-reconstruct-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.pf-pdf-recon-seg,
+.pf-pdf-recon-font-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--button-radius, 7px);
+  background: var(--pf-elevated, var(--background-secondary));
+  border: 1px solid var(--pf-border, var(--background-modifier-border));
+}
+
+.pf-pdf-view button.pf-pdf-recon-seg-btn,
+.pf-pdf-view button.pf-pdf-recon-font-btn {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--pf-text-muted, var(--text-muted));
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  height: 24px;
+  padding: 0 7px;
+  border-radius: calc(var(--button-radius, 7px) - 2px);
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background-color 110ms ease,
+    color 110ms ease;
+}
+
+.pf-pdf-view button.pf-pdf-recon-seg-btn:hover,
+.pf-pdf-view button.pf-pdf-recon-font-btn:hover {
+  color: var(--pf-text, var(--text-normal));
+  background: var(--pf-hover, var(--background-modifier-hover));
+}
+
+.pf-pdf-view button.pf-pdf-recon-seg-btn.is-active {
+  background: var(--pf-surface, var(--background-primary));
+  color: var(--pf-text, var(--text-normal));
+  border-color: var(--pf-border-strong, var(--background-modifier-border));
+  font-weight: 600;
+}
+
+.pf-pdf-recon-font-val {
+  font-size: 12px;
+  color: var(--pf-text-muted, var(--text-muted));
+  padding: 0 4px;
+  min-width: 34px;
+  text-align: center;
+}
+
+.pf-pdf-view .pf-pdf-toolbar button.pf-pdf-ai-toggle-btn,
+.pf-pdf-view .pf-pdf-toolbar button.pf-pdf-ai-toggle-btn.is-active {
+  box-shadow: none;
+  color: var(--pf-text-muted, var(--text-muted));
+  background: transparent;
+  border-color: transparent;
+}
+
+.pf-pdf-view .pf-pdf-toolbar button.pf-pdf-ai-toggle-btn.is-active {
+  color: var(--pf-text, var(--text-normal));
+  background: var(--pf-elevated, var(--background-secondary));
+  border-color: var(--pf-border-strong, var(--background-modifier-border));
+}
+
+.pf-pdf-view .pf-pdf-toolbar button.pf-pdf-ai-toggle-btn:hover {
+  color: var(--pf-text, var(--text-normal));
+  background: var(--pf-hover, var(--background-modifier-hover));
+}
+
+@container pf-pdf (max-width: 880px) {
+  .pf-pdf-view .pf-pdf-doc-title {
+    max-width: 110px;
+  }
+  .pf-pdf-view .pf-pdf-theme-btn-label {
+    display: none;
+  }
+  .pf-pdf-view .pf-pdf-search-wrap {
+    max-width: 128px;
+  }
+}
+
+@container pf-pdf (max-width: 740px) {
+  .pf-pdf-view .pf-pdf-doc-title {
+    display: none;
+  }
+  .pf-pdf-view .pf-pdf-toolbar {
+    gap: 4px;
+    padding-left: 6px;
+    padding-right: 6px;
+  }
+  .pf-pdf-view button.pf-pdf-mode-pill-btn {
+    padding: 0 6px;
+  }
+  .pf-pdf-view .pf-pdf-search-wrap {
+    max-width: 96px;
+  }
+  .pf-pdf-view .pf-pdf-zoom-label {
+    display: none;
+  }
+}
+
+.pf-pdf-view .pf-pdf-ann-card .pf-pdf-ann-card-actions.pf-hover-end-slot {
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 4px;
+  min-height: 26px;
+  opacity: 0;
+  pointer-events: none;
+  overflow: hidden;
+  transition: opacity 110ms ease;
+}
+
+.pf-pdf-view .pf-pdf-ann-card:hover .pf-pdf-ann-card-actions.pf-hover-end-slot,
+.pf-pdf-view
+  .pf-pdf-ann-card:focus-within
+  .pf-pdf-ann-card-actions.pf-hover-end-slot {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.pf-pdf-view .pf-pdf-ann-card-actions.pf-hover-end-slot .pf-btn {
+  font-size: 12px;
+  padding: 2px 6px;
+  white-space: nowrap;
+  flex-shrink: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pf-pdf-view .pf-pdf-ann-card-actions.pf-hover-end-slot .pf-pdf-ann-del-btn {
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+.pf-reconstruct-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: var(--radius-m, 10px);
+  background: var(--pf-glass-panel, var(--pf-surface));
+  border: 1px solid var(--pf-glass-border, var(--pf-border-strong));
+  box-shadow: var(--pf-shadow-float, 0 8px 24px rgba(0, 0, 0, 0.16));
+  transform: translateX(-50%);
+  z-index: 40;
+}
+
+.pf-reconstruct-bar-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: nowrap;
+}
+
+.pf-reconstruct-bar button.pf-reconstruct-swatch.is-purple {
+  background: #d8b4fe;
+}
+
+.pf-reconstruct-bar-sep {
+  width: 1px;
+  height: 16px;
+  background: var(--pf-border-strong, var(--background-modifier-border));
+  margin: 0 2px;
+  flex-shrink: 0;
+}
+
+.pf-reconstruct-bar button.pf-reconstruct-tool-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--radius-s, 6px);
+  background: transparent;
+  color: var(--pf-text-muted, var(--text-muted));
+  cursor: pointer;
+  transition:
+    background-color 110ms ease,
+    color 110ms ease;
+}
+
+.pf-reconstruct-bar button.pf-reconstruct-tool-btn:hover {
+  background: var(--pf-hover, var(--background-modifier-hover));
+  color: var(--pf-text, var(--text-normal));
+}
+
+.pf-reconstruct-note-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-top: 4px;
+  border-top: 1px solid var(--pf-border, var(--background-modifier-border));
+}
+
+.pf-reconstruct-note-input {
+  flex: 1 1 auto;
+  min-width: 170px;
+  height: 28px;
+  padding: 0 8px;
+  font-size: 12px;
+  border-radius: var(--input-radius, 6px);
+  border: 1px solid var(--pf-border-strong, var(--background-modifier-border));
+  background: var(--pf-surface, var(--background-primary));
+  color: var(--pf-text, var(--text-normal));
+}
+
+.pf-reconstruct-note-save {
+  height: 28px;
+  padding: 0 10px;
+  font-size: 12px;
+  font-weight: 500;
+  border-radius: var(--button-radius, 6px);
+  border: 1px solid transparent;
+  background: var(--pf-accent, #18181b);
+  color: var(--pf-accent-fg, #ffffff);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.pf-reconstruct-lightbox {
+  position: absolute;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  background: #0b0c0e;
+  color: #f4f4f5;
+}
+
+.pf-reconstruct-lightbox-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 16px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  flex-shrink: 0;
+}
+
+.pf-reconstruct-lightbox-caption {
+  font-size: 12px;
+  color: #d4d4d8;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pf-reconstruct-lightbox-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.pf-reconstruct-lightbox-zoom {
+  font-size: 12px;
+  color: #a1a1aa;
+  min-width: 40px;
+  text-align: center;
+}
+
+button.pf-reconstruct-lightbox-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.06);
+  color: #f4f4f5;
+  cursor: pointer;
+  transition: background-color 110ms ease;
+}
+
+button.pf-reconstruct-lightbox-btn:hover {
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.pf-reconstruct-lightbox-stage {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+
+.pf-reconstruct-lightbox-img {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  cursor: zoom-in;
+  transform-origin: center center;
+  transition: transform 140ms ease;
+}
+
+.pf-reconstruct-lightbox-img.is-zoomed {
+  cursor: zoom-out;
+}
+
+.pf-base-view-root {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  padding: 0;
+  min-height: 0;
+  height: 100%;
+  background: var(--pf-canvas, var(--background-primary));
+  color: var(--pf-text, var(--text-normal));
+  container-type: inline-size;
+  container-name: pf-base-root;
+}
+
+.pf-base-workbench {
+  flex: 1 1 auto;
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+  position: relative;
+}
+
+.pf-org-sidebar {
+  width: 224px;
+  flex: 0 0 224px;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--pf-elevated, var(--background-secondary));
+  border-right: 1px solid var(--pf-border);
+  overflow: hidden;
+}
+
+.pf-org-sidebar.is-collapsed {
+  display: none;
+}
+
+.pf-org-sidebar-header {
+  height: 48px;
+  padding: 0 10px 0 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  border-bottom: 1px solid var(--pf-border);
+  flex-shrink: 0;
+}
+
+.pf-org-sidebar-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--pf-text);
+  letter-spacing: -0.01em;
+}
+
+.pf-org-sidebar-scroll {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: 12px 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.pf-org-section {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.pf-org-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 2px 6px 6px;
+}
+
+.pf-org-section-label-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.pf-org-section-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--pf-text-muted);
+}
+
+.pf-org-readonly-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 4px;
+  background: var(--pf-surface);
+  border: 1px solid var(--pf-border);
+  color: var(--pf-text-muted);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+}
+
+.pf-org-tree-row {
+  position: relative;
+  min-height: 30px;
+  padding: 0 8px 0 6px;
+  border-radius: 6px;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12.5px;
+  color: var(--pf-text-muted);
+  cursor: pointer;
+  user-select: none;
+  transition:
+    background-color var(--pf-motion-micro, 110ms ease),
+    color var(--pf-motion-micro, 110ms ease);
+}
+
+.pf-org-tree-row:hover {
+  background: var(--pf-hover, rgba(128, 128, 128, 0.08));
+  color: var(--pf-text);
+}
+
+.pf-org-tree-row.is-active {
+  background: var(--pf-accent-soft, rgba(24, 24, 27, 0.08));
+  color: var(--pf-text);
+  font-weight: 600;
+}
+
+.pf-org-tree-row.is-empty {
+  opacity: 0.78;
+}
+
+.pf-org-tree-chev {
+  width: 16px;
+  height: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--pf-text-muted);
+  flex-shrink: 0;
+  border: none;
+  background: transparent;
+  padding: 0;
+  cursor: pointer;
+}
+
+.pf-org-tree-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  margin: 0 4px;
+  border: 1.5px solid var(--pf-text-muted);
+  background: transparent;
+}
+
+.pf-org-tree-row.is-active .pf-org-tree-dot {
+  background: var(--pf-accent, var(--pf-text));
+  border-color: var(--pf-accent, var(--pf-text));
+}
+
+.pf-org-tree-dot.is-amber {
+  background: var(--pf-warning, #c87010);
+  border-color: var(--pf-warning, #c87010);
+}
+
+.pf-org-tree-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pf-org-tree-count {
+  font-size: 12px;
+  color: var(--pf-text-muted);
+  flex-shrink: 0;
+  margin-left: 4px;
+}
+
+.pf-org-tree-count.is-amber {
+  color: var(--pf-warning, #c87010);
+  font-weight: 600;
+}
+
+.pf-org-tree-more {
+  opacity: 0;
+  width: 20px;
+  height: 20px;
+  min-width: 20px;
+  min-height: 20px;
+  padding: 0;
+  margin-left: 2px;
+  flex-shrink: 0;
+}
+
+.pf-org-tree-row:hover .pf-org-tree-more,
+.pf-org-tree-row:focus-within .pf-org-tree-more {
+  opacity: 1;
+}
+
+.pf-org-inline-form {
+  padding: 2px 6px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.pf-org-inline-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--pf-accent, var(--pf-border-strong));
+  background: var(--pf-surface);
+  color: var(--pf-text);
+  font-size: 12.5px;
+}
+
+.pf-org-frontmatter-note {
+  margin: 6px 4px 0;
+  padding: 7px 9px;
+  border-radius: 6px;
+  background: var(--pf-surface);
+  border: 1px solid var(--pf-border);
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  font-size: 12px;
+  line-height: 1.42;
+  color: var(--pf-text-muted);
+}
+
+.pf-org-divider {
+  height: 1px;
+  background: var(--pf-border);
+  margin: 2px 6px;
+  flex-shrink: 0;
+}
+
+.pf-org-sidebar-footer {
+  border-top: 1px solid var(--pf-border);
+  padding: 8px 8px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.pf-org-smart-row {
+  height: 30px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: none;
+  background: transparent;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--pf-text-muted);
+  text-align: left;
+  cursor: pointer;
+  width: 100%;
+  transition:
+    background-color var(--pf-motion-micro, 110ms ease),
+    color var(--pf-motion-micro, 110ms ease);
+}
+
+.pf-org-smart-row:hover {
+  background: var(--pf-hover, rgba(128, 128, 128, 0.08));
+  color: var(--pf-text);
+}
+
+.pf-org-smart-row.is-active {
+  background: var(--pf-accent-soft, rgba(24, 24, 27, 0.08));
+  color: var(--pf-text);
+  font-weight: 600;
+}
+
+.pf-org-main-pane {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  background: var(--pf-canvas, var(--background-primary));
+  container-type: inline-size;
+  container-name: pf-main;
+}
+
+.pf-base-filter-slot {
+  flex-shrink: 0;
+}
+
+.pf-base-view-root .pf-base-filter-bar {
+  min-height: 48px;
+  padding: 8px 16px;
+  border: none;
+  border-bottom: 1px solid var(--pf-border);
+  border-radius: 0;
+  background: var(--pf-canvas, var(--background-primary));
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.pf-topbar-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.pf-topbar-breadcrumb {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 13px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.pf-bc-parent {
+  color: var(--pf-text-muted);
+}
+
+.pf-bc-sep {
+  color: var(--pf-text-subtle, var(--pf-text-muted));
+  font-size: 12px;
+}
+
+.pf-bc-current {
+  color: var(--pf-text);
+  font-weight: 600;
+}
+
+.pf-bc-count {
+  font-size: 12px;
+  color: var(--pf-text-muted);
+}
+
+.pf-topbar-vsep {
+  width: 1px;
+  height: 16px;
+  background: var(--pf-border);
+  flex-shrink: 0;
+}
+
+.pf-topbar-chips {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.pf-base-view-root button.pf-topbar-chip {
+  height: 24px;
+  min-height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid var(--pf-border);
+  background: transparent;
+  color: var(--pf-text-muted);
+  font-size: 12px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  cursor: pointer;
+  box-shadow: none;
+}
+
+.pf-base-view-root button.pf-topbar-chip:hover {
+  color: var(--pf-text);
+  border-color: var(--pf-border-strong, var(--pf-border));
+}
+
+.pf-base-view-root button.pf-topbar-chip.is-active {
+  background: var(--pf-accent-soft, rgba(24, 24, 27, 0.08));
+  border-color: var(--pf-border-strong, var(--pf-accent));
+  color: var(--pf-text);
+  font-weight: 600;
+}
+
+.pf-base-kit-inline {
+  display: inline-flex;
+  align-items: center;
+}
+
+.pf-base-kit-inline .pf-kit-filterbar {
+  display: inline-flex;
+  flex-direction: row;
+  gap: 0;
+}
+
+.pf-base-kit-inline .pf-kit-filterbar-main {
+  padding: 0;
+  border: none;
+  background: transparent;
+  box-shadow: none;
+  gap: 0;
+}
+
+.pf-base-kit-inline .pf-kit-filterbar-picker-wrap > button {
+  height: 24px;
+  min-height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  font-size: 12px;
+}
+
+.pf-topbar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.pf-seg-control {
+  height: 30px;
+  padding: 2px;
+  border-radius: 10px;
+  background: var(--pf-elevated, var(--background-secondary));
+  box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.08);
+  border: 1px solid var(--pf-border);
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.pf-base-view-root button.pf-seg-item {
+  height: 24px;
+  min-height: 24px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: none;
+  background: transparent;
+  color: var(--pf-text-muted);
+  font-size: 12px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+  cursor: pointer;
+  box-shadow: none;
+}
+
+.pf-base-view-root button.pf-seg-item.is-active {
+  background: var(--pf-surface, var(--background-primary));
+  color: var(--pf-text);
+  font-weight: 600;
+  box-shadow:
+    0 1px 2px rgba(15, 23, 42, 0.1),
+    0 0 0 1px var(--pf-border);
+}
+
+.pf-search-well {
+  width: 204px;
+  height: 30px;
+  padding: 0 8px;
+  border-radius: 10px;
+  background: var(--pf-elevated, var(--background-secondary));
+  box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.08);
+  border: 1px solid var(--pf-border);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--pf-text-muted);
+}
+
+.pf-base-view-root .pf-search-well .pf-base-filter-search {
+  flex: 1 1 auto;
+  min-width: 0;
+  width: 100%;
+  max-width: none;
+  height: 26px;
+  min-height: 26px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--pf-text);
+  font-size: 12.5px;
+  box-shadow: none;
+}
+
+.pf-active-filter-pills {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 16px;
+  border-bottom: 1px solid var(--pf-border);
+  background: var(--pf-elevated, var(--background-secondary));
+}
+
+.pf-active-filter-pills:empty {
+  display: none;
+}
+
+.pf-if-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 6px;
+  background: var(--pf-elevated);
+  border: 1px solid var(--pf-border);
+  color: var(--pf-text);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  line-height: 1;
+}
+
+.pf-if-pill.is-top {
+  background: color-mix(in srgb, var(--pf-warning, #c87010) 11%, transparent);
+  border-color: color-mix(in srgb, var(--pf-warning, #c87010) 28%, transparent);
+}
+
+.pf-if-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--pf-warning, #c87010);
+  flex-shrink: 0;
+}
+
+.pf-if-sep {
+  color: var(--pf-text-muted);
+}
+
+.pf-if-pill .pf-base-quartile-pill {
+  border: none;
+  background: transparent;
+  padding: 0;
+  height: auto;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--pf-text-muted);
+}
+
+.pf-if-pill.is-top .pf-base-quartile-pill {
+  color: var(--pf-warning, #c87010);
+}
+
+.pf-proj-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  overflow: hidden;
+}
+
+.pf-proj-tag {
+  display: inline-flex;
+  align-items: center;
+  height: 21px;
+  padding: 0 7px;
+  border-radius: 6px;
+  background: var(--pf-elevated);
+  border: 1px solid var(--pf-border);
+  color: var(--pf-text-muted);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  max-width: 96px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pf-base-compact-sub {
+  display: none;
+  font-size: 12px;
+  color: var(--pf-text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pf-base-cards-wrap {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px 20px 80px;
+}
+
+.pf-card-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.pf-paper-card {
+  background: var(--pf-surface, var(--background-primary));
+  border: 1px solid var(--pf-border);
+  border-radius: 10px;
+  padding: 14px 16px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  position: relative;
+  transition:
+    border-color var(--pf-motion-micro, 110ms ease),
+    box-shadow var(--pf-motion-micro, 110ms ease);
+}
+
+.pf-paper-card:hover {
+  border-color: var(--pf-border-strong, var(--pf-accent));
+  box-shadow: var(--pf-shadow-float, 0 6px 20px rgba(15, 23, 42, 0.08));
+}
+
+.pf-paper-card.is-selected {
+  border-color: var(--pf-accent);
+  background: color-mix(in srgb, var(--pf-accent) 4%, var(--pf-surface));
+}
+
+.pf-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.pf-card-top-left {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.pf-card-meta-line {
+  font-size: 12px;
+  color: var(--pf-text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pf-card-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.42;
+  color: var(--pf-text);
+  text-decoration: none;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  min-height: 38px;
+  cursor: pointer;
+}
+
+.pf-card-title:hover {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.pf-card-snippet {
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--pf-text-muted);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  min-height: 37px;
+}
+
+.pf-card-footer {
+  margin-top: 2px;
+  padding-top: 9px;
+  border-top: 1px solid var(--pf-border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 34px;
+}
+
+.pf-card-footer-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.pf-card-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--pf-text-muted);
+  white-space: nowrap;
+}
+
+.pf-card-status.is-amber {
+  color: var(--pf-warning, #c87010);
+  font-weight: 500;
+}
+
+.pf-card-status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--pf-success, #16a34a);
+  flex-shrink: 0;
+}
+
+.pf-card-status-dot.is-muted {
+  background: var(--pf-text-muted);
+}
+
+.pf-card-status-dot.is-amber {
+  background: var(--pf-warning, #c87010);
+}
+
+.pf-card-end-slot {
+  position: relative;
+  height: 26px;
+  min-width: 176px;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-shrink: 0;
+}
+
+.pf-card-end-rest {
+  font-size: 12px;
+  color: var(--pf-text-muted);
+  white-space: nowrap;
+  transition: opacity var(--pf-motion-micro, 110ms ease);
+}
+
+.pf-card-hover-actions {
+  position: absolute;
+  right: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--pf-motion-micro, 110ms ease);
+}
+
+.pf-paper-card:hover .pf-card-end-rest,
+.pf-paper-card:focus-within .pf-card-end-rest {
+  opacity: 0;
+}
+
+.pf-paper-card:hover .pf-card-hover-actions,
+.pf-paper-card:focus-within .pf-card-hover-actions {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.pf-base-view-root button.pf-card-act-btn {
+  height: 25px;
+  min-height: 25px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--pf-border);
+  background: var(--pf-surface);
+  color: var(--pf-text);
+  font-size: 12px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.pf-base-view-root button.pf-card-act-btn.is-primary {
+  background: var(--pf-accent);
+  border-color: var(--pf-accent);
+  color: var(--pf-accent-fg, #ffffff);
+}
+
+.pf-base-selection-slot {
+  position: absolute;
+  left: 50%;
+  bottom: 16px;
+  transform: translateX(-50%);
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  pointer-events: none;
+}
+
+.pf-base-selection-slot:empty {
+  display: none;
+}
+
+.pf-dock-popover {
+  pointer-events: auto;
+  width: 304px;
+  margin-bottom: 8px;
+  padding: 6px;
+  border-radius: 12px;
+  background: var(--pf-glass-panel, var(--pf-surface));
+  backdrop-filter: blur(22px) saturate(150%);
+  border: 1px solid var(--pf-glass-border, var(--pf-border));
+  box-shadow: var(--pf-shadow-float, 0 16px 40px rgba(15, 23, 42, 0.16));
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.pf-dock-pop-head {
+  padding: 4px 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--pf-text-muted);
+}
+
+.pf-dock-pop-list {
+  max-height: 210px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.pf-dock-pop-item {
+  height: 30px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: none;
+  background: transparent;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--pf-text);
+  cursor: pointer;
+  width: 100%;
+  text-align: left;
+}
+
+.pf-dock-pop-item:hover {
+  background: var(--pf-hover, rgba(128, 128, 128, 0.1));
+}
+
+.pf-dock-pop-item.is-amber {
+  color: var(--pf-warning, #c87010);
+  font-weight: 500;
+}
+
+.pf-dock-pop-count {
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--pf-text-muted);
+}
+
+.pf-dock-pop-create {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px 2px;
+}
+
+.pf-dock-pop-create input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--pf-border);
+  background: var(--pf-surface);
+  color: var(--pf-text);
+  font-size: 12px;
+}
+
+.pf-dock-pop-hint {
+  margin-top: 2px;
+  padding: 5px 8px 3px;
+  border-top: 1px solid var(--pf-border);
+  font-size: 12px;
+  color: var(--pf-text-muted);
+}
+
+.pf-base-view-root .pf-base-selection-bar.pf-floating-dock {
+  pointer-events: auto;
+  height: 46px;
+  padding: 5px 6px 5px 14px;
+  border-radius: 14px;
+  background: var(--pf-glass-bg, var(--pf-surface));
+  backdrop-filter: blur(22px) saturate(160%);
+  border: 1px solid var(--pf-glass-border, var(--pf-border));
+  box-shadow: var(--pf-shadow-float, 0 12px 32px rgba(15, 23, 42, 0.14));
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+}
+
+.pf-dock-count {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--pf-text);
+  padding-right: 4px;
+  white-space: nowrap;
+}
+
+.pf-dock-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--pf-accent, var(--pf-text));
+}
+
+.pf-dock-sep {
+  width: 1px;
+  height: 18px;
+  background: var(--pf-border);
+  margin: 0 2px;
+}
+
+.pf-base-view-root button.pf-dock-btn {
+  height: 34px;
+  min-height: 34px;
+  padding: 0 11px;
+  border-radius: 10px;
+  border: none;
+  background: transparent;
+  color: var(--pf-text);
+  font-size: 12.5px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.pf-base-view-root button.pf-dock-btn:hover {
+  background: var(--pf-hover, rgba(128, 128, 128, 0.1));
+}
+
+.pf-base-view-root button.pf-dock-btn.is-active {
+  background: var(--pf-accent);
+  color: var(--pf-accent-fg, #ffffff);
+  font-weight: 600;
+}
+
+.pf-base-view-root button.pf-dock-btn.is-amber {
+  color: var(--pf-warning, #c87010);
+  font-weight: 600;
+}
+
+.pf-sidepeek-copy-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.pf-sidepeek-pdf-picker {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 12px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--pf-border);
+  background: var(--pf-elevated);
+}
+
+.pf-sidepeek-pdf-picker select {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 26px;
+  font-size: 12px;
+}
+
+.pf-sidepeek-abstract {
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--pf-border);
+  background: var(--pf-surface);
+}
+
+.pf-sidepeek-abstract-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--pf-text-muted);
+  margin-bottom: 5px;
+}
+
+.pf-sidepeek-abstract-body {
+  font-size: 12.5px;
+  line-height: 1.56;
+  color: var(--pf-text);
+}
+
+@container pf-main (max-width: 680px) {
+  .pf-card-grid {
+    grid-template-columns: 1fr;
+  }
+  .pf-search-well {
+    width: 156px;
+  }
+}
+
+@container pf-base-root (max-width: 720px) {
+  .pf-org-sidebar {
+    width: 196px;
+    flex-basis: 196px;
+  }
+}
+
+@container pf-main (max-width: 540px) {
+  .pf-base-view-root .pf-base-filter-bar {
+    padding: 6px 10px;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .pf-topbar-vsep,
+  .pf-topbar-chips > button.pf-topbar-chip {
+    display: none;
+  }
+  .pf-search-well {
+    width: 132px;
+  }
+  .pf-base-table {
+    min-width: 0;
+    width: 100%;
+  }
+  .pf-base-table
+    th:not(.pf-base-col-check):not(.pf-base-th-title):not(
+      .pf-base-th-file-name
+    ):not(.pf-base-th-ocr_status),
+  .pf-base-table
+    td:not(.pf-base-cell-check):not(.pf-base-cell-title):not(
+      .pf-base-cell-file-name
+    ):not(.pf-base-cell-ocr_status) {
+    display: none;
+  }
+  .pf-base-table td.pf-base-cell-title,
+  .pf-base-table td.pf-base-cell-file-name {
+    height: auto;
+    padding: 7px 8px;
+    white-space: normal;
+  }
+  .pf-base-compact-sub {
+    display: block;
+    margin-top: 2px;
+  }
+  .pf-base-table-wrap {
+    overflow-x: hidden;
+  }
+}
+
 .pf-is-hidden {
   display: none;
 }

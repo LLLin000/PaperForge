@@ -166,3 +166,56 @@ python scripts/dev/render_obsidian_ui_docs.py
 1. **默认同步 Obsidian 主题与三档原生圆角**：`ui_theme_mode` 默认设为 `obsidian`（自动对齐当前 Obsidian 主题配色及 `--input-radius` / `--button-radius` / `--radius-s/m/l` / `--modal-radius`），同时保留 `asterlab`（纯净白纸 `#ffffff` / 深空曜石 `#111215` + `#6c5ce7`）与 `warm`（经典暖纸 `#f7f6f3` / `#171614`）两套显式预设。
 2. **Liquid Glass 浅透 / 深烟熏双通道材质（严禁 Glass-on-Glass）**：仅在顶栏工具条与悬浮气泡（`.pf-pdf-toolbar`、`.pf-base-selection-bar`、`.pf-pdf-highlight-dropdown`、`.pf-pdf-popover`）开启毛玻璃折射 + 顶部内高光白边；Dark 模式采用 `rgba(20, 22, 28, 0.86/0.92)` 烟熏清透遮罩而非抬灰白雾；侧栏卡片（Anti-XP-Box 去重框）与 Dark 弹窗保持纯实底，设置面板支持一键开关（`ui_liquid_glass`）。
 3. **四档物理微动效与无障碍降级**：覆盖按钮按压微缩 `scale(0.97)`（`100ms`）、选区条与活动条平滑托出（`160ms`）、悬浮下拉面板微弹展开（`220ms`）及空保存/校验拒绝轻晃 `.pf-nudge`（`±5px`），并同时尊重 `prefers-reduced-motion` 与设置开关（`reduce_motion`）。
+
+---
+
+## 9. AsterLab C1 演进、混合原生规范与 Dedicated Literature Organizer（v2.1）
+
+基于两轮 6 角色 7 天真实科研压力测试与 AsterLab L1–L5 工艺对齐，PaperForge 在 v2.1 确立了以下不可回退的 UI/UX 设计宪法：
+
+### 9.1 混合原生原则（Hybrid Native Rule）
+
+- **底层深度拥抱 Obsidian 原生契约**：基于官方 `registerBasesView`、`.base` 配置、YAML Properties、`hover-link`、原生 `Menu` 与 `pf-theme-obsidian` 宿主 `--interactive-accent` / 圆角变量构建，与用户自有主题无缝融合。
+- **高价值科研交互坚持自研最优控件**：当原生控件不足以支撑高频科研工作流时，**坚定保留并优化自有交互组件**——例如自研凹槽式 `[表格 | 卡片]` 视图切换器、左侧可折叠 `224px` 课题整理树、底部悬浮选择操作坞（Bottom Floating Selection Dock）与筛查级 SidePeek 抽屉，绝不为了“纯原生”而降级科研效率。
+
+### 9.2 AsterLab C1 精密科研工艺准则
+
+1. **90/10 单色石墨 + 仪表琥珀（Monochrome Graphite + Instrument Amber）**：`pf-theme-asterlab` 升级为单色石墨主色（Light `#18181b` / Dark `#f4f4f5`）+ 仪表琥珀告警色（Light `#c87010` / Dark `#f0a52b`）；静态 KPI 数字、Q1 标签与非主按钮严禁装饰性紫色；`pf-theme-obsidian` 继续实时继承宿主 `--interactive-accent`。
+2. **L3 零黑话文案预算**：主界面说明 ≤14 个中文字符（直说结果不说原理），严禁在设置顶栏、伴读侧栏或文献库表头暴露 `Rust 内核`、`SQLite`、`daemon`、`MCP`、`done_incomplete`、`os error 10061` 等底层遥测词；所有引擎/目录/MCP 信息统一收口至 Tab 6 **`存储与维护`** 下默认折叠的 **`高级与开发者选项`**。
+3. **全局 `LayerStack` LIFO Escape 与 `ToastQueue`**：`PaperForgePlugin` 统一托管 `layerStack` 与 `toastQueue`（捕获阶段单次注册 `Escape` 监听，跨 popout 窗口生效）。FilterBar 弹窗、SidePeek、底部操作坞弹窗、Floating Orb 扇出/Spotlight、PDF 选区栏/高亮下拉/Lightbox 与 Reconstruct 工具条全部接入 `LayerStack`，确保 **1 次 `Esc` 严格只关闭最顶层 1 个浮层**，并在关闭 Spotlight 后恢复原焦点元素。
+4. **零静息动画单色悬浮球（Zero-Idle Monochrome Orb）**：移除静息态 `3.6s` 无限呼吸动画，仅在后台运行（`.is-busy`）时律动；Spotlight 采用 QuickPalette 极速动效（`95ms in / 75ms out`）并修复 `.pf-reduce-motion .pf-orb-morph-wrap` 降级与底栏 `flex-shrink: 0` 裁切；Fetch 状态分类器严格区分 `NOT_ENTITLED`/`PAYWALLED`/`WEBVPN_EXPIRED` 等失败态，绝不误报 `已写回 Zotero`。
+5. **`HoverEndSlot` 零抖动揭示与 12px 中文可读底线**：`260px` 窄侧栏的记忆维度标题（`pencil`/`list`/`trash-2`）与批注卡片采用 `pf-hover-end-slot` 悬停揭示，杜绝窄列按钮折行成单字竖排；正文与元数据中文标签严格执行 `>= 12px` 底线（`11px` 仅用于极紧凑拉丁键帽）。
+6. **暗房 Lightbox（`#0b0c0e`）与暗色插图柔化**：Reconstruct 与 Companion 暗色模式下插图默认 `opacity: 0.86`（悬停 `1.0`），点击放大进入校准 `#0b0c0e` 暗房 Lightbox（支持 `1x/2x` 缩放与 `Esc` 关闭），消除夜间读图刺眼炫光。
+
+### 9.3 Dedicated Literature Organizer Workbench（`PaperForgeBasesView`）
+
+- **左侧可折叠 `224px` 课题整理树**（折叠态持久化于 `.base` + `localStorage`）：
+  1. **`我的课题`**：支持多级子文件夹（`+` 原地新建、空文件夹显示 `0`、悬停 `⋯` 与右键重命名/新建子文件夹/删除），由统一 `paperforge.db` 驱动，移动文献零向量重建。
+  2. **`Zotero 集合 [只读]`**：层级展示上游 Zotero 集合，严格只读筛选，永不与本地课题冲突。
+  3. **底部智能视图**：`全部文献`、`未归类`、`缺少 PDF`（`>0` 时亮仪表琥珀圆点计数）。
+- **单行冷静筛选条（48px）与双视图模式**：合并冗余双筛选条为单行（左：面包屑 + 纯净 `Q1–Q4` / `1区–4区` / `仅 PDF` 芯片 + `+ 筛选`；右：凹槽 `[表格 | 卡片]` 切换 + 持久化搜索框不丢焦点）；`IF / 分区` 列加宽至 `144px` 完整展示 `29.1 · Q1 · 1区` 且首次点击降序；**卡片视图**基于 `@container` 自适应 2 列 / 1 列（`< 680px`），窄分栏表格在 `@container pf-main (max-width: 540px)` 自动切为 2 行紧凑模式零横向溢出。
+- **底部居中悬浮选择操作坞（Bottom Floating Selection Dock）**：未选中时 `0px` 隐藏；多选后浮出 Liquid Glass 操作坞：
+  - **`[移入课题 ▾]`**：批量勾选课题文件夹（`org.assign`）、原地 `+ 新建课题文件夹…`，并内置 **`补抓缺失 PDF (N)`**（调用 `nativeFetchRun`，Zotero 离线时经 `ToastQueue` 提示本地入库回退）。
+  - **`[导出 ▾]`**：一键导出 **Review Evidence Matrix**（`Citation | Year | Journal (IF / 分区) | Key Methods / Notes | Links`，支持复制 Markdown 或直接新建库内 `.md` 笔记）、UTF-8 BOM RFC-4180 **CSV**、**BibTeX** 与 **`[@citekey]`**。
+  - **`[建立索引]`**：单主按钮按所选文献集合增量派发 `index.run`。
+- **筛查级 SidePeek 抽屉**：直接呈现 **Abstract（`摘要`）**（快照 + 延迟读笔记回退）、**多 PDF 切换器**（`pdf_paths.length > 1`）、一键复制 `[@citekey]` / DOI 以及实时同步的 `记忆维度` 计数。
+
+### 9.4 情境化 PDF / Reconstruct 阅读工具条与阅读手感
+
+- **顶栏单色变形胶囊 `[原文 | 译文 | 并排 | 重构]`**：切至 `重构` 时中右侧工具条自动变形为 `[Zen | 双栏]` + `[中文 | 双语 | 英文]` + `A-/A+`，隐藏冻结的 PDF 专属控件；通过 `@container pf-pdf` 在 `720px` 仍保持单行 `40px` 高度。
+- **Reconstruct 9 工具选区栏对齐**：选区微工具条与 PDF 能力完全对齐（5 色高亮 + 下划线 + 原地批注 + 复制引文 + 问 AI），全部纳入 `LayerStack`。
+- **高效导航与精确暗色护图**：`z` / `Alt+双击` 智能双栏聚焦默认落点左栏（单栏封顶 `<= fitWidth * 1.35`）；`Space`+拖拽 / 中键抓手平移；补齐 `t`（侧栏开关）、`j`/`k`（平滑滚动）、`g`/`G`（首尾页）快捷键；PDF 暗色模式通过 PDF.js `OPS.paintImageXObject` CTM 精确包围盒保护组织染色与荧光原色。
+
+### 9.5 干净笔记纪律（Clean Note Discipline）
+
+- **禁止未经明确请求向用户 `.md` 笔记自动注入研究记忆**：Research Memory 与 Reading Log 保留于侧车/SQLite 并通过 Companion 与搜索消费，不自动污染用户手写文献笔记正文；支持在 Companion 记忆卡片与批注中直接点击 `[[Key]]` / `[[Key|Alias]]` 双链跳转。
+- **100% 保留用户手写编辑**：所有 `sync` 与课题归类操作完整保留用户自定义 YAML 字段、换行符与正文内容；`projects: [...]` 仅作为只读 Frontmatter 投影写入发生变动的受影响笔记，未变动笔记零磁盘写入。
+
+### 9.6 硬性体积预算与视觉/混沌门禁
+
+| 门禁维度 | 硬性红线 / 验收标准 | 当前基线（v2.1.10+） |
+| :--- | :--- | :--- |
+| **`paperforge/plugin/main.js`** | `< 1,500 KB`（目标 `<= 1,480 KB`） | **`1,478.5 KB`** |
+| **`paperforge/plugin/styles.css`** | `< 650 KB`（目标 `<= 610 KB`），`0 !important` / `0 bare *` / `0 transition: all` / `0` 非三档圆角（`5/7/8/9px`） | **`588.5 KB`**，全部 `0` 违规 |
+| **自动化单测与性能基准** | `npm run build && npm run typecheck && npm run test && npm run bench` 全绿 | `1,342/1,342` Vitest + `9/9` 性能基准通过 |
+| **真实 Chromium 视觉与混沌回归** | 每次 UI 变更须渲染 Light + Dark `@2x` 截图肉眼验收，并跑通 `python scripts/dev/run_all_ui_chaos.py`（0 console/page error） | 4 套真实 Chromium 混沌套件（17+ 子套件）全部通过 |

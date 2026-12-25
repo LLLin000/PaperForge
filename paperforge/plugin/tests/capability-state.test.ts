@@ -829,11 +829,9 @@ describe("validatePersistedEnvelopes", () => {
 // Register obsidian-test-mocks globals (createDiv, etc.) before any tests
 import "obsidian-test-mocks/jest-setup";
 
-// ── 10. Production-seam runtime dispatch (Issue #77) ──
+// ── 10. Production-seam runtime dispatch (Zero-Python native daemon) ──
 
 import { PaperForgeSettingTab } from "../src/settings";
-import { resolveRuntimeCommand } from "../src/services/managed-runtime";
-import { getCachedPython } from "../src/services/python-bridge";
 
 const { mockExecFile, mockSpawn } = vi.hoisted(() => ({
   mockExecFile: vi.fn(),
@@ -844,32 +842,17 @@ const { mockExecFile, mockSpawn } = vi.hoisted(() => ({
   })),
 }));
 
-const { mockResolveRuntimeCommand, mockGetCachedPython } = vi.hoisted(() => ({
-  mockResolveRuntimeCommand: vi.fn(),
-  mockGetCachedPython: vi.fn(),
-}));
-
 vi.mock("child_process", () => ({
   default: {
     execFile: mockExecFile,
-    execFileSync: () => "Python 3.11.0",
+    execFileSync: () => "",
     spawn: mockSpawn,
     exec: vi.fn(),
   },
   execFile: mockExecFile,
-  execFileSync: () => "Python 3.11.0",
+  execFileSync: () => "",
   spawn: mockSpawn,
   exec: vi.fn(),
-}));
-
-vi.mock("../src/services/managed-runtime", async (importOriginal) => ({
-  ...(await importOriginal()),
-  resolveRuntimeCommand: mockResolveRuntimeCommand,
-}));
-
-vi.mock("../src/services/runtime-paths", async (importOriginal) => ({
-  ...(await importOriginal()),
-  getCachedPython: mockGetCachedPython,
 }));
 
 describe("production-seam runtime dispatch", () => {
@@ -877,9 +860,9 @@ describe("production-seam runtime dispatch", () => {
   let plugin: Record<string, unknown>;
   let tab: PaperForgeSettingTab;
   let warnMessages: string[];
+  let nativeReady = false;
 
   beforeAll(() => {
-    // Polyfill Obsidian HTMLElement prototype methods that JSDOM lacks
     const win = globalThis.document?.defaultView;
     const proto = win?.HTMLElement?.prototype;
     if (!proto) return;
@@ -941,45 +924,29 @@ describe("production-seam runtime dispatch", () => {
     });
   });
 
-  function setManagedHealth(health: Record<string, unknown> | null): void {
-    // #174: the runtime is read through the published pointer only.
-    (tab as any)._managedRuntime = {
-      readPointer: () =>
-        health
-          ? {
-              pythonPath: health.pythonPath,
-              environmentRoot: "/env",
-              paperforgeVersion: "1.0.0",
-            }
-          : null,
-    };
-  }
-
   beforeEach(() => {
     warnMessages = [];
+    nativeReady = false;
     vi.spyOn(console, "warn").mockImplementation((...args: unknown[]) => {
       warnMessages.push(args.join(" "));
     });
     mockExecFile.mockClear();
     mockSpawn.mockClear();
-    mockResolveRuntimeCommand.mockClear();
-    mockGetCachedPython.mockClear();
 
     app = { vault: { adapter: { basePath: "/test/vault" } } };
     plugin = {
       settings: { capabilityState: {} },
-      manifest: { version: "2.1.0" },
+      manifest: { version: "2.1.10" },
       saveSettings: vi.fn(),
       readPaperforgeJson: () => ({}),
       savePaperforgeJson: vi.fn(),
       loadSettings: vi.fn(),
       getClient: () => ({
+        hasDaemonRpc: () => nativeReady,
         probe: vi.fn().mockImplementation((mod: string, opts?: any) => {
           mockExecFile(
-            "/managed/python",
+            "paperforge-daemon",
             [
-              "-m",
-              "paperforge",
               "probe",
               mod,
               "--json",
@@ -996,8 +963,6 @@ describe("production-seam runtime dispatch", () => {
     };
     tab = new PaperForgeSettingTab(app as any, plugin as any);
 
-    // Pre-seed tab._capabilityState to prevent display() from auto-probing
-    // all modules (which causes recursive execFile calls)
     tab._capabilityState = {};
     for (const mod of CAPABILITY_MODULES) {
       tab._capabilityState[mod] = {
@@ -1025,72 +990,24 @@ describe("production-seam runtime dispatch", () => {
     };
   });
 
-  it("uses managed python path in _probeModule when runtime is ready", () => {
-    setManagedHealth({
-      state: "ready",
-      pythonPath: "/managed/python",
-      version: "1.0.0",
-      source: "venv",
-      error: null,
-      lastVerifiedAt: "2026-01-01T00:00:00.000Z",
-      stale: false,
-    });
-    mockResolveRuntimeCommand.mockReturnValue({
-      command: "/managed/python",
-      args: [],
-    });
-    mockGetCachedPython.mockReturnValue({
-      path: "",
-      source: "manual" as const,
-      extraArgs: [],
-    });
-
+  it("dispatches _probeModule when native Rust daemon is ready", () => {
+    nativeReady = true;
     tab._probeModule("installation");
 
     expect(mockExecFile).toHaveBeenCalledTimes(1);
-    const execPath: string = mockExecFile.mock.calls[0][0];
-    expect(execPath).toBe("/managed/python");
     const execArgs: string[] = mockExecFile.mock.calls[0][1];
-    expect(execArgs).not.toContain("-3");
-    expect(execArgs).toContain("-m");
-    expect(execArgs).toContain("paperforge");
     expect(execArgs).toContain("probe");
     expect(execArgs).toContain("installation");
     expect(execArgs).toContain("--json");
     const expectedVersionIndex = execArgs.indexOf("--expected-version");
     expect(expectedVersionIndex).toBeGreaterThan(-1);
-    expect(execArgs[expectedVersionIndex + 1]).toBe(plugin.manifest.version);
-    expect(mockExecFile.mock.calls[0][3]).toBeInstanceOf(Function);
+    expect(execArgs[expectedVersionIndex + 1]).toBe(
+      (plugin.manifest as { version: string }).version
+    );
   });
 
-  it("fails closed when no pointer is published — no legacy fallback", () => {
-    setManagedHealth(null);
-    mockResolveRuntimeCommand.mockReturnValue(null);
-    mockGetCachedPython.mockReturnValue({
-      path: "/legacy/python",
-      source: "auto-detected" as const,
-      extraArgs: ["-3"],
-    });
-
-    tab._probeModule("installation");
-
-    // Legacy fallback is removed — no execFile, no warning, setup envelope
-    expect(mockExecFile).not.toHaveBeenCalled();
-    const env = tab._capabilityState?.["installation"];
-    expect(env?.reason?.code).toBe("installation.no_python");
-    expect(env?.action?.primary?.verb).toBe("install");
-    expect(env?.action?.primary?.action_id).toBe("installation.install_runtime");
-  });
-
-  it("RED Gap 2 follow-up: null resolver produces persistent setup envelope (installation.no_python + install verb)", () => {
-    (tab as any)._managedRuntime = null;
-    mockResolveRuntimeCommand.mockReturnValue(null);
-    mockGetCachedPython.mockReturnValue({
-      path: "",
-      source: "manual" as const,
-      extraArgs: [],
-    });
-
+  it("fails closed when native daemon is absent — no legacy fallback", () => {
+    nativeReady = false;
     tab._probeModule("installation");
 
     expect(mockExecFile).not.toHaveBeenCalled();
@@ -1100,19 +1017,11 @@ describe("production-seam runtime dispatch", () => {
     expect(env?.action?.primary?.action_id).toBe("installation.install_runtime");
   });
 
-  it("managed absent and legacy empty path produces stale envelope without fallback warning", () => {
-    (tab as any)._managedRuntime = null;
-    mockResolveRuntimeCommand.mockReturnValue(null);
-    mockGetCachedPython.mockReturnValue({
-      path: "",
-      source: "manual" as const,
-      extraArgs: [],
-    });
-
+  it("emits honest invalid envelope for help when native daemon is absent", () => {
+    nativeReady = false;
     tab._probeModule("help");
 
     expect(mockExecFile).not.toHaveBeenCalled();
-    // No Release N legacy fallback warning — fail closed
     expect(warnMessages.some((w) => w.includes("Release N"))).toBe(false);
     expect(tab._capabilityState?.["help"]?.reason?.code).toBe(
       "help.invalid_response"

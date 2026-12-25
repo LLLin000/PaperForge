@@ -3,17 +3,17 @@
     {
       "version": "2.1.10",
       "date": "2026-12-24",
-      "title": "PDF 视口高清分块渲染与全界面提速 · 悬浮球紧跟主面板 · 缺段译文检测与原子重译 / 2-Tier PDF Tile Engine · Panel-Tracked Orb · Incomplete Cache Detection & Clean Retranslate",
+      "title": "PDF 视口高清分块 · 悬浮球跟主面板 · 缺段译文修复 / 2-Tier PDF Tiles · Panel Orb · Incomplete Trans Repair",
       "breaking_or_migration": [],
       "new_features": [
-        "PDF 编辑器升级双层视口高清分块渲染（>=185% 放大启用 Retina 视口块、单次缩放像素算力降 22 倍、rAF 零重排缩放、Oklab 暗色 LUT 加速 2.5–5 倍），并同步优化重构阅读器与悬浮球性能 / 2-tier viewport Hi-Res tile PDF engine (22x pixel reduction, zero-reflow rAF zoom, 1D/3D LUT Oklab dark mode) plus Reconstruct & Floating Orb perf upgrades",
-        "新增译文缺段检测与一键原子重译：识别旧版引擎缓存漏译段并在顶栏与悬浮球提示缺段修复，搭配 PaperForge-trans v0.4.2 实时流式进度与本地 Ollama 免代理 / Detect incomplete translation caches on render with 1-click atomic force re-translate and loopback proxy isolation (pairs with PaperForge-trans v0.4.2)"
+        "PDF 编辑器升级双层视口高清分块渲染（>=185% 启用多页 260px 预渲 Retina 视口块、单次缩放算力降 22 倍、rAF 零重排缩放、Oklab LUT 暗色加速），并同步优化重构阅读器与悬浮球性能 / 2-tier multi-page overscan PDF tile engine, zero-reflow rAF zoom & LUT dark mode",
+        "新增译文缺段检测与一键原子重译，配合 PaperForge-trans v0.4.2 流式进度与本地 Ollama 免代理 / Incomplete cache detection with 1-click atomic re-translate (PaperForge-trans v0.4.2)"
       ],
       "fixes": [
-        "修复悬浮球只跟随鼠标焦点而不跟随主工作区面板切换的问题：从文献库点开 PDF 或点击侧边栏时即刻绑定当前可见主面板 / Fixed Floating Orb to track the active visible main workspace panel instead of lagging focus or sidebar clicks"
+        "修复悬浮球只跟焦点不跟主工作区面板的问题，以及 400% 高倍放大时 PDF.js transform 下半页变黑的问题 / Fixed panel-tracked Floating Orb and 400% high-zoom PDF.js transform black-half bug"
       ],
       "recommended_actions": [
-        "重载 Obsidian 并更新 PaperForge-trans v0.4.2 即可生效 / Reload Obsidian and update PaperForge-trans to v0.4.2"
+        "重载 Obsidian 并更新 PaperForge-trans v0.4.2 / Reload Obsidian & update PaperForge-trans v0.4.2"
       ]
     },
     {
@@ -34,32 +34,28 @@
     {
       "version": "2.1.8",
       "date": "2026-12-24",
-      "title": "PDF 丝滑锚点缩放 · 暗色多页一致 · 双栏逐页锁步 · 集合范围收敛与浮窗检索 / Anchored Zoom · Uniform Dark Mode · Split Scroll & Spotlight Card",
+      "title": "PDF 锚点缩放 · 暗色多页一致 · 双栏锁步与浮窗检索 / Anchored Zoom · Uniform Dark · Split Scroll",
       "breaking_or_migration": [],
       "new_features": [
-        "重构右下角悬浮球「检索 Alt+K」为悬浮于球体上方的浮窗检索卡片，并新增物理级 PDF/XML/HTML 自动化回归测试 / Redesigned Floating Orb Search (Alt+K) card and added deep physics regression suites"
+        "重构悬浮球检索卡片（Alt+K）并补充物理级回归测试 / Redesigned Alt+K Search card & physics tests"
       ],
       "fixes": [
-        "修复 Zotero 集合范围过滤、译文缩放自适应、双栏逐页锁步滚动与暗色多图页一致反转 / Fixed Zotero collection scoping, translated zoom resync, page-locked split scroll, and uniform MRI dark mode"
+        "修复 Zotero 集合收敛、译文缩放自适应、双栏锁步与多图暗色一致 / Fixed Zotero scope, translated zoom, split scroll & MRI dark mode"
       ],
-      "recommended_actions": [
-        "重载 Obsidian 即可生效 / Reload Obsidian to apply"
-      ]
+      "recommended_actions": ["重载 Obsidian / Reload Obsidian"]
     },
     {
       "version": "2.1.0",
       "date": "2026-12-22",
-      "title": "独立 XML/HTML 重构引擎 · 统一流式阅读器 · 极简设置与实时双语批注（含 2.1.0–2.1.7 里程碑） / Reconstruct SDK · Unified Reader · Minimal Settings & Live Bilingual (2.1.0–2.1.7)",
+      "title": "重构引擎 · 统一流式阅读器与 2.1.x 里程碑 / Reconstruct SDK & 2.1.x Milestones",
       "breaking_or_migration": [],
       "new_features": [
-        "独立 Rust XML/HTML 重构引擎与 Obsidian 统一流式阅读器（zen/journal 双版式、中文/双语/原文）、PaperForge-trans v0.4.1 原位翻译与原生批注、4 层设置页、Ollama 免密钥、Alt+K 悬浮检索、embed.db 单一事实源与 Win32 并行存储扫描 / Standalone Rust XML/HTML reconstruct SDK & unified reader, PaperForge-trans v0.4.1 with native annotations, 4-tier Settings, keyless Ollama, Alt+K Spotlight search, embed.db SSOT, and parallel Win32 scan"
+        "XML/HTML 重构阅读器、PaperForge-trans 原位翻译、4 层设置、免密钥 Ollama 与 embed.db / Reconstruct reader, live translation, 4-tier Settings, keyless Ollama & embed.db"
       ],
       "fixes": [
-        "完整历史变更记录请见仓库 CHANGELOG.md 与 GitHub Releases / See repository CHANGELOG.md and GitHub Releases for full historical patch notes"
+        "完整历史记录见 CHANGELOG.md / See CHANGELOG.md for full history"
       ],
-      "recommended_actions": [
-        "重载插件即可使用，无需迁移文献库 / Reload the plugin to apply; no vault migration required"
-      ]
+      "recommended_actions": ["无需迁移文献库 / No vault migration required"]
     }
   ]
 }

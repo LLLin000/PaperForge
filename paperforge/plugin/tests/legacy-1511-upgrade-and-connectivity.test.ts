@@ -40,16 +40,6 @@ const runtimeMocks = vi.hoisted(() => ({
   nativeBin: null as string | null,
 }));
 
-vi.mock("../src/services/managed-runtime", async (importOriginal) => {
-  const orig = (await importOriginal()) as Record<string, unknown>;
-  return {
-    ...orig,
-    readRuntimePointer: () => runtimeMocks.pointer,
-    resolveRuntimeCommand: (ptr: { pythonPath?: string } | null) =>
-      ptr?.pythonPath ? { command: ptr.pythonPath, args: [] } : null,
-  };
-});
-
 vi.mock("../src/services/native-daemon", async (importOriginal) => {
   const orig = (await importOriginal()) as Record<string, unknown>;
   return {
@@ -643,20 +633,14 @@ describe("1.5.11 legacy upgrade, error separation, double-toast fix, retrieve va
         cancelled: false,
         events: [],
       });
-    vi.spyOn(transport, "resolvePython").mockRejectedValue(
-      new Error("NO_PYTHON")
-    );
-
     const handle = transport.stream(["sync", "--json"]);
     const outcome = await handle.outcome;
     expect(outcome.ok).toBe(true);
     expect(streamSpy).toHaveBeenCalledTimes(1);
     const targetArg = streamSpy.mock.calls[0][0] as {
       nativeBin?: string | null;
-      pythonWorkerExe?: string | null;
     };
     expect(targetArg.nativeBin).toBe("/fake/paperforge-daemon");
-    expect(targetArg.pythonWorkerExe).toBeNull();
   });
 
   it("resolveSetupDecision honors nativeEngineReady override without breaking null-pointer default", () => {

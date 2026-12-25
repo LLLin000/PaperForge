@@ -55,6 +55,8 @@ CREATE TABLE IF NOT EXISTS papers (
     deep_reading_status  TEXT,
     ocr_job_id           TEXT,
     impact_factor        REAL,
+    impact_factor_source TEXT DEFAULT '',
+    journal_partition    TEXT DEFAULT '',
     lifecycle            TEXT,
     maturity_level       INTEGER,
     maturity_name        TEXT,
@@ -333,6 +335,24 @@ CREATE TABLE IF NOT EXISTS engine_jobs (
     updated_at   TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS org_folders (
+    id         TEXT PRIMARY KEY,
+    parent_id  TEXT,
+    name       TEXT NOT NULL,
+    color      TEXT DEFAULT '',
+    sort_order INTEGER DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS org_memberships (
+    folder_id  TEXT NOT NULL,
+    paper_key  TEXT NOT NULL,
+    added_at   TEXT NOT NULL,
+    PRIMARY KEY (folder_id, paper_key),
+    FOREIGN KEY (folder_id) REFERENCES org_folders(id) ON DELETE CASCADE
+);
+
 CREATE INDEX IF NOT EXISTS idx_papers_doi ON papers(doi);
 CREATE INDEX IF NOT EXISTS idx_papers_citation_key ON papers(citation_key);
 CREATE INDEX IF NOT EXISTS idx_papers_domain ON papers(domain);
@@ -355,6 +375,8 @@ CREATE INDEX IF NOT EXISTS idx_paper_memory_history_key ON paper_memory_history(
 CREATE INDEX IF NOT EXISTS idx_workspace_registry_domain ON workspace_registry(domain);
 CREATE INDEX IF NOT EXISTS idx_ocr_catalog_salvage ON ocr_catalog(salvage_action);
 CREATE INDEX IF NOT EXISTS idx_engine_jobs_status ON engine_jobs(job_type, status);
+CREATE INDEX IF NOT EXISTS idx_org_folders_parent ON org_folders(parent_id, sort_order);
+CREATE INDEX IF NOT EXISTS idx_org_memberships_paper ON org_memberships(paper_key);
 "#;
 
 const PAPERS_AI_TRIGGER: &str = r#"CREATE TRIGGER IF NOT EXISTS papers_ai AFTER INSERT ON papers BEGIN
@@ -487,6 +509,18 @@ pub fn read_formal_library_envelope(vault: &Path) -> Option<(Vec<Value>, String,
 pub fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(SCHEMA_DDL)?;
     // Additive column upgrades for older v7 databases.
+    let existing_paper_cols = table_columns(conn, "papers");
+    for (col_name, col_def) in [
+        ("impact_factor_source", "TEXT DEFAULT ''"),
+        ("journal_partition", "TEXT DEFAULT ''"),
+    ] {
+        if !existing_paper_cols.iter().any(|c| c == col_name) {
+            let _ = conn.execute(
+                &format!("ALTER TABLE papers ADD COLUMN {col_name} {col_def}"),
+                [],
+            );
+        }
+    }
     let existing_ocr_cols = table_columns(conn, "ocr_catalog");
     for (col_name, col_def) in [
         ("ocr_engine_version", "TEXT NOT NULL DEFAULT ''"),
@@ -1005,6 +1039,8 @@ fn upsert_paper_metadata(
         Some(Value::String(s)) => s.trim().parse::<f64>().ok(),
         _ => None,
     };
+    let impact_factor_source = str_field(entry, "impact_factor_source");
+    let journal_partition = str_field(entry, "journal_partition");
     let ocr_status = str_field(entry, "ocr_status");
     let ocr_status_eff = if ocr_status.is_empty() {
         "pending".to_string()
@@ -1043,14 +1079,14 @@ fn upsert_paper_metadata(
             journal, first_author, authors_json, abstract, domain,
             collection_path, collections_json,
             has_pdf, do_ocr, analyze, ocr_status, deep_reading_status,
-            ocr_job_id, impact_factor,
+            ocr_job_id, impact_factor, impact_factor_source, journal_partition,
             lifecycle, maturity_level, maturity_name, next_step,
             pdf_path, note_path, main_note_path, paper_root,
             fulltext_path, ocr_md_path, ocr_json_path, ai_path,
             deep_reading_md_path, updated_at
         ) VALUES (
             ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,
-            ?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34
+            ?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36
         )
         ON CONFLICT(zotero_key) DO UPDATE SET
             citation_key=excluded.citation_key,
@@ -1072,6 +1108,8 @@ fn upsert_paper_metadata(
             deep_reading_status=excluded.deep_reading_status,
             ocr_job_id=excluded.ocr_job_id,
             impact_factor=excluded.impact_factor,
+            impact_factor_source=excluded.impact_factor_source,
+            journal_partition=excluded.journal_partition,
             lifecycle=excluded.lifecycle,
             maturity_level=excluded.maturity_level,
             maturity_name=excluded.maturity_name,
@@ -1107,6 +1145,8 @@ fn upsert_paper_metadata(
             deep_status_eff,
             str_field(entry, "ocr_job_id"),
             impact_factor,
+            impact_factor_source,
+            journal_partition,
             lifecycle,
             maturity_level,
             maturity_name,
@@ -1124,19 +1164,37 @@ fn upsert_paper_metadata(
         ],
     )?;
 
-    // Assets
+    // Assets (preserve Python/Rust parity: pdf, formal_note, ai_dir alongside
+    // note/main_note/fulltext/deep_reading; strip Obsidian [[...]] wikilinks and
+    // resolve both external absolute paths and vault-relative paths).
     let mut assets_cnt = 0usize;
-    for (asset_type, field) in [
-        ("note", "note_path"),
-        ("main_note", "main_note_path"),
-        ("fulltext", "fulltext_path"),
-        ("deep_reading", "deep_reading_md_path"),
+    let pdf_raw = str_field(entry, "pdf_path");
+    let ai_raw = str_field(entry, "ai_path");
+    for (asset_type, raw_val) in [
+        ("pdf", pdf_raw.as_str()),
+        ("note", note_path.as_str()),
+        ("formal_note", note_path.as_str()),
+        ("main_note", main_note_path.as_str()),
+        ("fulltext", fulltext_path.as_str()),
+        ("deep_reading", deep_md_path.as_str()),
+        ("ai_dir", ai_raw.as_str()),
     ] {
-        let rel = str_field(entry, field).replace('\\', "/");
-        if rel.is_empty() {
+        let mut stripped = raw_val.trim();
+        if stripped.starts_with("[[") && stripped.ends_with("]]") {
+            stripped = stripped[2..stripped.len() - 2].trim();
+            if let Some((target, _alias)) = stripped.split_once('|') {
+                stripped = target.trim();
+            }
+        }
+        if stripped.is_empty() {
             continue;
         }
-        let abs = vault.join(&rel);
+        let rel = stripped.replace('\\', "/");
+        let abs = if Path::new(&rel).is_absolute() {
+            PathBuf::from(&rel)
+        } else {
+            vault.join(&rel)
+        };
         let exists = if abs.exists() {
             if asset_type == "deep_reading" {
                 fs::read_to_string(&abs)
@@ -1479,6 +1537,9 @@ pub fn build_memory_db(vault: &Path, keys: Option<&[String]>) -> (i32, Value) {
             ),
         );
     }
+    // Auto-restore user literature organizer folders from disaster-recovery snapshot
+    // if `org_folders` is empty (e.g. after DB recreation). Never touches vector tables.
+    let _ = crate::org_ops::maybe_restore_org_snapshot(&mut conn, vault);
 
     let ocr_root = engine.join("ocr");
     let now_iso = now_utc_iso();
@@ -1978,5 +2039,156 @@ mod tests {
         assert_eq!(uresp["error"]["code"], "ACTION_SCOPE_INVALID");
 
         let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn refresh_papers_preserves_pdf_assets_and_easyscholar_columns_and_migrates_old_db() {
+        let vault = make_temp_vault("pdf-assets-and-easyscholar");
+        let ext_dir = std::env::temp_dir().join(format!(
+            "pf-ext-pdf-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&ext_dir).unwrap();
+        let ext_pdf = ext_dir.join("external_paper.pdf");
+        fs::write(&ext_pdf, b"%PDF-1.4\n").unwrap();
+
+        let ws_dir = vault
+            .join("Resources")
+            .join("Literature")
+            .join("Ortho")
+            .join("ES000001 - Bioactive");
+        fs::create_dir_all(ws_dir.join("ai")).unwrap();
+        let note_file = ws_dir.join("ES000001.md");
+        fs::write(&note_file, "# Bioactive\n").unwrap();
+
+        let rel_pdf = vault.join("Attachments").join("vault_paper.pdf");
+        fs::create_dir_all(rel_pdf.parent().unwrap()).unwrap();
+        fs::write(&rel_pdf, b"%PDF-1.4\n").unwrap();
+
+        // Pre-seed an older v7 DB missing impact_factor_source & journal_partition
+        // to prove additive ALTER TABLE migration succeeds cleanly.
+        let db_path = vault
+            .join(".paperforge")
+            .join("indexes")
+            .join("paperforge.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO meta (key, value) VALUES ('schema_version', '7');
+                 CREATE TABLE papers (
+                     zotero_key TEXT PRIMARY KEY,
+                     citation_key TEXT NOT NULL DEFAULT '',
+                     title TEXT NOT NULL,
+                     year TEXT, doi TEXT, pmid TEXT, journal TEXT,
+                     first_author TEXT, authors_json TEXT, abstract TEXT,
+                     domain TEXT, collection_path TEXT, collections_json TEXT,
+                     has_pdf INTEGER NOT NULL DEFAULT 0,
+                     do_ocr INTEGER, analyze INTEGER,
+                     ocr_status TEXT, deep_reading_status TEXT, ocr_job_id TEXT,
+                     impact_factor REAL, lifecycle TEXT, maturity_level INTEGER,
+                     maturity_name TEXT, next_step TEXT, pdf_path TEXT,
+                     note_path TEXT, main_note_path TEXT, paper_root TEXT,
+                     fulltext_path TEXT, ocr_md_path TEXT, ocr_json_path TEXT,
+                     ai_path TEXT, deep_reading_md_path TEXT, updated_at TEXT
+                 );",
+            )
+            .unwrap();
+        }
+
+        let items = vec![
+            json!({
+                "zotero_key": "ES000001",
+                "citation_key": "bio2026",
+                "title": "Bioactive Materials Scaffold",
+                "year": "2026",
+                "journal": "Bioactive Materials",
+                "domain": "Ortho",
+                "has_pdf": true,
+                "impact_factor": "23.6",
+                "impact_factor_source": "jcr",
+                "journal_partition": "Q1 · 医学1区",
+                "pdf_path": ext_pdf.to_string_lossy().replace('\\', "/"),
+                "note_path": "Resources/Literature/Ortho/ES000001 - Bioactive/ES000001.md",
+                "main_note_path": "Resources/Literature/Ortho/ES000001 - Bioactive/ES000001.md",
+                "ai_path": "Resources/Literature/Ortho/ES000001 - Bioactive/ai/"
+            }),
+            json!({
+                "zotero_key": "ES000002",
+                "citation_key": "vault2026",
+                "title": "Vault Relative Wikilink PDF",
+                "year": "2026",
+                "journal": "Nature",
+                "domain": "Ortho",
+                "has_pdf": true,
+                "impact_factor": 50.5,
+                "impact_factor_source": "jcr",
+                "journal_partition": "Q1 · 综合性期刊1区",
+                "pdf_path": "[[Attachments/vault_paper.pdf|vault_paper.pdf]]",
+                "note_path": "Resources/Literature/Ortho/ES000001 - Bioactive/ES000001.md",
+                "main_note_path": "Resources/Literature/Ortho/ES000001 - Bioactive/ES000001.md",
+                "ai_path": "Resources/Literature/Ortho/ES000001 - Bioactive/ai/"
+            }),
+        ];
+
+        let updated = refresh_papers_in_db(&vault, &items).expect("refresh_papers_in_db succeeds");
+        assert_eq!(updated, 2);
+
+        let conn = Connection::open(&db_path).unwrap();
+        let (if_val, if_src, partition): (f64, String, String) = conn
+            .query_row(
+                "SELECT impact_factor, impact_factor_source, journal_partition FROM papers WHERE zotero_key = 'ES000001'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert!((if_val - 23.6).abs() < 1e-6);
+        assert_eq!(if_src, "jcr");
+        assert_eq!(partition, "Q1 · 医学1区");
+
+        for key in ["ES000001", "ES000002"] {
+            let pdf_exists: i64 = conn
+                .query_row(
+                    "SELECT exists_on_disk FROM paper_assets WHERE paper_id = ?1 AND asset_type = 'pdf'",
+                    [key],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(pdf_exists, 1, "pdf exists_on_disk for {key}");
+
+            let formal_exists: i64 = conn
+                .query_row(
+                    "SELECT exists_on_disk FROM paper_assets WHERE paper_id = ?1 AND asset_type = 'formal_note'",
+                    [key],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(formal_exists, 1, "formal_note exists_on_disk for {key}");
+
+            let ai_exists: i64 = conn
+                .query_row(
+                    "SELECT exists_on_disk FROM paper_assets WHERE paper_id = ?1 AND asset_type = 'ai_dir'",
+                    [key],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(ai_exists, 1, "ai_dir exists_on_disk for {key}");
+        }
+
+        let stripped_pdf_path: String = conn
+            .query_row(
+                "SELECT path FROM paper_assets WHERE paper_id = 'ES000002' AND asset_type = 'pdf'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stripped_pdf_path, "Attachments/vault_paper.pdf");
+
+        let _ = fs::remove_dir_all(&vault);
+        let _ = fs::remove_dir_all(&ext_dir);
     }
 }

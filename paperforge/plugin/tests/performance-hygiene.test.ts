@@ -151,14 +151,14 @@ describe("Performance hygiene & zero-lag runtime invariants", () => {
       () => {},
       5000
     );
-    (tab as unknown as { _runtimePollTimer: unknown })._runtimePollTimer =
+    (tab as unknown as { _localEmbedPollTimer: unknown })._localEmbedPollTimer =
       setInterval(() => {}, 5000);
     tab.hide();
     expect(
       (tab as unknown as { _saveTimeout: unknown })._saveTimeout
     ).toBeNull();
     expect(
-      (tab as unknown as { _runtimePollTimer: unknown })._runtimePollTimer
+      (tab as unknown as { _localEmbedPollTimer: unknown })._localEmbedPollTimer
     ).toBeNull();
 
     const pf = Object.create(PaperForgePlugin.prototype) as PaperForgePlugin & {

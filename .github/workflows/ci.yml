@@ -1,5 +1,5 @@
-# CI — Simplified Pipeline
-# Runs on push/PR to master. All tests run (no -x early exit).
+# CI — Zero-Python Rust Core & Obsidian Plugin Pipeline (ADR-024)
+# Runs on push/PR to master. All checks run independently (no early exit).
 
 name: CI
 
@@ -24,13 +24,14 @@ concurrency:
 
 env:
   PYTHONIOENCODING: utf-8
+  CARGO_TERM_COLOR: always
 
 jobs:
   # ---------------------------------------------------------------------------
-  # L0 — Static gates (stdlib-only scripts + undefined-name ruff + module graph)
+  # L0 — Static gates (Zero-Python stdlib-only scripts)
   # ---------------------------------------------------------------------------
   static:
-    name: L0 — Static (version sync + ruff + module graph)
+    name: L0 — Static (version sync + contracts + hygiene)
     runs-on: ubuntu-latest
     steps:
       # Full history: the evidence gate walks the commits a pull request adds,
@@ -41,130 +42,43 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.11"
-          cache: pip
       - name: Check version consistency
-        run: python scripts/check_version_sync.py
+        run: python -I scripts/check_version_sync.py
       - name: Product Behavior Contract L0 gate
         if: github.event_name != 'pull_request'
-        run: python scripts/contracts_lint.py
+        run: python -I scripts/contracts_lint.py
       - name: Product Behavior Contract L0 + transition + PR declaration
         if: github.event_name == 'pull_request'
         env:
           PR_BODY: ${{ github.event.pull_request.body }}
         run: >-
-          python scripts/contracts_lint.py
+          python -I scripts/contracts_lint.py
           --base "${{ github.event.pull_request.base.sha }}"
           --allow-baseline-bootstrap
           --pr-body-env PR_BODY
-      - name: Module dependency and boundary gate
-        run: python scripts/check_module_graph.py --check
-      # Undefined names only (F821/F822/F823): the full lint rule set is not a
-      # merge gate here, and this is the class that ships a NameError.
-      - name: Ruff static gate
-        run: pip install ruff && ruff check paperforge --select F821,F822,F823
+      - name: Module dependency gate (Zero-Python aware)
+        run: python -I scripts/check_module_graph.py --check
+      - name: Verify zero-dependency skill script (pf_deep.py)
+        run: python -I paperforge/skills/paperforge/scripts/pf_deep.py --help
       # A published repo must not name the author's machine. The checker reads
       # tracked files only, and the evidence corpus that used to be exempt is
       # gone from history, so no path prefix is allowed.
       - name: No machine-identifying paths
-        run: python scripts/check_machine_paths.py
+        run: python -I scripts/check_machine_paths.py
       # The corpus is gone from history; it must never come back, and
       # `.gitignore` cannot stop `git add -f`. The second scope walks the commits
       # a pull request adds, so an add-then-delete inside the branch still fails.
       - name: No research evidence corpus in the index
-        run: python scripts/check_no_evidence_tracking.py
+        run: python -I scripts/check_no_evidence_tracking.py
       - name: No research evidence corpus added by this pull request
         if: github.event_name == 'pull_request'
-        run: python scripts/check_no_evidence_tracking.py --base ${{ github.event.pull_request.base.sha }}
+        run: python -I scripts/check_no_evidence_tracking.py --base ${{ github.event.pull_request.base.sha }}
 
   # ---------------------------------------------------------------------------
-  # L1 + L1.5 — Cross-OS unit + J-matrix headless gates (#146)
-  # ---------------------------------------------------------------------------
-  # J0  tests/unit/ (cross-platform path/encoding signal, folded in to avoid
-  #     booting duplicate Windows/macOS VMs and running brew twice)
-  # J1  machine contract fixtures (probe read models, PFResult/JSON/text/progress
-  #     NDJSON contracts)
-  # J2  headless sync + vault preservation (.obsidian byte-for-byte untouched)
-  # J3  deterministic OCR (state machine + progress contracts, no live API)
-  j-matrix:
-    name: J-Matrix (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
-        with:
-          python-version: "3.11"
-          cache: pip
-      - name: Use Homebrew Python with loadable SQLite extensions
-        if: runner.os == 'macOS'
-        shell: bash
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: "1"
-          HOMEBREW_NO_INSTALL_CLEANUP: "1"
-        run: |
-          brew install python@3.11
-          PF_PYTHON_BIN="$RUNNER_TEMP/pf-python-bin"
-          mkdir -p "$PF_PYTHON_BIN"
-          ln -sf "$(brew --prefix python@3.11)/bin/python3.11" "$PF_PYTHON_BIN/python"
-          ln -sf "$(brew --prefix python@3.11)/bin/pip3.11" "$PF_PYTHON_BIN/pip"
-          echo "$PF_PYTHON_BIN" >> "$GITHUB_PATH"
-          "$PF_PYTHON_BIN/python" -c "import sqlite3; assert hasattr(sqlite3.connect(':memory:'), 'enable_load_extension')"
-      - name: Install package with test deps
-        run: pip install -e ".[test,vector]"
-      - name: Install locked companion paperforge-ocr wheel
-        shell: bash
-        run: |
-          set -euo pipefail
-          python - <<'PY'
-          import hashlib, json, subprocess, sys, tempfile, urllib.request
-          from pathlib import Path
-          lock = json.loads(Path("paperforge/integrations/pfocr/ocr-engine.lock.json").read_text(encoding="utf-8"))
-          url = f"https://github.com/{lock['repo']}/releases/download/{lock['tag']}/{lock['wheel_filename']}"
-          dest = Path(tempfile.gettempdir()) / lock["wheel_filename"]
-          urllib.request.urlretrieve(url, dest)
-          actual = hashlib.sha256(dest.read_bytes()).hexdigest().lower()
-          expected = str(lock["wheel_sha256"]).lower()
-          assert actual == expected, f"SHA-256 mismatch: actual={actual} expected={expected}"
-          subprocess.check_call([sys.executable, "-m", "pip", "install", "--quiet", str(dest)])
-          print(f"Installed companion {lock['wheel_filename']} (sha256={actual[:12]}...)")
-          PY
-      - name: Run J-Matrix tests (J0 unit + J1 contracts + J1b boundaries + J2 sync + J3 OCR)
-        shell: bash
-        run: |
-          python -m pytest \
-            tests/unit/ \
-            tests/test_probe.py \
-            tests/test_read_model_cutover.py \
-            tests/test_lineage.py \
-            tests/test_credentials.py \
-            tests/test_action_registry.py \
-            tests/cli/test_json_contracts.py \
-            tests/cli/test_text_contracts.py \
-            tests/cli/test_ocr_progress_contracts.py \
-            tests/test_ci_coverage_contract.py \
-            tests/test_architecture_boundaries.py \
-            tests/test_note_set_flag.py \
-            tests/journey/test_headless_sync_preservation.py \
-            tests/test_ocr_state_machine.py \
-            -q --tb=short --timeout=120 \
-            --junit-xml="$RUNNER_TEMP/paperforge-j-matrix.xml"
-      - name: Preserve first-failure J-matrix evidence
-        if: ${{ failure() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: ci-failure-j-matrix-${{ matrix.os }}
-          path: ${{ runner.temp }}/paperforge-j-matrix-*.xml
-          if-no-files-found: warn
-          retention-days: 14
-
-  # ---------------------------------------------------------------------------
-  # L1c — Rust Native Daemon (unit tests + compiled sidecar real-process E2E)
+  # L1 — Rust Core (paperforge-daemon + paperforge-reconstruct, 3 OSes)
   # ---------------------------------------------------------------------------
   rust-daemon:
-    name: L1c — Rust Native Daemon (${{ matrix.os }})
+    name: L1 — Rust Core (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
@@ -173,6 +87,8 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: rustfmt, clippy
       - name: Cache Cargo registry & target
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
@@ -182,32 +98,30 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             crates/paperforge-daemon/target/
-          key: cargo-${{ runner.os }}-${{ hashFiles('crates/paperforge-daemon/Cargo.lock') }}
+            crates/paperforge-reconstruct/target/
+          key: cargo-${{ runner.os }}-${{ hashFiles('crates/paperforge-daemon/Cargo.lock', 'crates/paperforge-reconstruct/Cargo.lock') }}
           restore-keys: |
             cargo-${{ runner.os }}-
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.11"
-      - name: Use Homebrew Python with loadable SQLite extensions
-        if: runner.os == 'macOS'
-        shell: bash
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: "1"
-          HOMEBREW_NO_INSTALL_CLEANUP: "1"
-        run: |
-          brew install python@3.11
-          PF_PYTHON_BIN="$RUNNER_TEMP/pf-python-bin"
-          mkdir -p "$PF_PYTHON_BIN"
-          ln -sf "$(brew --prefix python@3.11)/bin/python3.11" "$PF_PYTHON_BIN/python"
-          ln -sf "$(brew --prefix python@3.11)/bin/pip3.11" "$PF_PYTHON_BIN/pip"
-          echo "$PF_PYTHON_BIN" >> "$GITHUB_PATH"
-          "$PF_PYTHON_BIN/python" -c "import sqlite3; assert hasattr(sqlite3.connect(':memory:'), 'enable_load_extension')"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
           cache: "npm"
           cache-dependency-path: paperforge/plugin/package-lock.json
-      - name: Run Rust daemon unit tests
+      - name: Check formatting & clippy (paperforge-reconstruct)
+        working-directory: crates/paperforge-reconstruct
+        run: |
+          cargo fmt -- --check
+          cargo clippy --all-targets -- -D warnings
+      - name: Run unit tests (paperforge-reconstruct)
+        working-directory: crates/paperforge-reconstruct
+        run: cargo test
+      - name: Check clippy (paperforge-daemon)
+        working-directory: crates/paperforge-daemon
+        run: cargo clippy --all-targets
+      - name: Run unit tests (paperforge-daemon)
         working-directory: crates/paperforge-daemon
         run: cargo test -- --test-threads=1
       - name: Build release native daemon binary
@@ -222,7 +136,7 @@ jobs:
           "$BIN" --version
           RESP=$(printf '{"id":1,"op":"daemon.health"}\n{"id":2,"op":"shutdown"}\n' | "$BIN" --stdio --idle-timeout 15 | head -n 1)
           echo "health: $RESP"
-          python - "$RESP" <<'PY'
+          python -I - "$RESP" <<'PY'
           import json, sys
           env = json.loads(sys.argv[1])
           assert env["ok"] is True and env["exit_code"] == 0, env
@@ -234,37 +148,24 @@ jobs:
       - name: Install plugin dependencies
         run: npm ci --prefer-offline --no-audit --no-fund
         working-directory: paperforge/plugin
-      - name: Point native daemon E2E tests at job Python
-        shell: bash
-        run: echo "PF_PYTHON=$(python -c 'import sys; print(sys.executable)')" >> "$GITHUB_ENV"
       - name: Run compiled Rust daemon E2E tests
         shell: bash
         working-directory: paperforge/plugin
         run: npx vitest run tests/client/native-rust-daemon.test.ts --reporter=junit --outputFile="$RUNNER_TEMP/paperforge-rust-daemon.xml"
-      - name: Install Python test and vector deps for daemon E2E
-        run: python -m pip install -e ".[test,vector]"
-      - name: Run Rust daemon parity & real E2E tests (fail-loud)
-        shell: bash
-        env:
-          PAPERFORGE_REQUIRE_DAEMON_E2E: "1"
-        run: |
-          python -m pytest tests/test_rust_board_parity.py tests/test_foundation_real_e2e.py -v --tb=short --timeout=120 --junit-xml="$RUNNER_TEMP/paperforge-rust-daemon-py.xml"
       - name: Preserve first-failure Rust daemon evidence
         if: ${{ failure() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ci-failure-rust-daemon-${{ matrix.os }}
-          path: |
-            ${{ runner.temp }}/paperforge-rust-daemon.xml
-            ${{ runner.temp }}/paperforge-rust-daemon-py.xml
+          path: ${{ runner.temp }}/paperforge-rust-daemon.xml
           if-no-files-found: warn
           retention-days: 14
 
   # ---------------------------------------------------------------------------
-  # L3 — Plugin tests (Vitest)
+  # L2 — Obsidian Plugin (Build, Typecheck, Vitest, Bench, Lint)
   # ---------------------------------------------------------------------------
   plugin-tests:
-    name: L3 — Plugin Tests
+    name: L2 — Obsidian Plugin Tests & Lint
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -273,39 +174,26 @@ jobs:
           node-version: 22
           cache: "npm"
           cache-dependency-path: paperforge/plugin/package-lock.json
-      # #195 (W02): the protocol-conformance suite drives the real CLI through
-      # the real transport, so this job needs an interpreter that can import
-      # paperforge. Without it those cases would fail for a reason unrelated to
-      # the code under test.
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.11"
-          cache: pip
-      - name: Install package with test deps
-        run: pip install -e ".[test]"
-      # `python` on PATH is not always the interpreter setup-python installed
-      # (the tool cache holds it; /usr/bin/python is a different install), so
-      # the protocol suite is told which one to use instead of guessing.
-      - name: Point the protocol suite at the job interpreter
-        run: echo "PF_PYTHON=$(command -v python)" >> "$GITHUB_ENV"
       - run: npm ci --prefer-offline --no-audit --no-fund
         working-directory: paperforge/plugin
-      - run: npx vitest run --reporter=junit --outputFile="$RUNNER_TEMP/paperforge-plugin-tests.xml"
+      - name: Run Vitest unit & contract suite
+        run: npx vitest run --reporter=junit --outputFile="$RUNNER_TEMP/paperforge-plugin-tests.xml"
         working-directory: paperforge/plugin
         env:
           PF_PERF_ENFORCE_BUDGETS: "1"
-      # #121 (P0-6): a TypeScript compile failure or broken bundle must block
-      # merge — tests alone are not a build gate.
-      - run: npm run typecheck
+      - name: TypeScript typecheck
+        run: npm run typecheck
         working-directory: paperforge/plugin
-      - run: npm run build
+      - name: Build Obsidian plugin bundle
+        run: npm run build
         working-directory: paperforge/plugin
-      # Build verification: main.js is generated at build time (never committed,
-      # per Obsidian community plugin review rules) and must pass version sync.
       - name: Verify built plugin bundle and version sync
         run: |
           test -s paperforge/plugin/main.js
-          python scripts/check_version_sync.py
+          python -I scripts/check_version_sync.py
       - name: Root Obsidian build & lint verification
         run: |
           npm ci --ignore-scripts --no-audit --no-fund
@@ -324,643 +212,55 @@ jobs:
           retention-days: 14
 
   # ---------------------------------------------------------------------------
-  # L1b — Full Python Suite (#224 / Block A: CI collection convergence)
+  # L3 — Real-Chromium Interactive UI Chaos & Stress Tests
   # ---------------------------------------------------------------------------
-  # L1 runs tests/unit/ on three OS for fast per-OS signal; this job runs the
-  # rest of the tree, so a test file nobody collected cannot sit at the
-  # repository root looking green. Architecture fixture tests (including every
-  # retained golden evidence pin) are collected here as part of #231.
-  # e2e, audit and chaos are excluded here
-  # because they have dedicated jobs (L4) or a dedicated workflow
-  # (ci-chaos.yml) and running them twice buys nothing.
-  python-suite:
-    name: L1b — Python Suite (shard ${{ matrix.shard }}/4)
+  ui-chaos:
+    name: L3 — Real-Chromium UI Chaos Tests
     runs-on: ubuntu-latest
-    # The suite is throughput-bound (~3.8k tests, no dominant case), so it is
-    # split by a committed map instead of running longer on one runner:
-    # tests/ci-shards.json assigns each file a shard, balanced on collected
-    # test counts. `python scripts/ci_shard.py --write --of 4` regenerates it and
-    # tests/test_ci_shard_map.py fails when a new file is missing.
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [0, 1, 2, 3]
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: Cache Cargo registry & reconstruct target
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
-          python-version: "3.11"
-          cache: pip
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            crates/paperforge-reconstruct/target/
+          key: cargo-reconstruct-${{ runner.os }}-${{ hashFiles('crates/paperforge-reconstruct/Cargo.lock') }}
+          restore-keys: |
+            cargo-reconstruct-${{ runner.os }}-
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
           cache: "npm"
           cache-dependency-path: paperforge/plugin/package-lock.json
-      - name: Install package with test deps
-        run: pip install -e ".[test,vector,legacy-vector]"
-      - name: Install locked companion paperforge-ocr wheel
-        shell: bash
-        run: |
-          set -euo pipefail
-          python - <<'PY'
-          import hashlib, json, subprocess, sys, tempfile, urllib.request
-          from pathlib import Path
-          lock = json.loads(Path("paperforge/integrations/pfocr/ocr-engine.lock.json").read_text(encoding="utf-8"))
-          url = f"https://github.com/{lock['repo']}/releases/download/{lock['tag']}/{lock['wheel_filename']}"
-          dest = Path(tempfile.gettempdir()) / lock["wheel_filename"]
-          urllib.request.urlretrieve(url, dest)
-          actual = hashlib.sha256(dest.read_bytes()).hexdigest().lower()
-          expected = str(lock["wheel_sha256"]).lower()
-          assert actual == expected, f"SHA-256 mismatch: actual={actual} expected={expected}"
-          subprocess.check_call([sys.executable, "-m", "pip", "install", "--quiet", str(dest)])
-          print(f"Installed companion {lock['wheel_filename']} (sha256={actual[:12]}...)")
-          PY
-      # The architecture-audit collector cases drive ts_collect.cjs, which
-      # requires `typescript`; without it those cases fail for a reason
-      # unrelated to the code under test.
-      - name: Install plugin dependencies (TypeScript compiler for the collector)
-        run: npm ci --prefer-offline --no-audit --no-fund
-        working-directory: paperforge/plugin
-      # The --ignore flags are redundant with the shard map (it excludes those
-      # directories too); they stay so the coverage contract can read which
-      # directories this job does NOT own.
-      - name: Run this shard
-        run: |
-          # 120 paths must not travel through command substitution: hand pytest
-          # a single @argfile token instead.
-          SHARD_ARGS=$(python scripts/ci_shard.py --shard ${{ matrix.shard }} --of 4 \
-            --args-file "$RUNNER_TEMP/shard-${{ matrix.shard }}.txt")
-          python -m pytest "$SHARD_ARGS" \
-            --ignore=tests/e2e \
-            --ignore=tests/audit \
-            --ignore=tests/chaos \
-            --ignore=tests/harness \
-            -q --tb=short --timeout=180 \
-            --junit-xml="$RUNNER_TEMP/paperforge-python-suite-${{ matrix.shard }}.xml"
-      - name: Preserve first-failure Python-suite evidence
-        if: ${{ failure() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: ci-failure-python-suite-${{ matrix.shard }}
-          path: ${{ runner.temp }}/paperforge-*.xml
-          if-no-files-found: warn
-          retention-days: 14
-
-  # ---------------------------------------------------------------------------
-  # L2 — Release-protocol integration tests (shadow rebuild + retrieval)
-  # ---------------------------------------------------------------------------
-
-  e2e-tests:
-    name: L4 — E2E + Audit
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.11"
-          cache: pip
-      - name: Install package with test deps
-        run: pip install -e ".[test,vector]"
-      - name: Install locked companion paperforge-ocr wheel
-        shell: bash
-        run: |
-          set -euo pipefail
-          python - <<'PY'
-          import hashlib, json, subprocess, sys, tempfile, urllib.request
-          from pathlib import Path
-          lock = json.loads(Path("paperforge/integrations/pfocr/ocr-engine.lock.json").read_text(encoding="utf-8"))
-          url = f"https://github.com/{lock['repo']}/releases/download/{lock['tag']}/{lock['wheel_filename']}"
-          dest = Path(tempfile.gettempdir()) / lock["wheel_filename"]
-          urllib.request.urlretrieve(url, dest)
-          actual = hashlib.sha256(dest.read_bytes()).hexdigest().lower()
-          expected = str(lock["wheel_sha256"]).lower()
-          assert actual == expected, f"SHA-256 mismatch: actual={actual} expected={expected}"
-          subprocess.check_call([sys.executable, "-m", "pip", "install", "--quiet", str(dest)])
-          print(f"Installed companion {lock['wheel_filename']} (sha256={actual[:12]}...)")
-          PY
-      - name: Run E2E tests
-        run: python -m pytest tests/e2e/ -m e2e -v --tb=short --timeout=120 --junit-xml="$RUNNER_TEMP/paperforge-e2e-tests.xml"
-      - name: Run audit tests
-        run: python -m pytest tests/audit/ -m audit -v --tb=short --timeout=120 --junit-xml="$RUNNER_TEMP/paperforge-audit-tests.xml"
-      - name: Preserve first-failure E2E/audit evidence
-        if: ${{ failure() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: ci-failure-e2e-audit
-          path: ${{ runner.temp }}/paperforge-*-tests.xml
-          if-no-files-found: warn
-          retention-days: 14
-
-  # ---------------------------------------------------------------------------
-  # L4b — Architecture deterministic gate (#134, review: independent job)
-  # ---------------------------------------------------------------------------
-  # Runs regardless of the E2E/audit outcome so one commit reports each
-  # contract independently: "product E2E red / architecture green" instead of
-  # the first failure hiding the rest. Consumes DeterministicAudit only;
-  # Review/HTML never affect exit status.
-  #
-  # #229: deterministic authority bindings make the six formerly unresolved
-  # blocking rules evaluable on a clean checkout. Keep strict enabled so a
-  # future incomplete audit fails closed instead of passing as "skipped".
-  architecture-gate:
-    name: L4b — Architecture Deterministic Gate
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
-        with:
-          python-version: "3.11"
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: 22
-          cache: "npm"
-          cache-dependency-path: paperforge/plugin/package-lock.json
-      - name: Install plugin dependencies (TypeScript compiler for the collector)
-        run: npm ci --prefer-offline --no-audit --no-fund
+      - name: Install plugin dependencies
         working-directory: paperforge/plugin
-      - name: Validate live architecture generator and contract parity (#231)
-        run: python docs/architecture-audit-2026-08-06/build_audit.py --check
-      - name: Run deterministic collector
+        run: npm ci --prefer-offline --no-audit --no-fund
+      - name: Install Playwright Chromium
         run: |
-          python -m paperforge.architecture_audit.collectors.orchestrator \
-            --root . \
-            --contract docs/architecture-audit-2026-08-06/contract.json \
-            --out /tmp/pf-architecture-audit
-      - name: Evaluate the gate
-        run: |
-          # restore.display_only is the canonical-writer rule over the display
-          # unit; a foreign writer for render/fulltext.md now produces a write
-          # fact (#339), so an audited violation fails CI.  It stays satisfied
-          # on clean source (no foreign writer observed).
-          python -m paperforge.architecture_audit.report.gate \
-            --audit /tmp/pf-architecture-audit/audit.json \
-            --allowlist publication.uses_protocol canonical.no_ui_writer \
-                        coverage.required_complete collectors.deterministic \
-                        restore.display_only \
-            --strict \
-            --json
-      - name: Report gate assessment
-        if: always()
-        run: |
-          python - <<'PY'
-          import json
-          audit = json.load(open("/tmp/pf-architecture-audit/audit.json", encoding="utf-8"))
-          assessment = audit["content"]["assessment"]
-          reasons = ", ".join(assessment.get("reasons") or []) or "-"
-          print(f"::notice title=Architecture gate assessment::"
-                f"status={assessment.get('status')} eligible={assessment.get('gate_eligible')} "
-                f"reasons={reasons}")
-          PY
-      - name: Preserve first-failure architecture evidence
-        if: ${{ failure() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: ci-failure-architecture-gate
-          path: /tmp/pf-architecture-audit
-          if-no-files-found: warn
-          retention-days: 14
+          python -m pip install --quiet playwright
+          python -m playwright install chromium --with-deps
+      - name: Run all real-Chromium UI chaos harnesses (4 harnesses, 17+ suites)
+        run: python scripts/dev/run_all_ui_chaos.py
 
   # ---------------------------------------------------------------------------
   # Merge gate
   # ---------------------------------------------------------------------------
-  # #120-fix: OCR release-regression — the #118 fixes live in files the
-  # unit/protocol jobs do not collect (progress contracts, object emission,
-  # real-paper regressions, slugify); a future regression there must not
-  # merge. Fast (<90s): runs the touched files + redo/rebuild neighbors.
-
-  obsidian-e2e:
-    name: H1 — Obsidian Runtime & Core (${{ matrix.app }}, installer=${{ matrix.installer }})
-    strategy:
-      fail-fast: false
-      # PRs run the newest combination for fast feedback; push, the nightly
-      # schedule and manual runs keep the full declared matrix.  The browser
-      # matrix is the expensive runner — host-agnostic cases belong to the CLI
-      # host (job P, tests/harness/) and must not be proven here.
-      # installer=earliest is a KNOWN LIMIT, not a gate: that installer's app
-      # build drops its WebDriver renderer ~2 minutes into A01 (observed on
-      # master before this gate existed, run 41461698495, and again in
-      # 42204449196; H3 still passes in the same cell, so the plugin and
-      # backend are fine). It is excluded until someone reproduces the crash;
-      # see docs/adr/0005-gate-scope-after-plugin-rewrite.md.
-      matrix: ${{ fromJSON(github.event_name == 'pull_request' && '{"include":[{"app":"latest","installer":"latest"}]}' || '{"include":[{"app":"earliest","installer":"latest"},{"app":"latest","installer":"latest"}]}') }}
-    runs-on: windows-latest
-    # A cold install builds a venv and resolves the vector deps; A01 + A06
-    # each carry a 25-minute outcome budget on a slow network.
-    timeout-minutes: 75
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
-        with:
-          python-version: "3.11"
-          cache: pip
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: 22
-          cache: "npm"
-          cache-dependency-path: paperforge/plugin/package-lock.json
-      - name: Cache Obsidian desktop binaries for fast E2E
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: paperforge/plugin/.obsidian-cache
-          key: obsidian-${{ runner.os }}-${{ matrix.app }}-${{ matrix.installer }}-v1
-          restore-keys: |
-            obsidian-${{ runner.os }}-
-      - name: Give the E2E wheel a branch-only version
-        shell: bash
-        # The plugin-driven installs pin `paperforge[vector]==<manifest
-        # version>`; a released build with the same version on PyPI wins the
-        # resolution, and with both sources reachable pip picks the index
-        # (observed: the A01 candidate then ran without branch-only code and
-        # hung the later runtime-dependent cases).  A `.post1` suffix cannot
-        # exist on the index, so the locally built wheel is the only match
-        # while dependencies still resolve normally.  The suffix is derived
-        # from the source version below — never hardcoded, or the first version
-        # bump silently stops the swap from applying.
-        # It must run BEFORE the editable install and the pointer publish: the
-        # pointer records the installed version, and a pointer published under
-        # the un-suffixed version would make the installation probe report
-        # `runtime_pointer_stale` (A01 needs_action).
-        run: |
-          python - <<'PY'
-          import pathlib
-          import re
-          import shutil
-
-          init = pathlib.Path("paperforge/__init__.py")
-          source = init.read_text(encoding="utf-8")
-          match = re.search(r'__version__ = "([^"]+)"', source)
-          if match is None:
-              raise SystemExit("cannot read paperforge.__version__")
-          base = match.group(1)
-          bumped = f"{base}.post1"
-          if base.endswith(".post1"):
-              raised = SystemExit("the E2E wheel version is already a post release")
-              raise raised
-          init.write_text(
-              source.replace(f'__version__ = "{base}"', f'__version__ = "{bumped}"'),
-              encoding="utf-8",
-          )
-          manifest = pathlib.Path("paperforge/plugin/manifest.json")
-          mtext = manifest.read_text(encoding="utf-8")
-          if f'"version": "{base}"' not in mtext:
-              raise SystemExit("plugin manifest version does not match __version__")
-          manifest.write_text(
-              mtext.replace(f'"version": "{base}"', f'"version": "{bumped}"'),
-              encoding="utf-8",
-          )
-          print(f"E2E wheel version: {bumped}")
-          # The editable install above left an egg-info with the OLD version;
-          # setuptools reuses it, producing a wheel whose METADATA disagrees
-          # with its filename (pip then refuses the install on CI).
-          for stale in ("paperforge.egg-info", "build", "dist"):
-              shutil.rmtree(stale, ignore_errors=True)
-          PY
-      - name: Install Python package
-        run: python -m pip install -e ".[test,vector]"
-      - name: Install locked companion paperforge-ocr wheel
-        shell: bash
-        run: |
-          set -euo pipefail
-          python - <<'PY'
-          import hashlib, json, subprocess, sys, tempfile, urllib.request
-          from pathlib import Path
-          lock = json.loads(Path("paperforge/integrations/pfocr/ocr-engine.lock.json").read_text(encoding="utf-8"))
-          url = f"https://github.com/{lock['repo']}/releases/download/{lock['tag']}/{lock['wheel_filename']}"
-          dest = Path(tempfile.gettempdir()) / lock["wheel_filename"]
-          urllib.request.urlretrieve(url, dest)
-          actual = hashlib.sha256(dest.read_bytes()).hexdigest().lower()
-          expected = str(lock["wheel_sha256"]).lower()
-          assert actual == expected, f"SHA-256 mismatch: actual={actual} expected={expected}"
-          subprocess.check_call([sys.executable, "-m", "pip", "install", "--quiet", str(dest)])
-          print(f"Installed companion {lock['wheel_filename']} (sha256={actual[:12]}...)")
-          PY
-      - name: Publish isolated runtime pointer for E2E
-        run: python -c "from paperforge.runtime_pointer import publish_pointer; print(publish_pointer())"
-      - name: Install plugin dependencies
-        run: npm ci --prefer-offline --no-audit --no-fund
-        working-directory: paperforge/plugin
-      - name: Build the wheel the first-use journey installs
-        shell: bash
-        run: |
-          python -m pip install --quiet build
-          python -m build --wheel
-          WHEEL=$(ls dist/*.whl | head -1)
-          python - "$WHEEL" <<'PY' >> "$GITHUB_ENV"
-          import hashlib
-          import os
-          import sys
-
-          print(
-              "PF_E2E_WHEEL_SHA256="
-              + hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest()
-          )
-          # The plugin's pinned `.post1` version exists only in dist/; without
-          # this pip finds no candidate at all.
-          print("PIP_FIND_LINKS=" + os.path.abspath("dist"))
-          PY
-      - name: Run real Obsidian lifecycle (runtime + UI gate)
-        run: npm run test:e2e
-        working-directory: paperforge/plugin
-        env:
-          PF_OBSIDIAN_APP_VERSION: ${{ matrix.app }}
-          PF_OBSIDIAN_INSTALLER_VERSION: ${{ matrix.installer }}
-      - name: Upload obsidian evidence (all cases)
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: obsidian-evidence-${{ matrix.app }}-${{ matrix.installer }}
-          path: paperforge/plugin/test/evidence
-          if-no-files-found: warn
-          retention-days: 14
-      - name: Validate the runtime journey gate
-        shell: bash
-        run: |
-          python - <<'PY'
-          import json
-          import sys
-          from pathlib import Path
-
-          evidence_dir = Path("paperforge/plugin/test/evidence")
-          expected = {
-              "a01-first-use.json": "A01",
-              "a06-reinstall-switch.json": "A06",
-          }
-          manifest = json.loads(
-              Path("paperforge/plugin/manifest.json").read_text(encoding="utf-8")
-          )
-          version = manifest["version"]
-          failures: list[str] = []
-
-          for name, case_id in expected.items():
-              path = evidence_dir / name
-              try:
-                  data = json.loads(path.read_text(encoding="utf-8"))
-              except OSError:
-                  failures.append(f"{case_id}: evidence file missing")
-                  continue
-              # appendEvidence writes a JSON array of runs; judge the latest.
-              runs = data if isinstance(data, list) else [data]
-              latest = runs[-1] if runs and isinstance(runs[-1], dict) else {}
-              if latest.get("status") != "VERIFIED":
-                  failures.append(f"{case_id}: status={latest.get('status')}")
-                  continue
-              pointer = latest.get("pointer") or latest.get("pointer_after") or {}
-              if pointer.get("paperforgeVersion") != version:
-                  failures.append(
-                      f"{case_id}: pointer version {pointer.get('paperforgeVersion')!r} "
-                      f"!= {version!r}"
-                  )
-
-          if failures:
-              print("runtime journey gate FAILED: " + "; ".join(failures))
-              sys.exit(1)
-          print(f"runtime journey VERIFIED: {', '.join(expected.values())} @ {version}")
-          PY
-      - name: Capture runtime installer log on failure
-        if: ${{ failure() }}
-        shell: bash
-        run: |
-          mkdir -p paperforge/plugin/test/evidence
-          for candidate in "$HOME/.paperforge/runtime/installer.log" "$USERPROFILE/.paperforge/runtime/installer.log"; do
-            if [ -n "$candidate" ] && [ -f "$candidate" ]; then
-              cp "$candidate" paperforge/plugin/test/evidence/installer.log
-              echo "=== installer.log (tail 120) ==="
-              tail -n 120 "$candidate"
-              break
-            fi
-          done
-          if [ -f paperforge/plugin/test/evidence/a01-first-use.json ]; then
-            echo "=== a01-first-use.json ==="
-            cat paperforge/plugin/test/evidence/a01-first-use.json
-          fi
-          echo "=== runtime dir & python ==="
-          ls -la "$HOME/.paperforge/runtime" 2>/dev/null || true
-          which python 2>/dev/null || true
-          py --list 2>/dev/null || true
-      - name: Preserve first-failure Obsidian evidence
-        if: ${{ failure() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: ci-failure-obsidian-${{ matrix.app }}-${{ matrix.installer }}
-          path: |
-            paperforge/plugin/test/evidence
-            paperforge/plugin/.obsidian-cache/*.log
-          if-no-files-found: warn
-          retention-days: 14
-
-  obsidian-settings-matrix:
-    name: H2 — Obsidian Settings & Migration Matrix
-    runs-on: windows-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
-        with:
-          python-version: "3.11"
-          cache: pip
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: 22
-          cache: "npm"
-          cache-dependency-path: paperforge/plugin/package-lock.json
-      - name: Cache Obsidian desktop binaries for fast settings E2E
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: paperforge/plugin/.obsidian-cache
-          key: obsidian-${{ runner.os }}-latest-latest-v1
-          restore-keys: |
-            obsidian-${{ runner.os }}-
-      - name: Install Python package
-        run: python -m pip install -e ".[test,vector]"
-      - name: Install locked companion paperforge-ocr wheel
-        shell: bash
-        run: |
-          set -euo pipefail
-          python - <<'PY'
-          import hashlib, json, subprocess, sys, tempfile, urllib.request
-          from pathlib import Path
-          lock = json.loads(Path("paperforge/integrations/pfocr/ocr-engine.lock.json").read_text(encoding="utf-8"))
-          url = f"https://github.com/{lock['repo']}/releases/download/{lock['tag']}/{lock['wheel_filename']}"
-          dest = Path(tempfile.gettempdir()) / lock["wheel_filename"]
-          urllib.request.urlretrieve(url, dest)
-          actual = hashlib.sha256(dest.read_bytes()).hexdigest().lower()
-          expected = str(lock["wheel_sha256"]).lower()
-          assert actual == expected, f"SHA-256 mismatch: actual={actual} expected={expected}"
-          subprocess.check_call([sys.executable, "-m", "pip", "install", "--quiet", str(dest)])
-          print(f"Installed companion {lock['wheel_filename']} (sha256={actual[:12]}...)")
-          PY
-      - name: Publish isolated runtime pointer for Settings E2E
-        run: python -c "from paperforge.runtime_pointer import publish_pointer; print(publish_pointer())"
-      - name: Install plugin dependencies
-        run: npm ci --prefer-offline --no-audit --no-fund
-        working-directory: paperforge/plugin
-      - name: Run real Obsidian Settings & Migration Matrix (S1-S9)
-        run: npm run test:e2e:settings
-        working-directory: paperforge/plugin
-        env:
-          PF_OBSIDIAN_APP_VERSION: latest
-          PF_OBSIDIAN_INSTALLER_VERSION: latest
-      - name: Preserve first-failure Settings Matrix evidence
-        if: ${{ failure() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: ci-failure-obsidian-settings
-          path: |
-            paperforge/plugin/test/evidence
-            paperforge/plugin/.obsidian-cache/*.log
-          if-no-files-found: warn
-          retention-days: 14
-
-  # ---------------------------------------------------------------------------
-  # P — CLI-host acceptance (host-agnostic cases, runner_kind=harness_cli)
-  # ---------------------------------------------------------------------------
-  # These cases drive the real `paperforge` CLI as a subprocess against a
-  # disposable vault: no Obsidian, no WebDriver, no wheel build.  They run on the
-  # declared P0 profile (Windows x64) because their evidence has to keep binding
-  # to a host profile when a capability moves off the H matrix.  L1b ignores
-  # tests/harness so a case runs once, here, and its junit + evidence index are
-  # what a per-area report cites.
-  cli-acceptance:
-    name: P — CLI-host acceptance
-    runs-on: windows-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
-        with:
-          python-version: "3.11"
-          cache: pip
-      - name: Install package with test deps
-        # The full-suite job's extras: E05 migrates a legacy ChromaDB substrate, and
-        # a case that branched on an absent dependency would be a skip in disguise.
-        run: python -m pip install -e ".[test,vector,legacy-vector]"
-      - name: Install locked companion paperforge-ocr wheel
-        shell: bash
-        run: |
-          set -euo pipefail
-          python - <<'PY'
-          import hashlib, json, subprocess, sys, tempfile, urllib.request
-          from pathlib import Path
-          lock = json.loads(Path("paperforge/integrations/pfocr/ocr-engine.lock.json").read_text(encoding="utf-8"))
-          url = f"https://github.com/{lock['repo']}/releases/download/{lock['tag']}/{lock['wheel_filename']}"
-          dest = Path(tempfile.gettempdir()) / lock["wheel_filename"]
-          urllib.request.urlretrieve(url, dest)
-          actual = hashlib.sha256(dest.read_bytes()).hexdigest().lower()
-          expected = str(lock["wheel_sha256"]).lower()
-          assert actual == expected, f"SHA-256 mismatch: actual={actual} expected={expected}"
-          subprocess.check_call([sys.executable, "-m", "pip", "install", "--quiet", str(dest)])
-          print(f"Installed companion {lock['wheel_filename']} (sha256={actual[:12]}...)")
-          PY
-      # Three cases own ~55% of this suite (measured: e04 52s, d05 52s, d04 48s
-      # of a 293s run). They are split into cli-acceptance-heavy; this job keeps
-      # the directory target, so a new harness file is collected here without
-      # touching the workflow.
-      - name: Run the CLI-host acceptance cases
-        shell: bash
-        run: |
-          python -m pytest tests/harness/ -m harness \
-            --ignore=tests/harness/test_e04_embed_stop.py \
-            --ignore=tests/harness/test_d05_ocr_redo.py \
-            --ignore=tests/harness/test_d04_ocr_stop.py \
-            -v --tb=short --timeout=600 \
-            --junit-xml="$RUNNER_TEMP/paperforge-cli-acceptance.xml"
-        env:
-          PF_EVIDENCE_DIR: ${{ github.workspace }}/tests/evidence/cli-acceptance
-      - name: Upload CLI-host acceptance evidence
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: cli-acceptance-evidence
-          path: tests/evidence/cli-acceptance
-          if-no-files-found: error
-          retention-days: 14
-      - name: Preserve first-failure CLI-acceptance evidence
-        if: ${{ failure() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: ci-failure-cli-acceptance
-          path: |
-            ${{ runner.temp }}/paperforge-cli-acceptance.xml
-            tests/evidence/cli-acceptance
-          if-no-files-found: warn
-          retention-days: 14
-
-  # The slow half of P, split so the two halves finish together instead of one
-  # job carrying every long case while the rest of CI waits for it.
-  cli-acceptance-heavy:
-    name: P — CLI-host acceptance (slow cases)
-    runs-on: windows-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
-        with:
-          python-version: "3.11"
-          cache: pip
-      - name: Install package with test deps
-        run: python -m pip install -e ".[test,vector]"
-      - name: Install locked companion paperforge-ocr wheel
-        shell: bash
-        run: |
-          set -euo pipefail
-          python - <<'PY'
-          import hashlib, json, subprocess, sys, tempfile, urllib.request
-          from pathlib import Path
-          lock = json.loads(Path("paperforge/integrations/pfocr/ocr-engine.lock.json").read_text(encoding="utf-8"))
-          url = f"https://github.com/{lock['repo']}/releases/download/{lock['tag']}/{lock['wheel_filename']}"
-          dest = Path(tempfile.gettempdir()) / lock["wheel_filename"]
-          urllib.request.urlretrieve(url, dest)
-          actual = hashlib.sha256(dest.read_bytes()).hexdigest().lower()
-          expected = str(lock["wheel_sha256"]).lower()
-          assert actual == expected, f"SHA-256 mismatch: actual={actual} expected={expected}"
-          subprocess.check_call([sys.executable, "-m", "pip", "install", "--quiet", str(dest)])
-          print(f"Installed companion {lock['wheel_filename']} (sha256={actual[:12]}...)")
-          PY
-      - name: Run the slow CLI-host acceptance cases
-        shell: bash
-        run: |
-          python -m pytest \
-            tests/harness/test_e04_embed_stop.py \
-            tests/harness/test_d05_ocr_redo.py \
-            tests/harness/test_d04_ocr_stop.py \
-            -m harness -v --tb=short --timeout=600 \
-            --junit-xml="$RUNNER_TEMP/paperforge-cli-acceptance-heavy.xml"
-        env:
-          PF_EVIDENCE_DIR: ${{ github.workspace }}/tests/evidence/cli-acceptance
-      - name: Upload CLI-host acceptance evidence
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: cli-acceptance-evidence-heavy
-          path: tests/evidence/cli-acceptance
-          if-no-files-found: error
-          retention-days: 14
-      - name: Preserve first-failure CLI-acceptance evidence
-        if: ${{ failure() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: ci-failure-cli-acceptance-heavy
-          path: |
-            ${{ runner.temp }}/paperforge-cli-acceptance-heavy.xml
-            tests/evidence/cli-acceptance
-          if-no-files-found: warn
-          retention-days: 14
-
   alls-green:
     name: All Checks Passed
     if: always()
     needs:
       - static
-      - python-suite
-      - j-matrix
       - rust-daemon
-      - cli-acceptance
-      - cli-acceptance-heavy
       - plugin-tests
-      - e2e-tests
-      - architecture-gate
-      - obsidian-e2e
-      - obsidian-settings-matrix
+      - ui-chaos
     runs-on: ubuntu-latest
     steps:
       - uses: re-actors/alls-green@05ac9388f0aebcb5727afa17fcccfecd6f8ec5fe # v1.2.2

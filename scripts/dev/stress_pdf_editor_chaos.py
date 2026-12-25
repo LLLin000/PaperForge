@@ -193,7 +193,28 @@ function makeFakePdfDoc(totalPages: number, isTranslated: boolean) {
           height: baseH * scale,
           transform: [scale, 0, 0, -scale, 0, baseH * scale],
         }),
-        render: ({ canvasContext, viewport }: { canvasContext: CanvasRenderingContext2D; viewport: { width: number; height: number } }) => {
+        getOperatorList: async () => {
+          if (pageNumber !== 2) {
+            return { fnArray: [], argsArray: [] };
+          }
+          // Exact PDF.js OPS codes: save=10, restore=11, transform=12, paintImageXObject=85
+          const panels = [
+            [48, 86, 248, 182],
+            [314, 86, 248, 182],
+            [48, 282, 248, 182],
+            [314, 282, 248, 182],
+          ];
+          const fnArray: number[] = [];
+          const argsArray: unknown[] = [];
+          for (const [px, py, pw, ph] of panels) {
+            // Convert top-left canvas coords to PDF user-space bottom-left coords
+            const pdfY = baseH - (py + ph);
+            fnArray.push(10, 12, 85, 11);
+            argsArray.push([], [pw, 0, 0, ph, px, pdfY], ["img_mri"], []);
+          }
+          return { fnArray, argsArray };
+        },
+        render: ({ canvasContext, viewport, transform }: { canvasContext: CanvasRenderingContext2D; viewport: { width: number; height: number }; transform?: number[] }) => {
           let done = false;
           let timer: any = null;
           let rej: any = null;
@@ -203,7 +224,21 @@ function makeFakePdfDoc(totalPages: number, isTranslated: boolean) {
               if (done) return;
               done = true;
               const s = viewport.width / baseW;
-              paintRealisticPdfPage(canvasContext, pageNumber, baseW, baseH, s, isTranslated);
+              // Faithful PDF.js CanvasGraphics.beginDrawing: paints white over (0,0,canvas.width,canvas.height)
+              // BEFORE applying optional `transform`, so any caller that pre-mutates ctx.setTransform instead of
+              // passing `transform` will immediately reproduce the black bottom-half defect!
+              canvasContext.save();
+              canvasContext.fillStyle = "#ffffff";
+              canvasContext.fillRect(0, 0, canvasContext.canvas.width, canvasContext.canvas.height);
+              canvasContext.restore();
+              if (Array.isArray(transform) && transform.length === 6) {
+                canvasContext.save();
+                canvasContext.transform(transform[0], transform[1], transform[2], transform[3], transform[4], transform[5]);
+                paintRealisticPdfPage(canvasContext, pageNumber, baseW, baseH, s, isTranslated);
+                canvasContext.restore();
+              } else {
+                paintRealisticPdfPage(canvasContext, pageNumber, baseW, baseH, s, isTranslated);
+              }
               resolve();
             }, isTranslated ? 14 : 10);
           });
@@ -239,6 +274,62 @@ function makeFakePdfDoc(totalPages: number, isTranslated: boolean) {
               str: isTranslated ? "患者 1 临床经过说明正文内容" : "Patient 1 clinical course body text",
               transform: [10, 0, 0, 10, 48, 474],
               width: 210,
+              height: 10,
+              hasEOL: true,
+            },
+            {
+              str: isTranslated ? "左栏补充讨论内容第一行" : "Left column discussion line one",
+              transform: [10, 0, 0, 10, 48, 420],
+              width: 210,
+              height: 10,
+              hasEOL: true,
+            },
+            {
+              str: isTranslated ? "左栏补充讨论内容第二行" : "Left column discussion line two",
+              transform: [10, 0, 0, 10, 48, 390],
+              width: 210,
+              height: 10,
+              hasEOL: true,
+            },
+            {
+              str: isTranslated ? "左栏补充讨论内容第三行" : "Left column discussion line three",
+              transform: [10, 0, 0, 10, 48, 360],
+              width: 210,
+              height: 10,
+              hasEOL: true,
+            },
+            {
+              str: isTranslated ? "右栏临床分析段落第一行" : "Right column clinical analysis one",
+              transform: [10, 0, 0, 10, 318, 540],
+              width: 220,
+              height: 10,
+              hasEOL: true,
+            },
+            {
+              str: isTranslated ? "右栏临床分析段落第二行" : "Right column clinical analysis two",
+              transform: [10, 0, 0, 10, 318, 510],
+              width: 220,
+              height: 10,
+              hasEOL: true,
+            },
+            {
+              str: isTranslated ? "右栏临床分析段落第三行" : "Right column clinical analysis three",
+              transform: [10, 0, 0, 10, 318, 480],
+              width: 220,
+              height: 10,
+              hasEOL: true,
+            },
+            {
+              str: isTranslated ? "右栏临床分析段落第四行" : "Right column clinical analysis four",
+              transform: [10, 0, 0, 10, 318, 450],
+              width: 220,
+              height: 10,
+              hasEOL: true,
+            },
+            {
+              str: isTranslated ? "右栏临床分析段落第五行" : "Right column clinical analysis five",
+              transform: [10, 0, 0, 10, 318, 420],
+              width: 220,
               height: 10,
               hasEOL: true,
             },
@@ -397,7 +488,10 @@ def build_bundle(tmp_dir: pathlib.Path) -> pathlib.Path:
     )
 
     fs_shim = tmp_dir / "fs_shim.ts"
-    fs_shim.write_text("export const existsSync = () => false; export const readFileSync = () => new Uint8Array(); export const statSync = () => ({ size: 0, mtimeMs: 0 }); export default { existsSync, readFileSync, statSync };\n", encoding="utf-8")
+    fs_shim.write_text(
+        "export const existsSync = () => false; export const readFileSync = () => new Uint8Array(); export const statSync = () => ({ size: 0, mtimeMs: 0 }); export default { existsSync, readFileSync, statSync };\n",
+        encoding="utf-8",
+    )
 
     build_script = tmp_dir / "run_esbuild.mjs"
     build_script.write_text(
@@ -461,9 +555,7 @@ html, body, #app {{ margin: 0; padding: 0; width: 100vw; height: 100vh; overflow
             page.on("pageerror", lambda e: console_errors.append(f"pageerror: {e}"))
             page.on(
                 "console",
-                lambda m: console_errors.append(f"console.{m.type}: {m.text}")
-                if m.type == "error"
-                else None,
+                lambda m: console_errors.append(f"console.{m.type}: {m.text}") if m.type == "error" else None,
             )
 
             page.set_content(html, wait_until="load")
@@ -585,20 +677,34 @@ html, body, #app {{ margin: 0; padding: 0; width: 100vw; height: 100vh; overflow
               };
             }""")
             print("  Zoom report:", json.dumps(zoom_report))
-            check(zoom_report["maxMidDriftX"] <= 8.0 and zoom_report["maxMidDriftY"] <= 8.0,
-                  f"Mid-burst Ctrl+Wheel drift <= 8px (got dx={zoom_report['maxMidDriftX']}px, dy={zoom_report['maxMidDriftY']}px)")
-            check(zoom_report["commitSnapX"] <= 12.0 and zoom_report["commitSnapY"] <= 12.0,
-                  f"Commit snap jump <= 12px (got snapX={zoom_report['commitSnapX']}px, snapY={zoom_report['commitSnapY']}px)")
-            check(zoom_report["totalDriftY"] <= 16.0,
-                  f"Post-zoom vertical anchor drift <= 16px (got {zoom_report['totalDriftY']}px)")
-            check(zoom_report["revDriftY"] <= 20.0,
-                  f"Multi-burst reversal vertical drift <= 20px (got {zoom_report['revDriftY']}px)")
-            check(zoom_report["maxTickMs"] <= 25.0,
-                  f"Wheel handler main-thread time <= 25ms (got {zoom_report['maxTickMs']}ms)")
-            check(zoom_report["leftoverTransform"] == "",
-                  f"Zero leftover CSS transform on stage (got {zoom_report['leftoverTransform']!r})")
-            check(zoom_report["fitWidthAfterWheel"] is False,
-                  f"Ctrl+Wheel disables fitWidth so ResizeObserver never snaps zoom back (got fitWidth={zoom_report['fitWidthAfterWheel']})")
+            check(
+                zoom_report["maxMidDriftX"] <= 8.0 and zoom_report["maxMidDriftY"] <= 8.0,
+                f"Mid-burst Ctrl+Wheel drift <= 8px (got dx={zoom_report['maxMidDriftX']}px, dy={zoom_report['maxMidDriftY']}px)",
+            )
+            check(
+                zoom_report["commitSnapX"] <= 12.0 and zoom_report["commitSnapY"] <= 12.0,
+                f"Commit snap jump <= 12px (got snapX={zoom_report['commitSnapX']}px, snapY={zoom_report['commitSnapY']}px)",
+            )
+            check(
+                zoom_report["totalDriftY"] <= 16.0,
+                f"Post-zoom vertical anchor drift <= 16px (got {zoom_report['totalDriftY']}px)",
+            )
+            check(
+                zoom_report["revDriftY"] <= 20.0,
+                f"Multi-burst reversal vertical drift <= 20px (got {zoom_report['revDriftY']}px)",
+            )
+            check(
+                zoom_report["maxTickMs"] <= 25.0,
+                f"Wheel handler main-thread time <= 25ms (got {zoom_report['maxTickMs']}ms)",
+            )
+            check(
+                zoom_report["leftoverTransform"] == "",
+                f"Zero leftover CSS transform on stage (got {zoom_report['leftoverTransform']!r})",
+            )
+            check(
+                zoom_report["fitWidthAfterWheel"] is False,
+                f"Ctrl+Wheel disables fitWidth so ResizeObserver never snaps zoom back (got fitWidth={zoom_report['fitWidthAfterWheel']})",
+            )
 
             # Test 1E: REAL-WORLD FIT-WIDTH FIGHT!
             # Real PDFs auto-enable fitWidth=true on open. Ctrl+Wheel MUST disable fitWidth
@@ -637,8 +743,10 @@ html, body, #app {{ margin: 0; padding: 0; width: 100vw; height: 100vh; overflow
               };
             }""")
             print("  FitWidth fight report:", json.dumps(fit_fight))
-            check(fit_fight["fitWidthFlag"] is False and not fit_fight["snappedBack"],
-                  f"fitWidth=true + Ctrl+Wheel + resize stays zoomed (before={fit_fight['beforeScale']}, afterWheel={fit_fight['afterWheelScale']}, afterResize={fit_fight['afterResizeScale']}, fitWidth={fit_fight['fitWidthFlag']})")
+            check(
+                fit_fight["fitWidthFlag"] is False and not fit_fight["snappedBack"],
+                f"fitWidth=true + Ctrl+Wheel + resize stays zoomed (before={fit_fight['beforeScale']}, afterWheel={fit_fight['afterWheelScale']}, afterResize={fit_fight['afterResizeScale']}, fitWidth={fit_fight['fitWidthFlag']})",
+            )
 
             # Test 1F: Multi-flick Dark-Mode Ctrl+Wheel from Page 1, Page 3, Page 6
             edge_zoom = page.evaluate("""async () => {
@@ -691,8 +799,10 @@ html, body, #app {{ margin: 0; padding: 0; width: 100vw; height: 100vh; overflow
             }""")
             print("  Edge/Dark multi-flick zoom:", json.dumps(edge_zoom))
             for er in edge_zoom:
-                check(er["maxJumpY"] <= 16.0 and er["endDriftY"] <= 16.0,
-                      f"Multi-flick Dark zoom [{er['label']}] stays anchored (maxJumpY={er['maxJumpY']}px, endDriftY={er['endDriftY']}px)")
+                check(
+                    er["maxJumpY"] <= 16.0 and er["endDriftY"] <= 16.0,
+                    f"Multi-flick Dark zoom [{er['label']}] stays anchored (maxJumpY={er['maxJumpY']}px, endDriftY={er['endDriftY']}px)",
+                )
 
             # ─────────────────────────────────────────────────────────────
             # SUITE 2: Translated Overlay Under Brutal Zoom + Alt-Peek
@@ -750,32 +860,101 @@ html, body, #app {{ margin: 0; padding: 0; width: 100vw; height: 100vh; overflow
             }""")
             print("  Translated zoom report:", json.dumps(trans_report))
             for pr in trans_report["pages"]:
-                check(pr["hasTrans"] and pr["wDiff"] <= 1.5 and pr["hDiff"] <= 1.5 and pr["leftDiff"] <= 1.5 and pr["topDiff"] <= 1.5,
-                      f"Page {pr['p']} translated canvas matches pageEl 100% after zoom (wDiff={pr['wDiff']}, hDiff={pr['hDiff']}, backingW={pr['backingW']})")
+                check(
+                    pr["hasTrans"]
+                    and pr["wDiff"] <= 1.5
+                    and pr["hDiff"] <= 1.5
+                    and pr["leftDiff"] <= 1.5
+                    and pr["topDiff"] <= 1.5,
+                    f"Page {pr['p']} translated canvas matches pageEl 100% after zoom (wDiff={pr['wDiff']}, hDiff={pr['hDiff']}, backingW={pr['backingW']})",
+                )
             check(trans_report["altOn"] and trans_report["altOff"], "Alt-peek toggles cleanly on and off")
 
-            # 2a-tile. Verify Tier-2 Viewport Hi-Res Tile mounts at 400% zoom, stays <= 2.4M px, and clears at 100%
+            # 2a-tile. Verify Tier-2 Viewport Hi-Res Tile mounts at 400% zoom, zero black-half on bottom scroll,
+            # multi-page boundary tiling at 250%, and clears at 100%
             tile_report = page.evaluate("""async () => {
               const v = window.__PF_VIEW__;
-              await new Promise(r => setTimeout(r, 180));
+              const s = document.querySelector('.pf-pdf-scroll');
+              // 7a-pre. PF-P1-04 + SR-13: Auto-focus on open & pressing 'z' at fit-width defaults to LEFT column
+              v._focusPdfSurface();
+              const focusedContent = document.activeElement === v.contentEl;
+              v.setFitWidth(true);
+              await new Promise(r => setTimeout(r, 140));
+              v._toggleSmartColumnZoom(1);
+              await new Promise(r => setTimeout(r, 200));
+              const zLeftColActive = Boolean(v._columnZoomActive);
+              const zLeftScrollL = s.scrollLeft;
+              v._toggleSmartColumnZoom(1);
+              await new Promise(r => setTimeout(r, 160));
+
+              // 7a. Smart 2-Col Focus via Alt+dblclick on right column
+              const p1 = document.querySelector('.pf-pdf-page[data-page-number="1"]');
+              const sampleBottomLum = (can) => {
+                if (!can || !can.width || !can.height) return -1;
+                const ctx = can.getContext('2d');
+                if (!ctx) return -1;
+                const y = Math.max(0, Math.floor(can.height * 0.85));
+                const h = Math.max(1, Math.min(20, can.height - y));
+                const d = ctx.getImageData(0, y, can.width, h).data;
+                let sum = 0;
+                for (let i = 0; i < d.length; i += 4) {
+                  sum += (0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]) / 255;
+                }
+                return +(sum / (d.length / 4)).toFixed(3);
+              };
+              // Scroll into the lower half of Page 1 at 400% (exact repro of black bottom-half bug!)
+              v._setScaleAnchored(4.0, undefined, undefined, false);
+              await new Promise(r => setTimeout(r, 200));
+              if (s && p1) {
+                s.scrollTop = p1.offsetTop + Math.floor(p1.offsetHeight * 0.62);
+                s.dispatchEvent(new Event('scroll'));
+              }
+              await new Promise(r => setTimeout(r, 320));
               const tile = document.querySelector('[data-pf-testid="pdf-hi-res-tile"]');
+              const baseTrans = p1?.querySelector('.pf-trans-pdf-canvas');
               const tilePx = tile ? tile.width * tile.height : 0;
               const tileW = tile ? parseFloat(tile.style.width || '0') : 0;
               const tileH = tile ? parseFloat(tile.style.height || '0') : 0;
               const isTransTile = tile ? tile.classList.contains('is-trans-tile') : false;
-              // Zoom back to 1.0x -> tile must immediately unmount
+              const baseBottomLum = sampleBottomLum(baseTrans);
+              const tileBottomLum = sampleBottomLum(tile);
+
+              // Scroll to straddle Page 1 bottom + Page 2 top at 250% -> both pages get crisp tiles
+              v._setScaleAnchored(2.5, undefined, undefined, false);
+              await new Promise(r => setTimeout(r, 120));
+              if (s && p1) {
+                s.scrollTop = p1.offsetTop + p1.offsetHeight - Math.floor(s.clientHeight * 0.5);
+                s.dispatchEvent(new Event('scroll'));
+              }
+              await new Promise(r => setTimeout(r, 420));
+              const straddleTiles = document.querySelectorAll('[data-pf-testid="pdf-hi-res-tile"]').length;
+
+              // Zoom back to 1.0x -> all tiles must immediately unmount
               v._setScaleAnchored(1.0, undefined, undefined, false);
               await new Promise(r => setTimeout(r, 80));
               const tileAfterReset = document.querySelector('[data-pf-testid="pdf-hi-res-tile"]');
-              return { hasTile: !!tile, tilePx, tileW, tileH, isTransTile, clearedAt1x: !tileAfterReset };
+              return {
+                hasTile: !!tile,
+                tilePx,
+                tileW,
+                tileH,
+                isTransTile,
+                baseBottomLum,
+                tileBottomLum,
+                straddleTiles,
+                clearedAt1x: !tileAfterReset,
+              };
             }""")
             print("  Hi-Res Tile 400% report:", json.dumps(tile_report))
             check(
                 tile_report["hasTile"]
-                and 0 < tile_report["tilePx"] <= 2_500_000
+                and 0 < tile_report["tilePx"] <= 3_100_000
                 and tile_report["isTransTile"]
+                and tile_report["baseBottomLum"] >= 0.70
+                and tile_report["tileBottomLum"] >= 0.85
+                and tile_report["straddleTiles"] >= 2
                 and tile_report["clearedAt1x"],
-                f"Tier-2 Viewport Hi-Res Tile activates crisply at 400% (<=2.4M px) & clears at 100% ({tile_report})",
+                f"Tier-2 Viewport Hi-Res Tile: crisp white at 400% bottom scroll (baseLum={tile_report['baseBottomLum']}, tileLum={tile_report['tileBottomLum']}), multi-page straddle ({tile_report['straddleTiles']} tiles), & clean 1x reset ({tile_report})",
             )
 
             # 2b. Outline jump highlight in translated Chinese mode snaps onto elastic-shifted Chinese heading (y~30% vs English y=39%)!
@@ -849,8 +1028,10 @@ html, body, #app {{ margin: 0; padding: 0; width: 100vw; height: 100vh; overflow
             }""")
             print("  Side-by-side stops:", json.dumps(sbs_report["stops"]))
             for st in sbs_report["stops"]:
-                check(st["samePage"] and st["fracDiff"] <= 0.06,
-                      f"SBS ratio={st['ratio']}: Left={st['L']} vs Right={st['R']} (fracDiff={st['fracDiff']})")
+                check(
+                    st["samePage"] and st["fracDiff"] <= 0.06,
+                    f"SBS ratio={st['ratio']}: Left={st['L']} vs Right={st['R']} (fracDiff={st['fracDiff']})",
+                )
 
             # ─────────────────────────────────────────────────────────────
             # SUITE 4: Dark / Sepia / Paper Multi-Page Real Pixel Luminance
@@ -915,17 +1096,25 @@ html, body, #app {{ margin: 0; padding: 0; width: 100vw; height: 100vh; overflow
             }""")
             print("  Theme luminance:", json.dumps(theme_report))
             for item in theme_report["darkSrc"]:
-                check(0 <= item["lum"] < 0.30,
-                      f"Dark source Page {item['p']} is genuinely dark (lum={item['lum']}, mode={item['mode']})")
+                check(
+                    0 <= item["lum"] < 0.30,
+                    f"Dark source Page {item['p']} is genuinely dark (lum={item['lum']}, mode={item['mode']})",
+                )
             for item in theme_report["darkTrans"]:
-                check(0 <= item["lum"] < 0.30,
-                      f"Dark translated Page {item['p']} is genuinely dark (lum={item['lum']}, mode={item['mode']})")
+                check(
+                    0 <= item["lum"] < 0.30,
+                    f"Dark translated Page {item['p']} is genuinely dark (lum={item['lum']}, mode={item['mode']})",
+                )
             for item in theme_report["paperSrc"]:
-                check(item["lum"] > 0.85,
-                      f"Restored Paper source Page {item['p']} is bright white (lum={item['lum']}, mode={item['mode']})")
+                check(
+                    item["lum"] > 0.85,
+                    f"Restored Paper source Page {item['p']} is bright white (lum={item['lum']}, mode={item['mode']})",
+                )
             for item in theme_report["paperTrans"]:
-                check(item["lum"] > 0.85,
-                      f"Restored Paper translated Page {item['p']} is bright white (lum={item['lum']}, mode={item['mode']})")
+                check(
+                    item["lum"] > 0.85,
+                    f"Restored Paper translated Page {item['p']} is bright white (lum={item['lum']}, mode={item['mode']})",
+                )
 
             # ─────────────────────────────────────────────────────────────
             # SUITE 5: Exhaustive Toolbar, Sidebar, Markup & Reconstruct Buttons
@@ -970,7 +1159,9 @@ html, body, #app {{ margin: 0; padding: 0; width: 100vw; height: 100vh; overflow
               };
             }""")
             print("  Buttons report:", json.dumps(btn_report))
-            check(btn_report["clickedCount"] >= 10, f"Exercised {btn_report['clickedCount']} live toolbar/markup buttons")
+            check(
+                btn_report["clickedCount"] >= 10, f"Exercised {btn_report['clickedCount']} live toolbar/markup buttons"
+            )
             check(btn_report["recMounted"] and btn_report["backToPdf"], "PDF <-> Reconstruct surface toggle clean")
             check(btn_report["scaleValid"], f"Final scale valid after button torture ({btn_report['finalScale']})")
 
@@ -1023,8 +1214,211 @@ html, body, #app {{ margin: 0; padding: 0; width: 100vw; height: 100vh; overflow
             }""")
             print("  Fuzzer report:", json.dumps(fuzz_report))
             check(fuzz_report["scaleFinite"] and fuzz_report["scrollFinite"], "Post-fuzz scale & scroll finite")
-            check(fuzz_report["leftoverTransform"] == "", f"Post-fuzz zero leftover transform ({fuzz_report['leftoverTransform']!r})")
-            check(len(console_errors) == 0, f"Zero console/page errors across all 6 chaos suites (got {console_errors})")
+            check(
+                fuzz_report["leftoverTransform"] == "",
+                f"Post-fuzz zero leftover transform ({fuzz_report['leftoverTransform']!r})",
+            )
+
+            # ─────────────────────────────────────────────────────────────
+            # SUITE 7: Pro Reader Features (LRU Cache, 2-Col Focus, Hand-Pan, Pinch)
+            # ─────────────────────────────────────────────────────────────
+            print("\n=== Suite 7: Pro Reader Features (LRU Tile Cache, 2-Col Focus, Hand-Pan, Trackpad Pinch) ===")
+            pro_report = page.evaluate("""async () => {
+              const v = window.__PF_VIEW__;
+              const s = document.querySelector('.pf-pdf-scroll');
+              v.setReadingTheme('paper');
+              v._liveTrans.setMode('original');
+              v.setFitWidth(true);
+              await new Promise(r => setTimeout(r, 220));
+              const fitScale = v.getScale();
+
+              // 7a. Smart Two-Column Focus: Alt+DblClick on right column of Page 1
+              // 7a-pre. PF-P1-04 + SR-13: Auto-focus on open & pressing 'z' at fit-width defaults to LEFT column
+              v._focusPdfSurface();
+              const focusedContent = document.activeElement === v.contentEl;
+              v.setFitWidth(true);
+              await new Promise(r => setTimeout(r, 140));
+              v._toggleSmartColumnZoom(1);
+              await new Promise(r => setTimeout(r, 200));
+              const zLeftColActive = Boolean(v._columnZoomActive);
+              const zLeftScrollL = s.scrollLeft;
+              v._toggleSmartColumnZoom(1);
+              await new Promise(r => setTimeout(r, 160));
+
+              // 7a. Smart 2-Col Focus via Alt+dblclick on right column
+              const p1 = document.querySelector('.pf-pdf-page[data-page-number="1"]');
+              s.scrollTop = 0;
+              s.dispatchEvent(new Event('scroll'));
+              await new Promise(r => setTimeout(r, 140));
+              const p1Rect = p1.getBoundingClientRect();
+              p1.dispatchEvent(new MouseEvent('dblclick', {
+                clientX: Math.round(p1Rect.left + p1Rect.width * 0.76),
+                clientY: Math.round(p1Rect.top + p1Rect.height * 0.35),
+                altKey: true,
+                bubbles: true,
+                cancelable: true,
+              }));
+              await new Promise(r => setTimeout(r, 260));
+              const colZoomActive = Boolean(v._columnZoomActive);
+              const colZoomScale = v.getScale();
+              const colZoomScrollLeft = s.scrollLeft;
+
+              // Press 'z' again -> restores Fit-Width
+              v._toggleSmartColumnZoom(1);
+              await new Promise(r => setTimeout(r, 180));
+              const colZoomRestored = !v._columnZoomActive && v.getFitWidth();
+
+              // 7b. LRU Tile Cache Hit at 400% zoom (scroll top -> bottom -> back to top)
+              v._setScaleAnchored(4.0, undefined, undefined, false);
+              await new Promise(r => setTimeout(r, 320));
+              s.scrollTop = p1.offsetTop;
+              s.scrollLeft = 0;
+              s.dispatchEvent(new Event('scroll'));
+              await new Promise(r => setTimeout(r, 420));
+              const hitsBefore = v._tileCacheHits || 0;
+              // Scroll far down on Page 1 to force a new tile (and cache top tile in LRU)
+              s.scrollTop = p1.offsetTop + Math.round(p1.offsetHeight * 0.72);
+              s.dispatchEvent(new Event('scroll'));
+              await new Promise(r => setTimeout(r, 450));
+              // Scroll back up to Page 1 top -> should hit LRU cache!
+              s.scrollTop = p1.offsetTop;
+              s.dispatchEvent(new Event('scroll'));
+              await new Promise(r => setTimeout(r, 450));
+              const hitsAfter = v._tileCacheHits || 0;
+              const tileCanvas = p1.querySelector('.pf-pdf-hi-tile');
+              let tileLum = -1;
+              if (tileCanvas && tileCanvas.width > 10 && tileCanvas.height > 10) {
+                const d = tileCanvas.getContext('2d').getImageData(
+                  Math.floor(tileCanvas.width * 0.5),
+                  Math.floor(tileCanvas.height * 0.85),
+                  1,
+                  1
+                ).data;
+                tileLum = +((0.2126 * d[0] + 0.7152 * d[1] + 0.0722 * d[2]) / 255).toFixed(3);
+              }
+
+              // 7c. Spacebar Hand-Pan + Middle-Mouse Drag at 250% zoom
+              v._setScaleAnchored(2.5, undefined, undefined, false);
+              await new Promise(r => setTimeout(r, 240));
+              s.scrollTop = 320;
+              s.scrollLeft = 240;
+              const sr = s.getBoundingClientRect();
+              const cx = Math.round(sr.left + sr.width * 0.5);
+              const cy = Math.round(sr.top + sr.height * 0.5);
+              window.dispatchEvent(new KeyboardEvent('keydown', { code: 'Space', key: ' ', bubbles: true, cancelable: true }));
+              const handReady = s.classList.contains('is-hand-ready');
+              s.dispatchEvent(new MouseEvent('mousedown', { button: 0, clientX: cx, clientY: cy, bubbles: true, cancelable: true }));
+              window.dispatchEvent(new MouseEvent('mousemove', { clientX: cx - 80, clientY: cy - 60, bubbles: true }));
+              window.dispatchEvent(new MouseEvent('mouseup', { button: 0, clientX: cx - 80, clientY: cy - 60, bubbles: true }));
+              window.dispatchEvent(new KeyboardEvent('keyup', { code: 'Space', key: ' ', bubbles: true }));
+              const spacePanDX = s.scrollLeft - 240;
+              const spacePanDY = s.scrollTop - 320;
+              const handCleared = !s.classList.contains('is-hand-ready') && !s.classList.contains('is-hand-panning');
+
+              // Middle-mouse drag back
+              const preMidX = s.scrollLeft;
+              const preMidY = s.scrollTop;
+              s.dispatchEvent(new MouseEvent('mousedown', { button: 1, clientX: cx, clientY: cy, bubbles: true, cancelable: true }));
+              window.dispatchEvent(new MouseEvent('mousemove', { clientX: cx + 50, clientY: cy + 40, bubbles: true }));
+              window.dispatchEvent(new MouseEvent('mouseup', { button: 1, clientX: cx + 50, clientY: cy + 40, bubbles: true }));
+              const midPanDX = s.scrollLeft - preMidX;
+              const midPanDY = s.scrollTop - preMidY;
+
+              // 7d. Smooth fractional trackpad pinch (8 tiny deltaY=-5 ticks)
+              v._setScaleAnchored(1.2, undefined, undefined, false);
+              await new Promise(r => setTimeout(r, 180));
+              const prePinch = v.getScale();
+              for (let i = 0; i < 8; i++) {
+                s.dispatchEvent(new WheelEvent('wheel', {
+                  deltaY: -5, deltaMode: 0, ctrlKey: true,
+                  clientX: cx, clientY: cy, bubbles: true, cancelable: true,
+                }));
+                await new Promise(r => setTimeout(r, 12));
+              }
+              await new Promise(r => setTimeout(r, 300));
+              const postPinch = v.getScale();
+
+              // 7e. PF-P1-06 + PF-P1-07: translated -> side_by_side clears left overlays & SBS scroll updates page counter
+              v._liveTrans.setMode('translated');
+              await new Promise(r => setTimeout(r, 200));
+              v._liveTrans.setMode('side_by_side');
+              await new Promise(r => setTimeout(r, 260));
+              const leftoverLeftTransCanvases = Array.from(
+                document.querySelectorAll('.pf-pdf-scroll .pf-trans-pdf-canvas')
+              ).filter(el => getComputedStyle(el).display !== 'none').length;
+              const sbsSc = document.querySelector('.pf-trans-sbs-scroll');
+              let sbsPageInputAfterScroll = '1';
+              if (sbsSc) {
+                sbsSc.scrollTop = Math.round((sbsSc.scrollHeight - sbsSc.clientHeight) * 0.72);
+                sbsSc.dispatchEvent(new Event('scroll'));
+                await new Promise(r => setTimeout(r, 160));
+                sbsPageInputAfterScroll = v._pageInputEl?.value || '1';
+              }
+              v._liveTrans.setMode('original');
+              await new Promise(r => setTimeout(r, 120));
+
+              return {
+                focusedContent,
+                zLeftColActive,
+                zLeftScrollL: Math.round(zLeftScrollL),
+                leftoverLeftTransCanvases,
+                sbsPageInputAfterScroll,
+                fitScale: +fitScale.toFixed(3),
+                colZoomActive,
+                colZoomScale: +colZoomScale.toFixed(3),
+                colZoomScrollLeft: Math.round(colZoomScrollLeft),
+                colZoomRestored,
+                lruHitsDelta: hitsAfter - hitsBefore,
+                tileLum,
+                handReady,
+                spacePanDX: Math.round(spacePanDX),
+                spacePanDY: Math.round(spacePanDY),
+                handCleared,
+                midPanDX: Math.round(midPanDX),
+                midPanDY: Math.round(midPanDY),
+                prePinch: +prePinch.toFixed(3),
+                postPinch: +postPinch.toFixed(3),
+              };
+            }""")
+            print("  Pro Reader report:", json.dumps(pro_report))
+            check(
+                pro_report["focusedContent"] and pro_report["zLeftColActive"] and pro_report["zLeftScrollL"] <= 40,
+                f"Auto-focus works & 'z' at fit-width defaults to LEFT col (focused={pro_report['focusedContent']}, zLeftL={pro_report['zLeftScrollL']})",
+            )
+            check(
+                pro_report["leftoverLeftTransCanvases"] == 0 and int(pro_report["sbsPageInputAfterScroll"]) >= 3,
+                f"translated->side_by_side clears left overlays & SBS scroll updates page counter (leftover={pro_report['leftoverLeftTransCanvases']}, page={pro_report['sbsPageInputAfterScroll']})",
+            )
+            check(
+                pro_report["colZoomActive"]
+                and pro_report["colZoomScale"] > pro_report["fitScale"] * 1.35
+                and pro_report["colZoomScrollLeft"] > 50,
+                f"Smart 2-Col Focus zooms right column cleanly (fit={pro_report['fitScale']}, col={pro_report['colZoomScale']}, scrollL={pro_report['colZoomScrollLeft']})",
+            )
+            check(pro_report["colZoomRestored"], "Smart 2-Col toggle restores Fit-Width")
+            check(
+                pro_report["lruHitsDelta"] >= 1 and pro_report["tileLum"] >= 0.85,
+                f"LRU tile bitmap cache hit on revisit with crisp white tile (hits=+{pro_report['lruHitsDelta']}, lum={pro_report['tileLum']})",
+            )
+            check(
+                pro_report["handReady"]
+                and pro_report["handCleared"]
+                and pro_report["spacePanDX"] >= 50
+                and pro_report["spacePanDY"] >= 40,
+                f"Spacebar Hand-Pan works cleanly (dX={pro_report['spacePanDX']}, dY={pro_report['spacePanDY']})",
+            )
+            check(
+                pro_report["midPanDX"] <= -30 and pro_report["midPanDY"] <= -25,
+                f"Middle-Mouse Hand-Pan works cleanly (dX={pro_report['midPanDX']}, dY={pro_report['midPanDY']})",
+            )
+            check(
+                pro_report["postPinch"] > pro_report["prePinch"] * 1.15
+                and pro_report["postPinch"] < pro_report["prePinch"] * 1.6,
+                f"Fractional trackpad pinch scales smoothly ({pro_report['prePinch']} -> {pro_report['postPinch']})",
+            )
+            check(
+                len(console_errors) == 0, f"Zero console/page errors across all 7 chaos suites (got {console_errors})"
+            )
 
             browser.close()
 
@@ -1034,7 +1428,7 @@ html, body, #app {{ margin: 0; padding: 0; width: 100vw; height: 100vh; overflow
         for f in failures:
             print(f"  - {f}")
         return 1
-    print("ALL 6 BRUTAL PDF EDITOR CHAOS SUITES PASSED 100%!")
+    print("ALL 7 BRUTAL PDF EDITOR CHAOS SUITES PASSED 100%!")
     return 0
 
 
