@@ -138,6 +138,14 @@ fn dispatch_request(
     req: &Value,
     frame_sink: Option<PushSink>,
 ) -> DispatchOutcome {
+    brief::with_live_daemon_rpc(|| dispatch_request_inner(daemon, req, frame_sink))
+}
+
+fn dispatch_request_inner(
+    daemon: &NativeControlDaemon,
+    req: &Value,
+    frame_sink: Option<PushSink>,
+) -> DispatchOutcome {
     let id = req.get("id").cloned().unwrap_or(Value::Null);
     let op = req
         .get("op")
@@ -855,7 +863,93 @@ fn dispatch_request(
             return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
         }
         "native.embed.search" => {
-            let payload = daemon.embed_bridge().handle_search(req);
+            let started = std::time::Instant::now();
+            let mut payload = daemon.embed_bridge().handle_search(req);
+            if payload["ok"].as_bool() != Some(true) {
+                if let Some(vault) = vault_path.as_deref() {
+                    let query = req
+                        .get("query")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if !query.is_empty() {
+                        let limit = req
+                            .get("limit")
+                            .or_else(|| req.get("top_k"))
+                            .and_then(Value::as_u64)
+                            .unwrap_or(10)
+                            .clamp(1, 50) as usize;
+                        let doc_id = req
+                            .get("doc_id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        if let Some(Ok(bm25)) = crate::board_ops::try_retrieve_bm25_native(
+                            vault,
+                            query,
+                            limit,
+                            doc_id,
+                            None,
+                            None,
+                            true,
+                        ) {
+                            let hits: Vec<Value> = bm25
+                                .get("matches")
+                                .and_then(Value::as_array)
+                                .map(|arr| {
+                                    arr.iter()
+                                        .map(|m| {
+                                            let page = m
+                                                .get("page_span")
+                                                .and_then(Value::as_array)
+                                                .and_then(|ps| ps.first())
+                                                .and_then(Value::as_i64)
+                                                .or_else(|| {
+                                                    m.get("pdf_anchor")
+                                                        .and_then(|a| a.get("page"))
+                                                        .and_then(Value::as_i64)
+                                                });
+                                            let block_id = m
+                                                .get("pdf_anchor")
+                                                .and_then(|a| a.get("anchor_id"))
+                                                .and_then(Value::as_str)
+                                                .unwrap_or("");
+                                            json!({
+                                                "unit_id": m.get("unit_id").cloned().unwrap_or_else(|| json!("")),
+                                                "doc_id": m.get("paper_id").or_else(|| m.get("zotero_key")).cloned().unwrap_or_else(|| json!("")),
+                                                "kind": "body",
+                                                "text": m.get("text").cloned().unwrap_or_else(|| json!("")),
+                                                "score": m.get("score").cloned().unwrap_or_else(|| json!(0.0)),
+                                                "page": page,
+                                                "section_path": m.get("section_path").cloned().unwrap_or_else(|| json!("")),
+                                                "block_id": block_id,
+                                                "metadata": {
+                                                    "title": m.get("title").cloned().unwrap_or_else(|| json!("")),
+                                                    "citation_key": m.get("citation_key").cloned().unwrap_or_else(|| json!("")),
+                                                    "domain": m.get("domain").cloned().unwrap_or_else(|| json!("")),
+                                                    "section_path": m.get("section_path").cloned().unwrap_or_else(|| json!("")),
+                                                    "source": "rust_bm25_fts",
+                                                },
+                                            })
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+                            payload = json!({
+                                "ok": true,
+                                "command": "native.embed.search",
+                                "data": {
+                                    "hits": hits,
+                                    "mode": "fts_fallback",
+                                    "fallback": true,
+                                    "duration_ms": (elapsed_ms * 10.0).round() / 10.0,
+                                }
+                            });
+                        }
+                    }
+                }
+            }
             return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
         }
         "native.embed.index" => {
@@ -993,7 +1087,27 @@ fn dispatch_request(
             let payload = pf_ok("kernel.capabilities", kernel_router::kernel_capabilities_json());
             return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
         }
-        _ => {}
+        _ => {
+            if !op.is_empty() {
+                let err = pf_err(
+                    &op,
+                    "UNKNOWN_OP",
+                    &format!("Unknown daemon op '{op}'"),
+                    json!({ "op": op }),
+                    &["Run `kernel.capabilities` to inspect supported daemon operations."],
+                );
+                return DispatchOutcome::Immediate(
+                    json!({
+                        "id": id,
+                        "ok": false,
+                        "exit_code": 2,
+                        "stdout": format!("{err}\n"),
+                        "stderr": format!("UNKNOWN_OP: {op}"),
+                    }),
+                    false,
+                );
+            }
+        }
     }
 
     // Standard `argv` CLI multiplexing
@@ -1182,9 +1296,10 @@ fn print_cli_usage() {
         "paperforge-daemon {PF_VERSION} — Native Rust control, MCP & query sidecar\n\n\
 USAGE:\n\
   paperforge-daemon [--stdio] [--idle-timeout SEC] [--parent-pid PID]\n\
-  paperforge-daemon --mcp [--vault PATH]\n\
+  paperforge-daemon [--mcp | mcp] [--vault PATH]\n\
   paperforge-daemon [--vault PATH] <SUBCOMMAND> [OPTIONS]\n\n\
 SUBCOMMANDS:\n\
+  mcp                Run MCP stdio server (alias for --mcp)\n\
   agent-brief        Session state-machine brief (--vault PATH, --paper KEY, --json)\n\
   paper-board        Lightweight Paper Board Tier1/2/3 JSON (--vault PATH, --key KEY)\n\
   ocr-upgrades       Zero-Python OCR engine upgrade scan (--vault PATH, [--key KEY])\n\
@@ -1369,13 +1484,13 @@ fn main() {
         print_cli_usage();
         return;
     }
-    if args.iter().any(|a| a == "--mcp") {
+    let subcmd = extract_leading_subcommand(&args);
+    if args.iter().any(|a| a == "--mcp") || subcmd == Some("mcp") {
         let vault_arg = parse_cli_kv(&args, "--vault").map(PathBuf::from);
         let resolved = discover_vault_from_cwd(vault_arg.as_deref());
         serve_mcp(resolved);
         return;
     }
-    let subcmd = extract_leading_subcommand(&args);
     if subcmd == Some("skill-sync-all") {
         let out = handle_skill_sync_all();
         println!("{}", serde_json::to_string_pretty(&out).unwrap());
@@ -1565,6 +1680,7 @@ fn main() {
         i += 1;
     }
 
+    brief::mark_live_daemon_rpc(true);
     let push_enabled = env::var("PAPERFORGE_DAEMON_PUSH")
         .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
         .unwrap_or(false);
@@ -4681,6 +4797,64 @@ mod tests {
         assert!(st_json["data"]["embed_status"].is_object());
         assert!(st_json["data"]["ocr_provider_status"].is_object());
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn unknown_op_returns_unknown_op_and_positional_mcp_is_extracted() {
+        let daemon = NativeControlDaemon::new(None, None);
+        let (resp, shutdown) = execute_request(
+            &daemon,
+            &json!({ "id": 77, "op": "nonexistent.op.xyz" }),
+        );
+        assert!(!shutdown);
+        assert_eq!(resp["ok"], false, "{resp}");
+        assert_eq!(resp["exit_code"], 2, "{resp}");
+        assert!(
+            resp["stderr"].as_str().unwrap_or("").contains("UNKNOWN_OP"),
+            "expected UNKNOWN_OP in stderr, got: {resp}"
+        );
+        let stdout_val: Value = serde_json::from_str(resp["stdout"].as_str().unwrap()).unwrap();
+        assert_eq!(stdout_val["error"]["code"], "UNKNOWN_OP", "{stdout_val}");
+
+        // Positional `mcp` alias is recognized with and without leading `--vault`
+        assert_eq!(
+            extract_leading_subcommand(&["mcp".into()]),
+            Some("mcp")
+        );
+        assert_eq!(
+            extract_leading_subcommand(&["--vault".into(), "/tmp/v".into(), "mcp".into()]),
+            Some("mcp")
+        );
+        assert_eq!(
+            extract_leading_subcommand(&["--vault=/tmp/v".into(), "mcp".into()]),
+            Some("mcp")
+        );
+
+        // Live daemon --stdio RPC dispatch reports daemon_alive: true for agent-brief even without .daemon-state.json
+        let tmp = env::temp_dir().join(format!("pf-main-brief-alive-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join(".paperforge").join("indexes")).unwrap();
+        fs::write(
+            tmp.join("paperforge.json"),
+            r#"{"schema_version":2,"vault_config":{"system_dir":".paperforge"}}"#,
+        )
+        .unwrap();
+        let (brief_resp, _) = execute_request(
+            &daemon,
+            &json!({
+                "id": 78,
+                "vault": tmp.to_string_lossy(),
+                "argv": ["agent-brief", "--json"],
+            }),
+        );
+        assert_eq!(brief_resp["exit_code"], 0, "{brief_resp}");
+        let brief_val: Value =
+            serde_json::from_str(brief_resp["stdout"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            brief_val["data"]["runtime"]["daemon_alive"], true,
+            "live daemon RPC must report daemon_alive=true: {brief_val}"
+        );
         let _ = fs::remove_dir_all(&tmp);
     }
 }

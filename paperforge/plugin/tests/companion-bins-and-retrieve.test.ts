@@ -13,16 +13,24 @@ import {
   companionBinDir,
   companionBinaryAssetName,
   companionBinaryMetaFile,
+  diagnoseCompanionBinaryTarget,
   ensureAllCompanionBinaries,
   ensureCompanionBinary,
   ensureCompanionBinaryById,
+  ensureCompanionBinaryDetailed,
+  getLastCompanionBinaryError,
   locateCompanionBinary,
   managedCompanionBinaryPath,
   readCompanionBinaryMeta,
 } from "../src/services/companion-bins";
 
 function buildTestZip(
-  entries: Array<{ name: string; data: Buffer; compress?: boolean }>
+  entries: Array<{
+    name: string;
+    data: Buffer;
+    compress?: boolean;
+    unixMode?: number;
+  }>
 ): Buffer {
   const localParts: Buffer[] = [];
   const cdParts: Buffer[] = [];
@@ -45,12 +53,15 @@ function buildTestZip(
 
     const cd = Buffer.alloc(46 + nameBuf.length);
     cd.writeUInt32LE(0x02014b50, 0);
-    cd.writeUInt16LE(20, 4);
+    cd.writeUInt16LE((3 << 8) | 20, 4); // version made by Unix (3)
     cd.writeUInt16LE(20, 6);
     cd.writeUInt16LE(method, 10);
     cd.writeUInt32LE(compData.length, 20);
     cd.writeUInt32LE(entry.data.length, 24);
     cd.writeUInt16LE(nameBuf.length, 28);
+    if (entry.unixMode !== undefined) {
+      cd.writeUInt32LE((entry.unixMode << 16) >>> 0, 38);
+    }
     cd.writeUInt32LE(offset, 42);
     nameBuf.copy(cd, 46);
     cdParts.push(cd);
@@ -208,6 +219,7 @@ describe("companion-bins asset naming & install paths", () => {
       checksumFilename: "SHA256SUMS.txt",
       maxBinaryBytes: MAX_COMPANION_ARCHIVE_BYTES,
       bundleSubdirs: ["fonts"],
+      bundleRootFiles: ["libpdfium.so", "libpdfium.dylib", "pdfium.dll"],
       stableFilenameBase: "paperforge-trans",
     });
 
@@ -635,6 +647,129 @@ describe("companion-bins locate & download lifecycle", () => {
     expect(res).toBeNull();
     expect(fetchBuffer).not.toHaveBeenCalled();
   });
+
+  it("extracts libpdfium.so atomically into binDir with 0o755 permissions while skipping legacy ocr/ directory", async () => {
+    const plat: NodeJS.Platform = "linux";
+    const arch = "x64";
+    const assetName = companionBinaryAssetName("paperforge-trans", plat, arch)!;
+    const exeBytes = Buffer.from("#!/bin/sh\necho paperforge-trans\n");
+    const pdfiumBytes = Buffer.from("\x7fELFfake-libpdfium-so-bytes");
+    const fontBytes = Buffer.from("fake-font-ttf");
+    const helperScriptBytes = Buffer.from("#!/bin/sh\necho helper\n");
+    const zipBuf = buildTestZip([
+      {
+        name: "PaperForge-trans-v0.4.3-linux-x86_64/paperforge-trans",
+        data: exeBytes,
+        compress: true,
+        unixMode: 0o100755,
+      },
+      {
+        name: "PaperForge-trans-v0.4.3-linux-x86_64/libpdfium.so",
+        data: pdfiumBytes,
+        compress: true,
+        // Even if ZIP entry lacks Unix exec bit, .so MUST receive 0o755 on Linux
+        unixMode: 0o100644,
+      },
+      {
+        name: "PaperForge-trans-v0.4.3-linux-x86_64/fonts/NotoSerifSC.ttf",
+        data: fontBytes,
+        compress: true,
+        unixMode: 0o100644,
+      },
+      {
+        name: "PaperForge-trans-v0.4.3-linux-x86_64/fonts/run-helper.sh",
+        data: helperScriptBytes,
+        compress: false,
+        unixMode: 0o100755,
+      },
+      {
+        name: "PaperForge-trans-v0.4.3-linux-x86_64/ocr/paperforge-ocr",
+        data: Buffer.from("legacy-200mb-pyinstaller-ocr"),
+        compress: false,
+        unixMode: 0o100755,
+      },
+      {
+        name: "PaperForge-trans-v0.4.3-linux-x86_64/ocr/libpython3.11.so",
+        data: Buffer.from("legacy-python-so"),
+        compress: false,
+        unixMode: 0o100755,
+      },
+    ]);
+    const zipSha = sha256Hex(zipBuf);
+    const installed = await ensureCompanionBinary("paperforge-trans", {
+      home: tmpHome,
+      platform: plat,
+      arch,
+      fetchBuffer: vi.fn(async (url: string) => {
+        if (url.endsWith("/SHA256SUMS.txt")) {
+          return Buffer.from(`${zipSha}  ${assetName}\n`);
+        }
+        return zipBuf;
+      }),
+      logger: () => {},
+    });
+
+    const binDir = companionBinDir(tmpHome, plat);
+    const expectedExe = managedCompanionBinaryPath(
+      "paperforge-trans",
+      tmpHome,
+      plat
+    );
+    const expectedPdfium = path.join(binDir, "libpdfium.so");
+    const expectedFont = path.join(binDir, "fonts", "NotoSerifSC.ttf");
+    const expectedHelper = path.join(binDir, "fonts", "run-helper.sh");
+
+    expect(installed).toBe(expectedExe);
+    expect(fs.readFileSync(expectedExe)).toEqual(exeBytes);
+    expect(fs.existsSync(expectedPdfium)).toBe(true);
+    expect(fs.readFileSync(expectedPdfium)).toEqual(pdfiumBytes);
+    expect(fs.readFileSync(expectedFont)).toEqual(fontBytes);
+    expect(fs.readFileSync(expectedHelper)).toEqual(helperScriptBytes);
+
+    // Legacy ocr/ PyInstaller folder MUST NOT be extracted (reuses sibling paperforge-ocr-rs)
+    expect(fs.existsSync(path.join(binDir, "ocr"))).toBe(false);
+    expect(fs.existsSync(path.join(binDir, "libpython3.11.so"))).toBe(false);
+
+    if (process.platform !== "win32") {
+      expect(fs.statSync(expectedExe).mode & 0o777).toBe(0o755);
+      expect(fs.statSync(expectedPdfium).mode & 0o777).toBe(0o755);
+      expect(fs.statSync(expectedHelper).mode & 0o777).toBe(0o755);
+    }
+  });
+
+  it("reports actionable unsupported-architecture diagnostics for win32-arm64 and linux-arm64 companions", async () => {
+    expect(
+      diagnoseCompanionBinaryTarget("paperforge-fetch", "win32", "arm64")
+    ).toContain("Unsupported architecture (win32-arm64) for paperforge-fetch");
+    expect(
+      diagnoseCompanionBinaryTarget("paperforge-trans", "linux", "arm64")
+    ).toContain("Unsupported architecture (linux-arm64) for paperforge-trans");
+    expect(
+      diagnoseCompanionBinaryTarget("paperforge-trans", "linux", "x64")
+    ).toBeNull();
+
+    const logs: string[] = [];
+    const detailed = await ensureCompanionBinaryDetailed("paperforge-trans", {
+      home: tmpHome,
+      platform: "linux",
+      arch: "arm64",
+      logger: (_lvl, msg) => logs.push(msg),
+    });
+    expect(detailed.path).toBeNull();
+    expect(detailed.error).toContain(
+      "Unsupported architecture (linux-arm64) for paperforge-trans"
+    );
+    expect(getLastCompanionBinaryError("paperforge-trans")).toContain(
+      "Unsupported architecture (linux-arm64) for paperforge-trans"
+    );
+    expect(
+      logs.some((m) =>
+        m.includes(
+          "Unsupported architecture (linux-arm64) for paperforge-trans"
+        )
+      )
+    ).toBe(true);
+  });
 });
 
 describe("PaperForgeClient native.embed.* RPCs and retrieve() warm-bridge cutover", () => {
@@ -966,5 +1101,65 @@ describe("PaperForgeClient native.embed.* RPCs and retrieve() warm-bridge cutove
     expect(client.sdkFetchRun).toBeUndefined();
     expect(typeof client.nativeTransStatus).toBe("function");
     expect(typeof client.nativeFetchStatus).toBe("function");
+  });
+
+  it("sends folder_id (never colliding id) for orgFolderRename and orgFolderDelete RPCs", async () => {
+    const sent: Array<Record<string, unknown>> = [];
+    const rpc = vi.fn(async (payload: Record<string, unknown>) => {
+      sent.push(payload);
+      if (payload.op === "org.folder.rename") {
+        return JSON.stringify({
+          ok: true,
+          data: {
+            folder: {
+              id: String(payload.folder_id),
+              name: String(payload.name),
+              parent_id: null,
+              color: "",
+            },
+            updated_notes: 1,
+          },
+        });
+      }
+      if (payload.op === "org.folder.delete") {
+        return JSON.stringify({
+          ok: true,
+          data: {
+            deleted_ids: [String(payload.folder_id)],
+            updated_notes: 1,
+          },
+        });
+      }
+      return JSON.stringify({ ok: false });
+    });
+
+    const client = new PaperForgeClient({
+      transport: makeTransport({ rpc }),
+      vaultPath: "/mock/vault",
+    });
+
+    const renamed = await client.orgFolderRename({
+      id: "fld_abc123",
+      name: "Renamed Project",
+      color: "#3b82f6",
+    });
+    expect(renamed?.folder.id).toBe("fld_abc123");
+
+    const deleted = await client.orgFolderDelete("fld_abc123");
+    expect(deleted?.deleted_ids).toEqual(["fld_abc123"]);
+
+    expect(sent).toHaveLength(2);
+    expect(sent[0]).toMatchObject({
+      op: "org.folder.rename",
+      folder_id: "fld_abc123",
+      name: "Renamed Project",
+      color: "#3b82f6",
+    });
+    expect(sent[0]).not.toHaveProperty("id");
+    expect(sent[1]).toMatchObject({
+      op: "org.folder.delete",
+      folder_id: "fld_abc123",
+    });
+    expect(sent[1]).not.toHaveProperty("id");
   });
 });

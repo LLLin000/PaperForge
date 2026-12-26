@@ -42,12 +42,12 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            target: x86_64-unknown-linux-musl
-            asset: paperforge-daemon-x86_64-unknown-linux-musl
+            target: x86_64-unknown-linux-gnu
+            asset: paperforge-daemon-x86_64-unknown-linux-gnu
             bin: paperforge-daemon
           - os: ubuntu-latest
-            target: aarch64-unknown-linux-musl
-            asset: paperforge-daemon-aarch64-unknown-linux-musl
+            target: aarch64-unknown-linux-gnu
+            asset: paperforge-daemon-aarch64-unknown-linux-gnu
             bin: paperforge-daemon
           - os: macos-latest
             target: aarch64-apple-darwin
@@ -86,23 +86,18 @@ jobs:
           restore-keys: |
             cargo-publish-${{ matrix.target }}-
 
-      - name: Install musl cross toolchain (Linux static zero-glibc dependency)
+      - name: Install zigbuild toolchain (Linux glibc 2.31 dynamic for native dlopen)
         if: runner.os == 'Linux'
         run: |
-          if [ "${{ matrix.target }}" = "aarch64-unknown-linux-musl" ]; then
-            python3 -m pip install --quiet --break-system-packages "ziglang==0.17.1" "cargo-zigbuild==0.24.1" || python3 -m pip install --quiet "ziglang==0.17.1" "cargo-zigbuild==0.24.1"
-          else
-            sudo apt-get update
-            sudo apt-get install -y musl-tools
-          fi
+          python3 -m pip install --quiet --break-system-packages "ziglang==0.17.1" "cargo-zigbuild==0.24.1" || python3 -m pip install --quiet "ziglang==0.17.1" "cargo-zigbuild==0.24.1"
 
       - name: Build native Rust daemon (${{ matrix.target }})
         working-directory: crates/paperforge-daemon
         shell: bash
         run: |
           export PATH="$HOME/.local/bin:$PATH"
-          if [ "${{ matrix.target }}" = "aarch64-unknown-linux-musl" ]; then
-            cargo zigbuild --release --target ${{ matrix.target }}
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            cargo zigbuild --release --target ${{ matrix.target }}.2.31
           else
             cargo build --release --target ${{ matrix.target }}
           fi
@@ -113,13 +108,18 @@ jobs:
 
       - name: Smoke test native binary (--version + stdio daemon.health)
         if: >-
-          matrix.target == 'x86_64-unknown-linux-musl' ||
+          matrix.target == 'x86_64-unknown-linux-gnu' ||
           matrix.target == 'aarch64-apple-darwin' ||
           matrix.target == 'x86_64-pc-windows-msvc'
         shell: bash
         run: |
           set -euo pipefail
           BIN="crates/paperforge-daemon/target/${{ matrix.target }}/release/${{ matrix.bin }}"
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            LDD_OUT=$(ldd "$BIN")
+            echo "$LDD_OUT"
+            echo "$LDD_OUT" | grep -q 'libc\.so\.6'
+          fi
           "$BIN" --version
           RESP=$(printf '{"id":1,"op":"daemon.health"}\n{"id":2,"op":"shutdown"}\n' | "$BIN" --stdio --idle-timeout 15 | head -n 1)
           echo "health response: $RESP"

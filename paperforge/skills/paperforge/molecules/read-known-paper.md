@@ -26,11 +26,10 @@
 ### Step A1: 定位唯一 `<KEY>`（仅当尚未掌握 Key）
 
 - **MCP 首选**：调用 `paperforge_search(query="<identifier>")` 或 `paperforge_library_query` 定位候选；多候选时让用户选择，无结果时告知用户「未找到匹配论文」。
-- **CLI 回退（仅无 MCP 环境）**：
+- **CLI 回退（仅无 MCP 环境，经 `paperforge-daemon --stdio`）**：
   ```bash
-  $PYTHON -m paperforge --vault "$VAULT" \
-    query-plan "<identifier>" \
-    --intent locate --json
+  printf '{"id":1,"vault":"%s","argv":["query-plan","<identifier>","--intent","locate","--json"]}\n' "$VAULT" \
+    | paperforge-daemon --stdio
   ```
   仅用来解析出唯一 `<KEY>`，**不要再自动补调 `paper-context`**。
 
@@ -48,7 +47,7 @@
 
 - **记忆只做导航，不做证据**：`living_memory` / `prior_notes` 只能记入 `recheck_targets`，不得直接作为答案；每条事实回答必须追溯到本次回查的 Tier 1 原文锚点；若 Board 显示 `user_annotations.questions` 非空，优先关注用户划出的疑点并逐条回原文回应。
 - **单篇范围钉死**：本 session 内 `retrieve` / `read_paper` 的 `paper` / `paper_key` 参数原样贯穿同一 KEY；KEY 非法/未知时停止并报错，不降级全库。
-- **兼容回退（仅限无 MCP / 无 Board 环境）**：仅当 `paperforge_paper_board` 与 `paperforge-daemon paper-board` 均不可用时，才回退使用 `paperforge paper-context <KEY> --json` 取基础元信息，且仍须回到原文核实。
+- **兼容回退（仅限无 MCP / 无 Board 环境）**：仅当 `paperforge_paper_board` 与 `paperforge-daemon paper-board` 均不可用时，才通过 `paperforge-daemon --stdio` 调用 `["paper-context","<KEY>","--json"]` 取基础元信息，且仍须回到原文核实。
 
 ### Step A3: 初始化 Q&A Session
 
@@ -79,9 +78,10 @@ StructureTree: available / unavailable
 如"用了多少 Hz"、"样本量是多少"、"用的什么材料"、"随访多久"：
 
 - **MCP 首选**：`paperforge_retrieve(query="<question>", paper="<KEY>")`
-- **CLI 回退**：
+- **CLI 回退**（经 `paperforge-daemon --stdio`）：
   ```bash
-  paperforge --vault "$VAULT" retrieve "<question>" --paper <KEY> --json
+  printf '{"id":1,"vault":"%s","argv":["retrieve","<question>","--paper","<KEY>","--json"]}\n' "$VAULT" \
+    | paperforge-daemon --stdio
   ```
 
 - 不重新调用 query-plan
@@ -96,10 +96,10 @@ StructureTree: available / unavailable
 直接复用阶段 A 中 `paperforge_paper_board(paper_key=<KEY>)` 已返回的 Tier 1 `StructureTree` 导航地图（**不再调用 `paper-context --structure`**），再做单篇深度检索或按页读原文：
 
 - MCP 首选：`paperforge_retrieve(query="<question>", paper=<KEY>, deep=true)` 或 `paperforge_read_paper(paper_key=<KEY>, pages="<目标页码>", with_anchors=true)`；
-- CLI 回退：
+- CLI 回退（经 `paperforge-daemon --stdio`）：
 ```bash
-$PYTHON -m paperforge --vault "$VAULT" \
-  retrieve "<question>" --paper <KEY> --deep --json
+printf '{"id":1,"vault":"%s","argv":["retrieve","<question>","--paper","<KEY>","--deep","--json"]}\n' "$VAULT" \
+  | paperforge-daemon --stdio
 ```
 `--deep` 启用 BM25 + 向量混合检索，适用于跨章节关联查询。
 
@@ -109,15 +109,16 @@ $PYTHON -m paperforge --vault "$VAULT" \
 
 先做初始检索（MCP 首选 `paperforge_retrieve(query="<用户原问题，包含 Figure 3>", paper="<KEY>")`，需要看原图时直接 `paperforge_view_pdf(paper_key="<KEY>", object_id="figure_003")`）：
 
-- **CLI 回退**：
+- **CLI 回退**（经 `paperforge-daemon --stdio`）：
   ```bash
-  paperforge --vault "$VAULT" retrieve "<用户原问题，包含 Figure 3>" --paper <KEY> --json
+  printf '{"id":1,"vault":"%s","argv":["retrieve","<用户原问题，包含 Figure 3>","--paper","<KEY>","--json"]}\n' "$VAULT" \
+    | paperforge-daemon --stdio
   ```
 
 拿到 object hit 后，按 `atoms/retrieval-routing.md` §5 **Object Context Resolution Protocol** 处理：
 
 - Caption 已直接回答问题 → 直接使用，标注"图表 caption 信息"
-- 需要作者解释/正文论证 → 执行一次 contextual retrieve（MCP `paperforge_retrieve(query="Figure 3 <caption 关键词>", paper="<KEY>", deep=true)`，CLI 回退 `paperforge --vault "$VAULT" retrieve "Figure 3 <caption 关键词>" --paper <KEY> --deep --json`），只取 `source_kind=body` 的结果作为正文讨论
+- 需要作者解释/正文论证 → 执行一次 contextual retrieve（MCP `paperforge_retrieve(query="Figure 3 <caption 关键词>", paper="<KEY>", deep=true)`，CLI 回退经 `paperforge-daemon --stdio` 调用 `["retrieve","Figure 3 <caption 关键词>","--paper","<KEY>","--deep","--json"]`），只取 `source_kind=body` 的结果作为正文讨论
 - 同一 session 同一图不重复补查
 #### 总结型 / 整篇问题
 
@@ -139,14 +140,14 @@ $PYTHON -m paperforge --vault "$VAULT" \
 
 1. **动态单篇认知沉淀（`atoms/update-paper-memory.md`）**
    若讨论中针对论文的实验技术参数、研究逻辑、巧思设计、审稿硬伤或课题启发产生了新的已核实洞见（或用户明确说"记住这个理解/记进这张文献卡片"）：
-   - 按 `atoms/update-paper-memory.md` 用 `paperforge_pull(paper_key=<KEY>, kind="memory", ids=["<facet>"])` 读取现有分面，融合后调用 `paperforge_memory_refine(paper_key=<KEY>, facet="<...>", content="...")`（CLI 回退：`paperforge --vault "$VAULT" memory-card refine <KEY> --facet <...> --content "..." --json`）；
+   - 按 `atoms/update-paper-memory.md` 用 `paperforge_pull(paper_key=<KEY>, kind="memory", ids=["<facet>"])` 读取现有分面，融合后调用 `paperforge_memory_refine(paper_key=<KEY>, facet="<...>", content="...")`（CLI 回退：经 `paperforge-daemon --stdio` 调用 `["memory-card","refine","<KEY>","--facet","<...>","--content","...","--json"]`）；
    - **禁止**把逐字问答对话直接贴进记忆卡片，始终提炼为紧凑的多维度认知演变摘要。
    - 若用户明确希望顺手在 PDF 原页高亮关键句段或图表，可路由至 `molecules/annotate-paper-pdf.md`。
 
 2. **保存问答对 / 项目知识库**
    用户明确说"保存讨论"、"结束"、"归档项目"时：
    - **MCP 首选**：调用 `paperforge_log_write(kind="reading_log" | "project_log", ...)` 或跳转至 `capture-project-knowledge.md`；
-   - **CLI 回退**：收集 Q&A 对并调用 `python -m paperforge.worker.discussion record`。
+   - **CLI 回退**：经 `paperforge-daemon --stdio` 调用 `reading-log --write` / `project-log --write`（参见 `atoms/write-reading-log-jsonl.md` 与 `atoms/write-project-log.md`）。
 
 如果用户要求保存到项目知识库，跳转至 `capture-project-knowledge.md`。
 

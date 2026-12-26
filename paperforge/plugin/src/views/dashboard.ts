@@ -185,6 +185,7 @@ export class PaperForgeStatusView extends ItemView {
   _techDetailsExpanded = false;
   _paperforgeVersion = "";
   private _showingLoadFailure = false;
+  private _loadFailureKind: "config_missing" | "unreachable" | null = null;
   private _livingMemoryBodyEl: HTMLElement | null = null;
   _dashboardPermissions: Record<string, boolean> = {};
   _headerTitle: HTMLElement | null = null;
@@ -335,6 +336,99 @@ export class PaperForgeStatusView extends ItemView {
   _companionAnnFilter: "all" | "user" | "agent" = "all";
   _activeLibraryCollectionKey = "";
   private _figureZoomPeekEl: HTMLElement | null = null;
+  private _figureLightboxEl: HTMLElement | null = null;
+  private _figureLightboxCleanup: (() => void) | null = null;
+  private _companionAnnReqSeq = 0;
+  private _globalStateReloadInFlight = false;
+  private _globalStateReloadPending = false;
+  private _companionAnnLiveCount: number | null = null;
+  private _companionAnnCache = new Map<
+    string,
+    {
+      count: number;
+      items: Array<{
+        ann_id?: string;
+        id?: string;
+        page?: number;
+        color?: string;
+        author?: string;
+        quote?: string;
+        exact_text?: string;
+        comment?: string;
+        rects?: number[][];
+      }>;
+    }
+  >();
+  private _zoteroCollectionsCache: {
+    ts: number;
+    data: {
+      collections?: Array<{
+        key?: string;
+        name?: string;
+        parent_key?: string | null;
+        parentKey?: string | null;
+        item_count?: number;
+        count?: number;
+      }>;
+    } | null;
+  } | null = null;
+  private _zoteroCollectionsInflight: Promise<{
+    collections?: Array<{
+      key?: string;
+      name?: string;
+      parent_key?: string | null;
+      parentKey?: string | null;
+      item_count?: number;
+      count?: number;
+    }>;
+  } | null> | null = null;
+  private _fetchZoteroCollectionsDedup(client: {
+    nativeZoteroCollections?: () => Promise<{
+      collections?: Array<{
+        key?: string;
+        name?: string;
+        parent_key?: string | null;
+        parentKey?: string | null;
+        item_count?: number;
+        count?: number;
+      }>;
+    } | null>;
+  }): Promise<{
+    collections?: Array<{
+      key?: string;
+      name?: string;
+      parent_key?: string | null;
+      parentKey?: string | null;
+      item_count?: number;
+      count?: number;
+    }>;
+  } | null> {
+    if (
+      this._zoteroCollectionsCache &&
+      Date.now() - this._zoteroCollectionsCache.ts < 5000
+    ) {
+      return Promise.resolve(this._zoteroCollectionsCache.data);
+    }
+    if (this._zoteroCollectionsInflight) {
+      return this._zoteroCollectionsInflight;
+    }
+    if (typeof client.nativeZoteroCollections !== "function") {
+      return Promise.resolve(null);
+    }
+    const req = client
+      .nativeZoteroCollections()
+      .then((res) => {
+        this._zoteroCollectionsCache = { ts: Date.now(), data: res ?? null };
+        return res ?? null;
+      })
+      .finally(() => {
+        if (this._zoteroCollectionsInflight === req) {
+          this._zoteroCollectionsInflight = null;
+        }
+      });
+    this._zoteroCollectionsInflight = req;
+    return req;
+  }
   private _companionPaperViewEl: HTMLElement | null = null;
   private _companionPulseFillEl: HTMLElement | null = null;
   private _companionLensCountEls = new Map<string, HTMLElement>();
@@ -433,6 +527,7 @@ export class PaperForgeStatusView extends ItemView {
       this._modeSubscribers = [];
     }
     this._hideFigureZoomPeek();
+    this._closeFigureLightbox();
     if (this._leafChangeTimer) {
       clearTimeout(this._leafChangeTimer);
       this._leafChangeTimer = null;
@@ -578,8 +673,7 @@ export class PaperForgeStatusView extends ItemView {
           plugins?: { plugins?: Record<string, unknown> };
         }
       )?.plugins?.plugins?.["paperforge"] as
-        | { openLiteratureBase?: () => Promise<void> }
-        | undefined;
+        { openLiteratureBase?: () => Promise<void> } | undefined;
       void pf?.openLiteratureBase?.();
     });
     const refreshBtn = createPfIconBtn(navActions, {
@@ -769,12 +863,47 @@ export class PaperForgeStatusView extends ItemView {
     this._syncSearchOrbBadge();
   }
 
+  private _clearBootstrapLoadingPlaceholder(): void {
+    this._contentEl
+      ?.querySelectorAll?.(".paperforge-bootstrap-loading")
+      ?.forEach((el) => el.remove());
+  }
+
+  private _sanitizeRecoveryText(raw: unknown): string {
+    const isZh = getActiveLang(this.app) === "zh";
+    const fallback = isZh
+      ? "伴读面板遇到本地异常，请打开「设置 → 存储与维护」检查本地内核后重试。"
+      : "Companion encountered a local error. Open Settings → Storage & Maintenance to check the local engine and retry.";
+    const text =
+      raw instanceof Error
+        ? formatHumanError(raw)
+        : typeof raw === "string"
+          ? raw.trim()
+          : formatHumanError(raw);
+    if (!text) return fallback;
+    const isRawJsError =
+      /\b(TypeError|ReferenceError|RangeError|SyntaxError|URIError)\b/i.test(
+        text
+      ) ||
+      /cannot read propert(y|ies) of (undefined|null)/i.test(text) ||
+      /is not a function|is not defined|undefined is not an object/i.test(text);
+    if (isRawJsError) return fallback;
+    return text
+      .replace(/设置\s*→\s*概览/g, "设置 → 存储与维护")
+      .replace(/Settings\s*→\s*Overview/g, "Settings → Storage & Maintenance");
+  }
+
   private _setRecoveryError(
     title: string,
     cause: string,
     actions: Array<{ label: string; primary?: boolean; run: () => void }> = []
   ): void {
-    this._recoveryState = { title, cause, actions };
+    this._clearBootstrapLoadingPlaceholder();
+    this._recoveryState = {
+      title,
+      cause: cause ? this._sanitizeRecoveryText(cause) : "",
+      actions,
+    };
     this._renderRecoveryBanner();
   }
 
@@ -1024,11 +1153,13 @@ export class PaperForgeStatusView extends ItemView {
       this._cachedItems = Array.isArray(data.items) ? data.items : [];
       this._dashboardPermissions = data.permissions ?? {};
       this._backendUnavailable = false;
+      this._loadFailureKind = null;
       // A recovered acquisition must not leave the old backend-failure
       // message hanging in the message bar.
       if (this._showingLoadFailure) {
         this._showingLoadFailure = false;
         this._showMessage("", "idle");
+        this._clearRecoveryError();
       }
     } catch (err) {
       this._backendUnavailable = true;
@@ -1036,16 +1167,20 @@ export class PaperForgeStatusView extends ItemView {
         this._showingLoadFailure = true;
         const message = err instanceof Error ? err.message : String(err);
         const configMissing = /config\.not_found|config_missing/i.test(message);
-        this._showMessage(
-          configMissing ? t("dash_config_missing") : t("dash_cli_unreachable"),
-          "error"
-        );
+        this._loadFailureKind = configMissing
+          ? "config_missing"
+          : "unreachable";
+        // Avoid stacking a red message bar + recovery banner on top of the
+        // unified backend recovery card rendered inside _renderBackendBanner().
+        this._showMessage("", "idle");
+        this._clearRecoveryError();
         // onOpen starts acquisition before context detection. Render the
         // fail-closed global fallback now; _detectAndSwitch() will replace it
         // if an active paper or collection is later resolved.
         if (!this._currentMode && this._contentEl) {
           this._currentMode = "global";
           this._currentFilePath = null;
+          this._contentEl.empty();
           this._renderModeHeader("global");
           this._renderBackendBanner();
           this._renderGlobalMode();
@@ -1088,25 +1223,37 @@ export class PaperForgeStatusView extends ItemView {
       await this._loadDashboardData(false);
       await this._detectAndSwitch();
     } catch (err) {
-      this._backendUnavailable = true;
-      this._setRecoveryError(
-        t("dash_doctor_issues") || "Companion failed to initialize",
-        formatHumanError(err),
-        [
-          {
-            label: t("dash_recovery_retry") || "Retry",
-            primary: true,
-            run: () => void this._bootstrapDashboard(),
-          },
-        ]
-      );
+      this._clearBootstrapLoadingPlaceholder();
+      this._showMessage("", "idle");
+      const isBackendFailure = this._loadFailureKind !== null;
+      if (isBackendFailure) {
+        this._backendUnavailable = true;
+      }
       if (!this._currentMode && this._contentEl) {
         this._currentMode = "global";
         this._currentFilePath = null;
         this._contentEl.empty();
         this._renderModeHeader("global");
-        this._renderBackendBanner();
+        if (isBackendFailure) {
+          this._renderBackendBanner();
+        }
         this._renderGlobalMode();
+      }
+      if (
+        !isBackendFailure ||
+        !this._contentEl?.querySelector?.(".paperforge-setup-cta")
+      ) {
+        this._setRecoveryError(
+          t("dash_doctor_issues") || "Companion failed to initialize",
+          this._sanitizeRecoveryText(err),
+          [
+            {
+              label: t("dash_recovery_retry") || "Retry",
+              primary: true,
+              run: () => void this._bootstrapDashboard(),
+            },
+          ]
+        );
       }
     }
   }
@@ -1211,6 +1358,8 @@ export class PaperForgeStatusView extends ItemView {
     this._resolvedFileCache.clear();
     this._overviewTextCache.clear();
     this._memoryCardCache.clear();
+    this._companionAnnCache.clear();
+    this._zoteroCollectionsCache = null;
     await this._loadDashboardData(true);
   }
 
@@ -1321,8 +1470,7 @@ export class PaperForgeStatusView extends ItemView {
     const leafFile =
       (
         leaf?.view as
-          | { file?: { path: string; extension?: string } | null }
-          | undefined
+          { file?: { path: string; extension?: string } | null } | undefined
       )?.file ?? null;
     return this._resolveModeForFile(
       leafFile ?? this.app.workspace.getActiveFile()
@@ -1355,6 +1503,16 @@ export class PaperForgeStatusView extends ItemView {
   async _switchMode(mode: string, filePath: string | null) {
     if (this._currentMode === mode && this._currentFilePath === filePath) {
       await this._refreshCurrentMode();
+      return;
+    }
+    if (
+      this._currentMode === "global" &&
+      mode === "global" &&
+      filePath &&
+      /\.base$/i.test(filePath) &&
+      this._contentEl?.querySelector(".paperforge-global-view")
+    ) {
+      this._currentFilePath = filePath;
       return;
     }
     if (this._contentEl && this._currentMode) {
@@ -1499,8 +1657,7 @@ export class PaperForgeStatusView extends ItemView {
               plugins?: { plugins?: Record<string, Record<string, unknown>> };
             }
           )?.plugins?.plugins?.["paperforge"] as
-            | { requestOcrRun?: (scope?: unknown) => void }
-            | undefined;
+            { requestOcrRun?: (scope?: unknown) => void } | undefined;
           pf?.requestOcrRun?.({ kind: "pending" });
         },
       });
@@ -1520,15 +1677,38 @@ export class PaperForgeStatusView extends ItemView {
         },
       });
     }
+    const hasError = Boolean(
+      this._backendUnavailable ||
+      this._showingLoadFailure ||
+      this._recoveryState
+    );
+    const indexReady =
+      !this._backendUnavailable &&
+      (this._cachedStats !== null ||
+        this._baseSnapshot !== null ||
+        totalPapers > 0);
     if (radarRows.length === 0) {
-      const okChip = radarStrip.createEl("span", {
-        cls: "pf-lib-todo-chip is-clear",
-        attr: { "data-pf-testid": "library-radar-all-clear" },
-      });
-      okChip.createEl("span", { cls: "pf-lib-radar-dot is-success" });
-      okChip.createEl("span", {
-        text: isZh ? "全部文献已就绪" : "All papers ready",
-      });
+      if (totalPapers > 0 && indexReady && !hasError) {
+        const okChip = radarStrip.createEl("span", {
+          cls: "pf-lib-todo-chip is-clear",
+          attr: { "data-pf-testid": "library-radar-all-clear" },
+        });
+        okChip.createEl("span", { cls: "pf-lib-radar-dot is-success" });
+        okChip.createEl("span", {
+          text: isZh ? "全部文献已就绪" : "All papers ready",
+        });
+      } else {
+        const emptyChip = radarStrip.createEl("span", {
+          cls: "pf-lib-todo-chip is-clear is-muted",
+          attr: { "data-pf-testid": "library-radar-empty" },
+        });
+        emptyChip.createEl("span", {
+          cls: "pf-lib-radar-dot is-muted",
+        });
+        emptyChip.createEl("span", {
+          text: isZh ? "尚未导入文献" : "No papers synced yet",
+        });
+      }
     } else {
       for (const r of radarRows) {
         const chip = radarStrip.createEl("button", {
@@ -1603,16 +1783,75 @@ export class PaperForgeStatusView extends ItemView {
       }
     };
 
-    const domainCounts = new Map<string, number>();
-    for (const it of items) {
-      const dom = String((it as Record<string, unknown>)?.domain ?? "").trim();
-      if (!dom) continue;
-      domainCounts.set(dom, (domainCounts.get(dom) ?? 0) + 1);
-    }
-    const fallbackRows = Array.from(domainCounts.entries())
-      .map(([name, count]) => ({ key: name, name, count }))
-      .sort((a, b) => b.count - a.count)
-      .slice(0, 12);
+    const extractItemCollections = (rec: Record<string, unknown>): string[] => {
+      const out: string[] = [];
+      for (const rawField of [rec.collection_tags, rec.collections]) {
+        if (Array.isArray(rawField)) {
+          for (const entry of rawField) {
+            const s = String(entry ?? "").trim();
+            if (s) out.push(s);
+          }
+        } else if (typeof rawField === "string" && rawField.trim()) {
+          for (const part of rawField.split(/[,;]+/)) {
+            const s = part.trim();
+            if (s) out.push(s);
+          }
+        }
+      }
+      return out;
+    };
+
+    const vaultColFullSets = new Map<string, Set<string>>();
+    const vaultColLeafSets = new Map<string, Set<string>>();
+    (items as Array<Record<string, unknown>>).forEach(
+      (rec: Record<string, unknown>, idx: number) => {
+        const paperId = String(rec.zotero_key || rec.citation_key || idx);
+        const rawCols = extractItemCollections(rec);
+        for (const rawCol of rawCols) {
+          const parts = rawCol
+            .split("/")
+            .map((s) => s.trim())
+            .filter(Boolean);
+          let acc = "";
+          for (const part of parts) {
+            acc = acc ? `${acc}/${part}` : part;
+            let fullSet = vaultColFullSets.get(acc);
+            if (!fullSet) {
+              fullSet = new Set<string>();
+              vaultColFullSets.set(acc, fullSet);
+            }
+            fullSet.add(paperId);
+            let leafSet = vaultColLeafSets.get(part);
+            if (!leafSet) {
+              leafSet = new Set<string>();
+              vaultColLeafSets.set(part, leafSet);
+            }
+            leafSet.add(paperId);
+          }
+        }
+      }
+    );
+
+    const fallbackRows = (() => {
+      if (vaultColFullSets.size > 0) {
+        return Array.from(vaultColFullSets.entries())
+          .map(([name, keys]) => ({ key: name, name, count: keys.size }))
+          .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name))
+          .slice(0, 12);
+      }
+      const domainCounts = new Map<string, number>();
+      for (const it of items) {
+        const dom = String(
+          (it as Record<string, unknown>)?.domain ?? ""
+        ).trim();
+        if (!dom) continue;
+        domainCounts.set(dom, (domainCounts.get(dom) ?? 0) + 1);
+      }
+      return Array.from(domainCounts.entries())
+        .map(([name, count]) => ({ key: name, name, count }))
+        .sort((a, b) => b.count - a.count)
+        .slice(0, 12);
+    })();
     renderTreeRows(fallbackRows);
 
     const client = this._getClient() as {
@@ -1628,8 +1867,7 @@ export class PaperForgeStatusView extends ItemView {
       } | null>;
     } | null;
     if (typeof client?.nativeZoteroCollections === "function") {
-      void client
-        .nativeZoteroCollections()
+      void this._fetchZoteroCollectionsDedup(client)
         .then((res) => {
           if (!treeList.isConnected || !Array.isArray(res?.collections)) return;
           const rawCols = res.collections.filter((c) => c && (c.key || c.name));
@@ -1648,19 +1886,57 @@ export class PaperForgeStatusView extends ItemView {
             ? rawSel.map((s) => String(s ?? "").trim()).filter(Boolean)
             : [];
           const hasExplicitScope = selRaw.length > 0 && !selRaw.includes("*");
-          const vaultColCounts = new Map<string, number>();
-          for (const it of items) {
-            const rec = it as Record<string, unknown>;
-            const cList = Array.isArray(rec.collections)
-              ? (rec.collections as unknown[])
-              : [];
-            for (const c of cList) {
-              const name = String(c ?? "").trim();
-              if (name) {
-                vaultColCounts.set(name, (vaultColCounts.get(name) ?? 0) + 1);
-              }
-            }
+
+          const colByKey = new Map<
+            string,
+            { key: string; name: string; parentKey: string }
+          >();
+          for (const c of rawCols) {
+            const k = String(c.key ?? "").trim();
+            const n = String(c.name ?? "").trim();
+            const pk = String(c.parent_key ?? c.parentKey ?? "").trim();
+            if (k) colByKey.set(k, { key: k, name: n || k, parentKey: pk });
           }
+          const buildFullPath = (c: {
+            key?: string;
+            name?: string;
+            parent_key?: string | null;
+            parentKey?: string | null;
+          }): string => {
+            const name = String(c.name || c.key || "").trim();
+            if (!name) return "";
+            const parts = [name];
+            let curParent = String(c.parent_key ?? c.parentKey ?? "").trim();
+            const visited = new Set<string>();
+            while (curParent && !visited.has(curParent)) {
+              visited.add(curParent);
+              const parentObj = colByKey.get(curParent);
+              if (!parentObj) break;
+              parts.unshift(parentObj.name);
+              curParent = parentObj.parentKey;
+            }
+            return parts.join("/");
+          };
+          const lookupVaultColCount = (c: {
+            key?: string;
+            name?: string;
+            parent_key?: string | null;
+            parentKey?: string | null;
+          }): number | undefined => {
+            const fullPath = buildFullPath(c);
+            const name = String(c.name || "").trim();
+            if (fullPath && vaultColFullSets.has(fullPath)) {
+              return vaultColFullSets.get(fullPath)!.size;
+            }
+            if (name && vaultColFullSets.has(name)) {
+              return vaultColFullSets.get(name)!.size;
+            }
+            if (name && vaultColLeafSets.has(name)) {
+              return vaultColLeafSets.get(name)!.size;
+            }
+            return undefined;
+          };
+
           let scopedCols = rawCols;
           if (hasExplicitScope) {
             const selSet = new Set(selRaw.map((s) => s.toLowerCase()));
@@ -1695,16 +1971,15 @@ export class PaperForgeStatusView extends ItemView {
                 (k && allowedKeys.has(k)) || (n && selSet.has(n.toLowerCase()))
               );
             });
-          } else if (vaultColCounts.size > 0) {
-            const matched = rawCols.filter((c) => {
-              const n = String(c.name ?? "").trim();
-              return n && vaultColCounts.has(n);
-            });
+          } else if (vaultColFullSets.size > 0) {
+            const matched = rawCols.filter(
+              (c) => lookupVaultColCount(c) !== undefined
+            );
             if (matched.length > 0) scopedCols = matched;
           }
           const mapped = scopedCols.map((c) => {
             const name = String(c.name || c.key || "");
-            const vaultCount = vaultColCounts.get(name);
+            const vaultCount = lookupVaultColCount(c);
             return {
               key: String(c.key || c.name || ""),
               name,
@@ -1717,7 +1992,7 @@ export class PaperForgeStatusView extends ItemView {
           if (mapped.length > 0) renderTreeRows(mapped);
         })
         .catch(() => {
-          // Graceful fallback to domain rows already rendered
+          // Graceful fallback to collection/domain rows already rendered
         });
     }
 
@@ -1795,8 +2070,7 @@ export class PaperForgeStatusView extends ItemView {
                 plugins?: { plugins?: Record<string, Record<string, unknown>> };
               }
             )?.plugins?.plugins?.["paperforge"] as
-              | { openPaperPdf?: (k: string) => Promise<void> }
-              | undefined;
+              { openPaperPdf?: (k: string) => Promise<void> } | undefined;
             if (itemKey && typeof pf?.openPaperPdf === "function") {
               void pf.openPaperPdf(itemKey);
             }
@@ -1988,25 +2262,50 @@ export class PaperForgeStatusView extends ItemView {
     ] as any;
     // The canonical item list is the client payload — never a file read.
     const indexItems = this._getCachedIndex();
-    const indexOk = indexItems.length > 0;
+    const totalPapers = indexItems.length;
+    const indexOk = totalPapers > 0;
+    const isZh = getActiveLang(this.app) === "zh";
+    const isLegacyBbtMode = plugin?.settings?.zotero_source_mode === "bbt";
+    // Export health is Python's check_permissions().can_sync — the
+    // host-local filesystem scan (Semantic Fact) is retired (#TB-2).
+    const zoteroConnected = this._dashboardPermissions.can_sync === true;
+    const exportOk = zoteroConnected;
+    const isBlankOnboarding =
+      !this._backendUnavailable && !zoteroConnected && totalPapers === 0;
     this._renderSystemStatusRow(
       statusGrid,
       t("dash_row_index"),
-      indexOk ? "healthy" : "missing",
+      indexOk ? "healthy" : isBlankOnboarding ? "optional" : "missing",
       indexOk
-        ? `${indexItems.length} ${t("dash_papers")}`
-        : t("dash_index_not_loaded")
+        ? `${totalPapers} ${t("dash_papers")}`
+        : isBlankOnboarding
+          ? isZh
+            ? "等待首次同步"
+            : "Waiting for first sync"
+          : t("dash_index_not_loaded")
     );
-    // Export health is Python's check_permissions().can_sync — the
-    // host-local filesystem scan (Semantic Fact) is retired (#TB-2).
-    const exportOk = this._dashboardPermissions.can_sync === true;
+    const zoteroRowLabel = isLegacyBbtMode
+      ? t("dash_row_zotero")
+      : isZh
+        ? "Zotero 文献库"
+        : "Zotero library";
     const exportDetail = exportOk
-      ? t("dash_exports_detected")
-      : t("dash_exports_missing");
+      ? isLegacyBbtMode
+        ? t("dash_exports_detected")
+        : isZh
+          ? "Zotero SQLite 直连就绪"
+          : plugin?.settings?.zotero_source_mode === "sqlite"
+            ? "Zotero SQLite direct ready"
+            : t("dash_exports_detected")
+      : isLegacyBbtMode
+        ? t("dash_exports_missing")
+        : isZh
+          ? "尚未连接 Zotero 数据库"
+          : "Zotero library not connected";
     this._renderSystemStatusRow(
       statusGrid,
-      t("dash_row_zotero"),
-      exportOk ? "healthy" : "missing",
+      zoteroRowLabel,
+      exportOk ? "healthy" : isLegacyBbtMode ? "missing" : "optional",
       exportDetail
     );
     const pfPlugin = (this.app as any).plugins?.plugins?.["paperforge"];
@@ -2047,26 +2346,96 @@ export class PaperForgeStatusView extends ItemView {
     const memEnv = (
       plugin?.settings?.capabilityState as Record<string, unknown> | undefined
     )?.["memory"] as
-      | { capability_state?: string; reason?: { code?: string; text?: string } }
+      | {
+          capability_state?: string;
+          reason?: { code?: string; text?: string };
+          details?: Record<string, unknown>;
+        }
       | undefined;
-    const memOk = memEnv?.capability_state === "ready";
+    const vectorPool = (
+      this._baseSnapshot ? Object.values(this._baseSnapshot.rows) : indexItems
+    ) as Array<{ valid_vector_count?: number }>;
+    const totalVectors = vectorPool.reduce(
+      (sum: number, it: { valid_vector_count?: number }) =>
+        sum + Math.max(0, Number(it?.valid_vector_count ?? 0) || 0),
+      0
+    );
+    const memDetails = memEnv?.details;
+    const embedApiKeyConfigured =
+      memDetails?.api_key_configured === true ||
+      Boolean(String(plugin?.settings?.embedding_api_key || "").trim());
+    const localEmbedEnabled =
+      plugin?.settings?.local_embedding_enabled === true ||
+      String(plugin?.settings?.embedding_provider || "").toLowerCase() ===
+        "local";
+    const vectorsNotBuiltReason = /vectors not built/i.test(
+      String(memEnv?.reason?.text || "")
+    );
+    const hasEmbeddingConfigured = embedApiKeyConfigured || localEmbedEnabled;
+    const hasBuiltVectors =
+      totalVectors > 0 ||
+      (!vectorsNotBuiltReason &&
+        Number(memDetails?.paper_count_index ?? 0) > 0);
+    const memOk =
+      memEnv?.capability_state === "ready" &&
+      (hasBuiltVectors || hasEmbeddingConfigured);
     const memReasonKey =
       "cc_reason_" + (memEnv?.reason?.code ?? "").replace(/\./g, "_");
     const memReasonLocalized = t(memReasonKey);
+    const memUnconfiguredLabel = isZh
+      ? "未配置（按需）"
+      : "Not configured (optional)";
     const memDetail = memOk
       ? t("dash_configured")
-      : memReasonLocalized !== memReasonKey
-        ? memReasonLocalized
-        : t("dash_status_optional_unset") ||
-          memEnv?.reason?.text ||
-          t("dash_unknown");
+      : !hasBuiltVectors && !hasEmbeddingConfigured
+        ? memUnconfiguredLabel
+        : memReasonLocalized !== memReasonKey
+          ? memReasonLocalized
+          : t("dash_status_optional_unset") ||
+            memEnv?.reason?.text ||
+            memUnconfiguredLabel;
     this._renderSystemStatusRow(
       statusGrid,
       t("dash_row_memory"),
       memOk ? "healthy" : "optional",
       memDetail
     );
-    const hasIssues = !indexOk || !exportOk;
+    if (isBlankOnboarding) {
+      const onboardingSection = view.createEl("div", {
+        cls: "paperforge-onboarding-cta",
+        attr: { "data-pf-testid": "dashboard-zotero-onboarding" },
+      });
+      onboardingSection.createEl("div", {
+        cls: "paperforge-onboarding-desc",
+        text: isZh
+          ? "连接本地 Zotero 数据库后，即可自动同步文献目录与阅读进度。"
+          : "Connect your local Zotero database to sync your literature library.",
+      });
+      const connectBtn = onboardingSection.createEl("button", {
+        cls: "paperforge-contextual-btn primary",
+        attr: {
+          type: "button",
+          "data-pf-testid": "dashboard-connect-zotero-btn",
+        },
+        text: isZh ? "连接 Zotero 开始同步" : "Connect Zotero to Sync",
+      });
+      connectBtn.addEventListener("click", () => {
+        const setting = (
+          this.app as unknown as {
+            setting?: {
+              open?: () => void;
+              openTabById?: (id: string) => void;
+            };
+          }
+        )?.setting;
+        setting?.open?.();
+        setting?.openTabById?.("paperforge");
+      });
+    }
+    const hasIssues =
+      !isBlankOnboarding &&
+      !this._backendUnavailable &&
+      (!indexOk || (isLegacyBbtMode && !exportOk));
     if (hasIssues) {
       const issueSection = view.createEl("div", {
         cls: "paperforge-issue-summary",
@@ -2083,7 +2452,7 @@ export class PaperForgeStatusView extends ItemView {
           cls: "paperforge-issue-item",
           text: t("dash_issue_index"),
         });
-      if (!exportOk)
+      if (isLegacyBbtMode && !exportOk)
         issueList.createEl("div", {
           cls: "paperforge-issue-item",
           text: t("dash_issue_exports"),
@@ -2201,14 +2570,22 @@ export class PaperForgeStatusView extends ItemView {
 
   /** Guide users to install the external Core, then return to configure this Vault. */
   private _renderBackendMissingCard(view: HTMLElement): void {
+    this._clearBootstrapLoadingPlaceholder();
+    const isZh = getActiveLang(this.app) === "zh";
     const card = view.createEl("div", { cls: "paperforge-setup-cta" });
     card.createEl("div", {
       cls: "paperforge-setup-cta-title",
       text: t("backend_missing_title") || "PaperForge Core not detected",
     });
+    const bodyText =
+      this._loadFailureKind === "config_missing"
+        ? this._sanitizeRecoveryText(t("dash_config_missing"))
+        : isZh
+          ? "PaperForge 内核暂未响应。请打开「设置 → 存储与维护」检查或修复本地内核后重试。"
+          : "PaperForge Core did not answer. Open Settings → Storage & Maintenance to check or repair the local engine, then retry.";
     card.createEl("div", {
       cls: "paperforge-setup-cta-body",
-      text: t("backend_missing_body"),
+      text: bodyText,
     });
     const btn = card.createEl("button", {
       cls: "paperforge-contextual-btn primary",
@@ -2220,8 +2597,7 @@ export class PaperForgeStatusView extends ItemView {
           plugins?: { plugins?: Record<string, unknown> };
         }
       ).plugins?.plugins?.["paperforge"] as
-        | Pick<IPluginRef, "openSetupJourney">
-        | undefined;
+        Pick<IPluginRef, "openSetupJourney"> | undefined;
       if (!plugin?.openSetupJourney?.()) {
         new Notice(t("dash_setup_unavailable"), 6000);
       }
@@ -2235,7 +2611,11 @@ export class PaperForgeStatusView extends ItemView {
   private _renderBackendBanner(): void {
     if (!this._contentEl) return;
     if (this._backendUnavailable || !this._getClient()) {
+      this._clearRecoveryError();
       this._renderBackendMissingCard(this._contentEl);
+      return;
+    }
+    if (this._recoveryState) {
       return;
     }
     const pfPlugin = (
@@ -2267,7 +2647,7 @@ export class PaperForgeStatusView extends ItemView {
       });
       copy.createEl("div", {
         cls: "pf-upgrade-banner-desc",
-        text: syncErr.message,
+        text: this._sanitizeRecoveryText(syncErr.message),
       });
       const retryBtn = bar.createEl("button", {
         cls: "pf-action-btn",
@@ -2792,6 +3172,33 @@ export class PaperForgeStatusView extends ItemView {
     for (const [id, panel] of this._companionLensPanels) {
       panel.classList.toggle("pf-is-hidden", id !== lens);
     }
+    if (lens === "annotations") {
+      const targetKey = String(this._currentPaperKey || "").trim();
+      const cached = targetKey
+        ? this._companionAnnCache?.get(targetKey)
+        : undefined;
+      const isFresh =
+        Boolean(cached) &&
+        (this._companionAnnLiveCount === null ||
+          this._companionAnnLiveCount === undefined ||
+          cached!.count === this._companionAnnLiveCount);
+      if (!isFresh) {
+        this._refreshCompanionAnnotationsLens(targetKey, true);
+      }
+    }
+  }
+
+  private _refreshCompanionAnnotationsLens(
+    paperKey?: string,
+    forceRefresh = false
+  ): void {
+    const targetKey = String(paperKey || this._currentPaperKey || "").trim();
+    const panel = this._companionLensPanels.get("annotations");
+    if (!targetKey || !panel) return;
+    if (forceRefresh) {
+      this._companionAnnCache?.delete(targetKey);
+    }
+    this._renderCompanionAnnotationsLens(panel, targetKey, { forceRefresh });
   }
 
   private _updateCompanionLensCount(lens: string, count: number): void {
@@ -2806,6 +3213,7 @@ export class PaperForgeStatusView extends ItemView {
     entry: Record<string, any>
   ): void {
     const isZh = getActiveLang(this.app) === "zh";
+    this._companionAnnLiveCount = null;
     this._companionLensChips.clear();
     this._companionLensPanels.clear();
     this._companionLensCountEls.clear();
@@ -3169,8 +3577,7 @@ export class PaperForgeStatusView extends ItemView {
       .then((board) => {
         // Canonical Rust daemon PaperBoardDto path: tier1_inventory.structure_tree.nodes
         const rawNodes = board?.tier1_inventory?.structure_tree?.nodes as
-          | RawOutlineNode[]
-          | undefined;
+          RawOutlineNode[] | undefined;
         const parsed = parseOutlineNodes(rawNodes);
         this._setBoundedCache(this._companionOutlineCache, key, parsed, 40);
         renderItems(parsed);
@@ -3180,9 +3587,13 @@ export class PaperForgeStatusView extends ItemView {
 
   private _renderCompanionAnnotationsLens(
     panel: HTMLElement,
-    key: string
+    key: string,
+    opts?: { forceRefresh?: boolean }
   ): void {
     const isZh = getActiveLang(this.app) === "zh";
+    const wasConnected = panel.isConnected;
+    const reqSeq = (this._companionAnnReqSeq =
+      (this._companionAnnReqSeq || 0) + 1);
     const client = this._getClient() as {
       listAnnotations?: (k: string) => Promise<
         Array<{
@@ -3216,11 +3627,15 @@ export class PaperForgeStatusView extends ItemView {
         exact_text?: string;
         comment?: string;
         rects?: number[][];
-      }>
+      }>,
+      isFreshFetch = false
     ) => {
-      if (!panel.isConnected) return;
+      if (wasConnected && !panel.isConnected) return;
       panel.empty();
-      this._updateCompanionLensCount("annotations", anns.length);
+      const displayCount = isFreshFetch
+        ? anns.length
+        : Math.max(anns.length, this._companionAnnLiveCount ?? anns.length);
+      this._updateCompanionLensCount("annotations", displayCount);
 
       if (anns.length === 0) {
         panel.createEl("div", {
@@ -3249,7 +3664,13 @@ export class PaperForgeStatusView extends ItemView {
         });
         b.addEventListener("click", () => {
           this._companionAnnFilter = f.id;
-          renderList(anns);
+          renderList(anns, false);
+          if (
+            this._companionAnnLiveCount !== null &&
+            this._companionAnnLiveCount !== anns.length
+          ) {
+            this._refreshCompanionAnnotationsLens(key, true);
+          }
         });
       }
 
@@ -3350,10 +3771,21 @@ export class PaperForgeStatusView extends ItemView {
           delBtn.addEventListener("click", (ev) => {
             ev.stopPropagation();
             void client.deleteAnnotation?.(key, annId).then(() => {
+              this._companionAnnReqSeq += 1;
               const next = anns.filter(
                 (x) => String(x.ann_id || x.id || "") !== annId
               );
-              renderList(next);
+              this._companionAnnLiveCount = next.length;
+              if (!this._companionAnnCache) {
+                this._companionAnnCache = new Map();
+              }
+              this._setBoundedCache(
+                this._companionAnnCache,
+                key,
+                { count: next.length, items: next },
+                40
+              );
+              renderList(next, true);
             });
           });
         }
@@ -3364,14 +3796,57 @@ export class PaperForgeStatusView extends ItemView {
       }
     };
 
+    const cached = !opts?.forceRefresh
+      ? this._companionAnnCache?.get(key)
+      : undefined;
+    if (
+      cached &&
+      (this._companionAnnLiveCount === null ||
+        this._companionAnnLiveCount === undefined ||
+        cached.count === this._companionAnnLiveCount)
+    ) {
+      this._companionAnnLiveCount = cached.count;
+      renderList(cached.items, true);
+      return;
+    }
+
     if (!client || typeof client.listAnnotations !== "function") {
-      renderList([]);
+      this._companionAnnLiveCount = 0;
+      renderList([], true);
       return;
     }
     void client
       .listAnnotations(key)
-      .then((list) => renderList(Array.isArray(list) ? list : []))
-      .catch(() => renderList([]));
+      .then((list) => {
+        if (
+          reqSeq !== this._companionAnnReqSeq ||
+          (wasConnected && !panel.isConnected) ||
+          (this._currentPaperKey && this._currentPaperKey !== key)
+        ) {
+          return;
+        }
+        const safe = Array.isArray(list) ? list : [];
+        this._companionAnnLiveCount = safe.length;
+        if (!this._companionAnnCache) {
+          this._companionAnnCache = new Map();
+        }
+        this._setBoundedCache(
+          this._companionAnnCache,
+          key,
+          { count: safe.length, items: safe },
+          40
+        );
+        renderList(safe, true);
+      })
+      .catch(() => {
+        if (
+          reqSeq !== this._companionAnnReqSeq ||
+          (wasConnected && !panel.isConnected)
+        ) {
+          return;
+        }
+        renderList([], false);
+      });
   }
 
   private _showFigureZoomPeek(
@@ -3400,8 +3875,8 @@ export class PaperForgeStatusView extends ItemView {
     const hint = doc.createElement("div");
     hint.className = "pf-companion-fig-zoom-hint pf-tnum";
     hint.textContent = isZh
-      ? `${opts.isTable ? "表" : "图"} · P${opts.page} · 点击跳转原位`
-      : `${opts.isTable ? "Table" : "Fig"} · P${opts.page} · Click to jump`;
+      ? `${opts.isTable ? "表" : "图"} · P${opts.page} · 点击查看大图`
+      : `${opts.isTable ? "Table" : "Fig"} · P${opts.page} · Click to inspect`;
     peek.appendChild(hint);
 
     const rect = anchorEl.getBoundingClientRect();
@@ -3422,6 +3897,220 @@ export class PaperForgeStatusView extends ItemView {
       this._figureZoomPeekEl.remove();
       this._figureZoomPeekEl = null;
     }
+  }
+
+  private _resolveFigureImageSrc(rawPath: string): string {
+    const trimmed = String(rawPath || "").trim();
+    if (!trimmed) return "";
+    if (/^(https?:|data:|blob:|app:|file:)/i.test(trimmed)) {
+      return trimmed;
+    }
+    const vault = this.app?.vault as unknown as {
+      adapter?: {
+        basePath?: string;
+        getResourcePath?: (p: string) => string;
+      };
+    };
+    const norm = trimmed.replace(/\\/g, "/");
+    const rawBase = String(vault?.adapter?.basePath || "")
+      .replace(/\\/g, "/")
+      .replace(/\/+$/, "");
+    let vaultRel = norm;
+    let isAbsolute = norm.startsWith("/") || /^[a-zA-Z]:\//.test(norm);
+    if (isAbsolute && rawBase) {
+      const basePrefix = `${rawBase}/`;
+      if (norm.startsWith(basePrefix)) {
+        vaultRel = norm.slice(basePrefix.length);
+        isAbsolute = false;
+      } else if (norm.toLowerCase().startsWith(basePrefix.toLowerCase())) {
+        vaultRel = norm.slice(basePrefix.length);
+        isAbsolute = false;
+      }
+    }
+    if (!isAbsolute) {
+      const cleanRel = vaultRel.replace(/^\/+/, "");
+      if (typeof vault?.adapter?.getResourcePath === "function") {
+        const resUrl = vault.adapter.getResourcePath(cleanRel);
+        if (resUrl) return resUrl;
+      }
+      if (rawBase) {
+        return encodeURI(
+          `file:///${`${rawBase}/${cleanRel}`.replace(/^\/+/, "")}`
+        );
+      }
+      return "";
+    }
+    return encodeURI(`file:///${norm.replace(/^\/+/, "")}`);
+  }
+
+  private _openFigureLightbox(opts: {
+    imgSrc: string;
+    caption: string;
+    page: number;
+    isTable: boolean;
+    onJumpPdf?: () => void;
+  }): void {
+    const cleanSrc = String(opts.imgSrc || "").trim();
+    if (!cleanSrc) return;
+    this._closeFigureLightbox();
+    const doc = this.containerEl?.ownerDocument || document;
+    const isZh = getActiveLang(this.app) === "zh";
+    let zoom = 1;
+
+    const backdrop = doc.createElement("div");
+    backdrop.className = "pf-reconstruct-lightbox is-viewport";
+    backdrop.setAttribute("role", "dialog");
+    backdrop.setAttribute("aria-modal", "true");
+    backdrop.setAttribute("data-pf-testid", "companion-figure-lightbox");
+    backdrop.setAttribute(
+      "aria-label",
+      opts.caption || (isZh ? "图表暗房预览" : "Figure Darkroom Lightbox")
+    );
+
+    const bar = doc.createElement("div");
+    bar.className = "pf-reconstruct-lightbox-bar";
+    const capEl = doc.createElement("span");
+    capEl.className = "pf-reconstruct-lightbox-caption";
+    capEl.textContent =
+      opts.caption ||
+      `${opts.isTable ? (isZh ? "表" : "Table") : isZh ? "图" : "Fig"} · P${opts.page}`;
+    bar.appendChild(capEl);
+
+    const ctrls = doc.createElement("div");
+    ctrls.className = "pf-reconstruct-lightbox-controls";
+    const zoomLabel = doc.createElement("span");
+    zoomLabel.className = "pf-reconstruct-lightbox-zoom pf-tnum";
+    zoomLabel.textContent = "100%";
+
+    const imgWrap = doc.createElement("div");
+    imgWrap.className = "pf-reconstruct-lightbox-stage";
+    const img = doc.createElement("img");
+    img.className = "pf-reconstruct-lightbox-img";
+    img.src = cleanSrc;
+    img.alt = opts.caption || "Figure";
+    img.setAttribute("data-pf-testid", "companion-figure-lightbox-img");
+
+    const applyZoom = (next: number) => {
+      zoom = Math.max(0.5, Math.min(3.0, Math.round(next * 100) / 100));
+      img.style.transform = zoom === 1 ? "" : `scale(${zoom})`;
+      img.classList.toggle("is-zoomed", zoom > 1);
+      zoomLabel.textContent = `${Math.round(zoom * 100)}%`;
+    };
+
+    const mkBtn = (
+      icon: "minus" | "plus" | "x",
+      label: string,
+      testid: string,
+      onClick: () => void
+    ) => {
+      const b = doc.createElement("button");
+      b.type = "button";
+      b.className = "pf-reconstruct-lightbox-btn";
+      b.setAttribute("aria-label", label);
+      b.title = label;
+      b.setAttribute("data-pf-testid", testid);
+      setPfIcon(b, icon, 14);
+      b.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        onClick();
+      });
+      return b;
+    };
+
+    if (opts.onJumpPdf) {
+      const jumpBtn = doc.createElement("button");
+      jumpBtn.type = "button";
+      jumpBtn.className = "pf-companion-ann-action-btn";
+      jumpBtn.setAttribute("data-pf-testid", "companion-lightbox-jump-pdf");
+      jumpBtn.textContent = isZh ? `跳转 P${opts.page}` : `Jump P${opts.page}`;
+      jumpBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        this._closeFigureLightbox();
+        opts.onJumpPdf?.();
+      });
+      ctrls.appendChild(jumpBtn);
+    }
+
+    ctrls.appendChild(
+      mkBtn(
+        "minus",
+        isZh ? "缩小" : "Zoom out",
+        "companion-lightbox-zoom-out",
+        () => applyZoom(zoom - 0.25)
+      )
+    );
+    ctrls.appendChild(zoomLabel);
+    ctrls.appendChild(
+      mkBtn(
+        "plus",
+        isZh ? "放大" : "Zoom in",
+        "companion-lightbox-zoom-in",
+        () => applyZoom(zoom + 0.25)
+      )
+    );
+    ctrls.appendChild(
+      mkBtn(
+        "x",
+        isZh ? "关闭 (Esc)" : "Close (Esc)",
+        "companion-lightbox-close",
+        () => this._closeFigureLightbox()
+      )
+    );
+    bar.appendChild(ctrls);
+
+    img.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      applyZoom(zoom > 1.05 ? 1 : 2);
+    });
+    imgWrap.appendChild(img);
+
+    backdrop.addEventListener("click", (ev) => {
+      if (ev.target === backdrop || ev.target === imgWrap) {
+        this._closeFigureLightbox();
+      }
+    });
+
+    backdrop.appendChild(bar);
+    backdrop.appendChild(imgWrap);
+    doc.body.appendChild(backdrop);
+    this._figureLightboxEl = backdrop;
+
+    const onEsc = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        this._closeFigureLightbox();
+      }
+    };
+    doc.addEventListener("keydown", onEsc, true);
+    const layerStack = (
+      this.app as unknown as {
+        plugins?: {
+          plugins?: Record<
+            string,
+            {
+              layerStack?: {
+                register?: (id: string, cb: () => void) => void;
+                unregister?: (id: string) => void;
+              };
+            }
+          >;
+        };
+      }
+    )?.plugins?.plugins?.["paperforge"]?.layerStack;
+    const layerId = "companion:figure-lightbox";
+    layerStack?.register?.(layerId, () => this._closeFigureLightbox());
+    this._figureLightboxCleanup = () => {
+      doc.removeEventListener("keydown", onEsc, true);
+      layerStack?.unregister?.(layerId);
+    };
+  }
+
+  private _closeFigureLightbox(): void {
+    this._figureLightboxCleanup?.();
+    this._figureLightboxCleanup = null;
+    this._figureLightboxEl?.remove();
+    this._figureLightboxEl = null;
   }
 
   private _renderRelatedPapersSection(
@@ -4346,10 +5035,7 @@ export class PaperForgeStatusView extends ItemView {
           });
           if (hit) matchedPath = hit.path;
         }
-        const imgSrc =
-          matchedPath && typeof vault?.adapter?.getResourcePath === "function"
-            ? vault.adapter.getResourcePath(matchedPath)
-            : "";
+        const imgSrc = this._resolveFigureImageSrc(matchedPath);
         const embedLink =
           obj.embedWikilink ||
           (matchedPath
@@ -4423,14 +5109,26 @@ export class PaperForgeStatusView extends ItemView {
         card.addEventListener("mouseleave", () => {
           this._hideFigureZoomPeek();
         });
-        card.addEventListener("click", () => {
-          this._hideFigureZoomPeek();
+        const jumpToPdf = () => {
           void pfPlugin?.openPaperPdf?.(key, {
             page: obj.page,
             focusRects: obj.bbox ? [obj.bbox] : undefined,
             focusLabel: label.slice(0, 48),
             targetId: obj.id,
           });
+        };
+        card.addEventListener("click", () => {
+          this._hideFigureZoomPeek();
+          jumpToPdf();
+          if (imgSrc) {
+            this._openFigureLightbox({
+              imgSrc,
+              caption: label,
+              page: obj.page,
+              isTable,
+              onJumpPdf: jumpToPdf,
+            });
+          }
         });
       }
     };
@@ -8433,8 +9131,8 @@ export class PaperForgeStatusView extends ItemView {
     if (!this._modeContextEl) return;
     const headerLeft = this._modeContextEl.parentElement;
     if (headerLeft) {
-      headerLeft.toggleClass("is-mode-paper", mode === "paper");
-      headerLeft.toggleClass("is-mode-collection", mode === "collection");
+      headerLeft.classList.toggle("is-mode-paper", mode === "paper");
+      headerLeft.classList.toggle("is-mode-collection", mode === "collection");
     }
     this._modeContextEl.empty();
     // Stable hooks for the acceptance harness (B05): the badge text is
@@ -8508,8 +9206,7 @@ export class PaperForgeStatusView extends ItemView {
       return false;
     }
     const leafEl = this.containerEl.closest?.(".workspace-leaf") as
-      | (HTMLElement & { style?: CSSStyleDeclaration })
-      | null;
+      (HTMLElement & { style?: CSSStyleDeclaration }) | null;
     if (leafEl?.style?.display === "none") {
       return false;
     }
@@ -8525,6 +9222,14 @@ export class PaperForgeStatusView extends ItemView {
       this._currentMode === nextMode &&
       this._currentFilePath === nextFilePath
     ) {
+      return;
+    }
+    if (
+      this._currentMode === "global" &&
+      nextMode === "global" &&
+      this._contentEl?.querySelector(".paperforge-global-view")
+    ) {
+      this._currentFilePath = nextFilePath;
       return;
     }
     await this._detectAndSwitch(resolved);
@@ -8613,13 +9318,19 @@ export class PaperForgeStatusView extends ItemView {
       if (Array.isArray(changed) && changed.length > 0) {
         for (const k of changed) {
           this._memoryCardCache.delete(k);
+          this._companionAnnCache.delete(k);
         }
       } else {
         this._memoryCardCache.clear();
+        this._companionAnnCache.clear();
       }
       if (state?.assetsChanged && state.snapshot) {
         const previous = this._baseSnapshot?.rows;
+        const prevCount = previous
+          ? Object.keys(previous).length
+          : (this._cachedItems?.length ?? 0);
         const rows = state.snapshot.rows;
+        const nextCount = Object.keys(rows).length;
         this._baseSnapshot = state.snapshot;
         const rowChanged = (key: string) => {
           const a = previous?.[key];
@@ -8633,10 +9344,44 @@ export class PaperForgeStatusView extends ItemView {
           );
         };
         if (this._currentMode === "global") {
-          const library = this._contentEl?.querySelector<HTMLElement>(
-            ".pf-library-snapshot-host"
-          );
-          if (library) this._renderLibrarySnapshot(library);
+          const statsStaleZero =
+            this._cachedStats !== null &&
+            (this._cachedStats.total ?? 0) === 0 &&
+            nextCount > 0;
+          const countChanged = nextCount !== prevCount;
+          if (countChanged || statsStaleZero) {
+            // Wait for fresh dashboardStats + permissions before rendering global
+            // mode ONCE so we never paint a 2-frame split-brain contradiction
+            // (e.g. `12 文献` alongside stale `连接 Zotero 开始同步`) or double-wipe DOM.
+            const runGlobalReload = () => {
+              this._globalStateReloadInFlight = true;
+              this._globalStateReloadPending = false;
+              void this._loadDashboardData(true)
+                .then(() => {
+                  if (this._currentMode === "global") {
+                    return this._refreshCurrentMode();
+                  }
+                })
+                .finally(() => {
+                  this._globalStateReloadInFlight = false;
+                  if (
+                    this._globalStateReloadPending &&
+                    this._currentMode === "global"
+                  ) {
+                    runGlobalReload();
+                  }
+                });
+            };
+            if (this._globalStateReloadInFlight) {
+              this._globalStateReloadPending = true;
+            } else {
+              runGlobalReload();
+            }
+          } else {
+            // Re-render global KPI, progress snapshot, and todo radar pills
+            // synchronously from the fresh snapshot without calling dashboardStats().
+            void this._refreshCurrentMode();
+          }
         } else if (
           this._currentMode === "paper" &&
           this._currentPaperKey &&
@@ -8707,7 +9452,22 @@ export class PaperForgeStatusView extends ItemView {
           });
       }
       if (typeof st.annotationCount === "number") {
+        const targetKey = String(
+          st.paperKey || this._currentPaperKey || ""
+        ).trim();
+        const prevCount = this._companionAnnLiveCount;
+        const cached = targetKey
+          ? this._companionAnnCache.get(targetKey)
+          : undefined;
+        this._companionAnnLiveCount = st.annotationCount;
         this._updateCompanionLensCount("annotations", st.annotationCount);
+        const countChanged =
+          prevCount !== st.annotationCount ||
+          !cached ||
+          cached.count !== st.annotationCount;
+        if (countChanged) {
+          this._refreshCompanionAnnotationsLens(targetKey || undefined, true);
+        }
       }
       if (typeof st.figureCount === "number") {
         this._updateCompanionLensCount("figures", st.figureCount);

@@ -339,7 +339,7 @@ describe("PaperForge permanent cross-layer release invariants", () => {
       tab.display();
 
       await vi.waitFor(() => {
-        expect(root.textContent).toContain("Rust 内核 v2.1.3");
+        expect(root.textContent).toContain("本地引擎 v2.1.3");
       });
       expect(root.textContent).not.toContain("2.0.38");
     });

@@ -73,8 +73,8 @@
 
 管理/清理已有批注时直接调用 **`paperforge_annotations`**（`action`: `"list"` | `"adopt"` | `"clear_agent"` | `"delete"`）。
 
-> **CLI 回退（仅限无 MCP 环境）**：在 Windows PowerShell 切勿直接在命令行参数拼接中文引号，应写入 UTF-8 JSON 后用 `--input <file>`（支持 `--dry-run --strict`）：
-> `python -m paperforge --vault "<VAULT>" annotations agent-apply <KEY> --input payload.json --lens skeleton --strict --json`
+> **CLI 回退（仅限无 MCP 环境）**：在 Windows PowerShell 切勿直接在命令行参数拼接中文引号，应写入 UTF-8 JSON 后经 `paperforge-daemon --stdio` 发送（支持 `--dry-run --strict`）：
+> `printf '{"id":1,"vault":"<VAULT>","argv":["annotations","agent-apply","<KEY>","--input","payload.json","--lens","skeleton","--strict","--json"]}\n' | paperforge-daemon --stdio`
 
 ---
 

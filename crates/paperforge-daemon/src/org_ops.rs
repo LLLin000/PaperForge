@@ -778,6 +778,20 @@ pub fn handle_org_tree(vault: &Path) -> Value {
     }
 }
 
+fn extract_folder_id<'a>(req: &'a Value) -> &'a str {
+    req.get("folder_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            req.get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("")
+}
+
 /// RPC `org.folder.create`: `{ name, parent_id?, color? }`.
 pub fn handle_org_folder_create(vault: &Path, req: &Value) -> Value {
     let name = req
@@ -803,6 +817,15 @@ pub fn handle_org_folder_create(vault: &Path, req: &Value) -> Value {
             &[],
         );
     }
+    if name.contains('/') {
+        return pf_err(
+            "org.folder.create",
+            "VALIDATION_ERROR",
+            "`name` cannot contain '/'",
+            json!({}),
+            &[],
+        );
+    }
     let parent_id = req
         .get("parent_id")
         .and_then(Value::as_str)
@@ -822,11 +845,13 @@ pub fn handle_org_folder_create(vault: &Path, req: &Value) -> Value {
     };
     let _ = maybe_restore_org_snapshot(&mut conn, vault);
 
+    let all_folders = match load_all_folders(&conn) {
+        Ok(f) => f,
+        Err(e) => return pf_err("org.folder.create", "DB_ERROR", &e, json!({}), &[]),
+    };
+
     if let Some(ref pid) = parent_id {
-        let exists: bool = conn
-            .query_row("SELECT 1 FROM org_folders WHERE id = ?1", [pid], |_| Ok(true))
-            .unwrap_or(false);
-        if !exists {
+        if !all_folders.iter().any(|f| f.id == *pid) {
             return pf_err(
                 "org.folder.create",
                 "NOT_FOUND",
@@ -835,6 +860,20 @@ pub fn handle_org_folder_create(vault: &Path, req: &Value) -> Value {
                 &[],
             );
         }
+    }
+
+    let name_lower = name.to_lowercase();
+    if all_folders
+        .iter()
+        .any(|f| f.parent_id == parent_id && f.name.to_lowercase() == name_lower)
+    {
+        return pf_err(
+            "org.folder.create",
+            "VALIDATION_ERROR",
+            &format!("Sibling folder '{name}' already exists"),
+            json!({ "name": name, "parent_id": parent_id }),
+            &[],
+        );
     }
 
     let next_order: i64 = match &parent_id {
@@ -891,13 +930,9 @@ pub fn handle_org_folder_create(vault: &Path, req: &Value) -> Value {
     }
 }
 
-/// RPC `org.folder.rename`: `{ id, name, color? }`.
+/// RPC `org.folder.rename`: `{ folder_id | id, name, color? }`.
 pub fn handle_org_folder_rename(vault: &Path, req: &Value) -> Value {
-    let id = req
-        .get("id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("");
+    let id = extract_folder_id(req);
     let name = req
         .get("name")
         .and_then(Value::as_str)
@@ -907,7 +942,7 @@ pub fn handle_org_folder_rename(vault: &Path, req: &Value) -> Value {
         return pf_err(
             "org.folder.rename",
             "VALIDATION_ERROR",
-            "`id` and non-empty `name` are required",
+            "`folder_id` (or string `id`) and non-empty `name` are required",
             json!({}),
             &[],
         );
@@ -917,6 +952,15 @@ pub fn handle_org_folder_rename(vault: &Path, req: &Value) -> Value {
             "org.folder.rename",
             "VALIDATION_ERROR",
             "`name` cannot contain control characters",
+            json!({}),
+            &[],
+        );
+    }
+    if name.contains('/') {
+        return pf_err(
+            "org.folder.rename",
+            "VALIDATION_ERROR",
+            "`name` cannot contain '/'",
             json!({}),
             &[],
         );
@@ -936,12 +980,26 @@ pub fn handle_org_folder_rename(vault: &Path, req: &Value) -> Value {
         Ok(f) => f,
         Err(e) => return pf_err("org.folder.rename", "DB_ERROR", &e, json!({}), &[]),
     };
-    if !all_folders.iter().any(|f| f.id == id) {
+    let Some(target) = all_folders.iter().find(|f| f.id == id) else {
         return pf_err(
             "org.folder.rename",
             "NOT_FOUND",
             &format!("Folder '{id}' not found"),
             json!({ "id": id }),
+            &[],
+        );
+    };
+
+    let name_lower = name.to_lowercase();
+    if all_folders
+        .iter()
+        .any(|f| f.id != id && f.parent_id == target.parent_id && f.name.to_lowercase() == name_lower)
+    {
+        return pf_err(
+            "org.folder.rename",
+            "VALIDATION_ERROR",
+            &format!("Sibling folder '{name}' already exists"),
+            json!({ "name": name, "parent_id": target.parent_id }),
             &[],
         );
     }
@@ -1008,18 +1066,14 @@ pub fn handle_org_folder_rename(vault: &Path, req: &Value) -> Value {
     }
 }
 
-/// RPC `org.folder.delete`: `{ id }` — cascades subfolders & memberships, NEVER deletes papers/notes!
+/// RPC `org.folder.delete`: `{ folder_id | id }` — cascades subfolders & memberships, NEVER deletes papers/notes!
 pub fn handle_org_folder_delete(vault: &Path, req: &Value) -> Value {
-    let id = req
-        .get("id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("");
+    let id = extract_folder_id(req);
     if id.is_empty() {
         return pf_err(
             "org.folder.delete",
             "VALIDATION_ERROR",
-            "`id` is required",
+            "`folder_id` (or string `id`) is required",
             json!({}),
             &[],
         );
@@ -1144,6 +1198,33 @@ pub fn handle_org_assign(vault: &Path, req: &Value) -> Value {
             json!({ "folder_id": folder_id }),
             &[],
         );
+    }
+
+    if !add_keys.is_empty() && table_exists(&conn, "papers") {
+        let mut unknown_keys: Vec<String> = Vec::new();
+        for k in &add_keys {
+            let known: bool = conn
+                .query_row(
+                    "SELECT 1 FROM papers WHERE zotero_key = ?1",
+                    [k.as_str()],
+                    |_| Ok(true),
+                )
+                .unwrap_or(false);
+            if !known {
+                unknown_keys.push(k.clone());
+            }
+        }
+        if !unknown_keys.is_empty() {
+            unknown_keys.sort();
+            unknown_keys.dedup();
+            return pf_err(
+                "org.assign",
+                "VALIDATION_ERROR",
+                &format!("Unknown paper key(s): {}", unknown_keys.join(", ")),
+                json!({ "unknown_keys": unknown_keys }),
+                &[],
+            );
+        }
     }
 
     let now = now_utc_iso();
@@ -1414,6 +1495,89 @@ mod tests {
         assert_eq!(lq["ok"], true, "{lq}");
         assert_eq!(lq["data"]["total_matched"], 1, "{lq}");
         assert_eq!(lq["data"]["items"][0]["zotero_key"], "P1");
+
+        let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn org_folder_rename_and_delete_prefer_folder_id_over_numeric_rpc_id() {
+        let vault = make_test_vault("rpc_id_collision");
+        let created = handle_org_folder_create(&vault, &json!({ "name": "Alpha" }));
+        assert_eq!(created["ok"], true, "{created}");
+        let fid = created["data"]["folder"]["id"].as_str().unwrap().to_string();
+
+        // Simulate JSON-RPC envelope where `"id": 42` is numeric and `"folder_id"` carries the folder ID.
+        let renamed = handle_org_folder_rename(
+            &vault,
+            &json!({ "id": 42, "folder_id": fid, "name": "Beta" }),
+        );
+        assert_eq!(renamed["ok"], true, "{renamed}");
+        assert_eq!(renamed["data"]["folder"]["name"], "Beta");
+
+        let deleted = handle_org_folder_delete(
+            &vault,
+            &json!({ "id": 43, "folder_id": fid }),
+        );
+        assert_eq!(deleted["ok"], true, "{deleted}");
+        assert_eq!(deleted["data"]["deleted_ids"], json!([fid]));
+
+        let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn org_validation_rejects_slash_duplicate_siblings_and_unknown_assign_keys() {
+        let vault = make_test_vault("org_validation");
+
+        // Slash in folder name rejected on create
+        let bad_slash = handle_org_folder_create(&vault, &json!({ "name": "Parent/Child" }));
+        assert_eq!(bad_slash["ok"], false);
+        assert_eq!(bad_slash["error"]["code"], "VALIDATION_ERROR");
+
+        // Create two sibling roots; case-insensitive duplicate rejected
+        let c1 = handle_org_folder_create(&vault, &json!({ "name": "Review" }));
+        assert_eq!(c1["ok"], true, "{c1}");
+        let f1 = c1["data"]["folder"]["id"].as_str().unwrap().to_string();
+
+        let dup = handle_org_folder_create(&vault, &json!({ "name": "review" }));
+        assert_eq!(dup["ok"], false);
+        assert_eq!(dup["error"]["code"], "VALIDATION_ERROR");
+
+        // Same name allowed under a different parent
+        let child_same_name = handle_org_folder_create(
+            &vault,
+            &json!({ "name": "Review", "parent_id": f1 }),
+        );
+        assert_eq!(child_same_name["ok"], true, "{child_same_name}");
+
+        // Second root can't be renamed to conflict with first root or include '/'
+        let c2 = handle_org_folder_create(&vault, &json!({ "name": "Other" }));
+        assert_eq!(c2["ok"], true, "{c2}");
+        let f2 = c2["data"]["folder"]["id"].as_str().unwrap().to_string();
+
+        let bad_ren_slash = handle_org_folder_rename(&vault, &json!({ "folder_id": f2, "name": "A/B" }));
+        assert_eq!(bad_ren_slash["ok"], false);
+        assert_eq!(bad_ren_slash["error"]["code"], "VALIDATION_ERROR");
+
+        let bad_ren_dup = handle_org_folder_rename(&vault, &json!({ "folder_id": f2, "name": "REVIEW" }));
+        assert_eq!(bad_ren_dup["ok"], false);
+        assert_eq!(bad_ren_dup["error"]["code"], "VALIDATION_ERROR");
+
+        // Case-only self-rename is allowed
+        let self_case_ren = handle_org_folder_rename(&vault, &json!({ "folder_id": f2, "name": "other" }));
+        assert_eq!(self_case_ren["ok"], true, "{self_case_ren}");
+
+        // Unknown paper key rejected in org.assign without persisting any dangling rows
+        let bad_assign = handle_org_assign(
+            &vault,
+            &json!({ "folder_id": f1, "add_keys": ["P1", "NO_SUCH_KEY"] }),
+        );
+        assert_eq!(bad_assign["ok"], false);
+        assert_eq!(bad_assign["error"]["code"], "VALIDATION_ERROR");
+        assert_eq!(bad_assign["error"]["details"]["unknown_keys"], json!(["NO_SUCH_KEY"]));
+
+        // Verify P1 was not partially inserted either
+        let tree = handle_org_tree(&vault);
+        assert_eq!(tree["data"]["memberships"], json!({}));
 
         let _ = fs::remove_dir_all(&vault);
     }

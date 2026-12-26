@@ -14,7 +14,9 @@
 //!   `--zotero-source-mode bbt`, configured `zotero_source_mode == "bbt"`,
 //!   `--prune`, `--prune-force`, or any unrecognized exotic flag.
 
-use crate::config_ops::{load_canonical_config, pf_err, pf_ok, resolve_vault_paths, PF_VERSION};
+use crate::config_ops::{
+    load_canonical_config, pf_err, pf_ok, resolve_vault_paths, strip_verbatim_prefix, PF_VERSION,
+};
 use crate::mcp::{bump_vault_state_seq, format_unix_iso_utc};
 use crate::platform::{acquire_advisory_lock, atomic_write_bytes};
 use crate::query_ops::resolve_engine_dir;
@@ -58,11 +60,23 @@ fn now_utc_iso() -> String {
 }
 
 fn slugify_filename(text: &str) -> String {
-    let cleaned: String = text
-        .chars()
-        .filter(|c| !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
-        .collect();
-    let trimmed = cleaned.trim();
+    let mut out = String::with_capacity(text.len().min(120));
+    let mut prev_space = true;
+    for c in text.chars() {
+        if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+            continue;
+        }
+        if c.is_control() || c.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(c);
+            prev_space = false;
+        }
+    }
+    let trimmed = out.trim();
     let truncated: String = trimmed.chars().take(120).collect();
     let final_s = truncated.trim_end_matches(|c: char| c == ' ' || c == '.');
     if final_s.is_empty() {
@@ -72,8 +86,36 @@ fn slugify_filename(text: &str) -> String {
     }
 }
 
+fn sanitize_single_line(s: &str) -> String {
+    if !s.chars().any(char::is_control) {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut prev_space = true;
+    for c in s.chars() {
+        if matches!(c, '\r' | '\n' | '\t') {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else if c.is_control() {
+            continue;
+        } else if c == ' ' {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(c);
+            prev_space = false;
+        }
+    }
+    out.trim_end().to_string()
+}
+
 fn yaml_quote(s: &str) -> String {
-    let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
+    let clean = sanitize_single_line(s);
+    let escaped = clean.replace('\\', "\\\\").replace('"', "\\\"");
     format!("\"{escaped}\"")
 }
 
@@ -142,14 +184,14 @@ fn yaml_impact_factor_line(entry: &Value) -> String {
 }
 
 fn yaml_tag_line(tag: &str) -> String {
-    let trimmed = tag.trim();
-    if trimmed.is_empty() {
+    let cleaned = tag.split_whitespace().collect::<Vec<_>>().join("-");
+    if cleaned.is_empty() {
         return "  - \"General\"".to_string();
     }
-    if trimmed.chars().all(|c| c.is_ascii_digit()) {
-        format!("  - {}", yaml_quote(&format!("col-{trimmed}")))
+    if cleaned.chars().all(|c| c.is_ascii_digit()) {
+        format!("  - {}", yaml_quote(&format!("col-{cleaned}")))
     } else {
-        format!("  - {trimmed}")
+        format!("  - {cleaned}")
     }
 }
 
@@ -270,11 +312,11 @@ fn render_formal_note_stub(entry: &Value, org_projects: &[String]) -> String {
             .unwrap_or_default()
     };
 
-    let title = s("title");
+    let title = sanitize_single_line(s("title"));
     let cite_key = s("citation_key");
     let mut aliases = Vec::new();
     if !title.is_empty() {
-        aliases.push(yaml_quote(title));
+        aliases.push(yaml_quote(&title));
     }
     if !cite_key.is_empty() && cite_key != title {
         aliases.push(yaml_quote(cite_key));
@@ -306,7 +348,7 @@ fn render_formal_note_stub(entry: &Value, org_projects: &[String]) -> String {
 
     let mut lines = vec![
         "---".to_string(),
-        format!("title: {}", yaml_quote(title)),
+        format!("title: {}", yaml_quote(&title)),
         format!("aliases: [{}]", aliases.join(", ")),
         format!("year: {year_val}"),
         format!("journal: {}", yaml_quote(s("journal"))),
@@ -407,6 +449,8 @@ fn finish_post_upgrade_sync(
     vault: &Path,
     engine: &Path,
     synced_items: &[Value],
+    prune_missing: bool,
+    generated_at: &str,
 ) -> Result<bool, String> {
     let dot_pf_manifest = vault.join(".paperforge").join("vault-manifest.json");
     let manifest_path = if dot_pf_manifest.is_file() {
@@ -436,13 +480,16 @@ fn finish_post_upgrade_sync(
                 .is_some_and(|k| !k.is_empty())
         })
         .count();
-    if expected > 0 {
-        let projected = crate::index_ops::refresh_papers_in_db(vault, synced_items)?;
-        if projected != expected {
-            return Err(format!(
-                "First sync could not publish all papers to the search index ({projected}/{expected})."
-            ));
-        }
+    let (projected, _) = crate::index_ops::refresh_papers_in_db_full(
+        vault,
+        synced_items,
+        prune_missing,
+        generated_at,
+    )?;
+    if projected != expected {
+        return Err(format!(
+            "First sync could not publish all papers to the search index ({projected}/{expected})."
+        ));
     }
 
     doc.insert("post_upgrade_sync_pending".into(), json!(false));
@@ -450,6 +497,144 @@ fn finish_post_upgrade_sync(
     let out = serde_json::to_vec_pretty(&Value::Object(doc))
         .map_err(|e| format!("Failed to serialize vault-manifest.json: {e}"))?;
     atomic_write_bytes(&manifest_path, &out)
+        .map_err(|e| format!("Failed to write vault-manifest.json: {e}"))?;
+    Ok(true)
+}
+
+/// Resolve the vault-relative literature directory path (POSIX `/` separators),
+/// defaulting to `"Resources/Literature"` when config is unavailable.
+pub(crate) fn resolve_lit_dir_rel(vault: &Path) -> String {
+    let clean_vault =
+        strip_verbatim_prefix(&fs::canonicalize(vault).unwrap_or_else(|_| vault.to_path_buf()));
+    let lit_abs = load_canonical_config(vault)
+        .ok()
+        .and_then(|cfg| {
+            resolve_vault_paths(vault, &cfg.doc)
+                .get("literature")
+                .and_then(Value::as_str)
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| clean_vault.join("Resources").join("Literature"));
+    lit_abs
+        .strip_prefix(&clean_vault)
+        .or_else(|_| lit_abs.strip_prefix(vault))
+        .ok()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .map(|s| s.trim_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Resources/Literature".to_string())
+}
+
+/// Create `<vault>/<base_dir>/Literature Hub.base` (default `<vault>/Bases/Literature Hub.base`)
+/// with the canonical Obsidian Bases YAML schema ONLY if it does not already exist.
+/// Atomic write; never overwrites user customizations.
+pub(crate) fn ensure_literature_hub_base(vault: &Path, lit_dir_rel: &str) -> Result<bool, String> {
+    let base_dir = load_canonical_config(vault)
+        .ok()
+        .and_then(|cfg| {
+            resolve_vault_paths(vault, &cfg.doc)
+                .get("bases")
+                .and_then(Value::as_str)
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| vault.join("Bases"));
+    let hub_path = base_dir.join("Literature Hub.base");
+    if hub_path.exists() {
+        return Ok(false);
+    }
+    fs::create_dir_all(&base_dir)
+        .map_err(|e| format!("Failed to create bases directory: {e}"))?;
+    let clean_filter = lit_dir_rel
+        .trim()
+        .replace('\\', "/")
+        .trim_matches('/')
+        .replace('"', "\\\"");
+    let folder_filter = if clean_filter.is_empty() {
+        "Resources/Literature".to_string()
+    } else {
+        clean_filter
+    };
+    let content = format!(
+        "# paperforge-base-schema: 2\n\
+filters:\n  and:\n    - file.inFolder(\"{folder_filter}\")\n    - file.ext == \"md\"\n    - \"!zotero_key.isEmpty()\"\n\
+properties:\n\
+  zotero_key:\n    displayName: \"Zotero Key\"\n\
+  title:\n    displayName: \"标题\"\n\
+  year:\n    displayName: \"年份\"\n\
+  first_author:\n    displayName: \"第一作者\"\n\
+  journal:\n    displayName: \"期刊\"\n\
+  impact_factor:\n    displayName: \"IF\"\n\
+  domain:\n    displayName: \"领域\"\n\
+  has_pdf:\n    displayName: \"附件\"\n\
+  do_ocr:\n    displayName: \"OCR\"\n\
+  analyze:\n    displayName: \"精读\"\n\
+  ocr_status:\n    displayName: \"状态\"\n\
+  ocr_time:\n    displayName: \"解析时间\"\n\
+  deep_reading_status:\n    displayName: \"精读状态\"\n\
+  pdf_path:\n    displayName: \"PDF 路径\"\n\
+views:\n\
+# PAPERFORGE_VIEW: 文献库\n\
+  - type: paperforge-table\n\
+    name: \"文献库\"\n\
+    order:\n\
+      - title\n\
+      - first_author\n\
+      - year\n\
+      - journal\n\
+      - impact_factor\n\
+      - domain\n\
+      - ocr_status\n"
+    );
+    atomic_write_bytes(&hub_path, content.as_bytes())
+        .map_err(|e| format!("Failed to write Literature Hub.base: {e}"))?;
+    Ok(true)
+}
+
+/// Detect legacy v1.5 vault directories so fresh-v2 manifest initialization never
+/// suppresses a genuine legacy vault upgrade prompt.
+pub(crate) fn has_legacy_v15_vault_dirs(vault: &Path) -> bool {
+    vault.join("System").join("PaperForge").is_dir()
+        || vault.join("00_Control").is_dir()
+        || vault.join("99_System").is_dir()
+        || vault.join("99_System").join("PaperForge").is_dir()
+        || vault.join("exports").is_dir()
+}
+
+/// Write canonical `.paperforge/vault-manifest.json` (`layout_version: 2`) for a
+/// brand-new v2 vault when no manifest exists yet and no legacy v1.5 directories
+/// or legacy config migration requirements are present. Never overwrites an
+/// existing manifest.
+pub(crate) fn ensure_canonical_v2_manifest_if_fresh(vault: &Path) -> Result<bool, String> {
+    let dot_pf = vault.join(".paperforge");
+    let manifest_path = dot_pf.join("vault-manifest.json");
+    if manifest_path.exists() {
+        return Ok(false);
+    }
+    if has_legacy_v15_vault_dirs(vault) {
+        return Ok(false);
+    }
+    if let Err(crate::config_ops::ConfigIssue::MigrationRequired(_)) = load_canonical_config(vault) {
+        return Ok(false);
+    }
+    fs::create_dir_all(&dot_pf)
+        .map_err(|e| format!("Failed to create .paperforge directory: {e}"))?;
+    let now = now_utc_iso();
+    let manifest = json!({
+        "schema_version": 1,
+        "layout_version": 2,
+        "paperforge_version": PF_VERSION,
+        "engine_ssot": "sqlite",
+        "default_system_dir": ".paperforge",
+        "heal_pending": false,
+        "post_upgrade_sync_pending": false,
+        "heavy_cutover_pending": false,
+        "reconcile_epoch": 2,
+        "created_at": now,
+        "updated_at": now,
+    });
+    let bytes = serde_json::to_vec_pretty(&manifest)
+        .map_err(|e| format!("Failed to serialize vault-manifest.json: {e}"))?;
+    atomic_write_bytes(&manifest_path, &bytes)
         .map_err(|e| format!("Failed to write vault-manifest.json: {e}"))?;
     Ok(true)
 }
@@ -1202,9 +1387,10 @@ pub fn try_handle_sync_cli(
     });
 
     let total_papers = synced_items.len();
+    let generated_at = now_utc_iso();
     let envelope = json!({
         "schema_version": "2",
-        "generated_at": now_utc_iso(),
+        "generated_at": &generated_at,
         "paper_count": total_papers,
         "paperforge_version": PF_VERSION,
         "export_hash": "",
@@ -1240,14 +1426,34 @@ pub fn try_handle_sync_cli(
         "embedded": 0,
         "reused": 0,
     });
+    let prune_missing = selected_cols.is_empty();
     if !flags.selection_only && !flags.index_only {
-        match finish_post_upgrade_sync(vault, &engine, &synced_items) {
+        match finish_post_upgrade_sync(
+            vault,
+            &engine,
+            &synced_items,
+            prune_missing,
+            &generated_at,
+        ) {
             Ok(true) => {}
             Ok(false) => {
                 // Keep paperforge.db (`papers` + `paper_fts`) continuously synced on
-                // every normal native sync so `search` and `base-snapshot` work immediately.
-                if !synced_items.is_empty() {
-                    let _ = crate::index_ops::refresh_papers_in_db(vault, &synced_items);
+                // every normal native sync (including empty Zotero libraries) so
+                // `search`, `memory status`, and `base-snapshot` work immediately.
+                if let Err(e) = crate::index_ops::refresh_papers_in_db_full(
+                    vault,
+                    &synced_items,
+                    prune_missing,
+                    &generated_at,
+                ) {
+                    let err = pf_err(
+                        "sync",
+                        "SYNC_FAILED",
+                        &e,
+                        json!({ "phase": "db_projection" }),
+                        &[],
+                    );
+                    return Some((1, format!("{err}\n"), String::new()));
                 }
             }
             Err(e) => {
@@ -1270,6 +1476,10 @@ pub fn try_handle_sync_cli(
             &synced_items,
         );
     }
+
+    let lit_dir_rel = resolve_lit_dir_rel(vault);
+    let _ = ensure_literature_hub_base(vault, &lit_dir_rel);
+    let _ = ensure_canonical_v2_manifest_if_fresh(vault);
 
     let key_refs: Vec<&str> = changed_keys.iter().map(String::as_str).collect();
     bump_vault_state_seq(vault, "sync.sqlite", &key_refs);
@@ -1989,6 +2199,308 @@ mod tests {
             note_txt2.contains("Keep this untouched!"),
             "user edits must be preserved verbatim!"
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_sanitizes_multiline_titles_hyphenates_tags_prunes_deleted_and_handles_empty_db() {
+        // Pure helper checks (P1-4 & P3)
+        assert_eq!(
+            slugify_filename("Line 1\r\nLine 2\tTab: Bad?/Name*"),
+            "Line 1 Line 2 Tab BadName"
+        );
+        assert_eq!(yaml_quote("Hello\r\nWorld\tTab"), "\"Hello World Tab\"");
+        assert_eq!(yaml_tag_line("Clinical Medicine"), "  - Clinical-Medicine");
+        assert_eq!(yaml_tag_line("  Clinical   Medicine\t2 "), "  - Clinical-Medicine-2");
+
+        let root = make_temp_dir("hotfix-sync-suite");
+        let vault = root.join("vault");
+        let zdir = root.join("zotero");
+        fs::create_dir_all(vault.join(".paperforge").join("indexes")).unwrap();
+        seed_minimal_zotero(&zdir);
+
+        // Give ZOTKEY01 a multiline title and a collection name with spaces
+        {
+            let zconn = Connection::open(zdir.join("zotero.sqlite")).unwrap();
+            zconn
+                .execute_batch(
+                    "UPDATE collections SET collectionName = 'Clinical Medicine' WHERE collectionID = 10;
+                     UPDATE itemDataValues SET value = 'Multiline\r\nTitle\tWith Controls' WHERE valueID = 1;",
+                )
+                .unwrap();
+        }
+
+        fs::write(
+            vault.join("paperforge.json"),
+            serde_json::to_string_pretty(&json!({
+                "schema_version": 2,
+                "vault_config": {
+                    "system_dir": ".paperforge",
+                    "resources_dir": "Resources",
+                    "literature_dir": "Literature"
+                },
+                "zotero_source_mode": "sqlite",
+                "zotero_data_dir": zdir.to_string_lossy(),
+                "zotero_selected_collections": ""
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 1. Full sync imports both ZOTKEY01 and ZOTKEY02, sanitizes multiline title & spaces in tag,
+        //    and leaves `memory status` immediately fresh (`fresh: true, hash_match: true`).
+        let (rc1, out1, err1) =
+            try_handle_sync_cli(&vault, &["sync".into(), "--json".into()], false).unwrap();
+        assert_eq!(rc1, 0, "stderr={err1} stdout={out1}");
+        let idx1: Value = serde_json::from_str(
+            &fs::read_to_string(
+                vault
+                    .join(".paperforge")
+                    .join("indexes")
+                    .join("formal-library.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let z1 = idx1["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["zotero_key"] == "ZOTKEY01")
+            .unwrap();
+        let note_rel = z1["main_note_path"].as_str().unwrap();
+        assert!(!note_rel.contains('\n') && !note_rel.contains('\r') && !note_rel.contains('\t'));
+        let note_txt = fs::read_to_string(vault.join(note_rel)).unwrap();
+        assert!(note_txt.contains("title: \"Multiline Title With Controls\""));
+        assert!(note_txt.contains("# Multiline Title With Controls\n"));
+        assert!(note_txt.contains("  - Clinical-Medicine\n"));
+
+        let (_, mem_st) = crate::index_ops::get_memory_status(&vault);
+        assert_eq!(mem_st["data"]["fresh"], true, "{mem_st}");
+        assert_eq!(mem_st["data"]["hash_match"], true, "{mem_st}");
+        assert_eq!(mem_st["data"]["needs_rebuild"], false, "{mem_st}");
+
+        // Create an org folder so we verify full-sync pruning respects org_folders.
+        let org_res =
+            crate::org_ops::handle_org_folder_create(&vault, &json!({ "name": "KeepFolder" }));
+        assert_eq!(org_res["ok"], true);
+
+        // 2. Delete ZOTKEY02 in Zotero -> full sync must prune it from papers, paper_fts,
+        //    paper_aliases, and paper_assets while preserving org_folders!
+        {
+            let zconn = Connection::open(zdir.join("zotero.sqlite")).unwrap();
+            zconn
+                .execute("INSERT INTO deletedItems VALUES (200)", [])
+                .unwrap();
+        }
+        let (rc2, out2, err2) =
+            try_handle_sync_cli(&vault, &["sync".into(), "--json".into()], false).unwrap();
+        assert_eq!(rc2, 0, "stderr={err2} stdout={out2}");
+        {
+            let db_path = vault
+                .join(".paperforge")
+                .join("indexes")
+                .join("paperforge.db");
+            let conn = Connection::open(&db_path).unwrap();
+            let cnt_papers: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM papers WHERE zotero_key = 'ZOTKEY02'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(cnt_papers, 0);
+            let cnt_aliases: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM paper_aliases WHERE paper_id = 'ZOTKEY02'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(cnt_aliases, 0);
+            let cnt_assets: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM paper_assets WHERE paper_id = 'ZOTKEY02'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(cnt_assets, 0);
+            let cnt_fts: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM paper_fts WHERE zotero_key = 'ZOTKEY02'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(cnt_fts, 0);
+            let cnt_org: i64 = conn
+                .query_row("SELECT COUNT(*) FROM org_folders", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(cnt_org, 1);
+        }
+
+        // 3. Empty Zotero DB (0 papers) on a brand new vault must still initialize paperforge.db
+        //    so `search` returns empty matches instead of PATH_NOT_FOUND!
+        let empty_vault = root.join("empty_vault");
+        let empty_zdir = root.join("empty_zotero");
+        fs::create_dir_all(empty_vault.join(".paperforge").join("indexes")).unwrap();
+        seed_minimal_zotero(&empty_zdir);
+        {
+            let zconn = Connection::open(empty_zdir.join("zotero.sqlite")).unwrap();
+            zconn
+                .execute_batch("DELETE FROM collectionItems; DELETE FROM itemAttachments; DELETE FROM itemCreators; DELETE FROM itemData; DELETE FROM items;")
+                .unwrap();
+        }
+        fs::write(
+            empty_vault.join("paperforge.json"),
+            serde_json::to_string_pretty(&json!({
+                "schema_version": 2,
+                "vault_config": {
+                    "system_dir": ".paperforge",
+                    "resources_dir": "Resources",
+                    "literature_dir": "Literature"
+                },
+                "zotero_source_mode": "sqlite",
+                "zotero_data_dir": empty_zdir.to_string_lossy()
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let (rc_e, out_e, err_e) =
+            try_handle_sync_cli(&empty_vault, &["sync".into(), "--json".into()], false).unwrap();
+        assert_eq!(rc_e, 0, "stderr={err_e} stdout={out_e}");
+        assert!(empty_vault
+            .join(".paperforge")
+            .join("indexes")
+            .join("paperforge.db")
+            .is_file());
+        let (s_rc, s_out, _) = crate::query_ops::try_handle_search_cli(
+            &empty_vault,
+            &["search".into(), "anything".into(), "--json".into()],
+            false,
+        )
+        .unwrap();
+        assert_eq!(s_rc, 0, "{s_out}");
+        let s_json: Value = serde_json::from_str(&s_out).unwrap();
+        assert_eq!(s_json["ok"], true);
+        assert_eq!(s_json["data"]["count"], 0);
+        let (_, empty_st) = crate::index_ops::get_memory_status(&empty_vault);
+        assert_eq!(empty_st["data"]["fresh"], true, "{empty_st}");
+        assert_eq!(empty_st["data"]["hash_match"], true, "{empty_st}");
+
+        // 4. DB projection failure on normal sync must NOT be swallowed (P1-2).
+        let fail_vault = root.join("fail_vault");
+        let fail_idx = fail_vault.join(".paperforge").join("indexes");
+        fs::create_dir_all(fail_idx.join("paperforge.db")).unwrap(); // directory blocks SQLite open
+        fs::write(
+            fail_vault.join("paperforge.json"),
+            serde_json::to_string_pretty(&json!({
+                "schema_version": 2,
+                "vault_config": {
+                    "system_dir": ".paperforge",
+                    "resources_dir": "Resources",
+                    "literature_dir": "Literature"
+                },
+                "zotero_source_mode": "sqlite",
+                "zotero_data_dir": zdir.to_string_lossy()
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let (rc_f, out_f, _) =
+            try_handle_sync_cli(&fail_vault, &["sync".into(), "--json".into()], false).unwrap();
+        assert_eq!(rc_f, 1, "DB projection error must be surfaced: {out_f}");
+        let fail_json: Value = serde_json::from_str(&out_f).unwrap();
+        assert_eq!(fail_json["ok"], false);
+        assert_eq!(fail_json["error"]["code"], "SYNC_FAILED");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_creates_literature_hub_base_and_v2_manifest_without_overwriting_custom_base() {
+        let root = make_temp_dir("hub-base-and-manifest");
+        let vault = root.join("vault");
+        let zdir = root.join("zotero");
+        fs::create_dir_all(&vault).unwrap();
+        seed_minimal_zotero(&zdir);
+
+        fs::write(
+            vault.join("paperforge.json"),
+            serde_json::to_string_pretty(&json!({
+                "schema_version": 2,
+                "vault_config": {
+                    "system_dir": ".paperforge",
+                    "resources_dir": "Resources",
+                    "literature_dir": "Literature",
+                    "base_dir": "Bases"
+                },
+                "zotero_source_mode": "sqlite",
+                "zotero_data_dir": zdir.to_string_lossy(),
+                "zotero_selected_collections": "[\"*\"]"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let (rc, out, err) =
+            try_handle_sync_cli(&vault, &["sync".into(), "--json".into()], false).unwrap();
+        assert_eq!(rc, 0, "stderr={err} stdout={out}");
+
+        // G-P0-1: Bases/Literature Hub.base created with canonical schema.
+        let hub_path = vault.join("Bases").join("Literature Hub.base");
+        assert!(hub_path.is_file(), "Literature Hub.base must be created on sync");
+        let base_yaml = fs::read_to_string(&hub_path).unwrap();
+        assert!(base_yaml.starts_with("# paperforge-base-schema: 2\n"));
+        assert!(base_yaml.contains("file.inFolder(\"Resources/Literature\")"));
+        assert!(base_yaml.contains("type: paperforge-table"));
+        assert!(base_yaml.contains("name: \"文献库\""));
+        for col in [
+            "- title",
+            "- first_author",
+            "- year",
+            "- journal",
+            "- impact_factor",
+            "- domain",
+            "- ocr_status",
+        ] {
+            assert!(base_yaml.contains(col), "missing column {col} in {base_yaml}");
+        }
+
+        // G-P1-1: canonical .paperforge/vault-manifest.json written -> upgrade --plan reports standard_current, needs_upgrade=false.
+        let manifest_path = vault.join(".paperforge").join("vault-manifest.json");
+        assert!(manifest_path.is_file(), "vault-manifest.json must be written on fresh v2 sync");
+        let manifest: Value =
+            serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        assert_eq!(manifest["layout_version"], 2);
+        assert_eq!(manifest["heavy_cutover_pending"], false);
+        assert_eq!(manifest["post_upgrade_sync_pending"], false);
+
+        let (prc, pout, _) = crate::query_ops::handle_zero_python_upgrade_plan(&vault);
+        assert_eq!(prc, 0);
+        let plan: Value = serde_json::from_str(&pout).unwrap();
+        assert_eq!(plan["data"]["provenance"]["state"], "standard_current");
+        assert_eq!(plan["data"]["provenance"]["needs_upgrade"], false);
+
+        // User edits to Literature Hub.base must NEVER be overwritten on subsequent sync or helper calls.
+        let custom_base = "# user custom base\nviews:\n  - type: table\n    name: \"My Custom\"\n";
+        fs::write(&hub_path, custom_base).unwrap();
+        assert!(!ensure_literature_hub_base(&vault, "Resources/Literature").unwrap());
+        let (rc2, out2, err2) =
+            try_handle_sync_cli(&vault, &["sync".into(), "--json".into()], false).unwrap();
+        assert_eq!(rc2, 0, "stderr={err2} stdout={out2}");
+        assert_eq!(fs::read_to_string(&hub_path).unwrap(), custom_base);
+
+        // Legacy v1.5 vault must NOT get a synthetic v2 manifest from ensure_canonical_v2_manifest_if_fresh.
+        let legacy_vault = root.join("legacy_vault");
+        fs::create_dir_all(legacy_vault.join("System").join("PaperForge").join("indexes")).unwrap();
+        assert!(!ensure_canonical_v2_manifest_if_fresh(&legacy_vault).unwrap());
+        assert!(!legacy_vault
+            .join(".paperforge")
+            .join("vault-manifest.json")
+            .exists());
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -30,13 +30,11 @@ molecule 决定工作流编排；retrieval-routing 只决定这一次调用哪�
 
 ## 2. Planner Protocol
 
-**任何检索动作的第一步都是调用 query-plan，不要自行决定用哪个命令。**
+**MCP 环境优先直接调用 `paperforge_search` / `paperforge_retrieve` / `paperforge_paper_board`；在无 MCP 的纯 CLI 回退环境，第一步通过 `paperforge-daemon --stdio` RPC 调用 `query-plan`，不要自行猜测命令。**
 
 ```bash
-$PYTHON -m paperforge --vault "$VAULT" \
-  query-plan "<user_query>" \
-  --intent <locate|discover|content> \
-  --json
+printf '{"id":1,"vault":"%s","argv":["query-plan","<user_query>","--intent","<locate|discover|content>","--json"]}\n' "$VAULT" \
+  | paperforge-daemon --stdio
 ```
 
 读取以下固定字段：
@@ -89,17 +87,17 @@ query_writing_rules     ← 已移除
 
 ## 3. Safe Command Executor
 
-`data.primary.command` 和 `data.primary.args` 必须按以下规则渲染为实际 CLI。
+`data.primary.command` 和 `data.primary.args` 必须按以下规则映射为 MCP 工具调用（或 `paperforge-daemon --stdio` 的 `argv`）。
 
 ### 命令白名单
 
 只允许以下三个命令。planner 返回其他命令时停止并报告 contract mismatch，不要自行猜测。
 
-| command | CLI 形式 |
+| command | MCP 工具 / `paperforge-daemon --stdio` `argv` 形式 |
 |---------|----------|
-| `paper-context` | `$PYTHON -m paperforge --vault "$VAULT" paper-context <args.key> --json` |
-| `search` | `$PYTHON -m paperforge --vault "$VAULT" search "<args.query>" [--domain <args.domain>] [--year-from <args.year_from>] [--year-to <args.year_to>] [--ocr <args.ocr>] [--limit <args.limit>] --json` |
-| `retrieve` | `$PYTHON -m paperforge --vault "$VAULT" retrieve "<args.query>" [--paper <args.paper>] [--deep] [--limit <args.limit>] --json` |
+| `paper-context` | MCP `paperforge_paper_context(paper_key=<args.key>)` / `argv`: `["paper-context", "<args.key>", "--json"]` |
+| `search` | MCP `paperforge_search(query=<args.query>, ...)` / `argv`: `["search", "<args.query>", "--domain", "...", "--year-from", "...", "--year-to", "...", "--ocr", "...", "--limit", "...", "--json"]` |
+| `retrieve` | MCP `paperforge_retrieve(query=<args.query>, paper=<args.paper>, ...)` / `argv`: `["retrieve", "<args.query>", "--paper", "<args.paper>", "--deep", "--limit", "...", "--json"]` |
 
 ### Query 来源规则
 
@@ -121,14 +119,16 @@ query_writing_rules     ← 已移除
 正确渲染：
 
 ```bash
-$PYTHON -m paperforge --vault "$VAULT" search "Smith" --year-from 2024 --year-to 2024 --limit 10 --json
+# MCP: paperforge_search(query="Smith", year_from=2024, year_to=2024, limit=10)
+printf '{"id":1,"vault":"%s","argv":["search","Smith","--year-from","2024","--year-to","2024","--limit","10","--json"]}\n' "$VAULT" \
+  | paperforge-daemon --stdio
 ```
 
 错误渲染（使用原始输入）：
 
 ```bash
 # ❌ 错误—query 是原始用户输入，不是规整后的执行 query
-$PYTHON -m paperforge --vault "$VAULT" search "帮我找 Smith 2024 那篇关于 cartilage 的论文" --json
+# paperforge_search(query="帮我找 Smith 2024 那篇关于 cartilage 的论文")
 ```
 
 **当 `retrieve` 的 `primary.args` 不含 `query` 字段时**，回退到 `plan.query`：
@@ -146,7 +146,9 @@ $PYTHON -m paperforge --vault "$VAULT" search "帮我找 Smith 2024 那篇关于
 渲染：
 
 ```bash
-$PYTHON -m paperforge --vault "$VAULT" retrieve "75 Hz frequency" --paper ABCDEFGH --json
+# MCP: paperforge_retrieve(query="75 Hz frequency", paper="ABCDEFGH")
+printf '{"id":1,"vault":"%s","argv":["retrieve","75 Hz frequency","--paper","ABCDEFGH","--json"]}\n' "$VAULT" \
+  | paperforge-daemon --stdio
 ```
 
 ### Fallback mode 渲染
@@ -161,10 +163,14 @@ fallback 使用 `plan.query`（原始输入），不读取 `primary.args.query`�
 
 ```bash
 # fallback.command == "search", fallback.mode == "evidence"
-$PYTHON -m paperforge --vault "$VAULT" search "<plan.query>" --evidence --json
+# MCP: paperforge_search(query="<plan.query>", evidence=true)
+printf '{"id":1,"vault":"%s","argv":["search","<plan.query>","--evidence","--json"]}\n' "$VAULT" \
+  | paperforge-daemon --stdio
 
 # fallback.command == "retrieve", fallback.mode == null
-$PYTHON -m paperforge --vault "$VAULT" retrieve "<plan.query>" --json
+# MCP: paperforge_retrieve(query="<plan.query>")
+printf '{"id":1,"vault":"%s","argv":["retrieve","<plan.query>","--json"]}\n' "$VAULT" \
+  | paperforge-daemon --stdio
 ```
 
 ### scope safety guard
@@ -307,8 +313,9 @@ object hit 的 `structure_resolved=false` 不意味着它不可用，而是需�
 #### Contextual retrieve 方法
 
 ```bash
-$PYTHON -m paperforge --vault "$VAULT" \
-  retrieve "<normalized object_label> <caption 核心术语>" --paper <KEY> --json
+# MCP 首选: paperforge_retrieve(query="<normalized object_label> <caption 核心术语>", paper="<KEY>")
+printf '{"id":1,"vault":"%s","argv":["retrieve","<normalized object_label> <caption 核心术语>","--paper","<KEY>","--json"]}\n' "$VAULT" \
+  | paperforge-daemon --stdio
 ```
 
 规则：
@@ -453,7 +460,7 @@ paperforge_brief(paper_key=KEY) → paperforge_paper_board(paper_key=KEY)
 ```
 
 - `paperforge_paper_context` 只提供 `user_annotations` / `living_memory` 指针与结构树；记忆只做导航（记入 `recheck_targets`），不当证据。
-- `retrieve` 的单篇参数名统一为 **`paper`**（MCP `paper` / CLI `--paper`），primary 与 fallback（含 Python fallback）必须原样贯穿同一 KEY。
+- `retrieve` 的单篇参数名统一为 **`paper`**（MCP `paper` / CLI `--paper`），primary 与 fallback 必须原样贯穿同一 KEY。
 - KEY 非法/未知/解析失败 → 直接报错停止；**严禁静默降级为全库检索**（`scope=paper` 永不执行 library fallback，见 §4 硬规则）。
 - CLI 无 MCP 环境回退：`paperforge-daemon paper-board --vault <DIR> --key <KEY>` / `pull --key <KEY> --kind ...` / `agent-brief --paper <KEY>`。
 

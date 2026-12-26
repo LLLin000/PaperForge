@@ -2075,7 +2075,225 @@ fn inventory_object_id(entry: &Map<String, Value>, kind: &str) -> String {
     String::new()
 }
 
+fn canonical_inside_root(path: &Path, root: &Path) -> Option<PathBuf> {
+    let canon_root = strip_verbatim_prefix(&fs::canonicalize(root).ok()?);
+    let canon_path = strip_verbatim_prefix(&fs::canonicalize(path).ok()?);
+    canon_path.starts_with(&canon_root).then_some(canon_path)
+}
+
+fn format_object_asset_path(resolved_abs: &Path, ocr_dir: &Path, vault: Option<&Path>) -> String {
+    if let Some(v) = vault {
+        let canon_v =
+            strip_verbatim_prefix(&fs::canonicalize(v).unwrap_or_else(|_| v.to_path_buf()));
+        if let Ok(rel) = resolved_abs.strip_prefix(&canon_v) {
+            return rel.to_string_lossy().replace('\\', "/");
+        }
+        if let Ok(rel) = resolved_abs.strip_prefix(v) {
+            return rel.to_string_lossy().replace('\\', "/");
+        }
+    }
+    let canon_ocr =
+        strip_verbatim_prefix(&fs::canonicalize(ocr_dir).unwrap_or_else(|_| ocr_dir.to_path_buf()));
+    if let Ok(rel) = resolved_abs.strip_prefix(&canon_ocr) {
+        return rel.to_string_lossy().replace('\\', "/");
+    }
+    resolved_abs.to_string_lossy().replace('\\', "/")
+}
+
+fn resolve_object_asset_candidate(
+    raw: &str,
+    inv_dir: &Path,
+    bundle_root: &Path,
+    ocr_dir: &Path,
+    vault: Option<&Path>,
+) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let p = Path::new(trimmed);
+    let mut cands: Vec<PathBuf> = Vec::new();
+    if p.is_absolute() {
+        cands.push(p.to_path_buf());
+    } else {
+        cands.push(bundle_root.join(p));
+        cands.push(inv_dir.join(p));
+        cands.push(ocr_dir.join(p));
+        for sub in ["objects", "assets", "crops", "images", "figures", "tables"] {
+            cands.push(bundle_root.join(sub).join(p));
+            cands.push(ocr_dir.join(sub).join(p));
+        }
+        if let Some(v) = vault {
+            cands.push(v.join(p));
+        }
+    }
+    for cand in cands {
+        if !cand.is_file() {
+            continue;
+        }
+        let safe = canonical_inside_root(&cand, ocr_dir)
+            .or_else(|| vault.and_then(|v| canonical_inside_root(&cand, v)));
+        if let Some(canon) = safe {
+            if canon.is_file() {
+                return Some(format_object_asset_path(&canon, ocr_dir, vault));
+            }
+        }
+    }
+    None
+}
+
+fn discover_object_asset_by_id(
+    oid: &str,
+    inv_dir: &Path,
+    bundle_root: &Path,
+    ocr_dir: &Path,
+    vault: Option<&Path>,
+) -> Option<String> {
+    if oid.is_empty() {
+        return None;
+    }
+    let mut stems = vec![oid.to_string()];
+    if let Some((prefix, num_str)) = oid.rsplit_once('_') {
+        if let Ok(n) = num_str.parse::<u32>() {
+            stems.push(format!("{prefix}_{n}"));
+            if prefix == "figure" {
+                stems.push(format!("fig_{n}"));
+                stems.push(format!("fig_{n:03}"));
+            } else if prefix == "table" {
+                stems.push(format!("tab_{n}"));
+                stems.push(format!("tab_{n:03}"));
+            }
+        }
+    }
+    let dirs = [
+        bundle_root.join("objects"),
+        bundle_root.join("crops"),
+        bundle_root.join("assets"),
+        bundle_root.join("images"),
+        bundle_root.join("figures"),
+        bundle_root.join("tables"),
+        inv_dir.join("objects"),
+        inv_dir.join("crops"),
+        inv_dir.join("assets"),
+        ocr_dir.join("objects"),
+        ocr_dir.join("crops"),
+        ocr_dir.join("assets"),
+        ocr_dir.join("images"),
+        ocr_dir.join("exports").join("images"),
+        ocr_dir.join("exports").join("assets"),
+    ];
+    for dir in dirs {
+        if !dir.is_dir() {
+            continue;
+        }
+        for stem in &stems {
+            for ext in ["png", "jpg", "jpeg", "webp"] {
+                let cand = dir.join(format!("{stem}.{ext}"));
+                if cand.is_file() {
+                    let safe = canonical_inside_root(&cand, ocr_dir)
+                        .or_else(|| vault.and_then(|v| canonical_inside_root(&cand, v)));
+                    if let Some(canon) = safe {
+                        return Some(format_object_asset_path(&canon, ocr_dir, vault));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn resolve_object_paths_from_entry(
+    entry: &Map<String, Value>,
+    oid: &str,
+    inv_path: &Path,
+    ocr_dir: &Path,
+    vault: Option<&Path>,
+) -> (Option<String>, Option<String>) {
+    let inv_dir = inv_path.parent().unwrap_or(ocr_dir);
+    let bundle_root = match inv_dir.file_name().and_then(|n| n.to_str()) {
+        Some("derived" | "structure" | "exports" | "raw") => inv_dir.parent().unwrap_or(inv_dir),
+        _ => inv_dir,
+    };
+
+    let collect_raw = |fields: &[&str]| -> Vec<String> {
+        let mut out = Vec::new();
+        for f in fields {
+            if let Some(s) = entry.get(*f).and_then(Value::as_str).map(str::trim) {
+                if !s.is_empty() {
+                    out.push(s.to_string());
+                }
+            }
+        }
+        if let Some(ma) = entry.get("matched_assets").and_then(Value::as_array) {
+            for asset in ma {
+                for f in fields {
+                    if let Some(s) = asset.get(*f).and_then(Value::as_str).map(str::trim) {
+                        if !s.is_empty() {
+                            out.push(s.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        out
+    };
+
+    let resolve_first = |raws: &[String]| -> Option<String> {
+        for r in raws {
+            if let Some(hit) =
+                resolve_object_asset_candidate(r, inv_dir, bundle_root, ocr_dir, vault)
+            {
+                return Some(hit);
+            }
+        }
+        None
+    };
+
+    let img_raws = collect_raw(&[
+        "image_path",
+        "asset_path",
+        "crop_path",
+        "img_path",
+        "file",
+        "path",
+    ]);
+    let crop_raws = collect_raw(&[
+        "crop_path",
+        "image_path",
+        "asset_path",
+        "img_path",
+        "file",
+        "path",
+    ]);
+
+    let mut image_path = resolve_first(&img_raws);
+    let mut crop_path = resolve_first(&crop_raws);
+
+    if image_path.is_none() && crop_path.is_none() {
+        if let Some(discovered) =
+            discover_object_asset_by_id(oid, inv_dir, bundle_root, ocr_dir, vault)
+        {
+            image_path = Some(discovered.clone());
+            crop_path = Some(discovered);
+        }
+    } else {
+        if image_path.is_none() {
+            image_path = crop_path.clone();
+        }
+        if crop_path.is_none() {
+            crop_path = image_path.clone();
+        }
+    }
+
+    (image_path, crop_path)
+}
+
+#[allow(dead_code)]
 pub(crate) fn load_object_catalog(ocr_dir: &Path) -> Vec<Value> {
+    load_object_catalog_with_vault(ocr_dir, None)
+}
+
+pub(crate) fn load_object_catalog_with_vault(ocr_dir: &Path, vault: Option<&Path>) -> Vec<Value> {
     let mut objects = Vec::new();
     let mut bbox_idx: Option<BlockBboxIndex> = None;
     for (inv_path_opt, list_key, kind) in [
@@ -2161,15 +2379,31 @@ pub(crate) fn load_object_catalog(ocr_dir: &Path) -> Vec<Value> {
                     }
                 }
             }
+            let (image_path, crop_path) =
+                resolve_object_paths_from_entry(entry, &oid, &inv_path, ocr_dir, vault);
             let mut obj_val = json!({
                 "id": oid,
                 "kind": kind,
                 "page": page,
                 "caption": caption,
             });
-            if let Some(rect) = combined {
-                if let Some(map) = obj_val.as_object_mut() {
+            if let Some(map) = obj_val.as_object_mut() {
+                if let Some(rect) = combined {
                     map.insert("bbox_norm".to_string(), json!(rect));
+                }
+                if let Some(ip) = image_path {
+                    map.insert("image_path".to_string(), json!(ip));
+                }
+                if let Some(cp) = crop_path {
+                    map.insert("crop_path".to_string(), json!(cp));
+                }
+                if let Some(wl) = entry
+                    .get("embed_wikilink")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    map.insert("embed_wikilink".to_string(), json!(wl));
                 }
             }
             objects.push(obj_val);
@@ -2664,7 +2898,7 @@ pub fn build_paper_board_native(vault: &Path, key: &str) -> Result<Value, String
         0
     };
     let objects = if structure_valid {
-        load_object_catalog(&resolved.ocr_dir)
+        load_object_catalog_with_vault(&resolved.ocr_dir, Some(vault))
     } else {
         Vec::new()
     };
@@ -3022,7 +3256,7 @@ pub fn pull_paper_artifacts_native(
                     "items": [],
                 }));
             }
-            let objs = load_object_catalog(&resolved.ocr_dir);
+            let objs = load_object_catalog_with_vault(&resolved.ocr_dir, Some(vault));
             let items: Vec<Value> = objs
                 .into_iter()
                 .filter(|o| {
@@ -3393,7 +3627,7 @@ pub fn try_read_indexed_paper_native(
     } else {
         pages_returned_set.into_iter().collect()
     };
-    let objects = load_object_catalog(&resolved.ocr_dir);
+    let objects = load_object_catalog_with_vault(&resolved.ocr_dir, Some(vault));
 
     let mut payload = json!({
         "paper_key": resolved.zotero_key,
@@ -4064,14 +4298,16 @@ pub fn try_handle_memory_card_cli(vault: &Path, argv: &[String]) -> Option<(i32,
     Some((0, format!("{ok}\n"), String::new()))
 }
 
-/// 6. Native CLI fast-path for `read <KEY> ... --json` when `--find` is omitted and paper is indexed.
+/// 6. Native CLI handler for `read <KEY> ... [--json]` returning structured domain errors
+/// (`VALIDATION_ERROR` / `PAPER_NOT_FOUND` / `NO_PDF` / `OCR_NOT_DONE`) instead of falling through.
 pub fn try_handle_read_cli(vault: &Path, argv: &[String]) -> Option<(i32, String, String)> {
-    if argv.first().map(|s| s.as_str()) != Some("read") || !argv.iter().any(|a| a == "--json") {
+    if argv.first().map(|s| s.as_str()) != Some("read") {
         return None;
     }
     let mut key = String::new();
     let mut pages_spec = String::new();
     let mut section = String::new();
+    let mut find_query = String::new();
     let mut max_chars: usize = 40000;
     let mut source = String::from("auto");
     let mut with_anchors = false;
@@ -4079,15 +4315,22 @@ pub fn try_handle_read_cli(vault: &Path, argv: &[String]) -> Option<(i32, String
     let mut i = 1usize;
     while i < argv.len() {
         let a = argv[i].as_str();
-        if a == "--find" || a.starts_with("--find=") {
-            return None; // Keep literal find in Python local_read for full parity
-        }
         if a == "--json" {
             i += 1;
             continue;
         }
         if a == "--anchors" {
             with_anchors = true;
+            i += 1;
+            continue;
+        }
+        if a == "--find" {
+            find_query = argv.get(i + 1).cloned().unwrap_or_default();
+            i += 2;
+            continue;
+        }
+        if let Some(v) = a.strip_prefix("--find=") {
+            find_query = v.to_string();
             i += 1;
             continue;
         }
@@ -4147,11 +4390,49 @@ pub fn try_handle_read_cli(vault: &Path, argv: &[String]) -> Option<(i32, String
         i += 1;
     }
 
-    if key.is_empty() || !matches!(source.as_str(), "auto" | "fulltext" | "pdf") {
-        return None;
+    if key.is_empty()
+        || key.contains('\0')
+        || key.contains('/')
+        || key.contains('\\')
+        || key == "."
+        || key == ".."
+        || key.contains("..")
+    {
+        let err = pf_err(
+            "read",
+            "VALIDATION_ERROR",
+            "Missing or invalid paper key.",
+            json!({ "paper_key": key }),
+            &["Pass a valid Zotero paper key, e.g. `read <KEY> --json`."],
+        );
+        return Some((1, format!("{err}\n"), String::new()));
+    }
+    if !matches!(source.as_str(), "auto" | "fulltext" | "pdf") {
+        let err = pf_err(
+            "read",
+            "VALIDATION_ERROR",
+            &format!("Invalid --source '{source}'; expected one of: auto, fulltext, pdf."),
+            json!({ "source": source }),
+            &[],
+        );
+        return Some((1, format!("{err}\n"), String::new()));
     }
 
-    match try_read_indexed_paper_native(
+    let resolved = match resolve_paper_native(vault, &key) {
+        Ok(r) => r,
+        Err(msg) => {
+            let err = pf_err(
+                "read",
+                "PAPER_NOT_FOUND",
+                &msg,
+                json!({ "paper_key": key }),
+                &["Verify the paper key via `search` or `library-query`."],
+            );
+            return Some((1, format!("{err}\n"), String::new()));
+        }
+    };
+
+    let attempt = try_read_indexed_paper_native(
         vault,
         &key,
         &pages_spec,
@@ -4159,14 +4440,91 @@ pub fn try_handle_read_cli(vault: &Path, argv: &[String]) -> Option<(i32, String
         max_chars,
         &source,
         with_anchors,
-    )? {
-        Ok(data) => {
+    )
+    .or_else(|| {
+        if with_anchors {
+            // Graceful fallback: when structured blocks are absent (e.g. legacy OCR bundle),
+            // serve plain fulltext instead of returning UNSUPPORTED_COMMAND.
+            try_read_indexed_paper_native(
+                vault,
+                &key,
+                &pages_spec,
+                &section,
+                max_chars,
+                &source,
+                false,
+            )
+        } else {
+            None
+        }
+    });
+
+    match attempt {
+        Some(Ok(mut data)) => {
+            if !find_query.trim().is_empty() {
+                let needle = find_query.trim().to_ascii_lowercase();
+                let raw_content = data
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let matched_lines: Vec<&str> = raw_content
+                    .lines()
+                    .filter(|l| l.to_ascii_lowercase().contains(&needle))
+                    .collect();
+                let match_count = matched_lines.len();
+                let filtered = matched_lines.join("\n");
+                if let Some(obj) = data.as_object_mut() {
+                    obj.insert("content".into(), json!(filtered));
+                    obj.insert("find".into(), json!(find_query.trim()));
+                    obj.insert("find_matches".into(), json!(match_count));
+                }
+            }
             let out = pf_ok("read", data);
             Some((0, format!("{out}\n"), String::new()))
         }
-        Err(msg) => {
-            let err = pf_err("read", "PATH_NOT_FOUND", &msg, json!({}), &[]);
+        Some(Err(msg)) => {
+            let err = pf_err(
+                "read",
+                "VALIDATION_ERROR",
+                &msg,
+                json!({ "paper_key": key, "pages": pages_spec }),
+                &[],
+            );
             Some((1, format!("{err}\n"), String::new()))
+        }
+        None => {
+            let has_local_pdf = resolved.has_pdf
+                || resolved
+                    .pdf_path
+                    .as_deref()
+                    .is_some_and(Path::is_file);
+            if !has_local_pdf {
+                let err = pf_err(
+                    "read",
+                    "NO_PDF",
+                    &format!("Paper '{}' has no bound PDF file.", resolved.zotero_key),
+                    json!({ "paper_key": resolved.zotero_key, "has_pdf": false }),
+                    &["Attach a PDF in Zotero and run `paperforge sync`."],
+                );
+                Some((1, format!("{err}\n"), String::new()))
+            } else {
+                let err = pf_err(
+                    "read",
+                    "OCR_NOT_DONE",
+                    &format!(
+                        "OCR text is not available yet for paper '{}' (ocr_status='{}').",
+                        resolved.zotero_key, resolved.ocr_status
+                    ),
+                    json!({
+                        "paper_key": resolved.zotero_key,
+                        "ocr_status": resolved.ocr_status,
+                        "has_pdf": true,
+                    }),
+                    &["Run `paperforge ocr` for this paper or inspect pages via `view-pdf`."],
+                );
+                Some((1, format!("{err}\n"), String::new()))
+            }
         }
     }
 }
@@ -4642,5 +5000,242 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn read_cli_handles_anchors_and_returns_structured_domain_errors_never_none() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pf-read-cli-domain-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(tmp.join(".paperforge").join("indexes")).unwrap();
+        fs::create_dir_all(tmp.join(".paperforge").join("ocr").join("OCR1")).unwrap();
+        fs::create_dir_all(tmp.join("Literature").join("PDFONLY")).unwrap();
+        fs::write(
+            tmp.join("paperforge.json"),
+            r#"{"schema_version":2,"vault_config":{"system_dir":".paperforge"}}"#,
+        )
+        .unwrap();
+        let pdf_file = tmp.join("Literature").join("PDFONLY").join("paper.pdf");
+        fs::write(&pdf_file, b"%PDF-1.4\n%test\n").unwrap();
+        fs::write(
+            tmp.join(".paperforge").join("ocr").join("OCR1").join("fulltext.md"),
+            "# Ready Paper\n\nAnchor fallback line ok.\n",
+        )
+        .unwrap();
+
+        let db_path = tmp.join(".paperforge").join("indexes").join("paperforge.db");
+        let conn = Connection::open(&db_path).unwrap();
+        crate::index_ops::ensure_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO papers (zotero_key, title, has_pdf, ocr_status, pdf_path, paper_root)
+             VALUES ('OCR1', 'Indexed Paper', 1, 'done', '', 'Literature/OCR1')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO papers (zotero_key, title, has_pdf, ocr_status, pdf_path, paper_root)
+             VALUES ('PDFONLY', 'Pending OCR Paper', 1, 'pending', 'Literature/PDFONLY/paper.pdf', 'Literature/PDFONLY')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO papers (zotero_key, title, has_pdf, ocr_status, pdf_path, paper_root)
+             VALUES ('NOPDF1', 'No PDF Paper', 0, 'nopdf', '', 'Literature/NOPDF1')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        // 1. --anchors on legacy fulltext falls back cleanly to plain fulltext (never None)
+        let (rc_a, out_a, _) = try_handle_read_cli(
+            &tmp,
+            &["read".into(), "OCR1".into(), "--anchors".into(), "--json".into()],
+        )
+        .expect("read --anchors must return Some");
+        assert_eq!(rc_a, 0, "{out_a}");
+        let val_a: Value = serde_json::from_str(&out_a).unwrap();
+        assert_eq!(val_a["ok"], true);
+        assert!(val_a["data"]["content"].as_str().unwrap().contains("Anchor fallback line ok"));
+
+        // 2. Path traversal key -> VALIDATION_ERROR
+        let (rc_v, out_v, _) = try_handle_read_cli(
+            &tmp,
+            &["read".into(), "../escape".into(), "--json".into()],
+        )
+        .expect("invalid key must return Some");
+        assert_eq!(rc_v, 1);
+        let val_v: Value = serde_json::from_str(&out_v).unwrap();
+        assert_eq!(val_v["error"]["code"], "VALIDATION_ERROR", "{val_v}");
+
+        // 3. Unknown paper -> PAPER_NOT_FOUND
+        let (rc_m, out_m, _) = try_handle_read_cli(
+            &tmp,
+            &["read".into(), "UNKNOWN99".into(), "--json".into()],
+        )
+        .expect("missing paper must return Some");
+        assert_eq!(rc_m, 1);
+        let val_m: Value = serde_json::from_str(&out_m).unwrap();
+        assert_eq!(val_m["error"]["code"], "PAPER_NOT_FOUND", "{val_m}");
+
+        // 4. Paper without PDF -> NO_PDF
+        let (rc_n, out_n, _) = try_handle_read_cli(
+            &tmp,
+            &["read".into(), "NOPDF1".into(), "--json".into()],
+        )
+        .expect("no pdf must return Some");
+        assert_eq!(rc_n, 1);
+        let val_n: Value = serde_json::from_str(&out_n).unwrap();
+        assert_eq!(val_n["error"]["code"], "NO_PDF", "{val_n}");
+
+        // 5. Paper with PDF but pending OCR -> OCR_NOT_DONE
+        let (rc_o, out_o, _) = try_handle_read_cli(
+            &tmp,
+            &["read".into(), "PDFONLY".into(), "--json".into()],
+        )
+        .expect("pending ocr must return Some");
+        assert_eq!(rc_o, 1);
+        let val_o: Value = serde_json::from_str(&out_o).unwrap();
+        assert_eq!(val_o["error"]["code"], "OCR_NOT_DONE", "{val_o}");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn paper_board_objects_include_resolved_image_and_crop_paths() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "pf-board-fig-paths-{}-{nanos}",
+            std::process::id()
+        ));
+        let vault = root.join("vault");
+        let ocr_dir = vault.join(".paperforge").join("ocr").join("FIG001");
+        let derived = ocr_dir.join("derived");
+        let exports = ocr_dir.join("exports");
+        let objects_dir = ocr_dir.join("objects");
+        let crops_dir = ocr_dir.join("crops");
+        let indexes = vault.join(".paperforge").join("indexes");
+        fs::create_dir_all(&derived).unwrap();
+        fs::create_dir_all(&exports).unwrap();
+        fs::create_dir_all(&objects_dir).unwrap();
+        fs::create_dir_all(&crops_dir).unwrap();
+        fs::create_dir_all(&indexes).unwrap();
+
+        fs::write(
+            vault.join("paperforge.json"),
+            json!({
+                "schema_version": 2,
+                "vault_config": { "system_dir": ".paperforge", "resources_dir": "Resources", "literature_dir": "Literature" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            indexes.join("formal-library.json"),
+            json!({
+                "schema_version": "2",
+                "paper_count": 1,
+                "items": [{
+                    "zotero_key": "FIG001",
+                    "title": "Figure Asset Test Paper",
+                    "has_pdf": true,
+                    "ocr_status": "done"
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Create actual PNG files inside the vault + one outside vault for traversal rejection.
+        fs::write(objects_dir.join("figure_001.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+        fs::write(crops_dir.join("figure_001_crop.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+        fs::write(crops_dir.join("figure_002.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+        fs::write(root.join("outside.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+
+        fs::write(
+            ocr_dir.join("meta.json"),
+            r#"{"zotero_key":"FIG001","ocr_status":"done","page_count":4}"#,
+        )
+        .unwrap();
+        fs::write(exports.join("fulltext.md"), "# Test\n").unwrap();
+        fs::write(
+            exports.join("structure-tree.json"),
+            r#"{"nodes":[{"id":"s1","title":"Results","page_span":[1,4]}]}"#,
+        )
+        .unwrap();
+        fs::write(
+            derived.join("blocks.structured.jsonl"),
+            r#"{"block_id":"b1","page":2,"role":"text","text":"Figure 1 shows curves."}"#,
+        )
+        .unwrap();
+        fs::write(
+            derived.join("figure_inventory.json"),
+            json!({
+                "matched_figures": [
+                    {
+                        "figure_id": "figure_001",
+                        "page": 2,
+                        "caption_text": "Figure 1. Explicit paths",
+                        "image_path": "objects/figure_001.png",
+                        "crop_path": "crops/figure_001_crop.png"
+                    },
+                    {
+                        "figure_id": "figure_002",
+                        "page": 3,
+                        "caption_text": "Figure 2. Auto-discovered crop"
+                    },
+                    {
+                        "figure_id": "figure_003",
+                        "page": 4,
+                        "caption_text": "Figure 3. Traversal blocked",
+                        "image_path": "../../../../outside.png"
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let board = build_paper_board_native(&vault, "FIG001").expect("paper board built");
+        let objs = board["tier1_inventory"]["objects"]
+            .as_array()
+            .expect("objects array");
+        assert_eq!(objs.len(), 3, "{board}");
+
+        assert_eq!(objs[0]["id"], "figure_001");
+        assert_eq!(
+            objs[0]["image_path"],
+            ".paperforge/ocr/FIG001/objects/figure_001.png"
+        );
+        assert_eq!(
+            objs[0]["crop_path"],
+            ".paperforge/ocr/FIG001/crops/figure_001_crop.png"
+        );
+
+        assert_eq!(objs[1]["id"], "figure_002");
+        assert_eq!(
+            objs[1]["image_path"],
+            ".paperforge/ocr/FIG001/crops/figure_002.png"
+        );
+        assert_eq!(
+            objs[1]["crop_path"],
+            ".paperforge/ocr/FIG001/crops/figure_002.png"
+        );
+
+        assert_eq!(objs[2]["id"], "figure_003");
+        assert!(
+            objs[2].get("image_path").is_none(),
+            "outside-vault traversal path must be rejected: {}",
+            objs[2]
+        );
+        assert!(objs[2].get("crop_path").is_none());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

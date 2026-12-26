@@ -113,6 +113,55 @@ export function rewriteRelativeAssetsHtml(
   );
 }
 
+export function injectInitialReconstructStateHtml(
+  html: string,
+  state: {
+    layout?: ReconstructLayoutMode;
+    langMode?: ReconstructLangMode;
+    theme?: "light" | "dark";
+    fontScale?: number;
+    highlights?: ReadonlyArray<ReconstructHighlightItem>;
+    scrollToId?: string | null;
+  }
+): string {
+  const msgs: Array<Record<string, unknown>> = [];
+  if (state.layout) {
+    msgs.push({ type: "pf:set-layout", layout: state.layout });
+  }
+  if (state.langMode) {
+    msgs.push({ type: "pf:set-mode", mode: state.langMode });
+  }
+  if (state.theme) {
+    msgs.push({ type: "pf:set-theme", theme: state.theme });
+  }
+  if (state.highlights && state.highlights.length > 0) {
+    msgs.push({ type: "pf:apply-highlights", highlights: state.highlights });
+  }
+  if (state.scrollToId) {
+    msgs.push({ type: "pf:scroll-to", id: state.scrollToId });
+  }
+  const fontPct =
+    typeof state.fontScale === "number" &&
+    Number.isFinite(state.fontScale) &&
+    Math.abs(state.fontScale - 1) > 0.001
+      ? Math.round(state.fontScale * 100)
+      : null;
+  if (msgs.length === 0 && fontPct === null) return html;
+  const payloadJson = JSON.stringify(msgs)
+    .replace(/</g, "\\u003c")
+    .replace(/\u2028/g, "\\u2028")
+    .replace(/\u2029/g, "\\u2029");
+  const fontSnippet =
+    fontPct !== null
+      ? `document.documentElement.style.fontSize="${fontPct}%";`
+      : "";
+  const script = `<script data-pf-initial-state="1">(function(){try{${fontSnippet}var ms=${payloadJson};for(var i=0;i<ms.length;i++){window.dispatchEvent(new MessageEvent("message",{data:ms[i]}));}}catch(_){}})();</script>`;
+  if (/<\/body>/i.test(html)) {
+    return html.replace(/<\/body>/i, `${script}</body>`);
+  }
+  return `${html}${script}`;
+}
+
 export function detectObsidianTheme(doc: Document): "light" | "dark" {
   return doc.body?.classList.contains("theme-dark") ? "dark" : "light";
 }
@@ -144,10 +193,17 @@ export class ReconstructReaderController {
   private _iframeEl: HTMLIFrameElement | null = null;
   private _popoverEl: HTMLElement | null = null;
   private _lightboxEl: HTMLElement | null = null;
+  private _lightboxSrc = "";
+  private _lightboxRevealTimer: ReturnType<typeof setTimeout> | null = null;
+  private _onLightboxEsc: ((ev: KeyboardEvent) => void) | null = null;
   private _layerStack: LayerStack | null = null;
   private _layerPrefix = `pf-reconstruct-${++reconstructCtrlSeq}`;
   private _mounted = false;
+  private _suspended = false;
   private _paperKey = "";
+  private _targetLang = "zh";
+  private _embed = true;
+  private _bakedHighlightsJson = "";
   private _layout: ReconstructLayoutMode = "zen";
   private _langMode: ReconstructLangMode = "zh";
   private _theme: ReconstructThemeMode = "system";
@@ -164,6 +220,8 @@ export class ReconstructReaderController {
   private _onMessage: ((ev: MessageEvent) => void) | null = null;
   private _onDocPointerDown: ((ev: Event) => void) | null = null;
   private _onDocKeyDown: ((ev: KeyboardEvent) => void) | null = null;
+  private _iframeDoc: Document | null = null;
+  private _onIframeKeyDown: ((ev: KeyboardEvent) => void) | null = null;
   private _themeObserver: MutationObserver | null = null;
   private _pendingScrollId: string | null = null;
   private _mountSeq = 0;
@@ -173,6 +231,52 @@ export class ReconstructReaderController {
     paperKey: string,
     opts: ReconstructMountOptions
   ): Promise<NativeReconstructRenderDto | null> {
+    const nextKey = String(paperKey ?? "").trim();
+    const nextTargetLang = (opts.targetLang ?? "zh").trim() || "zh";
+    const nextEmbed = opts.embed ?? true;
+
+    // Warm iframe reuse: switching 重构 -> 原文 -> 重构 for the same paper/lang
+    // resumes the live DOM iframe synchronously (0ms, zero loading flash, zero RPC).
+    if (
+      !opts.force &&
+      this._mounted &&
+      this._iframeEl &&
+      this._hostEl &&
+      this._hostEl.parentElement === container &&
+      this._renderMeta &&
+      this._paperKey === nextKey &&
+      this._targetLang === nextTargetLang &&
+      this._embed === nextEmbed
+    ) {
+      this._suspended = false;
+      this._layerStack = opts.layerStack ?? this._layerStack;
+      this._layout = opts.layout ?? this._layout;
+      this._langMode = this._hasTranslation
+        ? (opts.langMode ?? this._langMode)
+        : "en";
+      this._theme = opts.theme ?? this._theme;
+      if (
+        typeof opts.fontScale === "number" &&
+        Number.isFinite(opts.fontScale)
+      ) {
+        this._fontScale = Math.max(0.8, Math.min(1.5, opts.fontScale));
+      }
+      this._isZh = opts.isZh ?? this._isZh;
+      this._onCreateAnnotation = opts.onCreateAnnotation;
+      this._onCopyCitation = opts.onCopyCitation;
+      this._onAskAi = opts.onAskAi;
+      const nextHighlights = opts.initialHighlights
+        ? [...opts.initialHighlights]
+        : [];
+      const prevJson = JSON.stringify(this._highlights);
+      const nextJson = JSON.stringify(nextHighlights);
+      this._highlights = nextHighlights;
+      this._applyFontScaleToIframe();
+      this._syncIframeState(prevJson === nextJson);
+      opts.onRenderMeta?.(this._renderMeta);
+      return this._renderMeta;
+    }
+
     this.unmount();
     const seq = ++this._mountSeq;
     const doc = container.ownerDocument || document;
@@ -180,7 +284,9 @@ export class ReconstructReaderController {
     this._doc = doc;
     this._win = win;
     this._layerStack = opts.layerStack ?? null;
-    this._paperKey = String(paperKey ?? "").trim();
+    this._paperKey = nextKey;
+    this._targetLang = nextTargetLang;
+    this._embed = nextEmbed;
     this._layout = opts.layout ?? "zen";
     this._langMode = opts.langMode ?? "zh";
     this._theme = opts.theme ?? "system";
@@ -210,9 +316,9 @@ export class ReconstructReaderController {
 
     const res = await opts.client.reconstructRender(this._paperKey, {
       layout: this._layout,
-      target_lang: opts.targetLang ?? "zh",
+      target_lang: nextTargetLang,
       force: opts.force,
-      embed: opts.embed ?? true,
+      embed: nextEmbed,
     });
 
     if (seq !== this._mountSeq || this._hostEl !== host) return null;
@@ -239,20 +345,32 @@ export class ReconstructReaderController {
       "title",
       this._isZh ? "PaperForge 重构阅读器" : "PaperForge Reflowable Reader"
     );
-    const preparedHtml = rewriteRelativeAssetsHtml(
+    const rewrittenHtml = rewriteRelativeAssetsHtml(
       opts.embed === false ? res.html : ensureObsidianEmbedHtml(res.html),
       res.assets_base_dir
     );
+    this._bakedHighlightsJson = JSON.stringify(this._highlights);
+    const preparedHtml = injectInitialReconstructStateHtml(rewrittenHtml, {
+      layout: this._layout,
+      langMode: this._langMode,
+      theme: this._resolvedTheme(),
+      fontScale: this._fontScale,
+      highlights: this._highlights,
+      scrollToId: this._pendingScrollId,
+    });
     iframe.srcdoc = preparedHtml;
     iframe.addEventListener("load", () => {
       if (seq === this._mountSeq && this._mounted) {
-        this._syncIframeState();
+        const highlightsUnchanged =
+          JSON.stringify(this._highlights) === this._bakedHighlightsJson;
+        this._syncIframeState(highlightsUnchanged);
         this._bindIframeInteractions(iframe);
       }
     });
     host.appendChild(iframe);
     this._iframeEl = iframe;
     this._mounted = true;
+    this._suspended = false;
 
     this._onMessage = (ev: MessageEvent) => this._handleMessage(ev);
     win.addEventListener("message", this._onMessage);
@@ -288,7 +406,7 @@ export class ReconstructReaderController {
 
     if (typeof MutationObserver === "function" && doc.body) {
       this._themeObserver = new MutationObserver(() => {
-        if (this._mounted && this._theme === "system") {
+        if (this._mounted && !this._suspended && this._theme === "system") {
           this._postTheme();
         }
       });
@@ -298,9 +416,21 @@ export class ReconstructReaderController {
       });
     }
 
-    this._syncIframeState();
+    this._syncIframeState(true);
     opts.onRenderMeta?.(res);
     return res;
+  }
+
+  /**
+   * Keeps the live iframe warm in memory while hidden (e.g. switching 重构 -> 原文)
+   * so switching back to 重构 is 0ms with zero loading screen and zero RPC.
+   */
+  suspend(): void {
+    this._dismissPopover();
+    this.closeLightbox();
+    if (this._mounted) {
+      this._suspended = true;
+    }
   }
 
   unmount(): void {
@@ -316,11 +446,20 @@ export class ReconstructReaderController {
     if (this._onDocKeyDown && this._doc) {
       this._doc.removeEventListener("keydown", this._onDocKeyDown);
     }
+    if (this._onIframeKeyDown && this._iframeDoc) {
+      try {
+        this._iframeDoc.removeEventListener("keydown", this._onIframeKeyDown);
+      } catch {
+        // Ignore detached/cross-origin iframe teardown errors
+      }
+    }
     this._themeObserver?.disconnect();
     this._themeObserver = null;
     this._onMessage = null;
     this._onDocPointerDown = null;
     this._onDocKeyDown = null;
+    this._iframeDoc = null;
+    this._onIframeKeyDown = null;
     this._hostEl?.remove();
     this._hostEl = null;
     this._iframeEl = null;
@@ -328,10 +467,12 @@ export class ReconstructReaderController {
     this._pendingScrollId = null;
     this._layerStack = null;
     this._mounted = false;
+    this._suspended = false;
+    this._bakedHighlightsJson = "";
   }
 
   isMounted(): boolean {
-    return this._mounted;
+    return this._mounted && !this._suspended;
   }
 
   getLayout(): ReconstructLayoutMode {
@@ -378,6 +519,32 @@ export class ReconstructReaderController {
       const idoc = iframe.contentDocument;
       if (!idoc) return;
       this._applyFontScaleToIframe();
+      if (this._onIframeKeyDown && this._iframeDoc) {
+        try {
+          this._iframeDoc.removeEventListener("keydown", this._onIframeKeyDown);
+        } catch {
+          // Ignore detached iframe cleanup errors
+        }
+      }
+      this._iframeDoc = idoc;
+      this._onIframeKeyDown = (ev: KeyboardEvent) => {
+        if (ev.key !== "Escape") return;
+        if (this._layerStack?.hasOpen()) {
+          if (this._layerStack.handleKeyDown(ev)) return;
+        }
+        if (this._lightboxEl) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          this.closeLightbox();
+          return;
+        }
+        if (this._popoverEl) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          this._dismissPopover();
+        }
+      };
+      idoc.addEventListener("keydown", this._onIframeKeyDown);
       idoc.addEventListener("click", (ev) => {
         const target = ev.target as HTMLElement | null;
         const img =
@@ -409,12 +576,24 @@ export class ReconstructReaderController {
   openLightbox(src: string, caption = ""): void {
     const cleanSrc = String(src ?? "").trim();
     if (!cleanSrc || !this._hostEl || !this._doc) return;
+    // Duplicate re-entry guard: prevent sync iframe click + async pf:figure-zoom
+    // from tearing down and flashing a second lightbox for the exact same image.
+    if (this._lightboxEl && this._lightboxSrc === cleanSrc) {
+      try {
+        this._lightboxEl.focus({ preventScroll: true });
+      } catch {
+        this._lightboxEl.focus?.();
+      }
+      return;
+    }
+    this._clearIframeSelection();
     this.closeLightbox();
     const doc = this._doc;
     let zoom = 1;
 
     const backdrop = doc.createElement("div");
     backdrop.className = "pf-reconstruct-lightbox";
+    backdrop.tabIndex = -1;
     backdrop.setAttribute("role", "dialog");
     backdrop.setAttribute("aria-modal", "true");
     backdrop.setAttribute("data-pf-testid", "reconstruct-lightbox");
@@ -513,14 +692,75 @@ export class ReconstructReaderController {
 
     backdrop.appendChild(bar);
     backdrop.appendChild(imgWrap);
+
+    // Synchronized reveal: keep backdrop opacity at 0 until the image decodes
+    // (capped at 60ms) so there is zero 18ms solid-black empty backdrop flash.
+    const alreadyReady = img.complete && img.naturalWidth > 0;
+    if (!alreadyReady) {
+      backdrop.classList.add("is-preloading");
+    }
+    let revealed = alreadyReady;
+    const reveal = () => {
+      if (revealed) return;
+      revealed = true;
+      if (this._lightboxRevealTimer !== null) {
+        clearTimeout(this._lightboxRevealTimer);
+        this._lightboxRevealTimer = null;
+      }
+      if (this._lightboxEl === backdrop) {
+        backdrop.classList.remove("is-preloading");
+      }
+    };
+    if (!alreadyReady) {
+      img.addEventListener("load", reveal, { once: true });
+      img.addEventListener("error", reveal, { once: true });
+      if (typeof img.decode === "function") {
+        void img.decode().then(reveal, reveal);
+      }
+      this._lightboxRevealTimer = setTimeout(reveal, 60);
+    }
+
     this._hostEl.appendChild(backdrop);
     this._lightboxEl = backdrop;
+    this._lightboxSrc = cleanSrc;
     this._layerStack?.register(`${this._layerPrefix}:lightbox`, () => {
       this.closeLightbox();
     });
+
+    // Direct window capture-phase Escape listener ensures deterministic dismissal
+    // even if a background refresh shifts focus away from the lightbox.
+    this._onLightboxEsc = (ev: KeyboardEvent) => {
+      if (ev.key !== "Escape" || !this._lightboxEl) return;
+      const topId = this._layerStack?.topId();
+      if (topId && topId !== `${this._layerPrefix}:lightbox`) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      ev.stopImmediatePropagation?.();
+      this.closeLightbox();
+    };
+    this._win?.addEventListener("keydown", this._onLightboxEsc, {
+      capture: true,
+    });
+
+    try {
+      backdrop.focus({ preventScroll: true });
+    } catch {
+      backdrop.focus?.();
+    }
   }
 
   closeLightbox(): void {
+    if (this._lightboxRevealTimer !== null) {
+      clearTimeout(this._lightboxRevealTimer);
+      this._lightboxRevealTimer = null;
+    }
+    if (this._onLightboxEsc && this._win) {
+      this._win.removeEventListener("keydown", this._onLightboxEsc, {
+        capture: true,
+      });
+    }
+    this._onLightboxEsc = null;
+    this._lightboxSrc = "";
     this._layerStack?.unregister(`${this._layerPrefix}:lightbox`);
     this._lightboxEl?.remove();
     this._lightboxEl = null;
@@ -566,6 +806,7 @@ export class ReconstructReaderController {
 
   applyHighlights(highlights: ReconstructHighlightItem[]): void {
     this._highlights = [...highlights];
+    this._bakedHighlightsJson = JSON.stringify(this._highlights);
     this._post({ type: "pf:apply-highlights", highlights: this._highlights });
   }
 
@@ -578,11 +819,11 @@ export class ReconstructReaderController {
     this._post({ type: "pf:set-theme", theme: this._resolvedTheme() });
   }
 
-  private _syncIframeState(): void {
+  private _syncIframeState(skipHighlights = false): void {
     this._post({ type: "pf:set-layout", layout: this._layout });
     this._post({ type: "pf:set-mode", mode: this._langMode });
     this._postTheme();
-    if (this._highlights.length > 0) {
+    if (!skipHighlights && this._highlights.length > 0) {
       this._post({ type: "pf:apply-highlights", highlights: this._highlights });
     }
     if (this._pendingScrollId) {
@@ -600,7 +841,7 @@ export class ReconstructReaderController {
   }
 
   private _handleMessage(ev: MessageEvent): void {
-    if (!this._mounted || !this._iframeEl) return;
+    if (!this._mounted || this._suspended || !this._iframeEl) return;
     if (ev.source && ev.source !== this._iframeEl.contentWindow) return;
     const d = ev.data as Record<string, unknown> | null;
     if (!d || typeof d !== "object") return;
@@ -613,6 +854,7 @@ export class ReconstructReaderController {
     }
 
     if (d.type !== "pf:selection") return;
+    if (this._lightboxEl) return;
 
     const quote = String(d.quote ?? "").trim();
     if (!quote) {
@@ -889,6 +1131,7 @@ export class ReconstructReaderController {
     payload: ReconstructSelectionPayload
   ): Promise<void> {
     this._dismissPopover();
+    this._clearIframeSelection();
     const res = await this._onCreateAnnotation?.(payload);
     if (!this._mounted) return;
     if (Array.isArray(res)) {
@@ -905,6 +1148,14 @@ export class ReconstructReaderController {
           anchor_lang: payload.anchor_lang,
         },
       ]);
+    }
+  }
+
+  private _clearIframeSelection(): void {
+    try {
+      this._iframeEl?.contentWindow?.getSelection?.()?.removeAllRanges?.();
+    } catch {
+      // Cross-origin or detached iframe: safe to ignore.
     }
   }
 

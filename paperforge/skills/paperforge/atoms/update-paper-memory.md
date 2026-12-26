@@ -38,19 +38,17 @@
 1. 先从本会话已获取的 `paperforge_paper_board(paper_key=<KEY>)` 查看 Tier 3 哪些 `facet` 已有记录；
 2. 仅对本次需要融合更新的 `facet`，调用 `paperforge_pull(paper_key=<KEY>, kind="memory", ids=["<facet>"])` 拉取该分面原文；若目标分面尚未建立，则直接写入。
 
-> CLI 回退（仅无 MCP 环境）：`$PYTHON -m paperforge --vault "$VAULT" memory-card get <KEY> --json`。
+> CLI 回退（仅无 MCP 环境）：`paperforge-daemon pull --vault "$VAULT" --key <KEY> --kind memory` 或通过 `paperforge-daemon --stdio` 调用 `["memory-card","get","<KEY>","--json"]`。
 
 ### 2. 融合更新有实质增量的维度
 
 仅更新在本次交流/精读/PDF 批注中**产生了新洞见、新参数或纠正了旧认知**的维度：
 
 - **MCP 首选**：调用 `paperforge_memory_refine(paper_key=<KEY>, facet="<facet>", content="...")`（支持自定义分面及批量 `facets` 更新）；
-- **CLI 回退**：
+- **CLI 回退**（通过 `paperforge-daemon --stdio`）：
 ```bash
-$PYTHON -m paperforge --vault "$VAULT" memory-card refine <KEY> \
-  --facet <overview|idea_logic|methods_params|research_craft|critique_limits|my_connection> \
-  --content "<融合旧认知与新发现的紧凑总结，关键数据标注 [p.X / Sec. Y / Fig. Z]>" \
-  --json
+printf '{"id":1,"vault":"%s","argv":["memory-card","refine","<KEY>","--facet","<facet>","--content","<融合旧认知与新发现的紧凑总结，关键数据标注 [p.X / Sec. Y / Fig. Z]>","--json"]}\n' "$VAULT" \
+  | paperforge-daemon --stdio
 ```
 
 ### 3. 输出要求

@@ -7,7 +7,7 @@
  * End users NEVER need Rust (`rustc` / `cargo`) or Python pre-installed:
  * - Precompiled single-file binaries (~2-4 MB) are published per OS/arch:
  *   Windows (`x64`, `arm64`), macOS (`arm64`, `x64` ad-hoc codesigned),
- *   and Linux (`x64`, `arm64` static `musl` — zero glibc version coupling).
+ *   and Linux (`x64`, `arm64` glibc 2.31 dynamic `-unknown-linux-gnu` — supports native `dlopen("libpdfium.so")`).
  * - Downloading directly via Node `https` + `fs.chmodSync(0o755)` avoids
  *   browser `com.apple.quarantine` attributes on macOS.
  */
@@ -36,7 +36,7 @@ export function nativeDaemonTargetTriple(
   if (!normArch) return null;
   if (platform === "win32") return `${normArch}-pc-windows-msvc`;
   if (platform === "darwin") return `${normArch}-apple-darwin`;
-  if (platform === "linux") return `${normArch}-unknown-linux-musl`;
+  if (platform === "linux") return `${normArch}-unknown-linux-gnu`;
   return null;
 }
 

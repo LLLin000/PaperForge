@@ -34,7 +34,6 @@ SCENES = [
     "09-settings-control-center-six-states",
     "10-settings-setup-wizard-four-stages",
     "11-settings-ocr-and-memory-details",
-    "12-ocr-workspace-and-modals",
     "13-express-onboarding-and-domain-preview",
 ]
 
@@ -123,7 +122,18 @@ module.exports = {
     )
 
     empty_shim = build_dir / "shim_empty.js"
-    empty_shim.write_text("module.exports = {};\n", encoding="utf-8")
+    empty_shim.write_text(
+        r"""
+module.exports = {
+  createHash: () => ({ update() { return this; }, digest() { return "0000"; } }),
+  randomBytes: (n) => new Uint8Array(n || 0),
+  spawn: () => ({ on() {}, stdout: { on() {} }, stderr: { on() {} }, kill() {} }),
+  execFile: () => {},
+  execFileSync: () => "",
+};
+""",
+        encoding="utf-8",
+    )
 
     node_modules = (PLUGIN_DIR / "node_modules").as_posix()
     entry_posix = ENTRY_PATH.as_posix()
@@ -145,7 +155,7 @@ const browserShims = {{
     build.onResolve({{ filter: /^(node:)?path$/ }}, () => ({{ path: "{path_p}" }}));
     build.onResolve({{ filter: /^(node:)?fs$/ }}, () => ({{ path: "{fs_p}" }}));
     build.onResolve({{ filter: /^(node:)?os$/ }}, () => ({{ path: "{os_p}" }}));
-    build.onResolve({{ filter: /^(node:)?(https|child_process)$/ }}, () => ({{ path: "{empty_p}" }}));
+    build.onResolve({{ filter: /^(node:)?(crypto|http|https|net|tls|zlib|child_process|stream|url|util|events|buffer)$/ }}, () => ({{ path: "{empty_p}" }}));
   }},
 }};
 

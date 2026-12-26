@@ -39,9 +39,9 @@ PaperForge 将文献、阅读痕迹、工作过程、方法论和产物
 | 读原文与看原图 | `paperforge_read_paper` / `paperforge_view_pdf` / `paperforge_paper_context` | 已建库论文由 Rust 直接返回 `[p.N·anchor_id]` 与图表清单，未建库/失效回退原生 PDF；按需调 `paperforge_view_pdf` 直接查看图表/区域 PNG |
 | 批注读写 | `paperforge_annotate_batch` / `paperforge_annotations` | `dry_run`+`strict` 证据校验与原子提交（支持 `anchor_id`、`linked_anchors`、`kind` 枚举 `highlight\|underline\|area\|margin\|visual` 与 Mermaid/SVG）；`list`/`adopt`/`clear_agent`/`delete` |
 | 记忆与日志 | `paperforge_memory_refine` / `paperforge_log_write` | 演化 Living Paper Memory Card（含自定义分面与批量更新）；写入 `reading_log`（含 `context` 与物理页码溯源）/ `project_log` / `methodology` |
-| 精读与流水线作业 | `paperforge_deep_read` / `paperforge_job` | `paperforge_deep_read`（`action`: `prepare` / `validate` / `finalize`, `key`）让 MCP-only Agent 零 Shell 完成三阶段精读与 `deep_reading_status: "done"` 收尾；`paperforge_job` 查询或触发 `status` / `index`（先 `dry_run=true` 披露并取得 `plan_token`，经用户同意后再 `confirm=true`） / `ocr` / `embed` / `sync` / `reconcile` / `cancel` |
+| 精读与流水线作业 | `paperforge_deep_read` / `paperforge_job` | `paperforge_deep_read`（`action`: `prepare` / `validate` / `finalize`, `key`）让 MCP-only Agent 零 Shell 完成三阶段精读与 `deep_reading_status: "done"` 收尾；`paperforge_job` 查询或触发 `status` / `ocr` / `embed` / `sync` / `reconcile` / `cancel` |
 
-> **CLI 回退（仅在无 MCP 的纯终端环境使用）**：`paperforge-daemon agent-brief` / `paperforge-daemon paper-board --vault "$VAULT" --key <KEY>` 或 `python -m paperforge --vault "$VAULT" <command> --json`；在 Windows PowerShell 传中文/多行 JSON 时优先使用 `--input <file>` 或 stdin `--input -`。
+> **CLI 回退（仅在无 MCP 的纯终端环境使用）**：`paperforge-daemon agent-brief --vault "$VAULT" --json` / `paperforge-daemon paper-board --vault "$VAULT" --key <KEY>` / `paperforge-daemon pull --vault "$VAULT" --key <KEY> --kind <KIND>`，或通过 `paperforge-daemon --stdio` JSON-RPC 发送 `{"id":1,"vault":"$VAULT","argv":[...]}`；在 Windows PowerShell 传中文/多行 JSON 时优先使用 `--input <file>` 或 stdin `--input -`。
 
 ## 1a. 权威分层、科研底线与按需探索原则
 

@@ -110,6 +110,122 @@ fn resolve_fetch_binary() -> Option<PathBuf> {
     )
 }
 
+fn non_empty_env(name: &str) -> bool {
+    env::var(name)
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+}
+
+fn pdfium_candidate_filenames() -> &'static [&'static str] {
+    #[cfg(target_os = "windows")]
+    {
+        &["pdfium.dll"]
+    }
+    #[cfg(target_os = "macos")]
+    {
+        &["libpdfium.dylib"]
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        &["libpdfium.so"]
+    }
+}
+
+/// Pure resolver for sibling `paperforge-ocr-rs(.exe)` next to a companion binary,
+/// `current_exe()`, or `~/.paperforge/bin/`.
+pub fn resolve_sibling_ocr_rs_bin_with(
+    companion_bin: Option<&Path>,
+    current_exe: Option<&Path>,
+    home_bin_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    let names = candidate_binary_names("paperforge-ocr-rs");
+    let dirs = [
+        companion_bin.and_then(Path::parent),
+        current_exe.and_then(Path::parent),
+        home_bin_dir,
+    ];
+    for dir in dirs.into_iter().flatten() {
+        for name in &names {
+            let cand = dir.join(name);
+            if is_existing_executable(&cand) {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+/// Resolve sibling `paperforge-ocr-rs(.exe)` next to `companion_bin`, `current_exe()`,
+/// `~/.paperforge/bin/`, or via standalone OCR binary discovery.
+pub fn resolve_sibling_ocr_rs_bin(companion_bin: Option<&Path>) -> Option<PathBuf> {
+    let cur = env::current_exe().ok();
+    let home_bin = crate::mcp::paperforge_home_dir().map(|h| h.join("bin"));
+    resolve_sibling_ocr_rs_bin_with(companion_bin, cur.as_deref(), home_bin.as_deref())
+        .or_else(crate::sdk_bridge::resolve_standalone_ocr_rs_bin)
+}
+
+/// Pure resolver for sibling `libpdfium.so`/`libpdfium.dylib`/`pdfium.dll` next to
+/// a companion binary, `current_exe()`, or `~/.paperforge/bin/`.
+pub fn resolve_sibling_pdfium_lib_with(
+    companion_bin: Option<&Path>,
+    current_exe: Option<&Path>,
+    home_bin_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    let names = pdfium_candidate_filenames();
+    let dirs = [
+        companion_bin.and_then(Path::parent),
+        current_exe.and_then(Path::parent),
+        home_bin_dir,
+    ];
+    for dir in dirs.into_iter().flatten() {
+        for name in names {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+/// Resolve sibling `libpdfium.*` next to `companion_bin`, `current_exe()`,
+/// `~/.paperforge/bin/`, or via `pdf_render_ops::probe_pdfium_path()`.
+pub fn resolve_sibling_pdfium_lib(companion_bin: Option<&Path>) -> Option<PathBuf> {
+    let cur = env::current_exe().ok();
+    let home_bin = crate::mcp::paperforge_home_dir().map(|h| h.join("bin"));
+    resolve_sibling_pdfium_lib_with(companion_bin, cur.as_deref(), home_bin.as_deref())
+        .or_else(crate::pdf_render_ops::probe_pdfium_path)
+}
+
+/// Inject sibling `PAPERFORGE_OCR_BIN`, `PAPERFORGE_PDFIUM_PATH`, and
+/// `PAPERFORGE_TRANS_PDFIUM` when spawning `paperforge-trans` (only when not
+/// already configured in the environment and the sibling artifact exists).
+pub fn inject_trans_companion_env(cmd: &mut Command, trans_bin: &Path) {
+    if !non_empty_env("PAPERFORGE_OCR_BIN") {
+        if let Some(ocr_bin) = resolve_sibling_ocr_rs_bin(Some(trans_bin)) {
+            cmd.env("PAPERFORGE_OCR_BIN", &ocr_bin);
+        }
+    }
+    if let Some(pdfium) = resolve_sibling_pdfium_lib(Some(trans_bin)) {
+        if !non_empty_env("PAPERFORGE_PDFIUM_PATH") {
+            cmd.env("PAPERFORGE_PDFIUM_PATH", &pdfium);
+        }
+        if !non_empty_env("PAPERFORGE_TRANS_PDFIUM") {
+            cmd.env("PAPERFORGE_TRANS_PDFIUM", &pdfium);
+        }
+    }
+}
+
+/// Inject sibling `PAPERFORGE_PDFIUM_PATH` when spawning `paperforge-ocr-rs`
+/// (only when not already configured in the environment and sibling `libpdfium.*` exists).
+pub fn inject_ocr_companion_env(cmd: &mut Command, ocr_bin: &Path) {
+    if !non_empty_env("PAPERFORGE_PDFIUM_PATH") {
+        if let Some(pdfium) = resolve_sibling_pdfium_lib(Some(ocr_bin)) {
+            cmd.env("PAPERFORGE_PDFIUM_PATH", &pdfium);
+        }
+    }
+}
+
 fn is_safe_segment(s: &str, max_len: usize) -> bool {
     !s.is_empty()
         && s.len() <= max_len
@@ -159,10 +275,37 @@ fn resolve_canonical_string(vault: Option<&Path>, key: &str, fallback: &str) -> 
 
 fn summarize_stderr(stderr: &[u8], exit_code: i32) -> String {
     let text = String::from_utf8_lossy(stderr);
-    text.lines()
+    let lines: Vec<&str> = text
+        .lines()
         .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    // 1. Prefer lines starting with `error:` / `Error:` / `fatal:` (e.g. clap or anyhow primary cause).
+    if let Some(line) = lines.iter().find(|l| {
+        let low = l.to_ascii_lowercase();
+        low.starts_with("error:") || low.starts_with("fatal:")
+    }) {
+        return line.chars().take(240).collect();
+    }
+    // 2. Next prefer any line containing `error:` / `Error:`.
+    if let Some(line) = lines
+        .iter()
         .rev()
-        .find(|l| !l.is_empty())
+        .find(|l| l.contains("error:") || l.contains("Error:") || l.contains("ERROR:"))
+    {
+        return line.chars().take(240).collect();
+    }
+    // 3. Otherwise fall back to the last non-help-hint line, then the final non-empty line.
+    let is_help_hint = |l: &str| {
+        l.starts_with("For more information")
+            || l.starts_with("Usage:")
+            || l.starts_with("Try '")
+    };
+    lines
+        .iter()
+        .rev()
+        .find(|l| !is_help_hint(l))
+        .or_else(|| lines.last())
         .map(|l| l.chars().take(240).collect())
         .unwrap_or_else(|| format!("exit code {exit_code}"))
 }
@@ -678,7 +821,7 @@ impl TransBridge {
             .and_then(Value::as_bool)
             .unwrap_or(false);
 
-        let (ocr_dir, cache_path) = trans_layout_cache_path(vp, paper_key, target_lang);
+        let (_ocr_dir, cache_path) = trans_layout_cache_path(vp, paper_key, target_lang);
 
         // 0 ms cache fast-path: return parsed layout directly when all requested pages are cached.
         if !force && cache_path.is_file() {
@@ -700,7 +843,7 @@ impl TransBridge {
             }
         }
 
-        let Some(bin) = resolve_trans_binary() else {
+        let Some(_bin) = resolve_trans_binary() else {
             return pf_err(
                 "native.trans.layout",
                 "TRANS_UNAVAILABLE",
@@ -715,80 +858,22 @@ impl TransBridge {
             );
         };
 
-        if let Some(parent) = cache_path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-
-        let mut cmd = Command::new(&bin);
-        let bundle_dir = crate::ocr_artifact::resolve_trans_bundle_dir(&ocr_dir)
-            .unwrap_or_else(|| ocr_dir.clone());
-        cmd.arg("layout").arg("--bundle").arg(&bundle_dir);
-        if let Some(ref pages) = requested_pages {
-            let joined = pages
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(",");
-            cmd.arg("--pages").arg(joined);
-        }
-        cmd.arg("--target-lang")
-            .arg(target_lang)
-            .arg("--out")
-            .arg(&cache_path)
-            .arg("--json")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        if let Some(api_key) = auth_ops::read_secret("trans", None) {
-            cmd.env("PAPERFORGE_TRANS_API_KEY", api_key);
-        }
-        configure_worker_command(&mut cmd);
-
-        let output = match cmd.output() {
-            Ok(out) => out,
-            Err(e) => {
-                return pf_err(
-                    "native.trans.layout",
-                    "TRANS_SPAWN_FAILED",
-                    &format!("failed to invoke paperforge-trans: {e}"),
-                    json!({ "program": bin.to_string_lossy().into_owned() }),
-                    &[],
-                );
-            }
-        };
-
-        if !output.status.success() {
-            let rc = output.status.code().unwrap_or(1);
-            let reason = summarize_stderr(&output.stderr, rc);
-            return pf_err(
-                "native.trans.layout",
-                "TRANS_LAYOUT_FAILED",
-                &reason,
-                json!({
-                    "exit_code": rc,
-                    "paper_key": paper_key,
-                    "target_lang": target_lang,
-                }),
-                &[],
-            );
-        }
-
-        let layout_val = fs::read(&cache_path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-            .or_else(|| parse_json_stdout(&output.stdout))
-            .unwrap_or_else(|| json!({}));
-
-        pf_ok(
+        // `paperforge-trans` does not expose a standalone `layout` subcommand;
+        // layout caches are produced by `native.trans.start` (`paperforge-trans translate --layout-only`).
+        pf_err(
             "native.trans.layout",
+            "TRANS_LAYOUT_CACHE_MISS",
+            "No cached translation layout found for this paper; `paperforge-trans` does not support a standalone `layout` subcommand.",
             json!({
                 "cached": false,
+                "available": true,
                 "paper_key": paper_key,
                 "target_lang": target_lang,
                 "cache_path": cache_path.to_string_lossy().into_owned(),
-                "layout": layout_val,
+                "requested_pages": requested_pages,
+                "force": force,
             }),
+            &["Run `native.trans.start` to generate the translation layout cache before requesting it."],
         )
     }
 
@@ -999,6 +1084,21 @@ impl TransBridge {
             cmd.env("PAPERFORGE_TRANS_API_KEY", "ollama");
             cmd.env("OPENAI_API_KEY", "ollama");
         }
+        if mapped_provider == "ollama" || is_loopback_base_url(effective_base_url) {
+            for proxy_var in [
+                "HTTP_PROXY",
+                "HTTPS_PROXY",
+                "ALL_PROXY",
+                "http_proxy",
+                "https_proxy",
+                "all_proxy",
+            ] {
+                cmd.env_remove(proxy_var);
+            }
+            cmd.env("NO_PROXY", "127.0.0.1,localhost,::1");
+            cmd.env("no_proxy", "127.0.0.1,localhost,::1");
+        }
+        inject_trans_companion_env(&mut cmd, &bin);
         cmd.env("PAPERFORGE_TRANS_NO_PROMPT", "1");
         configure_worker_command(&mut cmd);
 
@@ -1645,6 +1745,7 @@ impl TransBridge {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        inject_trans_companion_env(&mut cmd, &bin);
         configure_worker_command(&mut cmd);
 
         let output = match cmd.output() {
@@ -2420,7 +2521,10 @@ impl FetchBridge {
         let unconfigured_institution = school_id.is_none() && !institution_enabled;
         let webvpn_unconfigured =
             unconfigured_institution || webvpn_state_str.eq_ignore_ascii_case("unconfigured");
+        let webvpn_missing_no_ticket =
+            webvpn_state_str.eq_ignore_ascii_case("missing") && !webvpn_ticket_present;
         let webvpn_expired = !webvpn_unconfigured
+            && !webvpn_missing_no_ticket
             && !webvpn_valid
             && (ses.get("webvpn_expired").and_then(Value::as_bool) == Some(true)
                 || webvpn_state_str.eq_ignore_ascii_case("expired")
@@ -2445,10 +2549,19 @@ impl FetchBridge {
             || (campus_direct_ok == Some(true) && !webvpn_expired && webvpn_base.is_none())
         {
             "campus_direct"
-        } else if institution_enabled && (effective_mode == "webvpn" || webvpn_base.is_some()) {
+        } else if institution_enabled
+            && !webvpn_missing_no_ticket
+            && (effective_mode == "webvpn" || webvpn_base.is_some())
+        {
             "webvpn"
-        } else if institution_enabled && effective_mode == "direct" && !webvpn_expired {
+        } else if institution_enabled
+            && effective_mode == "direct"
+            && !webvpn_expired
+            && (campus_direct_verified || campus_direct_ok == Some(true))
+        {
             "campus_direct"
+        } else if webvpn_missing_no_ticket && available {
+            "direct"
         } else {
             "oa_only"
         };
@@ -4761,6 +4874,299 @@ mod tests {
         }
         if let Some(v) = old_inst {
             env::set_var("PAPERFORGE_FETCH_INSTITUTION_ENABLED", v);
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sibling_ocr_and_pdfium_resolvers_prefer_companion_then_exe_then_home_bin() {
+        let root = make_temp_dir("sibling_resolvers");
+        let comp_dir = root.join("comp");
+        let exe_dir = root.join("exe");
+        let home_bin = root.join("home_bin");
+        fs::create_dir_all(&comp_dir).unwrap();
+        fs::create_dir_all(&exe_dir).unwrap();
+        fs::create_dir_all(&home_bin).unwrap();
+
+        let ocr_name = if cfg!(windows) {
+            "paperforge-ocr-rs.exe"
+        } else {
+            "paperforge-ocr-rs"
+        };
+        let pdfium_name = pdfium_candidate_filenames()[0];
+
+        let home_ocr = home_bin.join(ocr_name);
+        let exe_ocr = exe_dir.join(ocr_name);
+        let comp_ocr = comp_dir.join(ocr_name);
+        let home_pdfium = home_bin.join(pdfium_name);
+        let comp_pdfium = comp_dir.join(pdfium_name);
+
+        let mk_exec = |p: &Path| {
+            fs::write(p, b"#!/bin/sh\nexit 0\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut perms = fs::metadata(p).unwrap().permissions();
+                perms.set_mode(0o755);
+                fs::set_permissions(p, perms).unwrap();
+            }
+        };
+
+        let trans_bin = comp_dir.join("paperforge-trans");
+        let cur_exe = exe_dir.join("paperforge-daemon");
+
+        // Initially nothing exists
+        assert_eq!(
+            resolve_sibling_ocr_rs_bin_with(Some(&trans_bin), Some(&cur_exe), Some(&home_bin)),
+            None
+        );
+        assert_eq!(
+            resolve_sibling_pdfium_lib_with(Some(&trans_bin), Some(&cur_exe), Some(&home_bin)),
+            None
+        );
+
+        // Falls back to home_bin
+        mk_exec(&home_ocr);
+        fs::write(&home_pdfium, b"fake-pdfium").unwrap();
+        assert_eq!(
+            resolve_sibling_ocr_rs_bin_with(Some(&trans_bin), Some(&cur_exe), Some(&home_bin)),
+            Some(home_ocr.clone())
+        );
+        assert_eq!(
+            resolve_sibling_pdfium_lib_with(Some(&trans_bin), Some(&cur_exe), Some(&home_bin)),
+            Some(home_pdfium.clone())
+        );
+
+        // Prefers current_exe dir over home_bin
+        mk_exec(&exe_ocr);
+        assert_eq!(
+            resolve_sibling_ocr_rs_bin_with(Some(&trans_bin), Some(&cur_exe), Some(&home_bin)),
+            Some(exe_ocr.clone())
+        );
+
+        // Prefers companion dir over current_exe dir
+        mk_exec(&comp_ocr);
+        fs::write(&comp_pdfium, b"fake-pdfium-comp").unwrap();
+        assert_eq!(
+            resolve_sibling_ocr_rs_bin_with(Some(&trans_bin), Some(&cur_exe), Some(&home_bin)),
+            Some(comp_ocr)
+        );
+        assert_eq!(
+            resolve_sibling_pdfium_lib_with(Some(&trans_bin), Some(&cur_exe), Some(&home_bin)),
+            Some(comp_pdfium)
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn summarize_stderr_prioritizes_error_lines_over_help_hint() {
+        let clap_err = b"error: unrecognized subcommand 'layout'\n\nUsage: paperforge-trans <COMMAND>\n\nFor more information, try '--help'.\n";
+        assert_eq!(
+            summarize_stderr(clap_err, 2),
+            "error: unrecognized subcommand 'layout'"
+        );
+
+        let anyhow_err = b"INFO starting worker\nError: missing OCR bundle\nFor more information, try '--help'.\n";
+        assert_eq!(
+            summarize_stderr(anyhow_err, 1),
+            "Error: missing OCR bundle"
+        );
+
+        let plain_err = b"connection refused\n";
+        assert_eq!(summarize_stderr(plain_err, 1), "connection refused");
+    }
+
+    #[test]
+    fn handle_layout_cache_miss_returns_structured_error_without_spawning_layout() {
+        let _g = crate::platform::env_test_lock();
+        let old_trans = env::var_os("PAPERFORGE_TRANS_BIN");
+        let root = make_temp_dir("layout_cache_miss");
+        let vault = root.join("vault");
+        fs::create_dir_all(vault.join(".paperforge")).unwrap();
+        fs::write(
+            vault.join("paperforge.json"),
+            json!({ "schema_version": 2, "vault_config": { "system_dir": ".paperforge" } })
+                .to_string(),
+        )
+        .unwrap();
+
+        let fake_trans = root.join(if cfg!(windows) {
+            "fake_trans.cmd"
+        } else {
+            "fake_trans"
+        });
+        fs::write(&fake_trans, b"#!/bin/sh\necho SHOULD_NOT_RUN >&2\nexit 99\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&fake_trans).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&fake_trans, perms).unwrap();
+        }
+        env::set_var("PAPERFORGE_TRANS_BIN", &fake_trans);
+
+        let resp = TransBridge::handle_layout(
+            Some(&vault),
+            &json!({ "paper_key": "MISS0001", "pages": [1] }),
+        );
+        assert_eq!(resp["ok"], false, "{resp}");
+        assert_eq!(resp["error"]["code"], "TRANS_LAYOUT_CACHE_MISS", "{resp}");
+
+        if let Some(v) = old_trans {
+            env::set_var("PAPERFORGE_TRANS_BIN", v);
+        } else {
+            env::remove_var("PAPERFORGE_TRANS_BIN");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fetch_diagnostics_missing_webvpn_without_ticket_never_reports_expired() {
+        let _g = crate::platform::env_test_lock();
+        let old_fetch = env::var_os("PAPERFORGE_FETCH_BIN");
+        let old_data = env::var_os("PAPERFORGE_FETCH_DATA_DIR");
+        let old_proxy = env::var_os("HTTP_PROXY");
+        let old_https_proxy = env::var_os("HTTPS_PROXY");
+        let old_fetch_proxy = env::var_os("PAPERFORGE_FETCH_NETWORK_PROXY");
+        env::remove_var("HTTP_PROXY");
+        env::remove_var("HTTPS_PROXY");
+        env::remove_var("PAPERFORGE_FETCH_NETWORK_PROXY");
+
+        let root = make_temp_dir("fetch_diag_missing_no_ticket");
+        let data_dir = root.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        env::set_var("PAPERFORGE_FETCH_DATA_DIR", &data_dir);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let fake_fetch = root.join("fake_fetch_missing.sh");
+            let script = "#!/bin/sh\n\
+                if [ \"$1\" = \"doctor\" ]; then\n\
+                  echo '{\"institution_enabled\":true,\"institution_mode\":\"auto\",\"institution_effective_mode\":\"webvpn\",\"school_id\":\"tsinghua\",\"webvpn_base\":\"https://webvpn.tsinghua.edu.cn\",\"webvpn_ticket_present\":false,\"webvpn_probe\":{\"session_valid\":false}}'\n\
+                  exit 0\n\
+                fi\n\
+                if [ \"$1\" = \"sessions\" ]; then\n\
+                  echo '{\"webvpn_valid\":false,\"webvpn_state\":\"missing\",\"campus_direct_ok\":false}'\n\
+                  exit 0\n\
+                fi\n\
+                exit 0\n";
+            fs::write(&fake_fetch, script).unwrap();
+            let mut perms = fs::metadata(&fake_fetch).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&fake_fetch, perms).unwrap();
+            env::set_var("PAPERFORGE_FETCH_BIN", &fake_fetch);
+
+            let diag = FetchBridge::handle_diagnostics();
+            assert_eq!(diag["ok"], true, "{diag}");
+            assert_eq!(diag["data"]["webvpn_expired"], false, "{diag}");
+            assert_ne!(diag["data"]["network_mode"], "webvpn_expired", "{diag}");
+            assert_eq!(diag["data"]["details"]["webvpn_state"], "missing");
+        }
+
+        if let Some(v) = old_fetch {
+            env::set_var("PAPERFORGE_FETCH_BIN", v);
+        } else {
+            env::remove_var("PAPERFORGE_FETCH_BIN");
+        }
+        if let Some(v) = old_data {
+            env::set_var("PAPERFORGE_FETCH_DATA_DIR", v);
+        } else {
+            env::remove_var("PAPERFORGE_FETCH_DATA_DIR");
+        }
+        if let Some(v) = old_proxy {
+            env::set_var("HTTP_PROXY", v);
+        }
+        if let Some(v) = old_https_proxy {
+            env::set_var("HTTPS_PROXY", v);
+        }
+        if let Some(v) = old_fetch_proxy {
+            env::set_var("PAPERFORGE_FETCH_NETWORK_PROXY", v);
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fetch_diagnostics_off_campus_direct_missing_webvpn_never_claims_campus_direct() {
+        let _g = crate::platform::env_test_lock();
+        let old_fetch = env::var_os("PAPERFORGE_FETCH_BIN");
+        let old_data = env::var_os("PAPERFORGE_FETCH_DATA_DIR");
+        let old_proxy = env::var_os("HTTP_PROXY");
+        let old_https_proxy = env::var_os("HTTPS_PROXY");
+        let old_fetch_proxy = env::var_os("PAPERFORGE_FETCH_NETWORK_PROXY");
+        env::remove_var("HTTP_PROXY");
+        env::remove_var("HTTPS_PROXY");
+        env::remove_var("PAPERFORGE_FETCH_NETWORK_PROXY");
+
+        let root = make_temp_dir("fetch_diag_off_campus_direct_missing");
+        let data_dir = root.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        env::set_var("PAPERFORGE_FETCH_DATA_DIR", &data_dir);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let fake_fetch = root.join("fake_fetch_off_campus.sh");
+            let script = "#!/bin/sh\n\
+                if [ \"$1\" = \"doctor\" ]; then\n\
+                  echo '{\"institution_enabled\":true,\"institution_mode\":\"auto\",\"institution_effective_mode\":\"direct\",\"school_id\":\"zju\",\"webvpn_base\":\"https://webvpn.zju.edu.cn\",\"webvpn_ticket_present\":false}'\n\
+                  exit 0\n\
+                fi\n\
+                if [ \"$1\" = \"sessions\" ]; then\n\
+                  echo '{\"webvpn_valid\":false,\"webvpn_state\":\"missing\",\"campus_direct_verified\":false,\"campus_direct_ok\":false}'\n\
+                  exit 0\n\
+                fi\n\
+                exit 0\n";
+            fs::write(&fake_fetch, script).unwrap();
+            let mut perms = fs::metadata(&fake_fetch).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&fake_fetch, perms).unwrap();
+            env::set_var("PAPERFORGE_FETCH_BIN", &fake_fetch);
+
+            let diag = FetchBridge::handle_diagnostics();
+            assert_eq!(diag["ok"], true, "{diag}");
+            assert_eq!(diag["data"]["webvpn_expired"], false, "{diag}");
+            assert_ne!(
+                diag["data"]["network_mode"], "campus_direct",
+                "off-campus unverified direct mode must NOT claim campus_direct: {diag}"
+            );
+            assert_eq!(diag["data"]["network_mode"], "direct", "{diag}");
+
+            // When campus_direct_ok is true, campus_direct IS honestly reported.
+            let script_ok = "#!/bin/sh\n\
+                if [ \"$1\" = \"doctor\" ]; then\n\
+                  echo '{\"institution_enabled\":true,\"institution_mode\":\"auto\",\"institution_effective_mode\":\"direct\",\"school_id\":\"zju\",\"webvpn_base\":\"https://webvpn.zju.edu.cn\",\"webvpn_ticket_present\":false}'\n\
+                  exit 0\n\
+                fi\n\
+                if [ \"$1\" = \"sessions\" ]; then\n\
+                  echo '{\"webvpn_valid\":false,\"webvpn_state\":\"missing\",\"campus_direct_verified\":false,\"campus_direct_ok\":true}'\n\
+                  exit 0\n\
+                fi\n\
+                exit 0\n";
+            fs::write(&fake_fetch, script_ok).unwrap();
+            let diag_ok = FetchBridge::handle_diagnostics();
+            assert_eq!(diag_ok["data"]["network_mode"], "campus_direct", "{diag_ok}");
+        }
+
+        if let Some(v) = old_fetch {
+            env::set_var("PAPERFORGE_FETCH_BIN", v);
+        } else {
+            env::remove_var("PAPERFORGE_FETCH_BIN");
+        }
+        if let Some(v) = old_data {
+            env::set_var("PAPERFORGE_FETCH_DATA_DIR", v);
+        } else {
+            env::remove_var("PAPERFORGE_FETCH_DATA_DIR");
+        }
+        if let Some(v) = old_proxy {
+            env::set_var("HTTP_PROXY", v);
+        }
+        if let Some(v) = old_https_proxy {
+            env::set_var("HTTPS_PROXY", v);
+        }
+        if let Some(v) = old_fetch_proxy {
+            env::set_var("PAPERFORGE_FETCH_NETWORK_PROXY", v);
         }
         let _ = fs::remove_dir_all(&root);
     }

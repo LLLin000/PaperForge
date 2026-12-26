@@ -15,10 +15,44 @@ use crate::platform::is_pid_alive;
 use crate::query_ops::{handle_base_snapshot, open_readonly_db, read_state_seq, resolve_engine_dir};
 use rusqlite::Connection;
 use serde_json::{json, Map, Value};
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static LIVE_DAEMON_RPC_GLOBAL: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    static LIVE_DAEMON_RPC_SCOPED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Mark the current process as running inside a live `paperforge-daemon --stdio` loop.
+pub fn mark_live_daemon_rpc(active: bool) {
+    LIVE_DAEMON_RPC_GLOBAL.store(active, Ordering::SeqCst);
+}
+
+/// Execute `f` with live daemon RPC context enabled on the current thread.
+pub fn with_live_daemon_rpc<T>(f: impl FnOnce() -> T) -> T {
+    struct ResetGuard(bool);
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            LIVE_DAEMON_RPC_SCOPED.with(|c| c.set(self.0));
+        }
+    }
+    let prev = LIVE_DAEMON_RPC_SCOPED.with(|c| {
+        let old = c.get();
+        c.set(true);
+        old
+    });
+    let _guard = ResetGuard(prev);
+    f()
+}
+
+fn is_in_live_daemon_rpc() -> bool {
+    LIVE_DAEMON_RPC_GLOBAL.load(Ordering::SeqCst) || LIVE_DAEMON_RPC_SCOPED.with(Cell::get)
+}
 
 /// Walk upward up to 10 levels from CWD (or return `explicit`) to locate `paperforge.json`.
 pub fn discover_vault_from_cwd(explicit: Option<&Path>) -> Option<PathBuf> {
@@ -52,69 +86,6 @@ fn table_exists(conn: &Connection, name: &str) -> bool {
         |_| Ok(()),
     )
     .is_ok()
-}
-
-fn read_runtime_pointer_info() -> Value {
-    let Some(pf_home) = crate::mcp::paperforge_home_dir() else {
-        return json!({ "status": "missing", "python_path": Value::Null, "paperforge_version": Value::Null });
-    };
-    let ptr_path = pf_home.join("runtime").join("pointer.json");
-    if !ptr_path.is_file() {
-        return json!({
-            "status": "missing",
-            "path": ptr_path.to_string_lossy(),
-            "python_path": Value::Null,
-            "paperforge_version": Value::Null
-        });
-    }
-    let Ok(raw) = fs::read_to_string(&ptr_path) else {
-        return json!({
-            "status": "invalid",
-            "path": ptr_path.to_string_lossy(),
-            "python_path": Value::Null,
-            "paperforge_version": Value::Null
-        });
-    };
-    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
-        return json!({
-            "status": "invalid",
-            "path": ptr_path.to_string_lossy(),
-            "python_path": Value::Null,
-            "paperforge_version": Value::Null
-        });
-    };
-    if val.get("schema_version").and_then(|v| v.as_i64()) != Some(1) {
-        return json!({
-            "status": "invalid",
-            "path": ptr_path.to_string_lossy(),
-            "python_path": Value::Null,
-            "paperforge_version": Value::Null
-        });
-    }
-    let py = val
-        .get("python_path")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let ver = val
-        .get("paperforge_version")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let env_root = val
-        .get("environment_root")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let valid = !py.is_empty()
-        && !ver.is_empty()
-        && !env_root.is_empty()
-        && Path::new(py).is_absolute()
-        && Path::new(env_root).is_absolute()
-        && Path::new(py).is_file();
-    json!({
-        "status": if valid { "valid" } else { "invalid" },
-        "path": ptr_path.to_string_lossy(),
-        "python_path": if py.is_empty() { Value::Null } else { Value::String(py.to_string()) },
-        "paperforge_version": if ver.is_empty() { Value::Null } else { Value::String(ver.to_string()) },
-    })
 }
 
 fn build_collection_tree(conn: &Connection) -> Vec<Value> {
@@ -594,7 +565,6 @@ fn push_hint(
 /// Build the compact, authoritative Rust state-machine handoff (`agent-brief`).
 pub fn build_agent_brief(vault: &Path, paper_key: Option<&str>) -> Value {
     let clean_vault = strip_verbatim_prefix(&fs::canonicalize(vault).unwrap_or_else(|_| vault.to_path_buf()));
-    let runtime_ptr = read_runtime_pointer_info();
 
     let mut hints: Vec<RawHint> = Vec::new();
     let mut blocked_actions: Map<String, Value> = Map::new();
@@ -640,8 +610,9 @@ pub fn build_agent_brief(vault: &Path, paper_key: Option<&str>) -> Value {
     };
 
     let (seq, updated_at) = read_state_seq(&clean_vault);
-    let (daemon_alive, active_jobs, exclusive_barrier, recent_notices) =
+    let (hb_alive, active_jobs, exclusive_barrier, recent_notices) =
         read_daemon_heartbeat(&engine_dir);
+    let daemon_alive = hb_alive || is_in_live_daemon_rpc();
 
     let db_path = engine_dir.join("indexes").join("paperforge.db");
     let db_file_exists = db_path.is_file();
@@ -1049,11 +1020,10 @@ pub fn build_agent_brief(vault: &Path, paper_key: Option<&str>) -> Value {
     data.insert(
         "runtime".into(),
         json!({
+            "backend": "rust-native",
             "daemon_version": PF_VERSION,
             "daemon_alive": daemon_alive,
             "python_worker_available": false,
-            "python_exe": Value::Null,
-            "pointer": runtime_ptr,
             "active_jobs": active_jobs,
             "exclusive_barrier": exclusive_barrier,
             "recent_notices": recent_notices,
@@ -1354,4 +1324,41 @@ pub fn query_library_filtered(vault: &Path, args: &Value) -> Value {
             "items": items,
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn live_daemon_rpc_reports_daemon_alive_true_and_drops_pointer_json() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = env::temp_dir().join(format!("pf-brief-live-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(dir.join(".paperforge").join("indexes")).unwrap();
+        fs::write(
+            dir.join("paperforge.json"),
+            r#"{"schema_version":2,"vault_config":{"system_dir":".paperforge"}}"#,
+        )
+        .unwrap();
+
+        // Without .daemon-state.json, scoped live RPC context reports daemon_alive: true
+        let live_brief = with_live_daemon_rpc(|| build_agent_brief(&dir, None));
+        assert_eq!(live_brief["ok"], true, "{live_brief}");
+        assert_eq!(live_brief["data"]["runtime"]["daemon_alive"], true);
+        assert_eq!(live_brief["data"]["runtime"]["backend"], "rust-native");
+        assert!(
+            live_brief["data"]["runtime"].get("pointer").is_none(),
+            "stale Python pointer.json field must be absent: {live_brief}"
+        );
+        assert!(
+            !live_brief.to_string().contains("pointer.json"),
+            "brief payload must not reference pointer.json: {live_brief}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

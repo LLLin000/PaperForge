@@ -2,7 +2,7 @@
  * End-to-end tests for the Native Cross-Platform Rust Sidecar (`paperforge-daemon`).
  *
  * Verifies:
- * 1. Cross-platform asset naming (`win32`, `darwin`, `linux` x `x64`/`arm64`, static `musl`).
+ * 1. Cross-platform asset naming (`win32`, `darwin`, `linux` x `x64`/`arm64`, glibc 2.31 dynamic `gnu`).
  * 2. Real compiled Rust `paperforge-daemon` binary serving `PaperForgeClient`
  *    in **Zero-Python Mode** (`readRuntimePointer() === null` — neither Rust
  *    nor Python required on user host!):
@@ -80,7 +80,7 @@ const LOCAL_RUST_BIN = path.join(
 );
 
 describe("Native Rust Sidecar (`paperforge-daemon`)", () => {
-  it("maps Windows, macOS, and static-musl Linux desktop triples accurately", () => {
+  it("maps Windows, macOS, and glibc-dynamic Linux desktop triples accurately", () => {
     expect(nativeDaemonTargetTriple("win32", "x64")).toBe(
       "x86_64-pc-windows-msvc"
     );
@@ -94,10 +94,10 @@ describe("Native Rust Sidecar (`paperforge-daemon`)", () => {
       "x86_64-apple-darwin"
     );
     expect(nativeDaemonTargetTriple("linux", "x64")).toBe(
-      "x86_64-unknown-linux-musl"
+      "x86_64-unknown-linux-gnu"
     );
     expect(nativeDaemonTargetTriple("linux", "arm64")).toBe(
-      "aarch64-unknown-linux-musl"
+      "aarch64-unknown-linux-gnu"
     );
     expect(nativeDaemonAssetName("win32", "x64")).toBe(
       "paperforge-daemon-x86_64-pc-windows-msvc.exe"
@@ -106,7 +106,10 @@ describe("Native Rust Sidecar (`paperforge-daemon`)", () => {
       "paperforge-daemon-aarch64-apple-darwin"
     );
     expect(nativeDaemonAssetName("linux", "x64")).toBe(
-      "paperforge-daemon-x86_64-unknown-linux-musl"
+      "paperforge-daemon-x86_64-unknown-linux-gnu"
+    );
+    expect(nativeDaemonAssetName("linux", "arm64")).toBe(
+      "paperforge-daemon-aarch64-unknown-linux-gnu"
     );
   });
 

@@ -1288,6 +1288,7 @@ impl NativeControlDaemon {
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
+            crate::tool_bridges::inject_ocr_companion_env(&mut cmd, &ocr_rs_bin);
             configure_worker_command(&mut cmd);
 
             let (exit_code, err_msg) = match cmd.spawn() {
@@ -1632,6 +1633,7 @@ impl NativeControlDaemon {
                     cmd.env("NO_PROXY", "127.0.0.1,localhost,::1");
                     cmd.env("no_proxy", "127.0.0.1,localhost,::1");
                 }
+                crate::tool_bridges::inject_trans_companion_env(&mut cmd, &params.bin_path);
                 cmd.env("PAPERFORGE_TRANS_NO_PROMPT", "1");
                 configure_worker_command(&mut cmd);
 
@@ -4376,7 +4378,7 @@ fn run_native_ocr_queue(
             .ok()
             .filter(|s| !s.trim().is_empty())
     });
-    let pdfium_lib = crate::pdf_render_ops::probe_pdfium_path();
+    let pdfium_lib = crate::tool_bridges::resolve_sibling_pdfium_lib(Some(&ocr_rs_bin));
 
     let mut succeeded: Vec<String> = Vec::new();
     let mut failed: Vec<Value> = Vec::new();
@@ -4429,6 +4431,7 @@ fn run_native_ocr_queue(
             cmd.env("MINERU_API_URL", u);
         }
         cmd.env("MINERU_OCR_MODE", &mineru_ocr_mode);
+        crate::tool_bridges::inject_ocr_companion_env(&mut cmd, &ocr_rs_bin);
         configure_worker_command(&mut cmd);
 
         match cmd.spawn() {
@@ -4447,7 +4450,35 @@ fn run_native_ocr_queue(
                         let trimmed = line.trim();
                         if trimmed.starts_with('{') {
                             if let Ok(ev) = serde_json::from_str::<Value>(trimmed) {
-                                emit_ndjson(ev);
+                                // Only emit strict schema_version == 1 non-terminal NDJSON frames
+                                // onto stream.chunk; paperforge-ocr-rs emits its own unversioned
+                                // `{"event":"stage",...}` / `{"doc_id":...}` lines that would
+                                // otherwise trip NdjsonStreamParser's fail-closed protocol guard.
+                                let is_v1 = ev.get("schema_version").and_then(Value::as_i64)
+                                    == Some(1);
+                                let ev_kind =
+                                    ev.get("event").and_then(Value::as_str).unwrap_or("");
+                                if is_v1
+                                    && matches!(
+                                        ev_kind,
+                                        "progress" | "log" | "warning" | "heartbeat" | "started"
+                                    )
+                                {
+                                    emit_ndjson(ev);
+                                } else if ev_kind == "stage" {
+                                    if let Some(stage) = ev
+                                        .get("stage")
+                                        .and_then(Value::as_str)
+                                        .filter(|s| !s.trim().is_empty())
+                                    {
+                                        update_progress(
+                                            idx as i64,
+                                            total,
+                                            &format!("ocr:{stage}"),
+                                            &key,
+                                        );
+                                    }
+                                }
                             }
                         }
                     }
@@ -4477,6 +4508,7 @@ fn run_native_ocr_queue(
                             Some(std::slice::from_ref(&key)),
                         );
                         let _ = crate::mcp::bump_vault_state_seq(vault, "ocr", &[&key]);
+                        update_progress((idx + 1) as i64, total, "ocr", &key);
                         succeeded.push(key);
                     }
                     Ok(o) => {
@@ -4739,7 +4771,8 @@ fn run_native_setup_cli(
         ("--zotero-data", "zotero_data_dir"),
         ("--zotero-data-dir", "zotero_data_dir"),
         ("--literature-dir", "literature_dir"),
-        ("--bases-dir", "bases_dir"),
+        ("--bases-dir", "base_dir"),
+        ("--base-dir", "base_dir"),
         ("--control-dir", "control_dir"),
         ("--skill-dir", "skill_dir"),
         ("--ocr-provider", "ocr_provider"),
@@ -4773,6 +4806,10 @@ fn run_native_setup_cli(
         }
         i += 1;
     }
+
+    let lit_dir_rel = crate::sync_ops::resolve_lit_dir_rel(vault);
+    let _ = crate::sync_ops::ensure_literature_hub_base(vault, &lit_dir_rel);
+    let _ = crate::sync_ops::ensure_canonical_v2_manifest_if_fresh(vault);
 
     update_progress(1, 2, "sync", "zotero");
     let sync_argv = vec!["sync".to_string(), "--json".to_string()];
@@ -6849,5 +6886,45 @@ for line in sys.stdin:
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn native_setup_creates_literature_hub_base_and_v2_manifest() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "pf_native_setup_{}_{nanos}",
+            std::process::id()
+        ));
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+
+        let argv = vec![
+            "setup".to_string(),
+            "--system-dir".to_string(),
+            ".paperforge".to_string(),
+            "--literature-dir".to_string(),
+            "Papers".to_string(),
+        ];
+        let _ = run_native_setup_cli(&vault, &argv, &|_, _, _, _| {}, &|_| {});
+
+        let hub_path = vault.join("Bases").join("Literature Hub.base");
+        assert!(hub_path.is_file(), "setup must create Bases/Literature Hub.base");
+        let base_yaml = fs::read_to_string(&hub_path).unwrap();
+        assert!(base_yaml.contains("file.inFolder(\"Resources/Papers\")"), "{base_yaml}");
+        assert!(base_yaml.contains("type: paperforge-table"));
+        assert!(base_yaml.contains("name: \"文献库\""));
+
+        let manifest_path = vault.join(".paperforge").join("vault-manifest.json");
+        assert!(manifest_path.is_file(), "setup must write .paperforge/vault-manifest.json");
+        let (rc, plan_out, _) = crate::query_ops::handle_zero_python_upgrade_plan(&vault);
+        assert_eq!(rc, 0);
+        let plan: Value = serde_json::from_str(&plan_out).unwrap();
+        assert_eq!(plan["data"]["provenance"]["state"], "standard_current");
+        assert_eq!(plan["data"]["provenance"]["needs_upgrade"], false);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
