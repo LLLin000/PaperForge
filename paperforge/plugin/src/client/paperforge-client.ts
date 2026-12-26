@@ -195,11 +195,7 @@ export type AnnotationColor =
   | "gray"
   | "transparent";
 export type AnnotationIntent =
-  | "evidence"
-  | "question"
-  | "method"
-  | "quote"
-  | "general";
+  "evidence" | "question" | "method" | "quote" | "general";
 
 export interface LinkedAnnotationAnchorDto {
   page: number;
@@ -226,11 +222,7 @@ export interface AnnotationStyleDto {
   anchor_kind?: string;
   block_id?: string;
   verification_status?:
-    | "exact"
-    | "ambiguous"
-    | "unmatched"
-    | "margin_fallback"
-    | string;
+    "exact" | "ambiguous" | "unmatched" | "margin_fallback" | string;
 }
 
 export interface PdfAnnotationDto {
@@ -399,12 +391,7 @@ export interface KernelStateDto {
   vault: string | null;
   config_state: {
     status:
-      | "ok"
-      | "migration_required"
-      | "missing"
-      | "corrupt"
-      | "no_vault"
-      | string;
+      "ok" | "migration_required" | "missing" | "corrupt" | "no_vault" | string;
     code?: string;
     legacy_keys?: string[];
     schema_version?: number;
@@ -628,12 +615,7 @@ export interface NativeTransPdfDto {
 }
 
 export type NativeTransPaperStatusState =
-  | "none"
-  | "queued"
-  | "translating"
-  | "done"
-  | "failed"
-  | "stale";
+  "none" | "queued" | "translating" | "done" | "failed" | "stale";
 
 export interface NativeTransPaperStatusDto {
   status: NativeTransPaperStatusState;
@@ -1910,13 +1892,7 @@ function ocrRowsFromPayload(payload: unknown): OcrPaperRow[] {
 }
 
 export type OperationLane =
-  | "read"
-  | "sync"
-  | "ocr"
-  | "embed"
-  | "storage"
-  | "runtime"
-  | "maintenance";
+  "read" | "sync" | "ocr" | "embed" | "storage" | "runtime" | "maintenance";
 
 export function resolveOperationLane(
   operationId: string,
@@ -2338,10 +2314,7 @@ export interface LocalEmbedStatusDto {
 }
 
 export type EvidenceLocalizationTier =
-  | "L3_exact"
-  | "L2_page"
-  | "L1_section"
-  | "L0_unresolved";
+  "L3_exact" | "L2_page" | "L1_section" | "L0_unresolved";
 
 export type EvidenceType = "body" | "figure" | "table" | "object";
 
@@ -2724,8 +2697,7 @@ export class PaperForgeClient {
 
     // 2. Check in-flight read
     const inFlight = this._inFlightReads.get(key) as
-      | InFlightRead<T>
-      | undefined;
+      InFlightRead<T> | undefined;
     if (
       inFlight &&
       this._isEntryFresh(inFlight.globalEpoch, inFlight.tagEpochs)
@@ -3311,10 +3283,16 @@ export class PaperForgeClient {
               /config\.not_found|paperforge\.json|not initialized/i.test(
                 errMsg
               )));
+        const isExpectedRetiredEngineSync =
+          op === "engine" && code === "UNSUPPORTED_COMMAND";
         if (hasAuthorityError && !isExpectedEmptyDb && !isExpectedVectorState) {
           if (isExpectedUninitializedConfig) {
             console.debug(
               `[PF] expected uninitialized op=${op} stage=pfresult code=${code} config_code=${String(configCode ?? "config.not_found")}`
+            );
+          } else if (isExpectedRetiredEngineSync) {
+            console.debug(
+              `[PF] retired python command skipped op=${op} stage=pfresult code=${code}`
             );
           } else {
             traceConsoleError({
@@ -5463,10 +5441,13 @@ export class PaperForgeClient {
   }
 
   private ocrPlanRefresh?: Promise<unknown>;
+  private _ocrPlanSyncUnsupported = false;
 
   async daemonOcrUpgrades(key?: string): Promise<OcrUpgradesReportDto | null> {
     const plan = await this.readOcrPlan(key);
-    if (key || !plan?.catalog_refresh_needed) return plan;
+    if (key || !plan?.catalog_refresh_needed || this._ocrPlanSyncUnsupported) {
+      return plan;
+    }
     try {
       this.ocrPlanRefresh ??= this._executePfResult(
         ["engine", "sync-ocr-plan", "--json"],
@@ -5480,6 +5461,7 @@ export class PaperForgeClient {
       const errObj =
         err !== null && typeof err === "object"
           ? (err as {
+              code?: unknown;
               message?: unknown;
               stderr?: unknown;
               stdout?: unknown;
@@ -5491,6 +5473,13 @@ export class PaperForgeClient {
         )
         .join(" ")
         .trim();
+      const isRetiredOnNativeDaemon =
+        errObj.code === "UNSUPPORTED_COMMAND" ||
+        /\bUNSUPPORTED_COMMAND\b/i.test(detail);
+      if (isRetiredOnNativeDaemon) {
+        this._ocrPlanSyncUnsupported = true;
+        return plan;
+      }
       const isRuntimeOutdated =
         /invalid choice:\s*['"]?sync-ocr-plan|unrecognized arguments:.*sync-ocr-plan/i.test(
           detail
@@ -6864,7 +6853,7 @@ export class PaperForgeClient {
       "org.folder.rename",
       {
         vault: this._orgVaultParam(opts.vault),
-        id: opts.id,
+        folder_id: opts.id,
         name: opts.name.trim(),
         color: opts.color,
       },
@@ -6890,7 +6879,7 @@ export class PaperForgeClient {
   ): Promise<OrgFolderDeleteDto | null> {
     const d = await this._rpcData(
       "org.folder.delete",
-      { vault: this._orgVaultParam(vault), id },
+      { vault: this._orgVaultParam(vault), folder_id: id },
       10000
     );
     if (!d) return null;
@@ -7133,9 +7122,7 @@ export class PaperForgeClient {
       zotero_key: string;
       title: string;
       conflict_kind:
-        | "pdf_selection_conflict"
-        | "fingerprint_drift"
-        | "content_mismatch";
+        "pdf_selection_conflict" | "fingerprint_drift" | "content_mismatch";
       current_pdf_name: string;
       current_pdf_path: string;
       current_pages: number;

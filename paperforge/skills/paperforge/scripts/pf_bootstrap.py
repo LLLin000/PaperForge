@@ -271,10 +271,56 @@ def resolve_cfg(raw: dict) -> dict:
     return cfg
 
 
+def _find_paperforge_daemon(home: Path | None = None) -> tuple[str | None, str | None]:
+    """Locate the native Rust `paperforge-daemon` binary and query its version."""
+    import os
+    import shutil
+
+    candidates: list[Path] = []
+    env_bin = os.environ.get("PAPERFORGE_DAEMON_BIN", "").strip()
+    if env_bin:
+        candidates.append(Path(env_bin))
+    which_bin = shutil.which("paperforge-daemon")
+    if which_bin:
+        candidates.append(Path(which_bin))
+    bin_dir = (home or Path.home()) / ".paperforge" / "bin"
+    exe_names = ["paperforge-daemon.exe", "paperforge-daemon"] if sys.platform == "win32" else ["paperforge-daemon"]
+    for name in exe_names:
+        candidates.append(bin_dir / name)
+
+    daemon_path: str | None = None
+    for cand in candidates:
+        if cand.is_file():
+            daemon_path = str(cand.resolve())
+            break
+    if not daemon_path:
+        return None, None
+
+    daemon_version: str | None = None
+    try:
+        proc = subprocess.run(
+            [daemon_path, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            encoding="utf-8",
+            errors="replace",
+        )
+        if proc.returncode == 0:
+            raw = (proc.stdout or proc.stderr).strip()
+            if raw:
+                parts = raw.split()
+                daemon_version = parts[-1] if parts else raw
+    except Exception:
+        pass
+    return daemon_path, daemon_version
+
+
 def main() -> None:
     import argparse
     p = argparse.ArgumentParser(description="PaperForge bootstrap")
     p.add_argument("--vault", default=None, help="Vault root path (auto-detect if omitted)")
+    p.add_argument("--json", action="store_true", help="Output JSON (default behavior)")
     args = p.parse_args()
 
     result: dict = {"ok": False}
@@ -298,10 +344,10 @@ def main() -> None:
 
     result["vault_root"] = str(vault)
     result["skill_dir"] = str(Path(__file__).resolve().parent.parent)
-    result["runtime_pointer"] = {
-        "path": str(_runtime_pointer_path()),
-        "status": _read_runtime_pointer()[1],
-    }
+    daemon_path, daemon_version = _find_paperforge_daemon()
+    result["daemon_path"] = daemon_path
+    result["daemon_version"] = daemon_version
+    result["runtime_mode"] = "native_rust"
 
     # --- 2. Read config ---
     try:
@@ -351,22 +397,22 @@ def main() -> None:
             pass
     result["index_summary"] = index_summary
 
-    # --- 6. Find the authoritative PaperForge runtime ---
-    py_candidate, py_verified, runtime_version, python_error = _find_python_with_paperforge(vault, cfg)
+    # --- 6. Find the authoritative PaperForge runtime (native Rust daemon first) ---
+    if daemon_path:
+        py_candidate, py_verified, runtime_version, python_error = None, False, daemon_version or "", ""
+    else:
+        py_candidate, py_verified, runtime_version, python_error = _find_python_with_paperforge(vault, cfg)
     if py_candidate:
         result["python_candidate"] = py_candidate
         result["python_verified"] = py_verified
     else:
         result["python_candidate"] = None
         result["python_verified"] = False
-    result["runtime_version"] = runtime_version or None
-    if python_error:
+    result["runtime_version"] = daemon_version or runtime_version or None
+    if python_error and not daemon_path:
         result["python_error"] = python_error
 
-    # plugin_version is the installed package version on the verified
-    # runtime. Falling back to the local skill package is compatibility-only
-    # and must not be used to authorize runtime commands.
-    plugin_version = runtime_version or PLUGIN_VERSION
+    plugin_version = daemon_version or runtime_version or PLUGIN_VERSION
 
     # --- 7. Memory layer state ---
     memory_layer = {"available": False, "paper_count": 0, "fts_search": False, "vector_search": False}
@@ -416,7 +462,40 @@ def main() -> None:
     # plugin settings toggle — a stale "enabled" flag with an empty/failed
     # vector index is a false green that sends the agent into retrieve.
     semantic_ready = False
-    if py_verified and py_candidate:
+    if daemon_path:
+        try:
+            req_line = json.dumps({
+                "id": 1,
+                "vault": str(vault),
+                "argv": ["embed", "status", "--json"],
+            }) + "\n"
+            st_proc = subprocess.run(
+                [daemon_path, "--stdio"],
+                input=req_line,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                encoding="utf-8",
+                errors="replace",
+            )
+            for line in (st_proc.stdout or "").splitlines():
+                line = line.strip()
+                if not line.startswith("{"):
+                    continue
+                frame = json.loads(line)
+                if frame.get("id") == 1 and frame.get("exit_code") == 0:
+                    st = json.loads(frame.get("stdout") or "{}")
+                    st_data = st.get("data", {}) if isinstance(st, dict) else {}
+                    semantic_ready = bool(
+                        st_data.get("vector_state") == "ready"
+                        and st_data.get("valid_total_chunks", 0) > 0
+                    )
+                    memory_layer["vector_search"] = semantic_ready
+                    result["memory_layer"] = memory_layer
+                    break
+        except Exception:
+            pass
+    elif py_verified and py_candidate:
         try:
             st_proc = subprocess.run(
                 [py_candidate, "-m", "paperforge", "--vault", str(vault),

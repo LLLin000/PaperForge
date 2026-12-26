@@ -6,7 +6,7 @@
 
 ## 前置条件
 
-- 已通过 `paperforge_brief` 确认 `capabilities.safe_write == true`（MCP 环境可直接调用 `paperforge_log_write(kind="methodology", ...)`；纯 CLI 回退时使用 `$VAULT` / `$PYTHON`）
+- 已通过 `paperforge_brief` 确认 `capabilities.safe_write == true`（MCP 环境可直接调用 `paperforge_log_write(kind="methodology", ...)`；纯 CLI 回退时通过 `paperforge-daemon --stdio` RPC 调用）
 - 已知 project 名称
 - 目标项目有至少一条 `type: "session_summary"` 或 `type: "note"` 的日志
 
@@ -17,7 +17,8 @@
 ### Step 1: 读取项目日志
 
 ```bash
-$PYTHON -m paperforge --vault "$VAULT" project-log --list --project "<project>" --json
+printf '{"id":1,"vault":"%s","argv":["project-log","--list","--project","<project>","--json"]}\n' "$VAULT" \
+  | paperforge-daemon --stdio
 ```
 
 从返回的日志条目中筛选包含可复用方法论的内容（`reusable` 字段非空的条目）。

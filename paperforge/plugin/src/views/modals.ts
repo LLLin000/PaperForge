@@ -340,6 +340,7 @@ export interface ConfirmModalConfig {
   effectLabel: string;
   confirmLabel?: string;
   cancelLabel?: string;
+  confirmTone?: "warning" | "primary";
 }
 
 function _trapFocus(container: HTMLElement, e: KeyboardEvent): void {
@@ -419,7 +420,7 @@ export class PaperForgeConfirmModal extends Modal {
     cancelBtn.addEventListener("click", () => this.close());
 
     const confirmBtn = btnRow.createEl("button", {
-      cls: "mod-warning",
+      cls: this._config.confirmTone === "primary" ? "mod-cta" : "mod-warning",
       text:
         this._config.confirmLabel || t("maintenance_confirm_ok") || "Proceed",
     });

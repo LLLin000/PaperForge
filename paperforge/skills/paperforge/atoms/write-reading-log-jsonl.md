@@ -8,7 +8,7 @@
 
 ## 前置条件
 
-- 已通过 `paperforge_brief` 确认 `capabilities.safe_write == true`（MCP 环境直接调用 `paperforge_log_write(kind="reading_log", ...)`，支持 `context` 与物理页码溯源；纯 CLI 环境回退时使用 `$VAULT` / `$PYTHON`）
+- 已通过 `paperforge_brief` 确认 `capabilities.safe_write == true`（MCP 环境直接调用 `paperforge_log_write(kind="reading_log", ...)`，支持 `context` 与物理页码溯源；纯 CLI 环境回退时通过 `paperforge-daemon --stdio` RPC 调用）
 - 已知 `paper_id`（zotero_key）
 - 上下文中有待记录的 excerpt 和相关信息
 
@@ -52,9 +52,10 @@
 
 从对话上下文提取：`paper_id`、`section`、`excerpt`、`context`、`usage`。
 
-- 若引用来自内置 PDF 阅读器已保存的高亮/截图批注，优先直接晋升并保留物理页码与 provenance：
+- 若引用来自内置 PDF 阅读器已保存的高亮/截图批注，优先直接晋升并保留物理页码与 provenance（MCP 可通过 `paperforge_log_write`，纯 CLI 回退经 `paperforge-daemon --stdio`）：
   ```bash
-  $PYTHON -m paperforge --vault "$VAULT" annotations promote <paper_id> <ann_id> --project "<project>" --json
+  printf '{"id":1,"vault":"%s","argv":["annotations","promote","<paper_id>","<ann_id>","--project","<project>","--json"]}\n' "$VAULT" \
+    | paperforge-daemon --stdio
   ```
 - 若手动记录 JSONL，必须先核对原文物理页码（`page` / `<!-- page N -->`）与逐字引文；`section` 应注明章节点与物理页码（如 `Results Fig.3 (p.5)`）。
 
@@ -78,23 +79,23 @@
 
 ### Step 4: 写入
 
+- **MCP 首选**：直接调用 `paperforge_log_write(kind="reading_log", paper_key="<paper_id>", section="<section>", excerpt="<excerpt>", context="<context>", usage="<usage>", note="<note>", project="<project>", tags=["..."])`（自动写入并渲染）。
+- **CLI 回退**（仅无 MCP 环境，通过 `paperforge-daemon --stdio`）：
+
 ```bash
-$PYTHON -m paperforge --vault "$VAULT" reading-log --write <paper_id> \
-    --section "<section>" \
-    --excerpt "<excerpt>" \
-    --context "<context>" \
-    --usage "<usage>" \
-    --note "<note>" \
-    --project "<project>" \
-    --tags "<tag1>,<tag2>"
+printf '{"id":1,"vault":"%s","argv":["reading-log","--write","<paper_id>","--section","<section>","--excerpt","<excerpt>","--context","<context>","--usage","<usage>","--note","<note>","--project","<project>","--tags","<tag1>,<tag2>","--json"]}\n' "$VAULT" \
+  | paperforge-daemon --stdio
 ```
 
 返回 `ok: true` → 写入成功；`ok: false` → 报错重试一次。
 
 ### Step 5: 触发渲染
 
+MCP `paperforge_log_write` 会自动渲染；若通过 CLI 回退写入，可触发渲染：
+
 ```bash
-$PYTHON -m paperforge --vault "$VAULT" reading-log --render --project "<project>"
+printf '{"id":1,"vault":"%s","argv":["reading-log","--render","--project","<project>","--json"]}\n' "$VAULT" \
+  | paperforge-daemon --stdio
 ```
 
 输出到 `Resources/Projects/<project>/reading-log.index.md`（不覆盖用户手工编写的叙事区 `reading-log.md`）。

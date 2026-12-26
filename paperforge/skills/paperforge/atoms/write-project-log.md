@@ -6,7 +6,7 @@
 
 ## 前置条件
 
-- 已通过 `paperforge_brief` 确认 `capabilities.safe_write == true`（MCP 环境直接调用 `paperforge_log_write(kind="project_log", ...)`；纯 CLI 环境回退时使用 `$VAULT` / `$PYTHON`）
+- 已通过 `paperforge_brief` 确认 `capabilities.safe_write == true`（MCP 环境直接调用 `paperforge_log_write(kind="project_log", ...)`；纯 CLI 环境回退时通过 `paperforge-daemon --stdio` RPC 调用）
 - 已知 project 名称
 - 对话上下文中已有会话内容可回顾
 
@@ -99,10 +99,12 @@ type 参考：
 
 ### Step 4: 写入
 
+- **MCP 首选**：直接调用 `paperforge_log_write(kind="project_log", project="<project>", payload={...})`（自动写入 JSONL 并渲染）。
+- **CLI 回退**（仅无 MCP 环境，通过 `paperforge-daemon --stdio`）：
+
 ```bash
-$PYTHON -m paperforge --vault "$VAULT" project-log --write \
-    --project "<project>" \
-    --payload '<payload>'
+printf '{"id":1,"vault":"%s","argv":["project-log","--write","--project","<project>","--payload","<payload_json>","--json"]}\n' "$VAULT" \
+  | paperforge-daemon --stdio
 ```
 
 payload 为完整 JSON 对象（单行序列化）。
@@ -111,8 +113,11 @@ payload 为完整 JSON 对象（单行序列化）。
 
 ### Step 5: 确认渲染
 
+MCP `paperforge_log_write` 会自动渲染；若通过 CLI 回退写入，可触发渲染：
+
 ```bash
-$PYTHON -m paperforge --vault "$VAULT" project-log --render --project "<project>"
+printf '{"id":1,"vault":"%s","argv":["project-log","--render","--project","<project>","--json"]}\n' "$VAULT" \
+  | paperforge-daemon --stdio
 ```
 
 输出到 `Resources/Projects/<project>/project-log.md`。

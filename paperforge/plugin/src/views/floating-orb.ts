@@ -169,11 +169,7 @@ export interface OrbTranslationSnapshot {
   openSettings: () => void;
 }
 export type OrbStatusTone =
-  | "ready"
-  | "active"
-  | "warning"
-  | "error"
-  | "complete";
+  "ready" | "active" | "warning" | "error" | "complete";
 
 export interface OrbHaloGeometry {
   clampedPct: number;
@@ -601,6 +597,7 @@ export class PaperForgeFloatingOrb {
   private _morphFooterEl: HTMLElement | null = null;
   private _morphEngineIdx = 0;
   private _morphDeepActive = false;
+  private _morphRenderedDeep = false;
   private _morphItems: OrbSearchItem[] = [];
   private _morphSelectedIdx = 0;
   private _morphReqSeq = 0;
@@ -1748,12 +1745,16 @@ export class PaperForgeFloatingOrb {
         )
           .trim()
           .toLowerCase();
+        const isUnconfiguredOrMissing =
+          webvpnState === "missing" ||
+          webvpnState === "unconfigured" ||
+          webvpnState === "none" ||
+          webvpnState === "disabled";
         this._webvpnExpired =
-          webvpnState === "expired" ||
-          stRec.webvpn_expired === true ||
-          diag?.webvpn_expired === true ||
-          (Boolean(webvpnBase) &&
-            (stRec.webvpn_valid === false || diag?.webvpn_valid === false));
+          !isUnconfiguredOrMissing &&
+          (stRec.webvpn_expired === true ||
+            diag?.webvpn_expired === true ||
+            webvpnState === "expired");
       } else {
         this._fetchAvailable = false;
         this._chromeSessionReady = false;
@@ -2339,8 +2340,8 @@ export class PaperForgeFloatingOrb {
     this._morphFooterEl.textContent =
       customText ??
       (zh
-        ? "↵ 笔记 · Ctrl↵ PDF · Alt↵ 分栏 · @ 深度检索 · Esc 收起"
-        : "↵ Note · Ctrl↵ PDF · Alt↵ Split · @ Deep · Esc Close");
+        ? "↵ 笔记 · Ctrl↵ PDF · Alt↵ 分栏 · Shift↵ 引文 · @ 深度检索 · Esc"
+        : "↵ Note · Ctrl↵ PDF · Alt↵ Split · Shift↵ Cite · @ Deep · Esc");
   }
 
   private _ensureMorphDom(): void {
@@ -2452,7 +2453,18 @@ export class PaperForgeFloatingOrb {
         void this._runMorphSearch("");
         return;
       }
-      this._searchTimer = setTimeout(() => void this._runMorphSearch(q), 60);
+      const engines = this._getSearchEngines();
+      const eng = engines[this._morphEngineIdx] ?? engines[0];
+      const isDeepQuery = q.startsWith("@") || eng?.id === "deep";
+      const cleanDeepQuery = q.replace(/^@+\s*/, "").trim();
+      if (isDeepQuery && cleanDeepQuery && !this._morphRenderedDeep) {
+        this._renderMorphDeepLoading();
+      }
+      const debounceMs = isDeepQuery ? 180 : 60;
+      this._searchTimer = setTimeout(
+        () => void this._runMorphSearch(q),
+        debounceMs
+      );
     });
 
     const results = this._el(
@@ -2467,6 +2479,26 @@ export class PaperForgeFloatingOrb {
 
     this._morphWrapEl = wrap;
     this._syncMorphEngineUi();
+  }
+
+  private _renderMorphDeepLoading(): void {
+    const resultsEl = this._morphResultsEl;
+    if (!resultsEl) return;
+    const zh = this._isZh();
+    this._morphItems = [];
+    this._morphSelectedIdx = 0;
+    this._morphRenderedDeep = true;
+    resultsEl.textContent = "";
+    const list = this._el(resultsEl, "div", "pf-orb-morph-list");
+    this._el(
+      list,
+      "div",
+      "pf-orb-empty",
+      zh ? "深度检索中…" : "Searching fulltext…",
+      "floating-orb-morph-deep-loading"
+    );
+    this._morphFooterEl = this._el(resultsEl, "div", "pf-orb-morph-footer");
+    this._morphFooterHint();
   }
 
   private _filterLocalSearchItems(query: string): OrbSearchItem[] {
@@ -2522,6 +2554,9 @@ export class PaperForgeFloatingOrb {
       if (!client || typeof client.nativeEmbedSearch !== "function") {
         this._renderMorphResults([], cleanQuery, true);
         return;
+      }
+      if (!this._morphRenderedDeep) {
+        this._renderMorphDeepLoading();
       }
       let res: Awaited<
         ReturnType<PaperForgeClient["nativeEmbedSearch"]>
@@ -2661,6 +2696,7 @@ export class PaperForgeFloatingOrb {
     const resultsEl = this._morphResultsEl;
     if (!resultsEl) return;
     const zh = this._isZh();
+    this._morphRenderedDeep = isDeep;
     this._morphItems = items;
     if (this._morphSelectedIdx >= items.length) this._morphSelectedIdx = 0;
 

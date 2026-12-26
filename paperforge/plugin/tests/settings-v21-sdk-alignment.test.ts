@@ -315,8 +315,8 @@ describe("PaperForge 2.1.0 Settings UI & SDK Canonical Alignment", () => {
       const text =
         root.querySelector('[data-pf-testid="v21-kernel-state-strip"]')
           ?.textContent ?? "";
-      expect(text).toContain("Rust 内核 2.1.0 就绪");
-      expect(text).toContain("零 Python");
+      expect(text).toContain("本地引擎 2.1.0 已就绪");
+      expect(text).toContain("原生模式");
       expect(text).toContain("OCR");
       expect(text).toContain("Embed");
       expect(text).toContain("Trans");
@@ -952,7 +952,7 @@ describe("PaperForge 2.1.0 Settings UI & SDK Canonical Alignment", () => {
     };
     tab.display();
     const text = root.textContent ?? "";
-    expect(text).toContain("Rust 本地内核已就绪（零 Python）");
+    expect(text).toContain("本地引擎已就绪");
     expect(text).toContain("立即导入已选 1 个集合");
     expect(text).not.toContain("无需手动装 Python");
     expect(text).not.toContain("安装引擎并导入");
@@ -1008,7 +1008,7 @@ describe("PaperForge 2.1.0 Settings UI & SDK Canonical Alignment", () => {
         expect(hero?.getAttribute("data-pf-decision")).not.toBe(
           "engine_not_installed"
         );
-        expect(root.textContent).toContain("Rust 内核 v2.0.44");
+        expect(root.textContent).toContain("本地引擎 v2.0.44");
         expect(root.textContent).not.toContain("检测响应无效");
         expect(root.textContent).not.toContain("本地计算引擎尚未安装");
       });
@@ -1248,7 +1248,7 @@ describe("PaperForge 2.1.0 Settings UI & SDK Canonical Alignment", () => {
       tab.display();
 
       await vi.waitFor(() => {
-        expect(root.textContent).toContain("Rust 内核 v2.1.2（零 Python）");
+        expect(root.textContent).toContain("本地引擎 v2.1.2");
         expect(root.textContent).not.toContain("本地服务 v2.0.38");
         expect(root.textContent).not.toContain(
           "计算引擎待同步（当前 v2.0.38）"

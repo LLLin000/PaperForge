@@ -204,7 +204,7 @@ const LANG: Record<string, Record<string, string>> = {
     retrieval_open_memory_settings: "Open Memory Settings",
     retrieval_navigation_unavailable: "Settings navigation is unavailable",
     retrieval_backend_unavailable_desc:
-      "The Python CLI search backend is not responding correctly.",
+      "The local search engine is not responding correctly.",
     retrieval_run_doctor: "Run Doctor",
     retrieval_retry: "Retry",
     retrieval_timeout_title: "Search timed out",
@@ -312,7 +312,7 @@ const LANG: Record<string, Record<string, string>> = {
     module_detail_open_memory: "Open Smart Retrieval",
     action_unknown_pair: "Unknown action: {verb}",
     update_python_manual:
-      "Python 3.11+ upgrade requires a manual install (python.org or your package manager).",
+      "The local engine component requires a manual update from the PaperForge release page.",
     update_failed: "Update failed",
     repair_done: "PaperForge runtime repaired",
     repair_failed: "Runtime repair failed",
@@ -763,7 +763,7 @@ const LANG: Record<string, Record<string, string>> = {
 
     foundation_paddle_key: "PaddleOCR API Key",
     foundation_openai_key: "OpenAI API Key",
-    foundation_python: "Managed Python Runtime",
+    foundation_python: "Native Compute Engine",
     foundation_vault_structure: "Vault folders",
     foundation_vault_missing: "Missing — create the vault folders",
     foundation_zotero: "Zotero data directory",
@@ -879,7 +879,7 @@ const LANG: Record<string, Record<string, string>> = {
     cc_reason_config_missing:
       "Configuration file is missing. Run setup to create one.",
     cc_reason_python_version_unsupported:
-      "Python version is not supported. Install Python 3.11+.",
+      "Local engine version is incompatible. Update PaperForge to the latest release.",
     cc_reason_help_ready: "Help documentation is available.",
     cc_reason_memory_config_missing:
       "Library configuration is missing — finish the setup wizard first.",
@@ -1037,7 +1037,7 @@ const LANG: Record<string, Record<string, string>> = {
     ocr_plan_incomplete:
       "Detection was incomplete — nothing was started. Re-check to rebuild the plan.",
     ocr_plan_refresh_runtime_outdated:
-      "Python worker runtime is behind the daemon (missing sync-ocr-plan). Update/sync the Python runtime and re-check.",
+      "Local compute engine is out of sync with the plugin (missing sync-ocr-plan). Update the engine and re-check.",
     ocr_plan_refresh_failed: "Local index calibration failed: {err}",
     ocr_ws_redetect: "Re-check",
     ocr_state_blocked_dispatch:
@@ -1663,8 +1663,8 @@ const LANG: Record<string, Record<string, string>> = {
     phase_sync_verify: "Step 4/5: Checking orphans & file links…",
     phase_sync_verify_count: "Step 4/5: Verifying {count} indexed papers…",
     phase_sync_reconcile: "Step 5/5: Refreshing workspaces & statuses…",
-    phase_rt_uv: "Step 1/5: Preparing automatic installer (uv)…",
-    phase_rt_python: "Step 2/5: Provisioning isolated Python runtime…",
+    phase_rt_uv: "Step 1/5: Preparing native engine downloader…",
+    phase_rt_python: "Step 2/5: Provisioning local compute engine…",
     phase_rt_wheel: "Step 3/5: Downloading PaperForge compute package…",
     phase_rt_install: "Step 4/5: Installing compute & AI dependencies…",
     phase_rt_verify: "Step 5/5: Verifying runtime health & activating…",
@@ -1956,8 +1956,7 @@ const LANG: Record<string, Record<string, string>> = {
     module_detail_open_ocr: "打开 OCR",
     module_detail_open_memory: "打开智能检索",
     action_unknown_pair: "未知操作: {verb}",
-    update_python_manual:
-      "Python 3.11+ 升级需要手动安装(python.org 或包管理器)。",
+    update_python_manual: "本地引擎组件需要前往 PaperForge 发布页手动更新。",
     update_failed: "更新失败",
     repair_done: "PaperForge 运行时修复已完成",
     repair_failed: "运行时修复失败",
@@ -2208,7 +2207,7 @@ const LANG: Record<string, Record<string, string>> = {
       "元数据搜索需要本地 Memory 索引；阅读笔记仍可用；此步骤不调用 Embedding 或收费服务。",
     retrieval_open_memory_settings: "打开记忆设置",
     retrieval_navigation_unavailable: "设置导航不可用",
-    retrieval_backend_unavailable_desc: "Python CLI 搜索后端未正常响应。",
+    retrieval_backend_unavailable_desc: "本地搜索引擎未正常响应。",
     retrieval_run_doctor: "运行诊断",
     retrieval_retry: "重试",
     retrieval_timeout_title: "搜索超时",
@@ -2432,7 +2431,7 @@ const LANG: Record<string, Record<string, string>> = {
     runtime_update_btn: "更新 PaperForge 运行环境",
     runtime_repair_btn: "修复 PaperForge 运行环境",
     runtime_installer_hint:
-      "点击后由后台引擎全自动完成下载与配置——无需手动安装 Python、无需敲任何代码或命令。",
+      "点击后由后台引擎全自动完成下载与配置——无需手动操作、无需敲任何代码或命令。",
     runtime_manual_summary: "高级排障命令（普通用户无需操作）",
     runtime_installer_opened:
       "已在后台启动全自动配置，无需等待——你可以继续浏览文献，完成后此面板会自动更新。",
@@ -2552,7 +2551,7 @@ const LANG: Record<string, Record<string, string>> = {
     foundation_python_packages: "运行时依赖",
     foundation_paddle_key: "PaddleOCR API 密钥",
     foundation_openai_key: "OpenAI API 密钥",
-    foundation_python: "受管 Python 运行环境",
+    foundation_python: "本地计算引擎",
     foundation_vault_structure: "库内文件夹",
     foundation_vault_missing: "缺少 — 请创建库内文件夹",
     foundation_zotero: "Zotero 数据目录",
@@ -2650,7 +2649,7 @@ const LANG: Record<string, Record<string, string>> = {
     cc_reason_config_missing: "配置文件缺失，请运行安装向导。",
     cc_reason_config_corrupt: "配置文件损坏，请运行安装向导修复。",
     cc_reason_python_version_unsupported:
-      "Python 版本不受支持，请安装 Python 3.11+。",
+      "本地引擎版本不兼容，请更新 PaperForge 至最新版本。",
     cc_reason_help_ready: "帮助文档已可用。",
     cc_reason_memory_config_missing: "缺少文献库配置——请先完成设置向导。",
     cc_reason_docs_missing: "帮助文档尚未安装。",
@@ -2791,7 +2790,7 @@ const LANG: Record<string, Record<string, string>> = {
     ocr_plan_incomplete:
       "检测不完整，未启动任何任务。请重新检测以生成完整计划。",
     ocr_plan_refresh_runtime_outdated:
-      "本地 Python 计算引擎版本滞后于守护进程（缺少 sync-ocr-plan），请更新运行环境后重新检测。",
+      "本地计算引擎版本滞后于插件（缺少 sync-ocr-plan），请更新引擎后重新检测。",
     ocr_plan_refresh_failed: "本地索引校准失败：{err}",
     ocr_ws_redetect: "重新检测",
     ocr_state_blocked_dispatch: "无法对 {keys} 执行（{reason}），未派发任务。",
@@ -3374,8 +3373,8 @@ const LANG: Record<string, Record<string, string>> = {
     phase_sync_verify: "步骤 4/5：正在校验清理与文献状态…",
     phase_sync_verify_count: "步骤 4/5：正在校验 {count} 篇文献与状态…",
     phase_sync_reconcile: "步骤 5/5：正在收口更新工作区与面板数据…",
-    phase_rt_uv: "步骤 1/5：正在准备零依赖自动安装器（uv）…",
-    phase_rt_python: "步骤 2/5：正在配置独立 Python 运行环境…",
+    phase_rt_uv: "步骤 1/5：正在准备本地引擎下载器…",
+    phase_rt_python: "步骤 2/5：正在配置本地计算引擎…",
     phase_rt_wheel: "步骤 3/5：正在下载 PaperForge 计算引擎安装包…",
     phase_rt_install: "步骤 4/5：正在安装核心计算与 AI 依赖…",
     phase_rt_verify: "步骤 5/5：正在校验运行环境并完成切换…",

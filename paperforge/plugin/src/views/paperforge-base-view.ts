@@ -704,23 +704,39 @@ const NUMERIC_COLUMNS = new Set(["year", "impact_factor", "annotations"]);
 
 /** Fixed pixel widths for compact scalar/badge columns (IF/分区 wide enough for `29.1 · Q1 · 1区`). */
 const FIXED_COL_WIDTHS: Record<string, string> = {
-  first_author: "112px",
+  first_author: "108px",
   year: "58px",
-  impact_factor: "144px",
-  projects: "148px",
-  annotations: "118px",
-  ocr_status: "112px",
+  impact_factor: "136px",
+  projects: "128px",
+  annotations: "112px",
+  ocr_status: "110px",
   has_pdf: "52px",
   deep_reading_status: "78px",
+};
+
+/** Guaranteed minimum pixel widths so auto-inserting columns never crushes title/journal/domain. */
+const MIN_COL_WIDTHS: Record<string, number> = {
+  title: 240,
+  "file.name": 240,
+  journal: 104,
+  first_author: 96,
+  domain: 88,
+  projects: 112,
+  year: 58,
+  impact_factor: 132,
+  annotations: 108,
+  ocr_status: 108,
+  has_pdf: 52,
+  deep_reading_status: 78,
 };
 
 /** Relative weights for flexible text columns (prioritize paper Title readability). */
 const FLEX_COL_WEIGHTS: Record<string, number> = {
   title: 4.8,
   "file.name": 4.8,
-  journal: 1.4,
+  journal: 1.6,
   first_author: 1.15,
-  domain: 0.95,
+  domain: 1.1,
 };
 
 function computeColumnWidths(columns: ColumnSpec[]): string[] {
@@ -736,6 +752,47 @@ function computeColumnWidths(columns: ColumnSpec[]): string[] {
     const pct = totalWeight > 0 ? (w / totalWeight) * 100 : 20;
     return `${pct.toFixed(1)}%`;
   });
+}
+
+function computeTableMinWidthPx(
+  columns: ColumnSpec[],
+  savedSizes: Record<string, number>,
+  showCheckboxes: boolean
+): number {
+  let fixedPx = showCheckboxes ? 34 : 0;
+  let flexWeightSum = 0;
+  const flexCols: Array<{ weight: number; minW: number }> = [];
+
+  for (const col of columns) {
+    const savedW = savedSizes[String(col.id)] ?? savedSizes[col.key];
+    if (savedW && Number.isFinite(savedW) && savedW >= 40) {
+      fixedPx += Math.round(savedW);
+      continue;
+    }
+    const fixedStr = FIXED_COL_WIDTHS[col.key];
+    if (fixedStr && fixedStr.endsWith("px")) {
+      const px = Math.round(parseFloat(fixedStr) || 0);
+      const minW = MIN_COL_WIDTHS[col.key] ?? 84;
+      fixedPx += Math.max(px, minW);
+      continue;
+    }
+    const weight = FLEX_COL_WEIGHTS[col.key] ?? 1.1;
+    const minW = MIN_COL_WIDTHS[col.key] ?? 88;
+    flexWeightSum += weight;
+    flexCols.push({ weight, minW });
+  }
+
+  let flexNeededPx = 0;
+  if (flexCols.length > 0 && flexWeightSum > 0) {
+    let minSum = 0;
+    for (const fc of flexCols) {
+      minSum += fc.minW;
+      const neededForCol = Math.ceil((fc.minW * flexWeightSum) / fc.weight);
+      if (neededForCol > flexNeededPx) flexNeededPx = neededForCol;
+    }
+    flexNeededPx = Math.max(flexNeededPx, minSum);
+  }
+  return Math.max(780, Math.round(fixedPx + flexNeededPx));
 }
 
 const INITIAL_CHUNK_SIZE = 80;
@@ -770,9 +827,19 @@ export class PaperForgeBasesView extends RuntimeBasesView {
   private _sidebarEl: HTMLElement | null = null;
   private _mainPaneEl: HTMLElement | null = null;
   private _activitySlotEl: HTMLElement | null = null;
+  private _activityStripTextEl: HTMLElement | null = null;
   private _filterSlotEl: HTMLElement | null = null;
   private _missingPdfSlotEl: HTMLElement | null = null;
   private _selectionSlotEl: HTMLElement | null = null;
+  private _dockBarEl: HTMLElement | null = null;
+  private _dockCountTextEl: HTMLElement | null = null;
+  private _dockMoveBtnEl: HTMLButtonElement | null = null;
+  private _dockExportBtnEl: HTMLButtonElement | null = null;
+  private _dockFillBtnEl: HTMLButtonElement | null = null;
+  private _dockDiagBtnEl: HTMLButtonElement | null = null;
+  private _dockParseBtnEl: HTMLButtonElement | null = null;
+  private _dockPopoverEl: HTMLElement | null = null;
+  private _dockSelectedItems: RenderItem[] = [];
   private _emptySlotEl: HTMLElement | null = null;
   private _tableWrapEl: HTMLElement | null = null;
   private _cardsWrapEl: HTMLElement | null = null;
@@ -917,20 +984,61 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     this._renderBodyOnly();
   }
 
+  private _hasExplicitUserColumnOrder(): boolean {
+    const rawOrder =
+      this.config?.getOrder?.() ??
+      (Array.isArray(this.config?.get?.("order"))
+        ? (this.config?.get?.("order") as obsidian.BasesPropertyId[])
+        : undefined);
+    return Array.isArray(rawOrder) && rawOrder.length > 0;
+  }
+
   private _loadOrgTree(): void {
     if (this._orgLoading) return;
     const client = this.plugin.getClient?.() as
-      | { orgTree?: () => Promise<OrgTreeDto | null> }
-      | undefined;
+      { orgTree?: () => Promise<OrgTreeDto | null> } | undefined;
     if (typeof client?.orgTree !== "function") return;
     this._orgLoading = true;
     void client
       .orgTree()
       .then((tree) => {
         if (tree) {
+          const prevHasProjects = (this._orgTree?.folders.length ?? 0) > 0;
+          const prevMembershipsSig = JSON.stringify(
+            this._orgTree?.memberships ?? {}
+          );
           this._orgTree = tree;
           this._sidebarSig = "";
-          if (this._shellMounted) this.render();
+          if (!this._shellMounted) return;
+          const nextHasProjects = (tree.folders?.length ?? 0) > 0;
+          const nextMembershipsSig = JSON.stringify(tree.memberships ?? {});
+          const columnsChanged =
+            prevHasProjects !== nextHasProjects &&
+            !this._hasExplicitUserColumnOrder();
+          const membershipsChanged = prevMembershipsSig !== nextMembershipsSig;
+          const filters = this._getFilters();
+          const hasMountedBody =
+            Boolean(this._tbodyEl && this._tbodyEl.childNodes.length > 0) ||
+            (this._viewMode === "cards" &&
+              Boolean(
+                this._cardsWrapEl && this._cardsWrapEl.childNodes.length > 0
+              ));
+          if (
+            !columnsChanged &&
+            !membershipsChanged &&
+            !filters.orgFolderId &&
+            hasMountedBody
+          ) {
+            this._renderSidebar(this._lastRawItems, filters);
+            if (this._openDockPopover === "move" && this._selectionSlotEl) {
+              this._renderSelectionBar(
+                this._selectionSlotEl,
+                this._currentFlatItems
+              );
+            }
+          } else {
+            this.render();
+          }
         }
       })
       .catch(() => {
@@ -1293,6 +1401,53 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       this._renderActivityStrip(this._lastRawItems);
       return;
     }
+    // When snapshot row count is unchanged (e.g. post-OCR asset publication
+    // without explicit changedKeys), diff against mounted rows and patch in place.
+    const snapshotRows = this.plugin.getBaseSnapshotCache()?.rows;
+    if (
+      snapshotRows &&
+      this._shellMounted &&
+      this._tbodyEl &&
+      this._tbodyEl.isConnected &&
+      this._viewMode === "table" &&
+      Object.keys(snapshotRows).length === this._renderedSnapshotKeyCount &&
+      this._lastRawItems.length > 0
+    ) {
+      const filters = this._getFilters();
+      const inferredChanged: string[] = [];
+      let needsFull = false;
+      for (const item of this._lastRawItems) {
+        const key = item.row.zotero_key;
+        const fresh = snapshotRows[key];
+        if (!fresh) {
+          needsFull = true;
+          break;
+        }
+        if (this._rowNeedsFullRender(item.row, fresh, filters)) {
+          needsFull = true;
+          break;
+        }
+        if (
+          item.row.ocr_status !== fresh.ocr_status ||
+          item.row.index_status !== fresh.index_status ||
+          item.row.valid_vector_count !== fresh.valid_vector_count ||
+          item.row.deep_reading_status !== fresh.deep_reading_status ||
+          item.row.needs_diagnostic !== fresh.needs_diagnostic ||
+          item.row.user_ann_count !== fresh.user_ann_count ||
+          item.row.agent_ann_count !== fresh.agent_ann_count ||
+          item.row.memory_facet_count !== fresh.memory_facet_count
+        ) {
+          inferredChanged.push(key);
+        }
+      }
+      if (!needsFull) {
+        if (inferredChanged.length > 0) {
+          this._patchChangedRows(inferredChanged);
+        }
+        this._renderActivityStrip(this._lastRawItems);
+        return;
+      }
+    }
     this._scheduleRender();
   }
 
@@ -1304,14 +1459,20 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     if (!rowsByKey) return false;
     const filters = this._getFilters();
     let patchedAny = false;
+    let touchedSelected = false;
     for (const key of changedKeys) {
       const fresh = rowsByKey[key];
       if (!fresh) continue;
+      const rawItem = this._lastRawItems.find(
+        (it) => it.row.zotero_key === key
+      );
+      if (rawItem) rawItem.row = fresh;
       const flatItem = this._currentFlatItems.find(
         (it) => it.row.zotero_key === key
       );
       const previousRow = flatItem?.row;
       if (flatItem) flatItem.row = fresh;
+      if (this._selectedKeys.has(key)) touchedSelected = true;
       const tr = tbody.querySelector<HTMLTableRowElement>(
         `tr.pf-base-row[data-paper-key="${CSS?.escape ? CSS.escape(key) : key.replace(/"/g, '\\"')}"]`
       );
@@ -1351,6 +1512,13 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       ) {
         this._scheduleRender();
       }
+    }
+    if (
+      touchedSelected &&
+      this._selectionSlotEl &&
+      this._selectedKeys.size > 0
+    ) {
+      this._renderSelectionBar(this._selectionSlotEl, this._currentFlatItems);
     }
     return patchedAny;
   }
@@ -1411,6 +1579,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     this._sidePeek?.destroy();
     this._sidePeek = null;
     this._sidePeekKey = null;
+    this.containerEl?.classList.remove("is-sidepeek-open");
     this._disconnectLoadMoreObserver();
     this._shellMounted = false;
     const app = this.app ?? this.plugin.app;
@@ -1439,8 +1608,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
 
   private _dataRenderSig(): string {
     const raw = this.data as unknown as
-      | { data?: unknown[]; groupedData?: unknown[] }
-      | undefined;
+      { data?: unknown[]; groupedData?: unknown[] } | undefined;
     const entries = Array.isArray(raw?.data) ? raw.data.length : 0;
     const groups = Array.isArray(raw?.groupedData) ? raw.groupedData.length : 0;
     const snapshot = this.plugin.getBaseSnapshotCache();
@@ -1632,6 +1800,28 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     return specs;
   }
 
+  private _deriveIndexStatus(row: BasePaperRowDto): string {
+    const rawOcr = row.ocr_status || "pending";
+    if (row.index_status) {
+      return row.index_status;
+    }
+    if (rawOcr === "failed" || rawOcr === "done_incomplete") {
+      return "needs_repair";
+    }
+    if (rawOcr === "processing" || rawOcr === "queued") {
+      return "indexing";
+    }
+    if (rawOcr === "nopdf") {
+      return "no_pdf";
+    }
+    if (rawOcr === "done") {
+      return (row.valid_vector_count ?? 0) > 0
+        ? "indexed"
+        : "indexed_text_only";
+    }
+    return row.has_pdf ? "pdf_only" : "no_pdf";
+  }
+
   private _renderStatusBadge(cell: HTMLElement, row: BasePaperRowDto): void {
     if (this.plugin.isOcrRunningForKey(row.zotero_key)) {
       const prog = this.plugin._ocrProgress;
@@ -1645,21 +1835,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     }
 
     const rawOcr = row.ocr_status || "pending";
-    const derived =
-      row.index_status ||
-      (rawOcr === "failed" || rawOcr === "done_incomplete"
-        ? "needs_repair"
-        : rawOcr === "processing" || rawOcr === "queued"
-          ? "indexing"
-          : rawOcr === "nopdf"
-            ? "no_pdf"
-            : rawOcr === "done"
-              ? (row.valid_vector_count ?? 0) > 0
-                ? "indexed"
-                : "indexed_text_only"
-              : row.has_pdf
-                ? "pdf_only"
-                : "no_pdf");
+    const derived = this._deriveIndexStatus(row);
 
     const stack = mkEl(cell, "span", {
       cls: "pf-base-status-stack pf-base-status-singleline",
@@ -2301,6 +2477,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
         }
       | undefined;
 
+    const prevHasProjects = (this._orgTree?.folders.length ?? 0) > 0;
     let created: OrgFolderDto | null = null;
     if (typeof client?.orgFolderCreate === "function") {
       const res = await client.orgFolderCreate({
@@ -2339,8 +2516,11 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       this._orgTree.folders.push(created);
     }
 
-    if (assignKeys && assignKeys.length > 0 && created) {
-      await this._assignPapersToFolder(created.id, assignKeys, []);
+    const assignedPapers = Boolean(
+      assignKeys && assignKeys.length > 0 && created
+    );
+    if (assignedPapers && created) {
+      await this._assignPapersToFolder(created.id, assignKeys!, []);
     } else {
       this._notifyToast(
         isZh
@@ -2350,7 +2530,22 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       );
     }
     this._sidebarSig = "";
-    this.render();
+    const nextHasProjects = (this._orgTree?.folders.length ?? 0) > 0;
+    const columnsChanged =
+      prevHasProjects !== nextHasProjects &&
+      !this._hasExplicitUserColumnOrder();
+    const hasMountedBody =
+      Boolean(this._tbodyEl && this._tbodyEl.childNodes.length > 0) ||
+      (this._viewMode === "cards" &&
+        Boolean(this._cardsWrapEl && this._cardsWrapEl.childNodes.length > 0));
+    if (!assignedPapers && !columnsChanged && hasMountedBody) {
+      this._renderSidebar(this._lastRawItems, this._getFilters());
+      if (this._openDockPopover === "move" && this._selectionSlotEl) {
+        this._renderSelectionBar(this._selectionSlotEl, this._currentFlatItems);
+      }
+    } else {
+      this.render();
+    }
     return created;
   }
 
@@ -2358,8 +2553,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     const clean = nextName.trim();
     if (!clean) return;
     const client = this.plugin.getClient?.() as
-      | { orgFolderRename?: PaperForgeClient["orgFolderRename"] }
-      | undefined;
+      { orgFolderRename?: PaperForgeClient["orgFolderRename"] } | undefined;
     if (typeof client?.orgFolderRename === "function") {
       const res = await client.orgFolderRename({ id, name: clean });
       if (res?.tree) {
@@ -2385,8 +2579,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
   private async _deleteOrgFolder(folder: OrgFolderDto): Promise<void> {
     const isZh = getActiveLang(this.app ?? this.plugin.app) === "zh";
     const client = this.plugin.getClient?.() as
-      | { orgFolderDelete?: PaperForgeClient["orgFolderDelete"] }
-      | undefined;
+      { orgFolderDelete?: PaperForgeClient["orgFolderDelete"] } | undefined;
     if (typeof client?.orgFolderDelete === "function") {
       const res = await client.orgFolderDelete(folder.id);
       if (res?.tree) {
@@ -2426,8 +2619,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
   ): Promise<void> {
     const isZh = getActiveLang(this.app ?? this.plugin.app) === "zh";
     const client = this.plugin.getClient?.() as
-      | { orgAssign?: PaperForgeClient["orgAssign"] }
-      | undefined;
+      { orgAssign?: PaperForgeClient["orgAssign"] } | undefined;
     let appliedTree: OrgTreeDto | undefined;
     if (typeof client?.orgAssign === "function") {
       const res = await client.orgAssign({
@@ -2814,9 +3006,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     const fmIco = mkEl(fmNote, "span");
     setPfIcon(fmIco, "file-text", 12);
     mkEl(fmNote, "span", {
-      text: isZh
-        ? "归属由内核统筹并同步至 Frontmatter · 不触发向量重建"
-        : "Folders sync to note Frontmatter · zero vector rebuild",
+      text: isZh ? "同步至笔记属性，即时生效" : "Synced to note properties",
     });
 
     // Section 2: Zotero 集合 [只读]
@@ -3102,13 +3292,12 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     const isZh = getActiveLang(this.app ?? this.plugin.app) === "zh";
     if (targets.length === 0 || this._fillPdfBusy) return;
     const client = this.plugin.getClient?.() as
-      | { nativeFetchRun?: PaperForgeClient["nativeFetchRun"] }
-      | undefined;
+      { nativeFetchRun?: PaperForgeClient["nativeFetchRun"] } | undefined;
     if (typeof client?.nativeFetchRun !== "function") {
       this._notifyToast(
         isZh
-          ? "当前内核不支持自动补抓 PDF，请升级守护进程"
-          : "PDF fetch unavailable on current daemon",
+          ? "当前引擎版本不支持自动补抓 PDF，请更新内核版本"
+          : "PDF fetch unavailable on current engine version",
         "warning"
       );
       return;
@@ -3222,30 +3411,221 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     slot: HTMLElement,
     flatItems: RenderItem[]
   ): void {
-    slot.textContent = "";
     const selectedItems = flatItems.filter((it) =>
       this._selectedKeys.has(it.row.zotero_key)
     );
     const selectedKeys = selectedItems.map((it) => it.row.zotero_key);
+    this._dockSelectedItems = selectedItems;
+
     if (selectedKeys.length === 0) {
       if (this._openDockPopover) {
         const prev = this._openDockPopover;
         this._openDockPopover = null;
         this.plugin.layerStack?.unregister(`pf-base-dock-${prev}`);
       }
+      if (slot.childNodes.length > 0) {
+        slot.textContent = "";
+      }
+      this._dockBarEl = null;
+      this._dockCountTextEl = null;
+      this._dockMoveBtnEl = null;
+      this._dockExportBtnEl = null;
+      this._dockFillBtnEl = null;
+      this._dockDiagBtnEl = null;
+      this._dockParseBtnEl = null;
+      this._dockPopoverEl = null;
       return;
     }
 
     const isZh = getActiveLang(this.app ?? this.plugin.app) === "zh";
     const selectedRows = selectedItems.map((it) => it.row);
     const missingPdfRows = selectedRows.filter((r) => !r.has_pdf);
+    const diagTarget = selectedItems.find(
+      (it) =>
+        it.row.needs_diagnostic ||
+        it.row.index_status === "needs_repair" ||
+        it.row.ocr_status === "failed" ||
+        it.row.ocr_status === "done_incomplete"
+    );
 
-    // Popover rendered directly above the dock when active
-    if (this._openDockPopover === "move") {
-      const pop = mkEl(slot, "div", {
-        cls: "pf-dock-popover",
-        attr: { "data-pf-testid": "dock-move-popover" },
+    // Mount the Bottom-Center Floating Dock bar once (transition 0 -> N), then
+    // update count & buttons in place so subsequent row toggles never wipe or bounce.
+    const dockMounted =
+      this._dockBarEl !== null &&
+      this._dockBarEl.parentElement === slot &&
+      this._dockCountTextEl !== null &&
+      this._dockMoveBtnEl !== null &&
+      this._dockExportBtnEl !== null &&
+      this._dockParseBtnEl !== null;
+
+    if (!dockMounted) {
+      slot.textContent = "";
+      this._dockPopoverEl = null;
+      this._dockFillBtnEl = null;
+      this._dockDiagBtnEl = null;
+
+      const bar = mkEl(slot, "div", {
+        cls: "pf-base-selection-bar pf-floating-dock",
+        attr: { "data-pf-testid": "base-selection-bar" },
       });
+      this._dockBarEl = bar;
+
+      const countWrap = mkEl(bar, "span", { cls: "pf-dock-count pf-tnum" });
+      mkEl(countWrap, "span", { cls: "pf-dock-dot" });
+      this._dockCountTextEl = mkEl(countWrap, "span");
+
+      mkEl(bar, "span", { cls: "pf-dock-sep" });
+
+      const moveBtn = mkEl(bar, "button", {
+        cls: "pf-dock-btn",
+        attr: { type: "button", "data-pf-testid": "dock-move-folder-btn" },
+      }) as HTMLButtonElement;
+      moveBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        this._toggleDockPopover("move");
+      });
+      this._dockMoveBtnEl = moveBtn;
+
+      const exportBtn = mkEl(bar, "button", {
+        cls: "pf-dock-btn",
+        attr: { type: "button", "data-pf-testid": "dock-export-btn" },
+      }) as HTMLButtonElement;
+      exportBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        this._toggleDockPopover("export");
+      });
+      this._dockExportBtnEl = exportBtn;
+
+      const parseBtn = mkEl(bar, "button", {
+        cls: "pf-dock-btn",
+        attr: { type: "button", "data-pf-testid": "base-run-selected-ocr" },
+      }) as HTMLButtonElement;
+      parseBtn.addEventListener("click", () => {
+        const keys = this._dockSelectedItems.map((it) => it.row.zotero_key);
+        const scope: ActionScope = { kind: "papers", keys };
+        if (this.plugin.requestIndexRun) {
+          void this.plugin.requestIndexRun(scope);
+        } else {
+          void this.plugin.requestOcrRun(scope);
+        }
+      });
+      this._dockParseBtnEl = parseBtn;
+
+      const clearBtn = createPfIconBtn(bar, {
+        icon: "x",
+        label: t("base_clear_selection"),
+        size: 14,
+        cls: "pf-dock-btn",
+        testid: "base-clear-selection",
+      });
+      clearBtn.addEventListener("click", () => {
+        this._selectedKeys.clear();
+        this._lastSelectedIdx = null;
+        this._syncSelectionUi();
+      });
+    }
+
+    // In-place updates on the persistent dock bar
+    const bar = this._dockBarEl!;
+    const parseBtn = this._dockParseBtnEl!;
+    const countLabel = t("base_selected_count").replace(
+      "{n}",
+      String(selectedKeys.length)
+    );
+    if (this._dockCountTextEl!.textContent !== countLabel) {
+      this._dockCountTextEl!.textContent = countLabel;
+    }
+    const moveLabel = isZh ? "移入课题 ▾" : "Move to Folder ▾";
+    if (this._dockMoveBtnEl!.textContent !== moveLabel) {
+      this._dockMoveBtnEl!.textContent = moveLabel;
+    }
+    this._dockMoveBtnEl!.classList.toggle(
+      "is-active",
+      this._openDockPopover === "move"
+    );
+    const exportLabel = isZh ? "导出 ▾" : "Export ▾";
+    if (this._dockExportBtnEl!.textContent !== exportLabel) {
+      this._dockExportBtnEl!.textContent = exportLabel;
+    }
+    this._dockExportBtnEl!.classList.toggle(
+      "is-active",
+      this._openDockPopover === "export"
+    );
+    const parseLabel =
+      t("base_run_selected_index") || t("base_run_selected_ocr");
+    if (parseBtn.textContent !== parseLabel) {
+      parseBtn.textContent = parseLabel;
+    }
+
+    if (missingPdfRows.length > 0) {
+      const fillLabel = isZh
+        ? `补抓 PDF (${missingPdfRows.length})`
+        : `Fill PDFs (${missingPdfRows.length})`;
+      if (!this._dockFillBtnEl || this._dockFillBtnEl.parentElement !== bar) {
+        const fillDirectBtn = (bar.ownerDocument || document).createElement(
+          "button"
+        );
+        fillDirectBtn.type = "button";
+        fillDirectBtn.className = "pf-dock-btn is-amber";
+        fillDirectBtn.setAttribute("data-pf-testid", "dock-fill-pdf-direct");
+        fillDirectBtn.addEventListener("click", () => {
+          const curMissing = this._dockSelectedItems
+            .map((it) => it.row)
+            .filter((r) => !r.has_pdf);
+          void this._fillMissingPdfs(curMissing);
+        });
+        bar.insertBefore(fillDirectBtn, this._dockDiagBtnEl ?? parseBtn);
+        this._dockFillBtnEl = fillDirectBtn;
+      }
+      if (this._dockFillBtnEl.textContent !== fillLabel) {
+        this._dockFillBtnEl.textContent = fillLabel;
+      }
+    } else if (this._dockFillBtnEl) {
+      this._dockFillBtnEl.remove();
+      this._dockFillBtnEl = null;
+    }
+
+    if (diagTarget) {
+      const diagLabel = t("base_open_diag");
+      if (!this._dockDiagBtnEl || this._dockDiagBtnEl.parentElement !== bar) {
+        const diagBtn = (bar.ownerDocument || document).createElement("button");
+        diagBtn.type = "button";
+        diagBtn.className = "pf-dock-btn";
+        diagBtn.setAttribute("data-pf-testid", "base-open-diag");
+        diagBtn.addEventListener("click", () => {
+          const curDiag = this._dockSelectedItems.find(
+            (it) =>
+              it.row.needs_diagnostic ||
+              it.row.index_status === "needs_repair" ||
+              it.row.ocr_status === "failed" ||
+              it.row.ocr_status === "done_incomplete"
+          );
+          if (curDiag) {
+            this.plugin.openOcrDiagnostic(curDiag.row.zotero_key);
+          }
+        });
+        bar.insertBefore(diagBtn, parseBtn);
+        this._dockDiagBtnEl = diagBtn;
+      }
+      if (this._dockDiagBtnEl.textContent !== diagLabel) {
+        this._dockDiagBtnEl.textContent = diagLabel;
+      }
+    } else if (this._dockDiagBtnEl) {
+      this._dockDiagBtnEl.remove();
+      this._dockDiagBtnEl = null;
+    }
+
+    // Popover rendered directly above the persistent dock bar when active
+    if (this._dockPopoverEl) {
+      this._dockPopoverEl.remove();
+      this._dockPopoverEl = null;
+    }
+    if (this._openDockPopover === "move") {
+      const pop = (slot.ownerDocument || document).createElement("div");
+      pop.className = "pf-dock-popover";
+      pop.setAttribute("data-pf-testid", "dock-move-popover");
+      slot.insertBefore(pop, bar);
+      this._dockPopoverEl = pop;
       const head = mkEl(pop, "div", { cls: "pf-dock-pop-head" });
       mkEl(head, "span", {
         text: isZh ? "归属课题文件夹" : "Assign to Project Folder",
@@ -3355,10 +3735,11 @@ export class PaperForgeBasesView extends RuntimeBasesView {
           : "Updates Frontmatter projects only · zero vector rebuild",
       });
     } else if (this._openDockPopover === "export") {
-      const pop = mkEl(slot, "div", {
-        cls: "pf-dock-popover",
-        attr: { "data-pf-testid": "dock-export-popover" },
-      });
+      const pop = (slot.ownerDocument || document).createElement("div");
+      pop.className = "pf-dock-popover";
+      pop.setAttribute("data-pf-testid", "dock-export-popover");
+      slot.insertBefore(pop, bar);
+      this._dockPopoverEl = pop;
       const head = mkEl(pop, "div", { cls: "pf-dock-pop-head" });
       mkEl(head, "span", {
         text: isZh ? "导出与综述工具" : "Export & Review Tools",
@@ -3425,101 +3806,6 @@ export class PaperForgeBasesView extends RuntimeBasesView {
           )
       );
     }
-
-    // Bottom-Center Liquid Glass Floating Dock
-    const bar = mkEl(slot, "div", {
-      cls: "pf-base-selection-bar pf-floating-dock",
-      attr: { "data-pf-testid": "base-selection-bar" },
-    });
-
-    const countWrap = mkEl(bar, "span", { cls: "pf-dock-count pf-tnum" });
-    mkEl(countWrap, "span", { cls: "pf-dock-dot" });
-    mkEl(countWrap, "span", {
-      text: t("base_selected_count").replace(
-        "{n}",
-        String(selectedKeys.length)
-      ),
-    });
-
-    mkEl(bar, "span", { cls: "pf-dock-sep" });
-
-    const moveBtn = mkEl(bar, "button", {
-      cls: `pf-dock-btn${this._openDockPopover === "move" ? " is-active" : ""}`,
-      text: isZh ? "移入课题 ▾" : "Move to Folder ▾",
-      attr: { type: "button", "data-pf-testid": "dock-move-folder-btn" },
-    });
-    moveBtn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      this._toggleDockPopover("move");
-    });
-
-    const exportBtn = mkEl(bar, "button", {
-      cls: `pf-dock-btn${this._openDockPopover === "export" ? " is-active" : ""}`,
-      text: isZh ? "导出 ▾" : "Export ▾",
-      attr: { type: "button", "data-pf-testid": "dock-export-btn" },
-    });
-    exportBtn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      this._toggleDockPopover("export");
-    });
-
-    if (missingPdfRows.length > 0) {
-      const fillDirectBtn = mkEl(bar, "button", {
-        cls: "pf-dock-btn is-amber",
-        text: isZh
-          ? `补抓 PDF (${missingPdfRows.length})`
-          : `Fill PDFs (${missingPdfRows.length})`,
-        attr: { type: "button", "data-pf-testid": "dock-fill-pdf-direct" },
-      });
-      fillDirectBtn.addEventListener("click", () => {
-        void this._fillMissingPdfs(missingPdfRows);
-      });
-    }
-
-    const diagTarget = selectedItems.find(
-      (it) =>
-        it.row.needs_diagnostic ||
-        it.row.index_status === "needs_repair" ||
-        it.row.ocr_status === "failed" ||
-        it.row.ocr_status === "done_incomplete"
-    );
-    if (diagTarget) {
-      const diagBtn = mkEl(bar, "button", {
-        cls: "pf-dock-btn",
-        text: t("base_open_diag"),
-        attr: { type: "button", "data-pf-testid": "base-open-diag" },
-      });
-      diagBtn.addEventListener("click", () => {
-        this.plugin.openOcrDiagnostic(diagTarget.row.zotero_key);
-      });
-    }
-
-    const parseBtn = mkEl(bar, "button", {
-      cls: "pf-dock-btn",
-      text: t("base_run_selected_index") || t("base_run_selected_ocr"),
-      attr: { type: "button", "data-pf-testid": "base-run-selected-ocr" },
-    });
-    parseBtn.addEventListener("click", () => {
-      const scope: ActionScope = { kind: "papers", keys: selectedKeys };
-      if (this.plugin.requestIndexRun) {
-        void this.plugin.requestIndexRun(scope);
-      } else {
-        void this.plugin.requestOcrRun(scope);
-      }
-    });
-
-    const clearBtn = createPfIconBtn(bar, {
-      icon: "x",
-      label: t("base_clear_selection"),
-      size: 14,
-      cls: "pf-dock-btn",
-      testid: "base-clear-selection",
-    });
-    clearBtn.addEventListener("click", () => {
-      this._selectedKeys.clear();
-      this._lastSelectedIdx = null;
-      this._syncSelectionUi();
-    });
   }
 
   private _renderCell(
@@ -4403,26 +4689,47 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       for (const n of this._folderNamesForPaper(row).slice(0, 2)) {
         mkEl(footerLeft, "span", { cls: "pf-proj-tag", text: n });
       }
-      const statusWrap = mkEl(footerLeft, "span", {
-        cls: `pf-card-status${!row.has_pdf ? " is-amber" : ""}`,
-      });
+      const rawOcr = row.ocr_status || "pending";
+      const isRunning = Boolean(
+        this.plugin.isOcrRunningForKey?.(row.zotero_key)
+      );
+      const derived = isRunning ? "indexing" : this._deriveIndexStatus(row);
+      const needsRepair =
+        !isRunning &&
+        (derived === "needs_repair" ||
+          rawOcr === "failed" ||
+          rawOcr === "done_incomplete");
+      const isAmber =
+        needsRepair || derived === "no_pdf" || (!row.has_pdf && !isRunning);
       const isIndexed =
-        row.index_status === "indexed" || row.ocr_status === "done";
-      mkEl(statusWrap, "span", {
-        cls: `pf-card-status-dot${!row.has_pdf ? " is-amber" : isIndexed ? "" : " is-muted"}`,
+        derived === "indexed" || derived === "indexed_text_only";
+      const statusWrap = mkEl(footerLeft, "span", {
+        cls: `pf-card-status${isAmber ? " is-amber" : derived === "indexing" ? " is-running" : ""}`,
       });
       mkEl(statusWrap, "span", {
-        text: !row.has_pdf
-          ? isZh
-            ? "缺少 PDF"
-            : "Missing PDF"
-          : isIndexed
+        cls: `pf-card-status-dot${isAmber || derived === "indexing" ? " is-amber" : isIndexed ? "" : " is-muted"}`,
+      });
+      const statusLabel = needsRepair
+        ? t("index_status_needs_repair") || (isZh ? "待修复" : "Needs Repair")
+        : derived === "indexing"
+          ? t("index_status_indexing") || (isZh ? "索引中" : "Indexing")
+          : !row.has_pdf || derived === "no_pdf"
             ? isZh
-              ? "PDF · 已索引"
-              : "PDF · Indexed"
-            : isZh
-              ? "仅 PDF"
-              : "PDF Only",
+              ? "缺少 PDF"
+              : "Missing PDF"
+            : derived === "indexed"
+              ? isZh
+                ? "PDF · 已索引"
+                : "PDF · Indexed"
+              : derived === "indexed_text_only"
+                ? isZh
+                  ? "PDF · 已 OCR"
+                  : "PDF · OCR Ready"
+                : isZh
+                  ? "仅 PDF"
+                  : "PDF Only";
+      mkEl(statusWrap, "span", {
+        text: statusLabel,
       });
 
       const endSlot = mkEl(footer, "div", { cls: "pf-card-end-slot" });
@@ -4597,18 +4904,40 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     });
   }
 
+  private _columnWidthsStorageKey(): string {
+    const viewName = String(this.config?.name || "").trim();
+    const basePath = this._resolveActiveBaseFile()?.path?.trim() || "";
+    const scope = viewName || basePath || "default";
+    return `pf-base-col-widths:${scope}`;
+  }
+
   private _readSavedColumnSizes(): Record<string, number> {
+    const out: Record<string, number> = {};
     const raw =
       (this.config?.get?.("columnSize") as
-        | Record<string, unknown>
-        | undefined) ??
+        Record<string, unknown> | undefined) ??
       (this.config?.get?.("widths") as Record<string, unknown> | undefined);
-    const out: Record<string, number> = {};
     if (raw && typeof raw === "object") {
       for (const [k, v] of Object.entries(raw)) {
         const n = Number(v);
         if (Number.isFinite(n) && n >= 40) out[k] = Math.round(n);
       }
+    }
+    try {
+      const storedRaw = globalThis.localStorage?.getItem(
+        this._columnWidthsStorageKey()
+      );
+      if (storedRaw) {
+        const parsed = JSON.parse(storedRaw) as Record<string, unknown>;
+        if (parsed && typeof parsed === "object") {
+          for (const [k, v] of Object.entries(parsed)) {
+            const n = Number(v);
+            if (Number.isFinite(n) && n >= 40) out[k] = Math.round(n);
+          }
+        }
+      }
+    } catch {
+      // Ignore storage access errors in sandboxed/headless runtimes
     }
     for (const [k, v] of Object.entries(this._localColumnSizes)) {
       if (Number.isFinite(v) && v >= 40) out[k] = Math.round(v);
@@ -4645,6 +4974,16 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     } catch {
       // Optional in minimal mock configs
     }
+    try {
+      const storageKey = this._columnWidthsStorageKey();
+      if (Object.keys(next).length > 0) {
+        globalThis.localStorage?.setItem(storageKey, JSON.stringify(next));
+      } else {
+        globalThis.localStorage?.removeItem(storageKey);
+      }
+    } catch {
+      // Ignore storage quota / access errors
+    }
     const vault = this.app?.vault as unknown as {
       process?: (
         file: obsidian.TFile,
@@ -4660,7 +4999,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
         patchBaseColumnSizeYaml(data, viewName, next)
       )
       .catch(() => {
-        // Non-fatal: in-memory BasesViewConfig remains updated
+        // Non-fatal: in-memory BasesViewConfig & localStorage remain updated
       });
   }
 
@@ -4702,7 +5041,24 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       }
     });
     if (this._tableEl) {
-      this._tableEl.style.width = allExplicitPx ? `${totalPx}px` : "";
+      if (allExplicitPx && totalPx > 0) {
+        this._tableEl.style.width = `${totalPx}px`;
+        this._tableEl.style.setProperty(
+          "--pf-base-table-min-w",
+          `${totalPx}px`
+        );
+      } else {
+        this._tableEl.style.removeProperty("width");
+        const minTablePx = computeTableMinWidthPx(
+          allDataCols,
+          next,
+          Boolean(checkCol)
+        );
+        this._tableEl.style.setProperty(
+          "--pf-base-table-min-w",
+          `${minTablePx}px`
+        );
+      }
     }
   }
 
@@ -4756,6 +5112,9 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       // Save prior inline styles so pointercancel restores cleanly
       const prevColWidths = resolvedColEls.map((el) => el.style.width);
       const prevTableWidth = tableEl ? tableEl.style.width : "";
+      const prevTableMinW = tableEl
+        ? tableEl.style.getPropertyValue("--pf-base-table-min-w")
+        : "";
 
       // Snapshot EVERY <col>'s actual rendered pixel width and freeze ALL simultaneously
       const targetIdx = resolvedColEls.indexOf(colEl);
@@ -4781,6 +5140,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       const baseTableW = frozenWidths.reduce((sum, w) => sum + w, 0);
       if (tableEl) {
         tableEl.style.width = `${baseTableW}px`;
+        tableEl.style.setProperty("--pf-base-table-min-w", `${baseTableW}px`);
       }
 
       const startW =
@@ -4847,7 +5207,9 @@ export class PaperForgeBasesView extends RuntimeBasesView {
         const delta = latestW - startW;
         colEl.style.width = `${latestW}px`;
         if (tableEl) {
-          tableEl.style.width = `${baseTableW + delta}px`;
+          const nextTableW = `${baseTableW + delta}px`;
+          tableEl.style.width = nextTableW;
+          tableEl.style.setProperty("--pf-base-table-min-w", nextTableW);
         }
         updateOverlayPosition(latestW);
       };
@@ -4869,6 +5231,11 @@ export class PaperForgeBasesView extends RuntimeBasesView {
         });
         if (tableEl) {
           tableEl.style.width = prevTableWidth;
+          if (prevTableMinW) {
+            tableEl.style.setProperty("--pf-base-table-min-w", prevTableMinW);
+          } else {
+            tableEl.style.removeProperty("--pf-base-table-min-w");
+          }
         }
         cleanup();
       };
@@ -4953,26 +5320,43 @@ export class PaperForgeBasesView extends RuntimeBasesView {
   }
 
   private _renderActivityStrip(rawFlatItems: RenderItem[]): void {
-    if (!this._activitySlotEl) return;
-    this._activitySlotEl.textContent = "";
+    const slot = this._activitySlotEl;
+    if (!slot) return;
     const activeProg = this.plugin._ocrProgress;
     const isRunningAny =
       Boolean(activeProg && activeProg.key) ||
       rawFlatItems.some((it) =>
         this.plugin.isOcrRunningForKey(it.row.zotero_key)
       );
-    if (!isRunningAny) return;
-    const strip = mkEl(this._activitySlotEl, "div", {
-      cls: "pf-base-activity-strip pf-tnum",
-    });
-    const iconHost = mkEl(strip, "span", { cls: "pf-base-activity-icon" });
-    setPfIcon(iconHost, "refresh-cw", 13);
+    if (!isRunningAny) {
+      if (slot.childNodes.length > 0) {
+        slot.textContent = "";
+      }
+      this._activityStripTextEl = null;
+      return;
+    }
     const countText =
       activeProg && activeProg.total > 0
         ? ` ${activeProg.current} / ${activeProg.total}`
         : "";
-    mkEl(strip, "span", {
-      text: t("base_parsing_progress").replace("{progress}", countText),
+    const nextText = t("base_parsing_progress").replace(
+      "{progress}",
+      countText
+    );
+    if (this._activityStripTextEl && slot.contains(this._activityStripTextEl)) {
+      if (this._activityStripTextEl.textContent !== nextText) {
+        this._activityStripTextEl.textContent = nextText;
+      }
+      return;
+    }
+    slot.textContent = "";
+    const strip = mkEl(slot, "div", {
+      cls: "pf-base-activity-strip pf-tnum",
+    });
+    const iconHost = mkEl(strip, "span", { cls: "pf-base-activity-icon" });
+    setPfIcon(iconHost, "refresh-cw", 13);
+    this._activityStripTextEl = mkEl(strip, "span", {
+      text: nextText,
     });
   }
 
@@ -4988,6 +5372,15 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       return;
     }
     root.textContent = "";
+    this._activityStripTextEl = null;
+    this._dockBarEl = null;
+    this._dockCountTextEl = null;
+    this._dockMoveBtnEl = null;
+    this._dockExportBtnEl = null;
+    this._dockFillBtnEl = null;
+    this._dockDiagBtnEl = null;
+    this._dockParseBtnEl = null;
+    this._dockPopoverEl = null;
     root.classList.add("pf-base-view-root");
     this._activitySlotEl = mkEl(root, "div", { cls: "pf-base-activity-slot" });
     this._workbenchEl = mkEl(root, "div", { cls: "pf-base-workbench" });
@@ -5446,6 +5839,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
         renderBody,
         onClose: () => {
           this._sidePeekKey = null;
+          this.containerEl?.classList.remove("is-sidepeek-open");
         },
       });
     }
@@ -5456,6 +5850,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       renderHeaderActions,
       renderBody,
     });
+    host.classList.add("is-sidepeek-open");
   }
 
   private _handleTableKeyDown(e: KeyboardEvent): void {
@@ -5726,8 +6121,24 @@ export class PaperForgeBasesView extends RuntimeBasesView {
         allColEls.push(colEl);
       });
       if (this._tableEl) {
-        this._tableEl.style.width =
-          allExplicitPx && explicitPxSum > 0 ? `${explicitPxSum}px` : "";
+        if (allExplicitPx && explicitPxSum > 0) {
+          this._tableEl.style.width = `${explicitPxSum}px`;
+          this._tableEl.style.setProperty(
+            "--pf-base-table-min-w",
+            `${explicitPxSum}px`
+          );
+        } else {
+          this._tableEl.style.removeProperty("width");
+          const minTablePx = computeTableMinWidthPx(
+            columns,
+            savedSizes,
+            showCheckboxes
+          );
+          this._tableEl.style.setProperty(
+            "--pf-base-table-min-w",
+            `${minTablePx}px`
+          );
+        }
       }
 
       const headRow = mkEl(this._theadEl, "tr");

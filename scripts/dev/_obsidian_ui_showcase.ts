@@ -15,11 +15,6 @@ import { PaperForgeBasesView } from "../../paperforge/plugin/src/views/paperforg
 import { PaperForgeStatusView } from "../../paperforge/plugin/src/views/dashboard";
 import { PaperForgePdfView } from "../../paperforge/plugin/src/views/pdf-annotator";
 import { PaperForgeSettingTab } from "../../paperforge/plugin/src/settings";
-import {
-  OcrWorkspaceView,
-  VersionRestoreModal,
-} from "../../paperforge/plugin/src/views/ocr-workspace";
-import { PaperForgeOrphanModal } from "../../paperforge/plugin/src/views/modals";
 import { renderErrorAnatomy } from "../../paperforge/plugin/src/primitives";
 import { renderDomainModePreview } from "../../paperforge/plugin/src/views/domain-preview";
 
@@ -1889,106 +1884,6 @@ export async function renderAllScenes(): Promise<void> {
     });
     tabMem._renderMemoryDetail(right.createDiv());
     (right.querySelector(".pf-sr-cfg-head") as HTMLElement | null)?.click();
-  }
-
-  // ── Scene 12: Secondary OCR Workspace & Modals (Option B) ──────────────────
-  {
-    const snap = makeSnapshot("");
-    const app = new App(makeMockFiles(), VAULT_ROOT);
-    const plugin = makeFakePlugin(app, snap);
-    const { body } = createScene(
-      "12-ocr-workspace-and-modals",
-      "12 · Option B 二级维护面：高级 OCR 批量维护工作台、版本恢复对比、只读 OCR 诊断预览与孤儿清理弹窗",
-      "已从左栏主入口撤出；日常科研走 Base + PDF，仅在批量重跑、版本回滚、排版核对或 Zotero 删后清理时按需进入",
-      1320
-    );
-    const topBox = body.createDiv({ cls: "pf-doc-panel" });
-    topBox.createDiv({
-      cls: "pf-doc-panel-label",
-      text: "A. OcrWorkspaceView（Batch 筛选 / 分页表 / 单篇诊断 / 批量操作栏）",
-    });
-    const wsMount = topBox.createDiv();
-    const ocrWs = new OcrWorkspaceView(new WorkspaceLeaf(), plugin);
-    (ocrWs as unknown as { app: App }).app = app;
-    wsMount.appendChild(ocrWs.containerEl);
-    await ocrWs.onOpen();
-    (ocrWs as unknown as { selectedKey: string | null; _render: () => void }).selectedKey =
-      "KEY_FAILED";
-    (ocrWs as unknown as { _render: () => void })._render();
-
-    // Modal 1: VersionRestoreModal (full width row so timeline + diff preview display cleanly)
-    const m1 = body.createDiv({ cls: "pf-doc-panel" });
-    m1.style.marginTop = "12px";
-    m1.createDiv({ cls: "pf-doc-panel-label", text: "B. 版本恢复与对比弹窗（VersionRestoreModal）" });
-    const m1Host = m1.createDiv({ cls: "pf-doc-modal-host" });
-    const appM1 = new App(makeMockFiles(), VAULT_ROOT);
-    (appM1 as unknown as { __modalHost: HTMLElement }).__modalHost = m1Host;
-    new VersionRestoreModal(
-      appM1,
-      "KEY_DONE",
-      [
-        {
-          label: "v3.2",
-          created_at: "2026-11-18T10:00:00Z",
-          source: "rebuild-v3",
-          renderer_version: "v3.2",
-          fulltext_size: 48200,
-          source_path: "D:/ResearchVault/.paperforge/ocr/KEY_DONE/versions/v2/fulltext.md",
-        },
-        {
-          label: "v3.1",
-          created_at: "2026-10-02T08:15:00Z",
-          source: "ocr-initial",
-          renderer_version: "v3.1",
-          fulltext_size: 47910,
-          source_path: "D:/ResearchVault/.paperforge/ocr/KEY_DONE/versions/v1/fulltext.md",
-        },
-      ],
-      "v3.2",
-      "D:/ResearchVault/.paperforge/ocr/KEY_DONE/render/fulltext.md",
-      async () => ({ label: "v3.1", current_path: "", provenance_persisted: true })
-    ).open();
-
-    const modalsGrid = body.createDiv({ cls: "pf-doc-grid-2" });
-    modalsGrid.style.marginTop = "12px";
-
-    // Modal 2: Read-only DiagnosticFulltextPreviewModal via OcrWorkspaceView._openFulltext
-    const m2 = modalsGrid.createDiv({ cls: "pf-doc-panel" });
-    m2.createDiv({
-      cls: "pf-doc-panel-label",
-      text: "C. 只读 OCR 排版诊断预览（DiagnosticFulltextPreviewModal）",
-    });
-    const m2Host = m2.createDiv({ cls: "pf-doc-modal-host" });
-    const appM2 = new App(makeMockFiles(), VAULT_ROOT);
-    (appM2 as unknown as { __modalHost: HTMLElement }).__modalHost = m2Host;
-    (ocrWs as unknown as { app: App }).app = appM2;
-    await (ocrWs as unknown as { _openFulltext: (k: string) => Promise<void> })._openFulltext(
-      "KEY_DONE"
-    );
-
-    // Modal 3: PaperForgeOrphanModal
-    const m3 = modalsGrid.createDiv({ cls: "pf-doc-panel" });
-    m3.createDiv({ cls: "pf-doc-panel-label", text: "D. 孤儿工作区清理弹窗（PaperForgeOrphanModal）" });
-    const m3Host = m3.createDiv({ cls: "pf-doc-modal-host" });
-    const appM3 = new App(makeMockFiles(), VAULT_ROOT);
-    (appM3 as unknown as { __modalHost: HTMLElement }).__modalHost = m3Host;
-    new PaperForgeOrphanModal(
-      appM3,
-      [
-        {
-          key: "OLD_DEL01",
-          title: "Removed Zotero Entry (Duplicate Preprint)",
-          domain: "骨科",
-        },
-        {
-          key: "OLD_DEL02",
-          title: "Outdated Pilot Study Withdrawn from Collection",
-          domain: "运动医学",
-        },
-      ],
-      VAULT_ROOT,
-      null
-    ).open();
   }
 
   // Wait a couple ticks for async child components (LivingMemoryCard, credentialAvailable, etc.)

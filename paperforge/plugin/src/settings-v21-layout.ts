@@ -354,6 +354,22 @@ export interface V21SettingsHost {
   formatConnectionError: (raw: string, kind: "ocr" | "embed") => string;
   /** Check whether a migration banner is currently active. */
   isConfigMigrationRequired: () => boolean;
+  /** Optional check whether paperforge.json exists in the vault yet. */
+  isVaultInitialized?: () => boolean;
+  /** Optional live sync/setup status for inline feedback in V2.1 Zotero tab. */
+  getLibrarySyncState?: () => {
+    operation: "idle" | "running" | "failed";
+    phase: string;
+    feedback: string | null;
+    detail: string | null;
+  };
+  /** Populate host Zotero detect cache when V2.1 Zotero tab loads collections. */
+  recordDetectedCollections?: (
+    zoteroDir: string | undefined,
+    cols: V21ZoteroCollectionItem[]
+  ) => void;
+  /** Optional directory associated with host.getCachedCollections(). */
+  getCachedCollectionsDir?: () => string;
 }
 
 /** Map legacy `activeTab` + `_selectedDetailModule` to the active v2.1.0 tab highlight. */
@@ -414,7 +430,8 @@ function writeSetting(
 function setInlineStatus(
   slot: HTMLElement,
   tone: "idle" | "ok" | "warn" | "err",
-  text: string
+  text: string,
+  showIdleDot = false
 ): void {
   const copyCls = slot.classList.contains("is-copy-note")
     ? " is-copy-note"
@@ -425,7 +442,7 @@ function setInlineStatus(
       : `pf-set-inline-status is-${tone}${copyCls}`;
   slot.textContent = "";
   if (!text) return;
-  if (tone !== "idle") {
+  if (tone !== "idle" || showIdleDot) {
     el(slot, "span", { cls: `pf-set-dot is-${tone}` });
   }
   el(slot, "span", { text });
@@ -452,17 +469,347 @@ function applyReactionToSlot(
   setInlineStatus(slot, tone, msg);
 }
 
+const explicitRemoteEmbedSettings = new WeakSet<object>();
+
+// ── Client-scoped short-TTL & in-flight dedup caches (A1-2 / F-04) ──
+const KERNEL_STATE_TTL_MS = 3000;
+const ZOTERO_COLS_TTL_MS = 5000;
+const EMBED_STATUS_TTL_MS = 3000;
+const FETCH_CACHE_TTL_MS = 5000;
+
+interface KernelStateCacheEntry {
+  value: KernelStateDto | null;
+  ts: number;
+  inflight: Promise<KernelStateDto | null> | null;
+}
+interface ZoteroColsCacheEntry {
+  items: V21ZoteroCollectionItem[];
+  ts: number;
+  inflight: Promise<V21ZoteroCollectionItem[]> | null;
+}
+interface EmbedStatusCacheEntry {
+  nativeStatus?: Record<string, unknown> | null;
+  nativeTs?: number;
+  nativeInflight?: Promise<Record<string, unknown> | null> | null;
+  embedStatus?: Record<string, unknown> | null;
+  embedTs?: number;
+  embedInflight?: Promise<Record<string, unknown> | null> | null;
+}
+interface FetchTabCacheEntry {
+  schools?: NativeFetchSchoolDto[];
+  schoolsTs?: number;
+  schoolsInflight?: Promise<NativeFetchSchoolDto[] | null> | null;
+  diag?: NativeFetchDiagnosticsDto | null;
+  diagTs?: number;
+  diagInflight?: Promise<NativeFetchDiagnosticsDto | null> | null;
+}
+
+const kernelStateCacheByClient = new WeakMap<object, KernelStateCacheEntry>();
+const zoteroColsCacheByClient = new WeakMap<
+  object,
+  Map<string, ZoteroColsCacheEntry>
+>();
+const embedStatusCacheByClient = new WeakMap<object, EmbedStatusCacheEntry>();
+const fetchTabCacheByClient = new WeakMap<object, FetchTabCacheEntry>();
+
+/** Invalidate short-TTL V2.1 layout RPC caches on explicit refresh / rescan / sync. */
+export function invalidateV21ClientCaches(
+  cli: PaperForgeClient | null | undefined,
+  scope: "all" | "kernel" | "zotero" | "embed" | "fetch" = "all"
+): void {
+  if (!cli || typeof cli !== "object") return;
+  if (scope === "all" || scope === "kernel") {
+    kernelStateCacheByClient.delete(cli);
+  }
+  if (scope === "all" || scope === "zotero") {
+    zoteroColsCacheByClient.delete(cli);
+  }
+  if (scope === "all" || scope === "embed") {
+    embedStatusCacheByClient.delete(cli);
+  }
+  if (scope === "all" || scope === "fetch") {
+    const f = fetchTabCacheByClient.get(cli);
+    if (f) {
+      f.diagTs = 0;
+      f.diagInflight = null;
+      if (scope === "all") {
+        f.schoolsTs = 0;
+        f.schoolsInflight = null;
+      }
+    }
+  }
+}
+
+function fetchKernelStateCached(
+  cli: PaperForgeClient | null,
+  force = false
+): Promise<KernelStateDto | null> {
+  if (!cli || typeof cli.kernelState !== "function") {
+    return Promise.resolve(null);
+  }
+  const now = Date.now();
+  let entry = kernelStateCacheByClient.get(cli);
+  if (!entry) {
+    entry = { value: null, ts: 0, inflight: null };
+    kernelStateCacheByClient.set(cli, entry);
+  }
+  if (!force && entry.value && now - entry.ts < KERNEL_STATE_TTL_MS) {
+    return Promise.resolve(entry.value);
+  }
+  if (!force && entry.inflight) {
+    return entry.inflight;
+  }
+  const target = entry;
+  const p = Promise.resolve(cli.kernelState())
+    .then((next) => {
+      if (next) {
+        target.value = next;
+        target.ts = Date.now();
+      }
+      return next ?? null;
+    })
+    .catch(() => null)
+    .finally(() => {
+      if (target.inflight === p) target.inflight = null;
+    });
+  target.inflight = p;
+  return p;
+}
+
+function fetchZoteroCollectionsCached(
+  cli: PaperForgeClient | null,
+  dir: string | undefined,
+  force = false
+): Promise<V21ZoteroCollectionItem[]> {
+  if (!cli || typeof cli.nativeZoteroCollections !== "function") {
+    return Promise.resolve([]);
+  }
+  const key = (dir || "").trim();
+  const now = Date.now();
+  let byDir = zoteroColsCacheByClient.get(cli);
+  if (!byDir) {
+    byDir = new Map();
+    zoteroColsCacheByClient.set(cli, byDir);
+  }
+  let entry = byDir.get(key);
+  if (!entry) {
+    entry = { items: [], ts: 0, inflight: null };
+    byDir.set(key, entry);
+  }
+  if (!force && entry.ts > 0 && now - entry.ts < ZOTERO_COLS_TTL_MS) {
+    return Promise.resolve(entry.items);
+  }
+  if (!force && entry.inflight) {
+    return entry.inflight;
+  }
+  const target = entry;
+  const p = Promise.resolve(cli.nativeZoteroCollections(key || undefined))
+    .then((res) => {
+      const mapped: V21ZoteroCollectionItem[] = Array.isArray(res?.collections)
+        ? res.collections.map((c) => {
+            const rec = c as {
+              key?: string;
+              name?: string;
+              path?: string;
+              parent_key?: string;
+              item_count?: number;
+              paper_count?: number;
+              count?: number;
+              top_level?: boolean;
+            };
+            const cnt = rec.item_count ?? rec.paper_count ?? rec.count;
+            return {
+              key: String(rec.key || rec.name || ""),
+              name: String(rec.name || rec.path || ""),
+              path: rec.path ? String(rec.path) : undefined,
+              parent_key: rec.parent_key ? String(rec.parent_key) : undefined,
+              item_count: typeof cnt === "number" ? cnt : undefined,
+              count: typeof cnt === "number" ? cnt : undefined,
+              top_level: rec.top_level,
+            };
+          })
+        : [];
+      target.items = mapped;
+      target.ts = Date.now();
+      return mapped;
+    })
+    .catch(() => [])
+    .finally(() => {
+      if (target.inflight === p) target.inflight = null;
+    });
+  target.inflight = p;
+  return p;
+}
+
+function getEmbedCache(cli: PaperForgeClient): EmbedStatusCacheEntry {
+  let entry = embedStatusCacheByClient.get(cli);
+  if (!entry) {
+    entry = {};
+    embedStatusCacheByClient.set(cli, entry);
+  }
+  return entry;
+}
+
+function fetchNativeEmbedStatusCached(
+  cli: PaperForgeClient,
+  force = false
+): Promise<Record<string, unknown> | null> {
+  if (typeof cli.nativeEmbedStatus !== "function") return Promise.resolve(null);
+  const entry = getEmbedCache(cli);
+  const now = Date.now();
+  if (
+    !force &&
+    entry.nativeStatus !== undefined &&
+    entry.nativeTs &&
+    now - entry.nativeTs < EMBED_STATUS_TTL_MS
+  ) {
+    return Promise.resolve(entry.nativeStatus);
+  }
+  if (!force && entry.nativeInflight) return entry.nativeInflight;
+  const p = Promise.resolve(cli.nativeEmbedStatus())
+    .then((res) => {
+      const obj =
+        res && typeof res === "object"
+          ? (res as unknown as Record<string, unknown>)
+          : null;
+      entry.nativeStatus = obj;
+      entry.nativeTs = Date.now();
+      return obj;
+    })
+    .catch(() => null)
+    .finally(() => {
+      if (entry.nativeInflight === p) entry.nativeInflight = null;
+    });
+  entry.nativeInflight = p;
+  return p;
+}
+
+function fetchEmbedStatusCached(
+  cli: PaperForgeClient,
+  force = false
+): Promise<Record<string, unknown> | null> {
+  if (typeof cli.embedStatus !== "function") return Promise.resolve(null);
+  const entry = getEmbedCache(cli);
+  const now = Date.now();
+  if (
+    !force &&
+    entry.embedStatus !== undefined &&
+    entry.embedTs &&
+    now - entry.embedTs < EMBED_STATUS_TTL_MS
+  ) {
+    return Promise.resolve(entry.embedStatus);
+  }
+  if (!force && entry.embedInflight) return entry.embedInflight;
+  const p = Promise.resolve(cli.embedStatus())
+    .then((res) => {
+      const obj =
+        res && typeof res === "object"
+          ? (res as unknown as Record<string, unknown>)
+          : null;
+      entry.embedStatus = obj;
+      entry.embedTs = Date.now();
+      return obj;
+    })
+    .catch(() => null)
+    .finally(() => {
+      if (entry.embedInflight === p) entry.embedInflight = null;
+    });
+  entry.embedInflight = p;
+  return p;
+}
+
+function getFetchCache(cli: PaperForgeClient): FetchTabCacheEntry {
+  let entry = fetchTabCacheByClient.get(cli);
+  if (!entry) {
+    entry = {};
+    fetchTabCacheByClient.set(cli, entry);
+  }
+  return entry;
+}
+
+function fetchSchoolsCached(
+  cli: PaperForgeClient | null,
+  force = false
+): Promise<NativeFetchSchoolDto[] | null> {
+  if (!cli || typeof cli.nativeFetchSchools !== "function") {
+    return Promise.resolve(null);
+  }
+  const entry = getFetchCache(cli);
+  const now = Date.now();
+  if (
+    !force &&
+    entry.schools &&
+    entry.schools.length > 0 &&
+    entry.schoolsTs &&
+    now - entry.schoolsTs < FETCH_CACHE_TTL_MS
+  ) {
+    return Promise.resolve(entry.schools);
+  }
+  if (!force && entry.schoolsInflight) return entry.schoolsInflight;
+  const p = Promise.resolve(cli.nativeFetchSchools())
+    .then((r) => {
+      const list = Array.isArray(r?.schools) ? r.schools : null;
+      if (list && list.length > 0) {
+        entry.schools = list;
+        entry.schoolsTs = Date.now();
+      }
+      return list;
+    })
+    .catch(() => null)
+    .finally(() => {
+      if (entry.schoolsInflight === p) entry.schoolsInflight = null;
+    });
+  entry.schoolsInflight = p;
+  return p;
+}
+
+function fetchDiagCached(
+  cli: PaperForgeClient | null,
+  force = false
+): Promise<NativeFetchDiagnosticsDto | null> {
+  if (!cli || typeof cli.nativeFetchDiagnostics !== "function") {
+    return Promise.resolve(null);
+  }
+  const entry = getFetchCache(cli);
+  const now = Date.now();
+  if (
+    !force &&
+    entry.diag !== undefined &&
+    entry.diagTs &&
+    now - entry.diagTs < FETCH_CACHE_TTL_MS
+  ) {
+    return Promise.resolve(entry.diag);
+  }
+  if (!force && entry.diagInflight) return entry.diagInflight;
+  const p = Promise.resolve(cli.nativeFetchDiagnostics())
+    .then((d) => {
+      if (d) {
+        entry.diag = d;
+        entry.diagTs = Date.now();
+      }
+      return d ?? null;
+    })
+    .catch(() => null)
+    .finally(() => {
+      if (entry.diagInflight === p) entry.diagInflight = null;
+    });
+  entry.diagInflight = p;
+  return p;
+}
+
 async function persistConfigField(
   host: V21SettingsHost,
   key: string,
   value: string | boolean,
   statusSlot: HTMLElement,
-  onRevert?: () => void
+  onRevert?: () => void,
+  opts?: { emptyStatusText?: string }
 ): Promise<boolean> {
   const prev = (host.settings as Record<string, unknown>)[key];
   try {
     const cli = host.getClient();
-    if (cli && typeof cli.configSet === "function") {
+    const vaultInitialized = host.isVaultInitialized?.() !== false;
+    if (vaultInitialized && cli && typeof cli.configSet === "function") {
       try {
         await cli.configSet(key, value);
       } catch (cfgErr) {
@@ -482,7 +829,11 @@ async function persistConfigField(
     }
     writeSetting(host.settings, key, value);
     await host.saveSettings();
-    setInlineStatus(statusSlot, "ok", host.isZh ? "已保存" : "Saved");
+    if (opts?.emptyStatusText && value === "") {
+      setInlineStatus(statusSlot, "idle", opts.emptyStatusText);
+    } else {
+      setInlineStatus(statusSlot, "ok", host.isZh ? "已保存" : "Saved");
+    }
     return true;
   } catch (err) {
     writeSetting(host.settings, key, prev);
@@ -734,6 +1085,7 @@ function renderKeyringSecretRow(
     testIdPrefix: string;
     keyUrl?: string;
     keyOptional?: boolean;
+    hasBaseUrl?: boolean;
     onTest?: (statusSlot: HTMLElement, inputVal: string) => Promise<void>;
     onSaved?: () => void;
   }
@@ -837,10 +1189,18 @@ function renderKeyringSecretRow(
   if (configured) {
     setInlineStatus(statusSlot, "ok", host.isZh ? "已存 · 密钥链" : "Keyring");
   } else if (opts.keyOptional) {
+    const hasBase = opts.hasBaseUrl !== false;
     setInlineStatus(
       statusSlot,
-      "ok",
-      host.isZh ? "免密钥可直接测试或使用" : "No key needed for local endpoint"
+      "idle",
+      hasBase
+        ? host.isZh
+          ? "免密钥可直接测试或使用"
+          : "No key needed · untested"
+        : host.isZh
+          ? "免密钥 · 请填写 Base URL 后测试"
+          : "No key needed · enter Base URL",
+      true
     );
   }
 
@@ -987,6 +1347,7 @@ export function renderUnifiedProviderCard(
     testIdPrefix: `${opts.testIdPrefix}-key`,
     keyUrl: opts.preset.keyUrl || undefined,
     keyOptional: opts.preset.keyOptional,
+    hasBaseUrl: Boolean(curBase().trim()),
     onTest: (slot, inputVal) =>
       runProviderProbe(host, slot, {
         service: opts.service,
@@ -1020,7 +1381,14 @@ export function renderUnifiedProviderCard(
       "data-pf-testid": opts.modelTestId ?? `${opts.testIdPrefix}-model-input`,
     },
   }) as HTMLInputElement;
-  mInput.value = curModel();
+  const rawModelVal = curModel();
+  const isUnconfiguredCustomEmbed =
+    opts.service === "embed" &&
+    isCustom &&
+    !curBase().trim() &&
+    !(s as Record<string, unknown>)[opts.configuredFlag] &&
+    rawModelVal === "text-embedding-3-small";
+  mInput.value = isUnconfiguredCustomEmbed ? "" : rawModelVal;
   const mSelect = el(mWrap, "select", {
     cls: "pf-set-select pf-set-model-select pf-is-hidden",
     attr: {
@@ -1156,9 +1524,16 @@ export function renderUnifiedProviderCard(
         .replace(/\/embeddings$/i, "");
       bInput.value = cleaned;
       const prev = curBase();
-      void persistConfigField(host, opts.baseField, cleaned, bStatus, () => {
-        bInput.value = prev;
-      });
+      void persistConfigField(
+        host,
+        opts.baseField,
+        cleaned,
+        bStatus,
+        () => {
+          bInput.value = prev;
+        },
+        { emptyStatusText: isZh ? "未配置" : "Not set" }
+      );
     });
   };
   if (isCustom) {
@@ -1260,25 +1635,22 @@ export function renderKernelDegradedBanner(
     el(banner, "span", {
       text: !daemonOk
         ? host.isZh
-          ? "本地内核暂未连接，请前往「存储与维护 → 高级与开发者选项」查看诊断。"
-          : "Local PaperForge core is offline. Check Storage & Maintenance → Advanced diagnostics."
+          ? "本地引擎暂未连接，请前往「存储与维护 → 高级与开发者选项」查看诊断。"
+          : "Local PaperForge engine is offline. Check Storage & Maintenance → Advanced diagnostics."
         : host.isZh
-          ? "当前配置需要可选 Python 运行环境，可前往「存储与维护」查看详情。"
-          : "Current setup requires optional Python runtime. See Storage & Maintenance for details.",
+          ? "当前配置需要补充本地扩展组件，可前往「存储与维护」查看详情。"
+          : "Current setup requires an optional local component. See Storage & Maintenance for details.",
     });
   };
 
   paint(host.getKernelState());
   const cli = host.getClient();
   if (cli && typeof cli.kernelState === "function") {
-    void cli
-      .kernelState()
-      .then((next) => {
-        if (!next || !banner.isConnected) return;
-        host.setKernelState(next);
-        paint(next);
-      })
-      .catch(() => undefined);
+    void fetchKernelStateCached(cli).then((next) => {
+      if (!next || !banner.isConnected) return;
+      host.setKernelState?.(next);
+      paint(next);
+    });
   }
   return banner;
 }
@@ -1333,8 +1705,8 @@ export function renderKernelStateStrip(
     addItem(
       daemonOk ? "ok" : "warn",
       host.isZh
-        ? `Rust 内核 ${daemonVer} ${daemonOk ? "就绪" : "未连接"}`
-        : `Rust Core ${daemonVer} ${daemonOk ? "ready" : "offline"}`,
+        ? `本地引擎 ${daemonVer} ${daemonOk ? "已就绪" : "未连接"}`
+        : `Local engine ${daemonVer} ${daemonOk ? "ready" : "offline"}`,
       true
     );
     sep();
@@ -1342,11 +1714,11 @@ export function renderKernelStateStrip(
       pyReq ? "warn" : "ok",
       host.isZh
         ? pyReq
-          ? "需 Python"
-          : "零 Python"
+          ? "需扩展组件"
+          : "原生模式"
         : pyReq
-          ? "Python req."
-          : "Zero Python"
+          ? "Ext. req."
+          : "Native mode"
     );
     sep();
     addItem(ocrOk ? "ok" : "idle", "OCR");
@@ -1362,14 +1734,11 @@ export function renderKernelStateStrip(
 
   const cli = host.getClient();
   if (cli && typeof cli.kernelState === "function") {
-    void cli
-      .kernelState()
-      .then((next) => {
-        if (!next || !strip.isConnected) return;
-        host.setKernelState(next);
-        paint(next);
-      })
-      .catch(() => undefined);
+    void fetchKernelStateCached(cli).then((next) => {
+      if (!next || !strip.isConnected) return;
+      host.setKernelState?.(next);
+      paint(next);
+    });
   }
 
   return strip;
@@ -1449,13 +1818,19 @@ export function renderV21ZoteroTab(
     },
   }) as HTMLInputElement;
   dirInput.value = s.zotero_data_dir || "";
+  let triggerCollectionsReload:
+    ((hint?: string, force?: boolean) => Promise<number>) | null = null;
   const commitDir = (next: string) => {
     const prev = s.zotero_data_dir || "";
     const trimmed = next.trim();
     void persistConfigField(host, "zotero_data_dir", trimmed, dirStatus, () => {
       dirInput.value = prev;
     }).then((ok) => {
-      if (ok) host.rescanZotero();
+      if (ok) {
+        invalidateV21ClientCaches(host.getClient(), "zotero");
+        host.rescanZotero();
+        void triggerCollectionsReload?.(trimmed || undefined, true);
+      }
     });
   };
   dirInput.addEventListener("change", () => commitDir(dirInput.value));
@@ -1476,16 +1851,94 @@ export function renderV21ZoteroTab(
     cls: "pf-set-btn is-ghost",
     text: isZh ? "重扫" : "Rescan",
     attr: { type: "button", "data-pf-testid": "v21-zotero-rescan" },
-  });
+  }) as HTMLButtonElement;
   rescanBtn.addEventListener("click", () => {
-    host.rescanZotero();
-    host.refresh();
+    const typedDir = dirInput.value.trim();
+    if (typedDir !== (s.zotero_data_dir || "").trim()) {
+      s.zotero_data_dir = typedDir;
+      void host.saveSettings();
+    }
+    const cli = host.getClient();
+    invalidateV21ClientCaches(cli, "zotero");
+    rescanBtn.disabled = true;
+    setInlineStatus(dirStatus, "idle", isZh ? "探测中…" : "Scanning…", true);
+    if (!cli || typeof cli.zoteroDetect !== "function") {
+      host.rescanZotero();
+    }
+    void (async () => {
+      try {
+        let hintDir = typedDir || undefined;
+        let detectedTotal = 0;
+        let detectedFound = false;
+        let detectedCols: V21ZoteroCollectionItem[] = [];
+        if (cli && typeof cli.zoteroDetect === "function") {
+          const det = await cli.zoteroDetect(hintDir).catch(() => null);
+          if (det?.found) {
+            detectedFound = true;
+            if (det.zotero_dir && !typedDir) {
+              hintDir = det.zotero_dir;
+              dirInput.value = det.zotero_dir;
+              s.zotero_data_dir = det.zotero_dir;
+              await host.saveSettings();
+            }
+            if (typeof det.total_papers === "number") {
+              detectedTotal = det.total_papers;
+            }
+            if (Array.isArray(det.collections) && det.collections.length > 0) {
+              detectedCols = det.collections.map((c) => ({
+                key: String(c.key || c.name || ""),
+                name: String(c.name || ""),
+                item_count: c.item_count,
+                count: c.item_count,
+                top_level: c.top_level,
+              }));
+            }
+          }
+        }
+        const reloadedCount = triggerCollectionsReload
+          ? await triggerCollectionsReload(hintDir, true)
+          : detectedCols.length;
+        if (reloadedCount === 0 && detectedCols.length > 0) {
+          host.recordDetectedCollections?.(hintDir, detectedCols);
+        }
+        if (!dirStatus.isConnected) return;
+        const count = Math.max(reloadedCount, detectedCols.length);
+        if (detectedFound || count > 0) {
+          setInlineStatus(
+            dirStatus,
+            "ok",
+            isZh
+              ? count > 0
+                ? `已检测到 ${count} 个集合${detectedTotal > 0 ? ` · ${detectedTotal} 篇` : ""}`
+                : `已检测到 Zotero${detectedTotal > 0 ? ` · ${detectedTotal} 篇` : ""}`
+              : count > 0
+                ? `${count} collections${detectedTotal > 0 ? ` · ${detectedTotal} papers` : ""}`
+                : `Zotero detected${detectedTotal > 0 ? ` · ${detectedTotal} papers` : ""}`
+          );
+        } else {
+          setInlineStatus(
+            dirStatus,
+            "warn",
+            isZh ? "未检测到 Zotero 数据库" : "No Zotero DB detected"
+          );
+        }
+      } catch (err) {
+        if (!dirStatus.isConnected) return;
+        setInlineStatus(
+          dirStatus,
+          "err",
+          err instanceof Error ? err.message : String(err)
+        );
+      } finally {
+        rescanBtn.disabled = false;
+      }
+    })();
   });
 
   // zotero_source_mode
   const modeRow = createRow(srcSec, {
     label: isZh ? "读取模式" : "Source mode",
-    desc: isZh ? "推荐 SQLite 只读直读" : "Read-only SQLite recommended",
+    desc: isZh ? "本地直读（免插件）" : "Direct local read",
     field: "zotero_source_mode",
   });
   const modeStatus = el(modeRow.ctrl, "span", { cls: "pf-set-inline-status" });
@@ -1494,7 +1947,7 @@ export function renderV21ZoteroTab(
   const modeSeg = createSegmentedControl<ZoteroSourceModeId>(
     modeRow.ctrl,
     [
-      { value: "sqlite", label: "SQLite" },
+      { value: "sqlite", label: isZh ? "本地直读" : "Direct Read" },
       { value: "bbt", label: isZh ? "JSON 导出" : "JSON Export" },
     ],
     curSourceMode,
@@ -1572,9 +2025,10 @@ export function renderV21ZoteroTab(
         return;
       }
       const selected = new Set(
-        Array.isArray(s.zotero_selected_collections)
+        (Array.isArray(s.zotero_selected_collections)
           ? s.zotero_selected_collections
           : []
+        ).filter((k) => k !== "*")
       );
       for (const col of filtered) {
         const fullPath = (col.path || col.name || "").trim();
@@ -1611,8 +2065,10 @@ export function renderV21ZoteroTab(
           });
         }
         cb.addEventListener("change", () => {
-          if (cb.checked) selected.add(col.key);
-          else {
+          if (cb.checked) {
+            selected.delete("*");
+            selected.add(col.key);
+          } else {
             selected.delete(col.key);
             selected.delete(col.name);
           }
@@ -1631,38 +2087,29 @@ export function renderV21ZoteroTab(
       renderCols(allCols, colFilterInput.value);
     });
 
-    renderCols(host.getCachedCollections());
-    const cli = host.getClient();
-    if (cli && typeof cli.nativeZoteroCollections === "function") {
-      void cli
-        .nativeZoteroCollections(s.zotero_data_dir || undefined)
-        .then((res) => {
-          if (!listWrap.isConnected || !res?.collections?.length) return;
-          const mapped: V21ZoteroCollectionItem[] = res.collections.map((c) => {
-            const rec = c as {
-              key?: string;
-              name?: string;
-              path?: string;
-              parent_key?: string;
-              item_count?: number;
-              paper_count?: number;
-              count?: number;
-              top_level?: boolean;
-            };
-            const cnt = rec.item_count ?? rec.paper_count ?? rec.count;
-            return {
-              key: String(rec.key || rec.name || ""),
-              name: String(rec.name || rec.path || ""),
-              path: rec.path ? String(rec.path) : undefined,
-              parent_key: rec.parent_key ? String(rec.parent_key) : undefined,
-              item_count: typeof cnt === "number" ? cnt : undefined,
-              count: typeof cnt === "number" ? cnt : undefined,
-              top_level: rec.top_level,
-            };
-          });
-          renderCols(mapped, colFilterInput.value);
-        })
-        .catch(() => undefined);
+    const cachedCols = host.getCachedCollections();
+    renderCols(cachedCols);
+    const loadCollections = async (
+      hintDir?: string,
+      force = false
+    ): Promise<number> => {
+      const cli = host.getClient();
+      if (!cli || typeof cli.nativeZoteroCollections !== "function") return 0;
+      const targetDir = hintDir ?? (s.zotero_data_dir || undefined);
+      const mapped = await fetchZoteroCollectionsCached(cli, targetDir, force);
+      if (!listWrap.isConnected || mapped.length === 0) return 0;
+      host.recordDetectedCollections?.(targetDir, mapped);
+      renderCols(mapped, colFilterInput.value);
+      return mapped.length;
+    };
+    triggerCollectionsReload = loadCollections;
+    const curDirTrimmed = (s.zotero_data_dir || "").trim();
+    const cachedDirTrimmed = (host.getCachedCollectionsDir?.() || "").trim();
+    const hasFreshHostCols =
+      cachedCols.length > 0 &&
+      (!curDirTrimmed || cachedDirTrimmed === curDirTrimmed);
+    if (!hasFreshHostCols) {
+      void loadCollections(undefined, false);
     }
 
     // domain_mode
@@ -1768,18 +2215,64 @@ export function renderV21ZoteroTab(
       ? "保存设置并增量同步 Zotero"
       : "Apply settings & run incremental sync",
   });
+  const syncState = host.getLibrarySyncState?.();
+  const isSyncRunning = syncState?.operation === "running";
   const saveSyncBtn = el(actRow.ctrl, "button", {
     cls: "pf-set-btn is-primary",
-    text: isZh ? "保存并同步" : "Save & Sync",
+    text: isSyncRunning
+      ? isZh
+        ? "同步中…"
+        : "Syncing…"
+      : isZh
+        ? "保存并同步"
+        : "Save & Sync",
     attr: { type: "button", "data-pf-testid": "v21-zotero-save-sync" },
-  });
-  saveSyncBtn.addEventListener("click", () => host.applyLibraryAndSync());
+  }) as HTMLButtonElement;
+  saveSyncBtn.disabled = isSyncRunning;
   const syncNowBtn = el(actRow.ctrl, "button", {
     cls: "pf-set-btn",
     text: isZh ? "立即同步" : "Sync now",
     attr: { type: "button", "data-pf-testid": "v21-zotero-sync-now" },
+  }) as HTMLButtonElement;
+  syncNowBtn.disabled = isSyncRunning;
+  const syncStatus = el(actRow.ctrl, "span", {
+    cls: "pf-set-inline-status",
+    attr: {
+      role: "status",
+      "aria-live": "polite",
+      "data-pf-testid": "v21-zotero-sync-status",
+    },
   });
-  syncNowBtn.addEventListener("click", () => host.runManualSync());
+  if (syncState) {
+    if (syncState.operation === "running") {
+      setInlineStatus(
+        syncStatus,
+        "idle",
+        syncState.feedback || (isZh ? "正在同步…" : "Syncing…"),
+        true
+      );
+    } else if (syncState.operation === "failed") {
+      const msg =
+        [syncState.feedback, syncState.detail].filter(Boolean).join(" · ") ||
+        (isZh ? "同步失败，请检查 Zotero 目录" : "Sync failed");
+      setInlineStatus(syncStatus, "err", msg);
+    } else if (syncState.feedback) {
+      setInlineStatus(syncStatus, "ok", syncState.feedback);
+    }
+  }
+  saveSyncBtn.addEventListener("click", () => {
+    setInlineStatus(
+      syncStatus,
+      "idle",
+      isZh ? "正在保存并同步…" : "Saving & syncing…",
+      true
+    );
+    host.applyLibraryAndSync();
+  });
+  syncNowBtn.addEventListener("click", () => {
+    setInlineStatus(syncStatus, "idle", isZh ? "正在同步…" : "Syncing…", true);
+    host.runManualSync();
+  });
 }
 
 /** Tab 3: 解析与检索 (`ocr_embed`) — STRICTLY SDK-aligned, ZERO ghost switches! */
@@ -1803,202 +2296,304 @@ export function renderV21OcrEmbedTab(
   );
 
   const curOcrRaw = readStringSetting(s, "ocr_provider", "paddleocr");
-  // Keep `native_pdf` only as a silent legacy fallback; never show it in Settings UI.
-  const curOcr: "paddleocr" | "mineru" =
-    curOcrRaw === "mineru" ? "mineru" : "paddleocr";
+  const hasLocalOcrRs =
+    host.getKernelState()?.engine_capabilities?.ocr_rs?.available === true;
+  const curOcr: "native_pdf" | "paddleocr" | "mineru" =
+    curOcrRaw === "mineru"
+      ? "mineru"
+      : curOcrRaw === "native_pdf" && hasLocalOcrRs
+        ? "native_pdf"
+        : "paddleocr";
 
   const provRow = createRow(ocrSec, {
     label: isZh ? "OCR 解析引擎" : "OCR provider",
+    desc: hasLocalOcrRs
+      ? isZh
+        ? "本地离线支持原生 PDF 文本/版面提取（免密钥）；扫描件与复杂公式可选 PaddleOCR / MinerU"
+        : "Local offline extracts native PDF text/layout (no key); use PaddleOCR / MinerU for scans or formulas"
+      : undefined,
     field: "ocr_provider",
   });
   const provStatus = el(provRow.ctrl, "span", { cls: "pf-set-inline-status" });
-  const provSeg = createSegmentedControl<"paddleocr" | "mineru">(
-    provRow.ctrl,
-    [
-      {
-        value: "paddleocr",
-        label: "PaddleOCR",
-        testId: "v21-ocr-provider-paddleocr",
-      },
-      { value: "mineru", label: "MinerU", testId: "v21-ocr-provider-mineru" },
-    ],
-    curOcr,
-    (next) => {
-      provSeg.setActive(next);
-      void persistConfigField(host, "ocr_provider", next, provStatus, () =>
-        provSeg.setActive(curOcr)
-      ).then((ok) => {
-        if (ok) host.refresh();
-      });
+  const ocrProviderOptions: {
+    value: "native_pdf" | "paddleocr" | "mineru";
+    label: string;
+    testId: string;
+  }[] = [
+    ...(hasLocalOcrRs
+      ? [
+          {
+            value: "native_pdf" as const,
+            label: isZh ? "本地离线（免密钥）" : "Local offline (no key)",
+            testId: "v21-ocr-provider-native_pdf",
+          },
+        ]
+      : []),
+    {
+      value: "paddleocr",
+      label: "PaddleOCR",
+      testId: "v21-ocr-provider-paddleocr",
     },
+    { value: "mineru", label: "MinerU", testId: "v21-ocr-provider-mineru" },
+  ];
+  const selectOcrProvider = (next: "native_pdf" | "paddleocr" | "mineru") => {
+    provSeg.setActive(next);
+    void persistConfigField(host, "ocr_provider", next, provStatus, () =>
+      provSeg.setActive(curOcr)
+    ).then((ok) => {
+      if (ok) host.refresh();
+    });
+  };
+  const provSeg = createSegmentedControl<"native_pdf" | "paddleocr" | "mineru">(
+    provRow.ctrl,
+    ocrProviderOptions,
+    curOcr,
+    selectOcrProvider,
     isZh ? "OCR 解析引擎" : "OCR provider",
     "v21-ocr-provider-seg"
   );
 
-  // Unified API key row (PaddleOCR / MinerU)
-  renderKeyringSecretRow(ocrSec, host, {
-    kind: "ocr",
-    label:
-      curOcr === "mineru"
-        ? isZh
-          ? "MinerU API 密钥"
-          : "MinerU API Key"
-        : isZh
-          ? "PaddleOCR API 密钥"
-          : "PaddleOCR API Key",
-    configuredFlag: "_paddleocr_configured",
-    placeholderUnset:
-      curOcr === "mineru"
-        ? isZh
-          ? "输入 MinerU Token…"
-          : "Enter MinerU token…"
-        : isZh
-          ? "输入 PaddleOCR API Key…"
-          : "Enter PaddleOCR API key…",
-    testIdPrefix: "v21-ocr-key",
-    keyUrl: curOcr === "mineru" ? KEY_URLS.mineru : KEY_URLS.paddleocr,
-    onTest: (slot, inputVal) =>
-      runProviderProbe(host, slot, {
-        service: "ocr",
-        provider: curOcr,
-        baseUrl:
-          curOcr === "paddleocr" ? s.paddleocr_job_url || undefined : undefined,
-        model:
-          curOcr === "paddleocr" ? s.paddleocr_model || undefined : undefined,
-        apiKey: inputVal || undefined,
-        fallback: async () => {
-          const cli = host.getClient();
-          if (!cli || typeof cli.ocrTestConnection !== "function") return false;
-          try {
-            const res = await cli.ocrTestConnection();
-            if (res?.passed) {
-              setInlineStatus(slot, "ok", isZh ? "已连通" : "Connected");
-            } else {
+  // If kernelState was not cached yet on cold open to Tab 3, detect ocr_rs
+  // asynchronously and mount the local offline option in-place without wiping
+  // active inline status slots.
+  if (!hasLocalOcrRs) {
+    const cli = host.getClient();
+    if (cli && typeof cli.kernelState === "function") {
+      void fetchKernelStateCached(cli)
+        .then((nextKs) => {
+          if (!provSeg.root.isConnected || !nextKs) return;
+          host.setKernelState?.(nextKs);
+          if (nextKs.engine_capabilities?.ocr_rs?.available !== true) return;
+          if (
+            provSeg.root.querySelector(
+              '[data-pf-testid="v21-ocr-provider-native_pdf"]'
+            )
+          ) {
+            return;
+          }
+          const isNativeActive = curOcrRaw === "native_pdf";
+          const localBtn = provSeg.root.ownerDocument.createElement("button");
+          localBtn.type = "button";
+          localBtn.className = `pf-set-seg-btn${isNativeActive ? " is-active" : ""}`;
+          localBtn.textContent = isZh
+            ? "本地离线（免密钥）"
+            : "Local offline (no key)";
+          localBtn.setAttribute("aria-pressed", String(isNativeActive));
+          localBtn.setAttribute(
+            "data-pf-testid",
+            "v21-ocr-provider-native_pdf"
+          );
+          localBtn.addEventListener("click", () => {
+            for (const b of Array.from(
+              provSeg.root.querySelectorAll("button")
+            )) {
+              const on = b === localBtn;
+              b.classList.toggle("is-active", on);
+              b.setAttribute("aria-pressed", String(on));
+            }
+            void persistConfigField(
+              host,
+              "ocr_provider",
+              "native_pdf",
+              provStatus
+            ).then((ok) => {
+              if (ok) host.refresh();
+            });
+          });
+          provSeg.root.insertBefore(localBtn, provSeg.root.firstChild);
+        })
+        .catch(() => undefined);
+    }
+  }
+
+  if (curOcr === "native_pdf") {
+    const localOcrRow = createRow(ocrSec, {
+      label: isZh ? "本地离线解析（免密钥）" : "Local offline parsing (no key)",
+      desc: isZh
+        ? "使用内置本地解析引擎提取 PDF 文本与版面，零 API 密钥费用；若遇到扫描件 PDF 或复杂公式，可切换至 PaddleOCR 或 MinerU。"
+        : "Extracts PDF text and layout locally with zero API key cost. For scanned PDFs or complex equations, switch to PaddleOCR or MinerU.",
+      testId: "v21-ocr-local-info-row",
+    });
+    const localOcrStatus = el(localOcrRow.ctrl, "span", {
+      cls: "pf-set-inline-status",
+      attr: { "data-pf-testid": "v21-ocr-local-status" },
+    });
+    setInlineStatus(
+      localOcrStatus,
+      "ok",
+      isZh ? "免密钥 · 已就绪" : "No key · Ready"
+    );
+  } else {
+    // Unified API key row (PaddleOCR / MinerU)
+    renderKeyringSecretRow(ocrSec, host, {
+      kind: "ocr",
+      label:
+        curOcr === "mineru"
+          ? isZh
+            ? "MinerU API 密钥"
+            : "MinerU API Key"
+          : isZh
+            ? "PaddleOCR API 密钥"
+            : "PaddleOCR API Key",
+      configuredFlag: "_paddleocr_configured",
+      placeholderUnset:
+        curOcr === "mineru"
+          ? isZh
+            ? "输入 MinerU Token…"
+            : "Enter MinerU token…"
+          : isZh
+            ? "输入 PaddleOCR API Key…"
+            : "Enter PaddleOCR API key…",
+      testIdPrefix: "v21-ocr-key",
+      keyUrl: curOcr === "mineru" ? KEY_URLS.mineru : KEY_URLS.paddleocr,
+      onTest: (slot, inputVal) =>
+        runProviderProbe(host, slot, {
+          service: "ocr",
+          provider: curOcr,
+          baseUrl:
+            curOcr === "paddleocr"
+              ? s.paddleocr_job_url || undefined
+              : undefined,
+          model:
+            curOcr === "paddleocr" ? s.paddleocr_model || undefined : undefined,
+          apiKey: inputVal || undefined,
+          fallback: async () => {
+            const cli = host.getClient();
+            if (!cli || typeof cli.ocrTestConnection !== "function")
+              return false;
+            try {
+              const res = await cli.ocrTestConnection();
+              if (res?.passed) {
+                setInlineStatus(slot, "ok", isZh ? "已连通" : "Connected");
+              } else {
+                applyReactionToSlot(slot, {
+                  stage: "test",
+                  hasInlineSlot: true,
+                  rawMessage:
+                    res?.error ||
+                    res?.fix ||
+                    (isZh ? "连接未通过" : "Test failed"),
+                });
+              }
+              return true;
+            } catch (err) {
               applyReactionToSlot(slot, {
+                code:
+                  String((err as { code?: unknown })?.code ?? "") || undefined,
                 stage: "test",
                 hasInlineSlot: true,
-                rawMessage:
-                  res?.error ||
-                  res?.fix ||
-                  (isZh ? "连接未通过" : "Test failed"),
+                rawMessage: host.formatConnectionError(
+                  String((err as { message?: unknown })?.message ?? err),
+                  "ocr"
+                ),
               });
+              return true;
             }
-            return true;
-          } catch (err) {
-            applyReactionToSlot(slot, {
-              code:
-                String((err as { code?: unknown })?.code ?? "") || undefined,
-              stage: "test",
-              hasInlineSlot: true,
-              rawMessage: host.formatConnectionError(
-                String((err as { message?: unknown })?.message ?? err),
-                "ocr"
-              ),
-            });
-            return true;
-          }
+          },
+        }),
+    });
+
+    // Conditional provider-specific row
+    if (curOcr === "paddleocr") {
+      const modelRow = createRow(ocrSec, {
+        label: isZh ? "PaddleOCR 模型" : "PaddleOCR model",
+        desc: isZh ? "默认 PaddleOCR-VL-1.6" : "Default: PaddleOCR-VL-1.6",
+        field: "paddleocr_model",
+        testId: "v21-paddleocr-model-row",
+      });
+      const mInput = el(modelRow.ctrl, "input", {
+        cls: "pf-set-input is-mono",
+        attr: {
+          type: "text",
+          placeholder: "PaddleOCR-VL-1.6",
+          "data-pf-testid": "v21-paddleocr-model-input",
         },
-      }),
-  });
-
-  // Conditional provider-specific row
-  if (curOcr === "paddleocr") {
-    const modelRow = createRow(ocrSec, {
-      label: isZh ? "PaddleOCR 模型" : "PaddleOCR model",
-      desc: isZh ? "默认 PaddleOCR-VL-1.6" : "Default: PaddleOCR-VL-1.6",
-      field: "paddleocr_model",
-      testId: "v21-paddleocr-model-row",
-    });
-    const mInput = el(modelRow.ctrl, "input", {
-      cls: "pf-set-input is-mono",
-      attr: {
-        type: "text",
-        placeholder: "PaddleOCR-VL-1.6",
-        "data-pf-testid": "v21-paddleocr-model-input",
-      },
-    }) as HTMLInputElement;
-    mInput.value = s.paddleocr_model || "PaddleOCR-VL-1.6";
-    const mStatus = el(modelRow.ctrl, "span", { cls: "pf-set-inline-status" });
-    mInput.addEventListener("change", () => {
-      const prev = s.paddleocr_model || "PaddleOCR-VL-1.6";
-      void persistConfigField(
-        host,
-        "paddleocr_model",
-        mInput.value.trim() || "PaddleOCR-VL-1.6",
-        mStatus,
-        () => {
-          mInput.value = prev;
-        }
-      );
-    });
-
-    const urlDisc = el(ocrSec, "details", {
-      cls: "pf-set-disclosure",
-      attr: { "data-pf-testid": "v21-paddleocr-url-disclosure" },
-    });
-    el(urlDisc, "summary", {
-      text: isZh
-        ? "高级：自定义 PaddleOCR Job URL"
-        : "Advanced: PaddleOCR Job URL",
-    });
-    const urlBody = el(urlDisc, "div", { cls: "pf-set-disclosure-body" });
-    const uRow = createRow(urlBody, {
-      label: isZh ? "自定义 Job URL" : "Custom Job URL",
-      desc: isZh ? "仅自建或代理时修改" : "Self-hosted or proxy only",
-      field: "paddleocr_job_url",
-    });
-    const uInput = el(uRow.ctrl, "input", {
-      cls: "pf-set-input is-mono",
-      attr: {
-        type: "text",
-        placeholder: "https://paddleocr.aistudio-app.com/api/v2/ocr/jobs",
-        "data-pf-testid": "v21-paddleocr-url-input",
-      },
-    }) as HTMLInputElement;
-    uInput.value = s.paddleocr_job_url || "";
-    const uStatus = el(uRow.ctrl, "span", { cls: "pf-set-inline-status" });
-    uInput.addEventListener("change", () => {
-      const prev = s.paddleocr_job_url || "";
-      void persistConfigField(
-        host,
-        "paddleocr_job_url",
-        uInput.value.trim(),
-        uStatus,
-        () => {
-          uInput.value = prev;
-        }
-      );
-    });
-  } else {
-    const modeRaw = readStringSetting(s, "mineru_ocr_mode", "auto");
-    const curMode: MineruOcrModeId =
-      modeRaw === "txt" ? "txt" : modeRaw === "ocr" ? "ocr" : "auto";
-    const mmRow = createRow(ocrSec, {
-      label: isZh ? "MinerU 解析模式" : "MinerU OCR mode",
-      desc: isZh
-        ? "自动、纯文本层或强制 OCR"
-        : "Auto, text layer, or forced OCR",
-      field: "mineru_ocr_mode",
-      testId: "v21-mineru-mode-row",
-    });
-    const mmStatus = el(mmRow.ctrl, "span", { cls: "pf-set-inline-status" });
-    const mmSeg = createSegmentedControl<MineruOcrModeId>(
-      mmRow.ctrl,
-      [
-        { value: "auto", label: isZh ? "自动 (auto)" : "auto" },
-        { value: "txt", label: isZh ? "文本 (txt)" : "txt" },
-        { value: "ocr", label: "ocr" },
-      ],
-      curMode,
-      (next) => {
-        mmSeg.setActive(next);
-        void persistConfigField(host, "mineru_ocr_mode", next, mmStatus, () =>
-          mmSeg.setActive(curMode)
+      }) as HTMLInputElement;
+      mInput.value = s.paddleocr_model || "PaddleOCR-VL-1.6";
+      const mStatus = el(modelRow.ctrl, "span", {
+        cls: "pf-set-inline-status",
+      });
+      mInput.addEventListener("change", () => {
+        const prev = s.paddleocr_model || "PaddleOCR-VL-1.6";
+        void persistConfigField(
+          host,
+          "paddleocr_model",
+          mInput.value.trim() || "PaddleOCR-VL-1.6",
+          mStatus,
+          () => {
+            mInput.value = prev;
+          }
         );
-      },
-      isZh ? "MinerU 解析模式" : "MinerU OCR mode",
-      "v21-mineru-mode-seg"
-    );
+      });
+
+      const urlDisc = el(ocrSec, "details", {
+        cls: "pf-set-disclosure",
+        attr: { "data-pf-testid": "v21-paddleocr-url-disclosure" },
+      });
+      el(urlDisc, "summary", {
+        text: isZh
+          ? "高级：自定义 PaddleOCR Job URL"
+          : "Advanced: PaddleOCR Job URL",
+      });
+      const urlBody = el(urlDisc, "div", { cls: "pf-set-disclosure-body" });
+      const uRow = createRow(urlBody, {
+        label: isZh ? "自定义 Job URL" : "Custom Job URL",
+        desc: isZh ? "仅自建或代理时修改" : "Self-hosted or proxy only",
+        field: "paddleocr_job_url",
+      });
+      const uInput = el(uRow.ctrl, "input", {
+        cls: "pf-set-input is-mono",
+        attr: {
+          type: "text",
+          placeholder: "https://paddleocr.aistudio-app.com/api/v2/ocr/jobs",
+          "data-pf-testid": "v21-paddleocr-url-input",
+        },
+      }) as HTMLInputElement;
+      uInput.value = s.paddleocr_job_url || "";
+      const uStatus = el(uRow.ctrl, "span", { cls: "pf-set-inline-status" });
+      uInput.addEventListener("change", () => {
+        const prev = s.paddleocr_job_url || "";
+        void persistConfigField(
+          host,
+          "paddleocr_job_url",
+          uInput.value.trim(),
+          uStatus,
+          () => {
+            uInput.value = prev;
+          }
+        );
+      });
+    } else {
+      const modeRaw = readStringSetting(s, "mineru_ocr_mode", "auto");
+      const curMode: MineruOcrModeId =
+        modeRaw === "txt" ? "txt" : modeRaw === "ocr" ? "ocr" : "auto";
+      const mmRow = createRow(ocrSec, {
+        label: isZh ? "MinerU 解析模式" : "MinerU OCR mode",
+        desc: isZh
+          ? "自动、纯文本层或强制 OCR"
+          : "Auto, text layer, or forced OCR",
+        field: "mineru_ocr_mode",
+        testId: "v21-mineru-mode-row",
+      });
+      const mmStatus = el(mmRow.ctrl, "span", { cls: "pf-set-inline-status" });
+      const mmSeg = createSegmentedControl<MineruOcrModeId>(
+        mmRow.ctrl,
+        [
+          { value: "auto", label: isZh ? "自动 (auto)" : "auto" },
+          { value: "txt", label: isZh ? "文本 (txt)" : "txt" },
+          { value: "ocr", label: "ocr" },
+        ],
+        curMode,
+        (next) => {
+          mmSeg.setActive(next);
+          void persistConfigField(host, "mineru_ocr_mode", next, mmStatus, () =>
+            mmSeg.setActive(curMode)
+          );
+        },
+        isZh ? "MinerU 解析模式" : "MinerU OCR mode",
+        "v21-mineru-mode-seg"
+      );
+    }
   }
 
   // ── Section 2: Embedding (PaperForge-embed) ──
@@ -2011,10 +2606,19 @@ export function renderV21OcrEmbedTab(
 
   // Unified provider switcher: Local ONNX + remote presets + merged Custom / Ollama
   const rawVecProv = String(s.vector_db_provider_type || "");
+  const curBaseStr = String(s.vector_db_api_base || "");
+  const hasEmbedCompanion =
+    host.getKernelState()?.engine_capabilities?.embed?.available === true;
+  const isUnconfiguredBlankEmbed =
+    !s._vector_db_configured &&
+    !curBaseStr.trim() &&
+    !s.local_embedding_enabled &&
+    !explicitRemoteEmbedSettings.has(s) &&
+    (!rawVecProv || rawVecProv === "openai_sdk");
   const isLocalVec =
     rawVecProv === "onnx_local" ||
-    (!rawVecProv && Boolean(s.local_embedding_enabled));
-  const curBaseStr = String(s.vector_db_api_base || "");
+    (!rawVecProv && Boolean(s.local_embedding_enabled)) ||
+    (isUnconfiguredBlankEmbed && hasEmbedCompanion);
   const matchedEmbedPreset =
     EMBED_PROVIDER_PRESETS.find(
       (p) => p.baseUrl && curBaseStr.startsWith(p.baseUrl)
@@ -2046,6 +2650,7 @@ export function renderV21OcrEmbedTab(
     (next) => {
       vecSeg.setActive(next);
       if (next === "onnx_local") {
+        explicitRemoteEmbedSettings.delete(s);
         void persistConfigField(
           host,
           "vector_db_provider_type",
@@ -2058,6 +2663,7 @@ export function renderV21OcrEmbedTab(
           .then(() => host.refresh());
         return;
       }
+      explicitRemoteEmbedSettings.add(s);
       const preset =
         EMBED_PROVIDER_PRESETS.find((p) => p.id === next) ??
         EMBED_PROVIDER_PRESETS[EMBED_PROVIDER_PRESETS.length - 1];
@@ -2226,6 +2832,7 @@ export function renderV21OcrEmbedTab(
       setInlineStatus(idxStatus, "idle", isZh ? "重建中…" : "Rebuilding…");
       void host.rebuildVectorIndex!()
         .then((res) => {
+          invalidateV21ClientCaches(host.getClient(), "embed");
           setInlineStatus(idxStatus, res.ok ? "ok" : "err", res.message);
         })
         .catch((err) => {
@@ -2241,97 +2848,115 @@ export function renderV21OcrEmbedTab(
     });
   }
 
-  // Hydrate real embed status & latency asynchronously
+  // Hydrate real embed status & latency (cached 3s + strictly sequential, never firing dual RPCs 1ms apart)
   const cli = host.getClient();
   if (cli) {
-    if (
-      isLocalVec &&
-      localStatus &&
-      typeof cli.nativeEmbedStatus === "function"
-    ) {
-      void cli
-        .nativeEmbedStatus()
-        .then((st) => {
-          if (!st || !localStatus?.isConnected) return;
-          if (st.available) {
-            const ms =
-              typeof (st as { latency_ms?: number }).latency_ms === "number"
-                ? ` · ${(st as { latency_ms?: number }).latency_ms} ms`
-                : "";
-            setInlineStatus(
-              localStatus,
-              "ok",
-              `${isZh ? "已就绪" : "Ready"}${ms}`
-            );
-            if (embedInstallBtn) {
-              embedInstallBtn.classList.add("pf-is-hidden");
-              embedInstallBtn.hidden = true;
-            }
-          } else {
-            setInlineStatus(
-              localStatus,
-              "idle",
-              isZh ? "未安装本地模型" : "Not installed"
-            );
-            if (embedInstallBtn) {
-              embedInstallBtn.classList.remove("pf-is-hidden");
-              embedInstallBtn.hidden = false;
-            }
-          }
-        })
-        .catch(() => undefined);
+    const paintLocalEmbed = (st: Record<string, unknown> | null) => {
+      if (!st || !localStatus?.isConnected) return;
+      if (st.available) {
+        const ms =
+          typeof st.latency_ms === "number" ? ` · ${st.latency_ms} ms` : "";
+        setInlineStatus(localStatus, "ok", `${isZh ? "已就绪" : "Ready"}${ms}`);
+        if (embedInstallBtn) {
+          embedInstallBtn.classList.add("pf-is-hidden");
+          embedInstallBtn.hidden = true;
+        }
+      } else {
+        setInlineStatus(
+          localStatus,
+          "idle",
+          isZh ? "未安装本地模型" : "Not installed"
+        );
+        if (embedInstallBtn) {
+          embedInstallBtn.classList.remove("pf-is-hidden");
+          embedInstallBtn.hidden = false;
+        }
+      }
+    };
+    const hasIndexPayload = (st: Record<string, unknown> | null): boolean => {
+      if (!st) return false;
+      return (
+        typeof st.valid_total_chunks === "number" ||
+        typeof st.total_chunks === "number" ||
+        typeof st.vector_count === "number" ||
+        typeof st.indexed_papers === "number" ||
+        typeof st.paper_count_index === "number" ||
+        typeof st.vector_state === "string" ||
+        typeof st.embed_db_exists === "boolean"
+      );
+    };
+    const paintIndexStatus = (st: Record<string, unknown> | null) => {
+      if (!st || !idxStatus.isConnected) return;
+      const cnt =
+        (typeof st.valid_total_chunks === "number"
+          ? st.valid_total_chunks
+          : undefined) ??
+        (typeof st.total_chunks === "number" ? st.total_chunks : undefined) ??
+        (typeof st.vector_count === "number" ? st.vector_count : undefined) ??
+        (typeof st.indexed_papers === "number"
+          ? st.indexed_papers
+          : undefined) ??
+        (typeof st.paper_count_index === "number"
+          ? st.paper_count_index
+          : undefined);
+      if (typeof cnt === "number" && cnt > 0) {
+        setInlineStatus(
+          idxStatus,
+          "ok",
+          isZh ? `已索引 ${cnt} 段` : `${cnt} vectors indexed`
+        );
+      } else if (st.vector_state === "ready" || st.embed_db_exists) {
+        setInlineStatus(idxStatus, "ok", isZh ? "已就绪" : "Ready");
+      } else if (st.vector_state === "stale") {
+        setInlineStatus(
+          idxStatus,
+          "warn",
+          isZh ? "待增量更新" : "Update pending"
+        );
+      } else {
+        setInlineStatus(
+          idxStatus,
+          "idle",
+          isZh ? "索引待建立" : "Ready to index"
+        );
+      }
+    };
+
+    // Frame-0 paint from warm cache if already available
+    const warm = embedStatusCacheByClient.get(cli);
+    if (isLocalVec && warm?.nativeStatus) {
+      paintLocalEmbed(warm.nativeStatus);
+      if (hasIndexPayload(warm.nativeStatus)) {
+        paintIndexStatus(warm.nativeStatus);
+      }
     }
-    if (typeof cli.embedStatus === "function") {
-      void cli
-        .embedStatus()
-        .then((st) => {
-          if (!st || !idxStatus.isConnected) return;
-          const payload = st as {
-            valid_total_chunks?: number;
-            total_chunks?: number;
-            vector_count?: number;
-            indexed_papers?: number;
-            paper_count_index?: number;
-            vector_state?: string;
-            embed_db_exists?: boolean;
-          };
-          const cnt =
-            payload.valid_total_chunks ??
-            payload.total_chunks ??
-            payload.vector_count ??
-            payload.indexed_papers ??
-            payload.paper_count_index;
-          if (typeof cnt === "number" && cnt > 0) {
-            setInlineStatus(
-              idxStatus,
-              "ok",
-              isZh ? `已索引 ${cnt} 段` : `${cnt} vectors indexed`
-            );
-          } else if (
-            payload.vector_state === "ready" ||
-            payload.embed_db_exists
-          ) {
-            setInlineStatus(idxStatus, "ok", isZh ? "已就绪" : "Ready");
-          } else if (payload.vector_state === "stale") {
-            setInlineStatus(
-              idxStatus,
-              "warn",
-              isZh ? "待增量更新" : "Update pending"
-            );
-          } else {
-            setInlineStatus(
-              idxStatus,
-              "idle",
-              isZh ? "索引待建立" : "Ready to index"
-            );
-          }
-        })
-        .catch(() => {
-          if (idxStatus.isConnected) {
-            setInlineStatus(idxStatus, "idle", isZh ? "离线" : "Offline");
-          }
-        });
+    if (warm?.embedStatus) {
+      paintIndexStatus(warm.embedStatus);
     }
+
+    void (async () => {
+      let nativeSt: Record<string, unknown> | null = null;
+      if (
+        isLocalVec &&
+        localStatus &&
+        typeof cli.nativeEmbedStatus === "function"
+      ) {
+        nativeSt = await fetchNativeEmbedStatusCached(cli);
+        paintLocalEmbed(nativeSt);
+        if (hasIndexPayload(nativeSt)) {
+          paintIndexStatus(nativeSt);
+          return;
+        }
+      }
+      if (typeof cli.embedStatus === "function") {
+        const embSt = await fetchEmbedStatusCached(cli);
+        if (embSt) {
+          paintIndexStatus(embSt);
+        } else if (idxStatus.isConnected) {
+          setInlineStatus(idxStatus, "idle", isZh ? "离线" : "Offline");
+        }
+      }
+    })();
   }
 }
 
@@ -2355,10 +2980,10 @@ export function renderV21ReadingTransTab(
   );
 
   const darkRow = createRow(pdfSec, {
-    label: isZh ? "默认 Oklab 暗色阅读" : "Default Oklab dark mode",
+    label: isZh ? "默认护眼暗色阅读" : "Default eye-care dark reading",
     desc: isZh
-      ? "反转纸面背景，保留彩图与 MRI"
-      : "Darkens paper while preserving figures",
+      ? "反转纸面背景，保留插图原色"
+      : "Inverts paper background while preserving figure colors",
     field: "pdf_dark_mode_default",
   });
   const darkToggle = el(darkRow.ctrl, "input", {
@@ -2763,12 +3388,30 @@ export function renderV21FetchTab(
           oa_only: ["仅开放获取", "OA only", "idle"],
         };
       const dRec = d as unknown as Record<string, unknown>;
+      const dDet =
+        dRec.details && typeof dRec.details === "object"
+          ? (dRec.details as Record<string, unknown>)
+          : {};
+      const webvpnState = String(
+        dRec.webvpn_state ?? dDet.webvpn_state ?? ""
+      ).toLowerCase();
+      const institutionEnabled =
+        dRec.institution_enabled === true || dDet.institution_enabled === true;
+      const hasExplicitExpired =
+        typeof dRec.webvpn_expired === "boolean" ||
+        typeof dDet.webvpn_expired === "boolean";
+      const explicitExpired =
+        dRec.webvpn_expired === true || dDet.webvpn_expired === true;
+      const webvpnMissingOrUnconfigured =
+        !explicitExpired &&
+        (webvpnState === "unconfigured" || webvpnState === "missing");
       const webvpnUnconfigured =
-        dRec.webvpn_state === "unconfigured" ||
-        (!d.school_id && dRec.institution_enabled !== true && !d.webvpn_base);
-      const webvpnExpired =
-        !webvpnUnconfigured &&
-        (d.webvpn_valid === false || d.network_mode === "webvpn_expired");
+        webvpnMissingOrUnconfigured ||
+        (!d.school_id && !institutionEnabled && !d.webvpn_base);
+      const webvpnExpired = hasExplicitExpired
+        ? explicitExpired
+        : !webvpnUnconfigured &&
+          (d.webvpn_valid === false || d.network_mode === "webvpn_expired");
       const safeMode =
         webvpnUnconfigured && d.network_mode === "webvpn_expired"
           ? "oa_only"
@@ -2778,14 +3421,20 @@ export function renderV21FetchTab(
           ? ["未安装", "Not installed", "idle"]
           : webvpnExpired
             ? ["WebVPN 已过期", "WebVPN expired", "warn"]
-            : (modeMap[safeMode] ?? ["仅开放获取", "OA only", "idle"]);
+            : webvpnMissingOrUnconfigured
+              ? ["未登录 WebVPN", "WebVPN not logged in", "idle"]
+              : (modeMap[safeMode] ?? ["仅开放获取", "OA only", "idle"]);
       setInlineStatus(netPill, tone, isZh ? lz : le);
       netPill.title = [
         webvpnExpired
           ? isZh
             ? "WebVPN 会话已过期，请点击登录刷新"
             : "WebVPN session expired — re-login required"
-          : "",
+          : webvpnMissingOrUnconfigured
+            ? isZh
+              ? "校外访问时可点击登录 WebVPN"
+              : "Log in to WebVPN below if off-campus"
+            : "",
         d.chrome_path
           ? `Chrome: ${d.chrome_path}`
           : d.chrome_ready
@@ -2842,10 +3491,13 @@ export function renderV21FetchTab(
     }
   };
 
-  const runDiag = () => {
-    setInlineStatus(netPill, "idle", isZh ? "检测中…" : "Checking…");
+  const runDiag = (force = false) => {
+    const cachedDiag = cli ? fetchTabCacheByClient.get(cli)?.diag : undefined;
+    if (force || !cachedDiag) {
+      setInlineStatus(netPill, "idle", isZh ? "检测中…" : "Checking…");
+    }
     if (cli && typeof cli.nativeFetchDiagnostics === "function") {
-      void cli.nativeFetchDiagnostics().then((d) => {
+      void fetchDiagCached(cli, force).then((d) => {
         if (d) paintDiag(d);
         else
           void safeRpcJson<CompanionStatusSnapshot>(
@@ -2860,7 +3512,7 @@ export function renderV21FetchTab(
       ).then((st) => paintDiag(null, st));
     }
   };
-  probeBtn.addEventListener("click", runDiag);
+  probeBtn.addEventListener("click", () => runDiag(true));
 
   // Row 2: School + institution mode + Chrome login
   const schoolRow = createRow(sec, {
@@ -2961,6 +3613,13 @@ export function renderV21FetchTab(
     "auto",
     (mode) => {
       instSeg.setActive(mode);
+      if (cli) {
+        const cached = fetchTabCacheByClient.get(cli);
+        if (cached?.diag) {
+          cached.diag = { ...cached.diag, institution_mode: mode };
+        }
+        invalidateV21ClientCaches(cli, "fetch");
+      }
       void cli?.nativeFetchConfigure?.({ institution_mode: mode });
     },
     isZh ? "机构访问模式" : "Institution mode",
@@ -2968,6 +3627,17 @@ export function renderV21FetchTab(
   );
   schoolSelect.addEventListener("change", () => {
     const picked = schoolsCache.find((sc) => sc.id === schoolSelect.value);
+    if (cli) {
+      const cached = fetchTabCacheByClient.get(cli);
+      if (cached?.diag) {
+        cached.diag = {
+          ...cached.diag,
+          school_id: picked?.id ?? "",
+          school_name: picked ? picked.chinese_name || picked.name : "",
+        };
+      }
+      invalidateV21ClientCaches(cli, "fetch");
+    }
     void cli?.nativeFetchConfigure?.(
       picked
         ? {
@@ -3180,15 +3850,13 @@ export function renderV21FetchTab(
     });
   }
 
-  const loadSchools = () => {
+  const loadSchools = (force = false) => {
     if (cli && typeof cli.nativeFetchSchools === "function") {
-      void cli
-        .nativeFetchSchools()
-        .then((r) => {
-          if (schoolSelect.isConnected && r?.schools?.length)
-            fillSchools(r.schools);
-        })
-        .catch(() => undefined);
+      void fetchSchoolsCached(cli, force).then((schools) => {
+        if (schoolSelect.isConnected && schools?.length) {
+          fillSchools(schools);
+        }
+      });
     }
   };
   fetchInstallBtn.addEventListener("click", () => {
@@ -3202,9 +3870,10 @@ export function renderV21FetchTab(
       .then((installedPath) => {
         if (!netPill.isConnected) return;
         if (installedPath) {
+          invalidateV21ClientCaches(cli, "fetch");
           setFetchInstallVisible(false);
-          runDiag();
-          loadSchools();
+          runDiag(true);
+          loadSchools(true);
         } else {
           setInlineStatus(netPill, "err", isZh ? "安装失败" : "Install failed");
         }
@@ -3218,22 +3887,38 @@ export function renderV21FetchTab(
       });
   });
 
-  // Hydrate live diagnostics, schools & Zotero collections asynchronously
-  runDiag();
-  loadSchools();
-  if (cli && typeof cli.nativeZoteroCollections === "function") {
-    void cli
-      .nativeZoteroCollections(s.zotero_data_dir || undefined)
-      .then((res) => {
-        if (!colSelect.isConnected || !res?.collections?.length) return;
-        fillCollections(
-          res.collections.map((c) => ({
-            key: String((c as { key?: string; name?: string }).key || c.name),
-            name: String(c.name),
-          }))
-        );
-      })
-      .catch(() => undefined);
+  // Frame-0 cache seeding: immediately paint last-known schools & diagnostics
+  // (zero 137ms "自定义" / "检测中…" flash), then refresh quietly if >5s old.
+  const cachedFetch = cli ? fetchTabCacheByClient.get(cli) : undefined;
+  if (cachedFetch?.schools?.length) {
+    fillSchools(cachedFetch.schools);
+  }
+  if (cachedFetch?.diag) {
+    paintDiag(cachedFetch.diag);
+  }
+  runDiag(false);
+  loadSchools(false);
+
+  const cachedFetchCols = host.getCachedCollections();
+  const curFetchDirTrimmed = (s.zotero_data_dir || "").trim();
+  const cachedFetchDirTrimmed = (host.getCachedCollectionsDir?.() || "").trim();
+  const hasFreshFetchCols =
+    cachedFetchCols.length > 0 &&
+    (!curFetchDirTrimmed || cachedFetchDirTrimmed === curFetchDirTrimmed);
+  if (
+    !hasFreshFetchCols &&
+    cli &&
+    typeof cli.nativeZoteroCollections === "function"
+  ) {
+    void fetchZoteroCollectionsCached(
+      cli,
+      s.zotero_data_dir || undefined,
+      false
+    ).then((mapped) => {
+      if (!colSelect.isConnected || mapped.length === 0) return;
+      host.recordDetectedCollections?.(s.zotero_data_dir || undefined, mapped);
+      fillCollections(mapped);
+    });
   }
 }
 
@@ -3300,8 +3985,8 @@ export function renderV21KernelStorageTab(
   const compactRow = createRow(stSec, {
     label: isZh ? "数据库与缓存压缩" : "Compact storage & database",
     desc: isZh
-      ? "回收 SQLite 空闲页，不影响笔记"
-      : "Reclaim SQLite free pages safely",
+      ? "压缩索引库并回收闲置空间"
+      : "Compact index database and reclaim unused space",
   });
   const compactStatus = el(compactRow.ctrl, "span", {
     cls: "pf-set-inline-status",

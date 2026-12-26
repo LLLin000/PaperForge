@@ -368,8 +368,7 @@ export default class PaperForgePlugin extends Plugin {
   private _lastSyncTime: string | null = null;
   private _pollTimer: ReturnType<typeof setInterval> | null = null;
   private _lastLocalStatus:
-    | import("./client/paperforge-client").LocalEmbedStatusDto
-    | null = null;
+    import("./client/paperforge-client").LocalEmbedStatusDto | null = null;
   private _embedReadGeneration = 0;
   private _embedProgress = { current: 0, total: 0, key: "" };
   private _embedStderr = "";
@@ -410,8 +409,7 @@ export default class PaperForgePlugin extends Plugin {
   private _snapshotRefreshQueuedPromise: Promise<BaseTableSnapshotDto | null> | null =
     null;
   private _snapshotRefreshQueuedResolve:
-    | ((value: BaseTableSnapshotDto | null) => void)
-    | null = null;
+    ((value: BaseTableSnapshotDto | null) => void) | null = null;
   private _lastBackgroundError: {
     scope: string;
     message: string;
@@ -422,6 +420,8 @@ export default class PaperForgePlugin extends Plugin {
   readonly deepSearchSession = new DeepSearchSessionStore();
   private _agentPresenceInFlight: Promise<AgentPresenceSnapshotDto | null> | null =
     null;
+  private _lastAgentPresenceAt = 0;
+  private _cssChangeRef: unknown = null;
   private _agentSessionsWatcher: fs.FSWatcher | null = null;
   private _agentSessionsDirWatcher: fs.FSWatcher | null = null;
   private _agentSessionsWatchTimer: ReturnType<typeof setTimeout> | null = null;
@@ -832,8 +832,7 @@ export default class PaperForgePlugin extends Plugin {
                 );
               const vb = (
                 this.app?.vault?.adapter as unknown as
-                  | { basePath?: string }
-                  | undefined
+                  { basePath?: string } | undefined
               )?.basePath;
               if (vb && !isConfigHydrated()) {
                 void this._hydrateConfigMirrors(vb).catch((err) =>
@@ -855,8 +854,7 @@ export default class PaperForgePlugin extends Plugin {
         } else if (job.kind === "upgrade.heal") {
           const currentVault = (
             this.app?.vault?.adapter as unknown as
-              | { basePath?: string }
-              | undefined
+              { basePath?: string } | undefined
           )?.basePath;
           if (
             job.vault &&
@@ -1481,8 +1479,7 @@ export default class PaperForgePlugin extends Plugin {
     const cachedWorkspaces = Number(
       (
         this._upgradePlanCache?.census as
-          | { pf_canonical?: { workspaces?: number } }
-          | undefined
+          { pf_canonical?: { workspaces?: number } } | undefined
       )?.pf_canonical?.workspaces ?? 0
     );
     const cachedCleanupCount =
@@ -1720,7 +1717,9 @@ export default class PaperForgePlugin extends Plugin {
 
   /** One user-facing OCR run path for Settings, Dashboard, and commands. */
   async requestOcrRun(
-    scopeOrSkipConfirm: ActionScope | boolean = { kind: "all" }
+    scopeOrSkipConfirm: ActionScope | { kind: "pending" } | boolean = {
+      kind: "all",
+    }
   ): Promise<void> {
     if (this.getClient().isOperationActive()) {
       new Notice(t("ocr_already_running"));
@@ -1728,25 +1727,98 @@ export default class PaperForgePlugin extends Plugin {
     }
     const skipConfirm =
       typeof scopeOrSkipConfirm === "boolean" ? scopeOrSkipConfirm : false;
-    const scope: ActionScope =
+    const rawScope: ActionScope | { kind: "pending" } =
       typeof scopeOrSkipConfirm === "boolean"
         ? { kind: "all" }
         : scopeOrSkipConfirm;
-    if (scope.kind === "papers" && scope.keys?.some((key) => !key.trim())) {
+    if (
+      rawScope.kind === "papers" &&
+      rawScope.keys?.some((key) => !key.trim())
+    ) {
       new Notice(t("ocr_scope_empty"));
       return;
     }
-    const snapshot: ActionScope =
-      scope.kind === "papers"
-        ? {
-            kind: "papers",
-            keys: [
-              ...new Set(
-                (scope.keys ?? []).map((key) => key.trim()).filter(Boolean)
-              ),
-            ],
+    let snapshot: ActionScope;
+    if (rawScope.kind === "pending") {
+      // G-P1-4: Companion Sidebar invokes requestOcrRun({ kind: "pending" }).
+      // Resolve all papers with PDF whose OCR is not yet done (or fall back to
+      // whole-library OCR scope if snapshot/stats are unavailable).
+      const pendingKeys: string[] = [];
+      const seen = new Set<string>();
+      const snapRows = this._baseSnapshotCache?.rows;
+      let inspected = false;
+      if (snapRows && Object.keys(snapRows).length > 0) {
+        inspected = true;
+        for (const [k, row] of Object.entries(snapRows)) {
+          const key = String(row?.zotero_key || k || "").trim();
+          const st = String(row?.ocr_status || "").toLowerCase();
+          if (
+            key &&
+            !seen.has(key) &&
+            row?.has_pdf !== false &&
+            st !== "done" &&
+            st !== "done_degraded" &&
+            st !== "no_pdf"
+          ) {
+            seen.add(key);
+            pendingKeys.push(key);
           }
-        : { kind: scope.kind };
+        }
+      } else {
+        try {
+          const data = await this.getClient().dashboardStats();
+          if (Array.isArray(data?.items)) {
+            inspected = true;
+            for (const item of data.items as Array<{
+              zotero_key?: string;
+              key?: string;
+              has_pdf?: boolean;
+              ocr_status?: string;
+            }>) {
+              const key = String(item?.zotero_key || item?.key || "").trim();
+              const st = String(item?.ocr_status || "").toLowerCase();
+              if (
+                key &&
+                !seen.has(key) &&
+                item?.has_pdf !== false &&
+                st !== "done" &&
+                st !== "done_degraded" &&
+                st !== "no_pdf"
+              ) {
+                seen.add(key);
+                pendingKeys.push(key);
+              }
+            }
+          }
+        } catch {
+          // Fall through to { kind: "all" } when stats cannot be read
+        }
+      }
+      if (pendingKeys.length > 0) {
+        snapshot = { kind: "papers", keys: pendingKeys };
+      } else if (inspected) {
+        new Notice(
+          t("nav_close") === "关闭"
+            ? "当前没有待解析的 PDF 论文。"
+            : "No pending PDF papers to parse.",
+          4000
+        );
+        return;
+      } else {
+        snapshot = { kind: "all" };
+      }
+    } else if (rawScope.kind === "papers") {
+      snapshot = {
+        kind: "papers",
+        keys: [
+          ...new Set(
+            (rawScope.keys ?? []).map((key) => key.trim()).filter(Boolean)
+          ),
+        ],
+      };
+    } else {
+      snapshot = { kind: rawScope.kind };
+    }
     if (
       snapshot.kind !== "all" &&
       (snapshot.kind !== "papers" || !snapshot.keys?.length)
@@ -1756,7 +1828,7 @@ export default class PaperForgePlugin extends Plugin {
     }
     let scopeLabel =
       snapshot.kind === "papers"
-        ? `${t("ocr_scope_papers")} (${snapshot.keys!.length}): ${snapshot.keys!.join(", ")}`
+        ? `${t("ocr_scope_papers")} (${snapshot.keys!.length}): ${snapshot.keys!.slice(0, 8).join(", ")}${snapshot.keys!.length > 8 ? "…" : ""}`
         : "";
     let checkedCount = -1;
     if (snapshot.kind === "all") {
@@ -1845,8 +1917,7 @@ export default class PaperForgePlugin extends Plugin {
           // code.
           const payload = result.payload as Record<string, unknown> | null;
           const payloadError = payload?.error as
-            | { message?: unknown }
-            | undefined;
+            { message?: unknown } | undefined;
           const payloadReason =
             typeof payload?.availability_reason === "string"
               ? payload.availability_reason
@@ -1958,10 +2029,10 @@ export default class PaperForgePlugin extends Plugin {
     ) {
       new Notice(
         t("index_need_ocr_service") ||
-          "请先在设置 → 科研计算服务 中配置文献解析服务 (OCR)",
+          "请先在设置 → 解析与检索 中配置文献解析服务 (OCR)",
         7000
       );
-      this.openSettingsControlCenter();
+      this.openSettingsControlCenter("ocr_embed");
       return;
     }
 
@@ -1989,7 +2060,9 @@ export default class PaperForgePlugin extends Plugin {
         // When all selected papers already have OCR artifacts, trigger native
         // incremental embedding / refresh without duplicating OCR work.
         if (planInfo && planInfo.needs_ocr_keys.length === 0) {
-          await this.getClient().daemonTriggerAutoEmbed?.().catch(() => null);
+          await this.getClient()
+            .daemonTriggerAutoEmbed?.()
+            .catch(() => null);
           this._ocrRunning = false;
           this._indexRunLocal = false;
           this._emitStateChanged();
@@ -2039,8 +2112,7 @@ export default class PaperForgePlugin extends Plugin {
         } else {
           const payload = result.payload as Record<string, unknown> | null;
           const payloadErr = payload?.error as
-            | { message?: unknown }
-            | undefined;
+            { message?: unknown } | undefined;
           const detail =
             (typeof payloadErr?.message === "string"
               ? payloadErr.message
@@ -2056,8 +2128,7 @@ export default class PaperForgePlugin extends Plugin {
         this._emitStateChanged();
         this._refreshSettingTabIfOpen();
         const data = result.payload?.data as
-          | Record<string, unknown>
-          | undefined;
+          Record<string, unknown> | undefined;
         const changed =
           data && typeof data === "object"
             ? Array.isArray(data.changed_keys)
@@ -2101,6 +2172,7 @@ export default class PaperForgePlugin extends Plugin {
         effectLabel: effectSummary,
         confirmLabel: t("base_run_selected_index") || "建立索引",
         cancelLabel: t("maintenance_confirm_cancel"),
+        confirmTone: "primary",
       },
       startIndex
     ).open();
@@ -2116,6 +2188,21 @@ export default class PaperForgePlugin extends Plugin {
     }
     await this.loadSettings();
     this.applyUiThemeMode();
+    const cssWs = (
+      this.app as unknown as {
+        workspace?: { on?: (name: string, cb: () => void) => unknown };
+      }
+    )?.workspace;
+    if (typeof cssWs?.on === "function") {
+      this._cssChangeRef = cssWs.on("css-change", () => {
+        if (typeof document !== "undefined") {
+          this._triggerThemeSwitchGuard(document);
+        }
+        for (const win of Array.from(this._popoutWindows)) {
+          if (!win.closed) this._triggerThemeSwitchGuard(win.document);
+        }
+      });
+    }
     // Diagnostic boundary trace (metadata only; see client/trace.ts).
     setTraceEnabled(this.settings.debug_trace === true);
     setLanguage(this.app, this.settings.language);
@@ -3294,8 +3381,7 @@ export default class PaperForgePlugin extends Plugin {
     );
     const existing = pdfLeaves.find((leaf) => {
       const st = leaf.getViewState().state as
-        | Partial<PdfAnnotatorOpenState>
-        | undefined;
+        Partial<PdfAnnotatorOpenState> | undefined;
       return st?.paperKey === paperKey;
     });
     const reusableSplitPdf =
@@ -3478,8 +3564,7 @@ export default class PaperForgePlugin extends Plugin {
         : [];
     const existingPdfBefore = pdfLeavesBefore.find((leaf) => {
       const st = leaf.getViewState().state as
-        | Partial<PdfAnnotatorOpenState>
-        | undefined;
+        Partial<PdfAnnotatorOpenState> | undefined;
       return st?.paperKey === paperKey;
     });
     const reusablePdfBefore =
@@ -4473,7 +4558,7 @@ export default class PaperForgePlugin extends Plugin {
     progressOnly = false
   ): void {
     this._updateStatusBar();
-    if (!progressOnly) void this.refreshAgentPresence();
+    if (!progressOnly) void this.refreshAgentPresence({ minIntervalMs: 1000 });
     const ws = (
       this.app as unknown as {
         workspace?: { trigger?: (name: string, data?: unknown) => void };
@@ -4494,9 +4579,21 @@ export default class PaperForgePlugin extends Plugin {
     return this._agentPresence;
   }
 
-  refreshAgentPresence(): Promise<AgentPresenceSnapshotDto | null> {
+  refreshAgentPresence(opts?: {
+    minIntervalMs?: number;
+  }): Promise<AgentPresenceSnapshotDto | null> {
     if (this._unloaded) return Promise.resolve(null);
     if (this._agentPresenceInFlight) return this._agentPresenceInFlight;
+    const minIntervalMs = opts?.minIntervalMs ?? 0;
+    const now = Date.now();
+    if (
+      minIntervalMs > 0 &&
+      this._lastAgentPresenceAt > 0 &&
+      now - this._lastAgentPresenceAt < minIntervalMs
+    ) {
+      return Promise.resolve(this._agentPresence);
+    }
+    this._lastAgentPresenceAt = now;
     const vaultBase =
       (this.app?.vault?.adapter as unknown as { basePath?: string } | undefined)
         ?.basePath ?? "";
@@ -4507,6 +4604,7 @@ export default class PaperForgePlugin extends Plugin {
           vaultBase || undefined
         );
         if (this._unloaded) return null;
+        this._lastAgentPresenceAt = Date.now();
         const prevSig = this._agentPresence
           ? JSON.stringify(this._agentPresence)
           : null;
@@ -4812,8 +4910,7 @@ export default class PaperForgePlugin extends Plugin {
       } | null
     )?._capabilityState;
     const savedCapState = this.settings?.capabilityState as
-      | Record<string, ProbeEnvelope>
-      | undefined;
+      Record<string, ProbeEnvelope> | undefined;
     const capState = settingCapState ?? savedCapState;
     const libPaperCount = capState?.library?.details?.paper_count;
     const paperCount = this._baseSnapshotCache?.rows
@@ -5246,8 +5343,7 @@ export default class PaperForgePlugin extends Plugin {
   private _isOrbSidebarLeaf(leaf: WorkspaceLeaf | null | undefined): boolean {
     if (!leaf) return false;
     const ws = this.app?.workspace as unknown as
-      | { leftSplit?: unknown; rightSplit?: unknown }
-      | undefined;
+      { leftSplit?: unknown; rightSplit?: unknown } | undefined;
     const root = (leaf as unknown as { getRoot?: () => unknown }).getRoot?.();
     if (root && (root === ws?.leftSplit || root === ws?.rightSplit)) {
       return true;
@@ -5400,8 +5496,7 @@ export default class PaperForgePlugin extends Plugin {
       const leafFile =
         (
           panelLeaf?.view as
-            | { file?: { path?: string; extension?: string } | null }
-            | undefined
+            { file?: { path?: string; extension?: string } | null } | undefined
         )?.file ?? null;
       const activeFile = panelLeaf ? leafFile : (ws?.getActiveFile?.() ?? null);
       const ext = String(activeFile?.extension ?? "").toLowerCase();
@@ -5418,8 +5513,7 @@ export default class PaperForgePlugin extends Plugin {
         ) as TFile | null;
         const fm = af
           ? (this.app.metadataCache?.getFileCache?.(af)?.frontmatter as
-              | Record<string, unknown>
-              | undefined)
+              Record<string, unknown> | undefined)
           : undefined;
         const fmKey = String(
           fm?.zotero_key ?? fm?.paperforge_key ?? fm?.pf_key ?? ""
@@ -6582,12 +6676,25 @@ export default class PaperForgePlugin extends Plugin {
     const vaultBase =
       (this.app.vault.adapter as unknown as { basePath?: string })?.basePath ??
       "";
-    const cfgBase = vaultBase ? readPathConfig(vaultBase).base_dir : "";
-    const baseDir = (cfgBase || this.settings.base_dir || "").replace(
+    const pathCfg = vaultBase ? readPathConfig(vaultBase) : null;
+    const cfgBase = pathCfg?.base_dir || "";
+    const baseDir = (cfgBase || this.settings.base_dir || "Bases").replace(
       /[\\/]+$/,
       ""
     );
     const preferredPath = baseDir ? `${baseDir}/Literature Hub.base` : "";
+    const openResolvedFile = async (file: TFile): Promise<boolean> => {
+      if (typeof this.app.workspace?.getLeaf === "function") {
+        const leaf = this.app.workspace.getLeaf(false);
+        if (typeof leaf?.openFile === "function") {
+          await leaf.openFile(file);
+          this._syncFloatingOrb(undefined, undefined, leaf);
+          return true;
+        }
+      }
+      await this.app.workspace.openLinkText(file.path, "");
+      return true;
+    };
     const targetFile =
       (preferredPath &&
         this.app.vault.getAbstractFileByPath?.(preferredPath)) ||
@@ -6596,16 +6703,9 @@ export default class PaperForgePlugin extends Plugin {
         ?.find((f) => f.name === "Literature Hub.base") ||
       null;
     if (targetFile) {
-      if (
-        "extension" in targetFile &&
-        typeof this.app.workspace?.getLeaf === "function"
-      ) {
-        const leaf = this.app.workspace.getLeaf(false);
-        if (typeof leaf?.openFile === "function") {
-          await leaf.openFile(targetFile as TFile);
-          this._syncFloatingOrb(undefined, undefined, leaf);
-          return;
-        }
+      if ("extension" in targetFile) {
+        await openResolvedFile(targetFile as TFile);
+        return;
       }
       await this.app.workspace.openLinkText(targetFile.path, "");
       return;
@@ -6617,7 +6717,154 @@ export default class PaperForgePlugin extends Plugin {
           return;
         }
       } catch {
-        // Fall through to dashboard
+        // Fall through to fallback creation / dashboard
+      }
+    }
+
+    // G-P0-1: Fallback creation of Bases/Literature Hub.base when synced notes
+    // or paperforge.json exist, so users are never locked out of Literature Base.
+    if (preferredPath) {
+      const cleanSeg = (v?: string) =>
+        (v || "")
+          .trim()
+          .replace(/\\/g, "/")
+          .replace(/^\/+|\/+$/g, "");
+      const resDir = cleanSeg(
+        pathCfg?.resources_dir || this.settings.resources_dir || "Resources"
+      );
+      const litDir = cleanSeg(
+        pathCfg?.literature_dir || this.settings.literature_dir || "Literature"
+      );
+      let litFolder =
+        !resDir || litDir.includes("/")
+          ? litDir || "Resources/Literature"
+          : `${resDir}/${litDir || "Literature"}`;
+      if (
+        vaultBase &&
+        litDir &&
+        !fs.existsSync(path.join(vaultBase, litFolder)) &&
+        fs.existsSync(path.join(vaultBase, litDir))
+      ) {
+        litFolder = litDir;
+      }
+
+      let hasPaperforgeJson = false;
+      if (vaultBase) {
+        try {
+          hasPaperforgeJson = fs.existsSync(
+            path.join(vaultBase, "paperforge.json")
+          );
+        } catch {
+          hasPaperforgeJson = false;
+        }
+      }
+      const hasSnapshotPapers = Boolean(
+        this._baseSnapshotCache?.rows &&
+        Object.keys(this._baseSnapshotCache.rows).length > 0
+      );
+      const litPrefix = `${litFolder}/`;
+      const hasVaultLitNotes = Boolean(
+        this.app.vault
+          .getMarkdownFiles?.()
+          ?.some((f) => f.path.replace(/\\/g, "/").startsWith(litPrefix))
+      );
+      let hasDiskLitNotes = false;
+      if (
+        !hasPaperforgeJson &&
+        !hasSnapshotPapers &&
+        !hasVaultLitNotes &&
+        vaultBase
+      ) {
+        try {
+          const litAbs = path.join(vaultBase, litFolder);
+          if (fs.existsSync(litAbs)) {
+            const entries = fs.readdirSync(litAbs);
+            hasDiskLitNotes = entries.length > 0;
+          }
+        } catch {
+          hasDiskLitNotes = false;
+        }
+      }
+
+      if (
+        hasPaperforgeJson ||
+        hasSnapshotPapers ||
+        hasVaultLitNotes ||
+        hasDiskLitNotes
+      ) {
+        const escapedFolder = litFolder
+          .replace(/\\/g, "/")
+          .replace(/"/g, '\\"');
+        const canonicalBaseYaml = [
+          "# paperforge-base-schema: 2",
+          "filters:",
+          "  and:",
+          `    - file.inFolder("${escapedFolder}")`,
+          '    - file.ext == "md"',
+          '    - "!zotero_key.isEmpty()"',
+          "properties:",
+          "  zotero_key:",
+          "    displayName: Zotero Key",
+          "  title:",
+          "    displayName: 标题",
+          "  year:",
+          "    displayName: 年份",
+          "  first_author:",
+          "    displayName: 第一作者",
+          "  journal:",
+          "    displayName: 期刊",
+          "  has_pdf:",
+          "    displayName: PDF",
+          "  ocr_status:",
+          "    displayName: 状态",
+          "views:",
+          "  - type: paperforge-table",
+          "    name: 文献库",
+          "    order:",
+          "      - title",
+          "      - first_author",
+          "      - year",
+          "      - journal",
+          "      - ocr_status",
+          "",
+        ].join("\n");
+
+        try {
+          if (typeof this.app.vault.createFolder === "function") {
+            await this.app.vault.createFolder(baseDir).catch(() => undefined);
+          }
+          if (typeof this.app.vault.create === "function") {
+            const created = await this.app.vault.create(
+              preferredPath,
+              canonicalBaseYaml
+            );
+            if (created && "extension" in created) {
+              await openResolvedFile(created as TFile);
+              return;
+            }
+          } else if (typeof this.app.vault.adapter?.write === "function") {
+            const adapterAny = this.app.vault.adapter as unknown as {
+              mkdir?: (p: string) => Promise<void>;
+              write: (p: string, data: string) => Promise<void>;
+            };
+            await adapterAny.mkdir?.(baseDir).catch(() => undefined);
+            await adapterAny.write(preferredPath, canonicalBaseYaml);
+          } else if (vaultBase) {
+            const absBaseFile = path.join(vaultBase, preferredPath);
+            fs.mkdirSync(path.dirname(absBaseFile), { recursive: true });
+            fs.writeFileSync(absBaseFile, canonicalBaseYaml, "utf8");
+          }
+          await this.app.workspace.openLinkText(preferredPath, "");
+          return;
+        } catch {
+          // If creation raced with another writer, try opening existing file
+          const existing =
+            this.app.vault.getAbstractFileByPath?.(preferredPath) ?? null;
+          if (existing && "extension" in existing) {
+            await openResolvedFile(existing as TFile);
+            return;
+          }
+        }
       }
     }
     PaperForgeStatusView.open(this as any);
@@ -6732,7 +6979,7 @@ export default class PaperForgePlugin extends Plugin {
     return null;
   }
 
-  openSettingsControlCenter(): boolean {
+  openSettingsControlCenter(targetTab?: string): boolean {
     const tab = this._settingTab;
     const settingApp = this.app as unknown as {
       setting?: {
@@ -6753,13 +7000,23 @@ export default class PaperForgePlugin extends Plugin {
       new Notice(t("main_settings_nav_unavailable"), 6000);
       return false;
     }
+    const destTab = targetTab?.trim() || "overview";
+    const tabAny = tab as unknown as {
+      activeTab?: string;
+      _setupJourneyDismissedForSession?: boolean;
+      display?: () => void;
+    };
+    tabAny.activeTab = destTab;
+    if (destTab !== "overview") {
+      tabAny._setupJourneyDismissedForSession = true;
+    }
+    // An explicit Control Center open lands on targetTab (default overview),
+    // overriding any previously saved navigation memory.
+    this.settings._navMemory = { destination: destTab };
+    void this.saveSettings();
     // Obsidian 1.14 requirement: openTabById before setting.open()
     const found = openTab("paperforge");
-    (tab as unknown as { activeTab?: string }).activeTab = "overview";
-    // An explicit Control Center open always lands on the overview, even
-    // when the saved navigation points at a deep page.
-    this.settings._navMemory = { destination: "overview" };
-    void this.saveSettings();
+    tabAny.activeTab = destTab;
     openSettings();
     return found !== null && found !== undefined;
   }
@@ -6850,8 +7107,7 @@ export default class PaperForgePlugin extends Plugin {
         } else {
           const payload = result.payload as Record<string, unknown> | null;
           const payloadError = payload?.error as
-            | { message?: unknown }
-            | undefined;
+            { message?: unknown } | undefined;
           const reason =
             typeof payload?.availability_reason === "string"
               ? payload.availability_reason
@@ -7229,8 +7485,32 @@ export default class PaperForgePlugin extends Plugin {
     );
   }
 
+  private _triggerThemeSwitchGuard(doc?: Document | null): void {
+    const targetDoc =
+      doc ?? (typeof document !== "undefined" ? document : null);
+    const body = targetDoc?.body;
+    if (!body?.classList) return;
+    body.classList.add("pf-theme-switching");
+    const clear = () => {
+      body.classList.remove("pf-theme-switching");
+    };
+    const raf =
+      targetDoc?.defaultView?.requestAnimationFrame ??
+      (typeof requestAnimationFrame === "function"
+        ? requestAnimationFrame
+        : null);
+    if (typeof raf === "function") {
+      raf(() => {
+        raf(clear);
+      });
+    } else {
+      setTimeout(clear, 32);
+    }
+  }
+
   applyUiThemeMode(): void {
     if (typeof document !== "undefined") {
+      this._triggerThemeSwitchGuard(document);
       this._applyThemeClassesToDoc(document);
     }
     for (const win of Array.from(this._popoutWindows)) {
@@ -7238,6 +7518,7 @@ export default class PaperForgePlugin extends Plugin {
         this._popoutWindows.delete(win);
         continue;
       }
+      this._triggerThemeSwitchGuard(win.document);
       this._applyThemeClassesToDoc(win.document);
     }
   }
@@ -7245,6 +7526,17 @@ export default class PaperForgePlugin extends Plugin {
   onunload() {
     this._unloaded = true;
     this.vaultStore?.reset();
+    if (this._cssChangeRef) {
+      const cssWs = (
+        this.app as unknown as {
+          workspace?: { offref?: (ref: unknown) => void };
+        }
+      )?.workspace;
+      if (typeof cssWs?.offref === "function") {
+        cssWs.offref(this._cssChangeRef);
+      }
+      this._cssChangeRef = null;
+    }
     if (typeof window !== "undefined") {
       window.removeEventListener("beforeunload", this._onBeforeUnload);
     }
@@ -7287,7 +7579,8 @@ export default class PaperForgePlugin extends Plugin {
         "pf-density-default",
         "pf-density-comfortable",
         "pf-no-glass",
-        "pf-reduce-motion"
+        "pf-reduce-motion",
+        "pf-theme-switching"
       );
     };
     this.layerStack?.clear();

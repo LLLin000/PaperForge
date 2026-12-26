@@ -536,6 +536,7 @@ export class PaperForgePdfView extends ItemView {
   private _pdfJsLib: Awaited<ReturnType<typeof loadPdfJs>> | null = null;
   private _sideBySidePaneEl: HTMLElement | null = null;
   private _surfaceMode: ReaderSurfaceMode = "pdf";
+  private _suppressSurfaceEmit = false;
   private _reconstructHostEl: HTMLElement | null = null;
   private _reconstructReader = new ReconstructReaderController();
   private _reconstructLayout: ReconstructLayoutMode = "zen";
@@ -1134,7 +1135,7 @@ export class PaperForgePdfView extends ItemView {
     }
     this._surfaceMode = mode;
     if (mode === "pdf") {
-      this._reconstructReader.unmount();
+      this._reconstructReader.suspend();
       this._reconstructHostEl?.addClass("pf-is-hidden");
       this._scrollEl?.removeClass("pf-is-hidden");
       if (this._liveTrans.getMode() === "side_by_side") {
@@ -1146,6 +1147,14 @@ export class PaperForgePdfView extends ItemView {
       this._emitReaderStateToCompanion();
       return;
     }
+    if (this._liveTrans.getMode() === "side_by_side") {
+      this._suppressSurfaceEmit = true;
+      try {
+        this._liveTrans.setMode("original");
+      } finally {
+        this._suppressSurfaceEmit = false;
+      }
+    }
     this._scrollEl?.addClass("pf-is-hidden");
     this._sideBySidePaneEl?.addClass("pf-is-hidden");
     this._reconstructHostEl?.removeClass("pf-is-hidden");
@@ -1154,6 +1163,7 @@ export class PaperForgePdfView extends ItemView {
     this._emitTransState();
     this._emitReaderStateToCompanion();
     if (!this._reconstructHostEl || !this._state.paperKey) return;
+    let metaSynced = false;
     await this._reconstructReader.mount(
       this._reconstructHostEl,
       this._state.paperKey,
@@ -1193,16 +1203,22 @@ export class PaperForgePdfView extends ItemView {
           );
         },
         onRenderMeta: (meta) => {
+          const prevLang = this._reconstructLangMode;
           if (!meta.has_translation && this._reconstructLangMode !== "en") {
             this._reconstructLangMode = "en";
           }
-          this._syncChromeState();
-          this._emitTransState();
+          metaSynced = true;
+          if (this._reconstructLangMode !== prevLang) {
+            this._syncChromeState();
+            this._emitTransState();
+          }
         },
       }
     );
-    this._syncChromeState();
-    this._emitTransState();
+    if (!metaSynced) {
+      this._syncChromeState();
+      this._emitTransState();
+    }
   }
 
   public setReconstructLayout(layout: ReconstructLayoutMode): void {
@@ -2840,14 +2856,22 @@ export class PaperForgePdfView extends ItemView {
     });
     fontDecBtn.addEventListener("click", () => {
       const next = this._reconstructReader.adjustFontScale(-0.1);
-      if (this._reconstructFontLabelEl) {
-        this._reconstructFontLabelEl.textContent = `${Math.round(next * 100)}%`;
+      const nextText = `${Math.round(next * 100)}%`;
+      if (
+        this._reconstructFontLabelEl &&
+        this._reconstructFontLabelEl.textContent !== nextText
+      ) {
+        this._reconstructFontLabelEl.textContent = nextText;
       }
     });
     fontIncBtn.addEventListener("click", () => {
       const next = this._reconstructReader.adjustFontScale(0.1);
-      if (this._reconstructFontLabelEl) {
-        this._reconstructFontLabelEl.textContent = `${Math.round(next * 100)}%`;
+      const nextText = `${Math.round(next * 100)}%`;
+      if (
+        this._reconstructFontLabelEl &&
+        this._reconstructFontLabelEl.textContent !== nextText
+      ) {
+        this._reconstructFontLabelEl.textContent = nextText;
       }
     });
 
@@ -4071,6 +4095,7 @@ export class PaperForgePdfView extends ItemView {
       this._liveTrans.setMode("original");
       this._clearVisualSelection();
       this._refreshOverlays();
+      this._syncChromeState();
       this._emitTransState();
       return;
     }
@@ -4078,6 +4103,7 @@ export class PaperForgePdfView extends ItemView {
       this._txHide();
       this._liveTrans.setMode(next);
       this._clearVisualSelection();
+      this._syncChromeState();
       this._emitTransState();
       void this._loadLiveTransPdf().then(() => {
         if (next === "translated") {
@@ -4097,6 +4123,7 @@ export class PaperForgePdfView extends ItemView {
       if (st) this._txHide();
       this._liveTrans.setMode(next);
       this._clearVisualSelection();
+      this._syncChromeState();
       this._emitTransState();
       void this._loadLiveTransPdf().then(() => {
         if (next === "translated") {
@@ -4109,6 +4136,7 @@ export class PaperForgePdfView extends ItemView {
     tx.re = false;
     tx.p = next;
     this._liveTrans.setMode("original");
+    this._syncChromeState();
     this._emitTransState();
     this._txBar();
     if (st.status === "queued" || st.status === "translating") this._txPoll();
@@ -4214,8 +4242,10 @@ export class PaperForgePdfView extends ItemView {
   ): void {
     this._clearHiResTile();
     const tx = this._tx;
-    this._syncChromeState();
-    this._emitTransState();
+    if (!this._suppressSurfaceEmit) {
+      this._syncChromeState();
+      this._emitTransState();
+    }
     if (mode === "side_by_side" && prevMode !== "side_by_side") {
       if (this._preSideBySideSidebarOpen === null) {
         this._preSideBySideSidebarOpen = this._sidebarOpen;
@@ -4226,7 +4256,9 @@ export class PaperForgePdfView extends ItemView {
       }
       if (this._sidebarOpen) {
         this._sidebarOpen = false;
-        this._syncChromeState();
+        if (!this._suppressSurfaceEmit) {
+          this._syncChromeState();
+        }
       }
       const fit = () => {
         if (this._liveTrans.getMode() !== "side_by_side") return;
@@ -4244,7 +4276,9 @@ export class PaperForgePdfView extends ItemView {
       if (this._preSideBySideSidebarOpen !== null) {
         this._sidebarOpen = this._preSideBySideSidebarOpen;
         this._preSideBySideSidebarOpen = null;
-        this._syncChromeState();
+        if (!this._suppressSurfaceEmit) {
+          this._syncChromeState();
+        }
       }
       if (tx.ps !== null) {
         const s = tx.ps;
@@ -4261,7 +4295,9 @@ export class PaperForgePdfView extends ItemView {
     if (mode === "translated" && this._scale >= 1.85) {
       this._scheduleHiResTile(40);
     }
-    this._emitReaderStateToCompanion();
+    if (!this._suppressSurfaceEmit) {
+      this._emitReaderStateToCompanion();
+    }
   }
 
   private async _loadLiveTransPdf(): Promise<boolean> {
@@ -4292,6 +4328,7 @@ export class PaperForgePdfView extends ItemView {
                   has_api_key: true,
                 }),
                 status: "stale",
+                cache_incomplete: true,
                 missing_units: meta.missingUnits,
                 tasks_hit: meta.tasksHit,
                 tasks_total: meta.tasksTotal,
@@ -4409,7 +4446,10 @@ export class PaperForgePdfView extends ItemView {
         0,
         Math.min(100, (this._currentPage / total) * 100)
       ),
-      transMode: this._liveTrans.getMode(),
+      transMode:
+        this._surfaceMode === "reconstruct"
+          ? "original"
+          : this._liveTrans.getMode(),
       annotationCount: this._annotations.length,
       figureCount: this._boardObjects.length,
     };
@@ -4442,8 +4482,9 @@ export class PaperForgePdfView extends ItemView {
       : this._liveTrans.getMode();
     for (const [id, btn] of this._modePillBtns.entries()) {
       const act = id === activePillMode;
-      btn.toggleClass("is-active", act);
+      btn.classList.toggle("is-active", act);
       btn.setAttribute("aria-selected", String(act));
+      btn.setAttribute("aria-pressed", String(act));
     }
     this._pdfNavClusterEl?.classList.toggle("pf-is-hidden", isReconstruct);
     this._pdfZoomClusterEl?.classList.toggle("pf-is-hidden", isReconstruct);
@@ -4457,16 +4498,21 @@ export class PaperForgePdfView extends ItemView {
     );
     for (const [lid, b] of this._reconstructLayoutBtns.entries()) {
       const act = this._reconstructLayout === lid;
-      b.toggleClass("is-active", act);
+      b.classList.toggle("is-active", act);
       b.setAttribute("aria-selected", String(act));
+      b.setAttribute("aria-pressed", String(act));
     }
     for (const [mid, b] of this._reconstructLangBtns.entries()) {
       const act = this._reconstructLangMode === mid;
-      b.toggleClass("is-active", act);
+      b.classList.toggle("is-active", act);
       b.setAttribute("aria-selected", String(act));
+      b.setAttribute("aria-pressed", String(act));
     }
     if (this._reconstructFontLabelEl) {
-      this._reconstructFontLabelEl.textContent = `${Math.round(this._reconstructReader.getFontScale() * 100)}%`;
+      const nextFontLabel = `${Math.round(this._reconstructReader.getFontScale() * 100)}%`;
+      if (this._reconstructFontLabelEl.textContent !== nextFontLabel) {
+        this._reconstructFontLabelEl.textContent = nextFontLabel;
+      }
     }
 
     if (this._markupBarEl) {
@@ -4701,8 +4747,7 @@ export class PaperForgePdfView extends ItemView {
       (totalPx > 12_000_000 && this._hiTileLru.size > 1)
     ) {
       const oldestKey = this._hiTileLru.keys().next().value as
-        | string
-        | undefined;
+        string | undefined;
       if (!oldestKey) break;
       const old = this._hiTileLru.get(oldestKey);
       this._hiTileLru.delete(oldestKey);
@@ -5175,8 +5220,8 @@ export class PaperForgePdfView extends ItemView {
 
       // Fast-path LRU containment hit (<0.5ms, zero PDF.js re-rasterization!)
       let lruHit:
-        | [string, NonNullable<ReturnType<typeof this._hiTileLru.get>>]
-        | null = null;
+        [string, NonNullable<ReturnType<typeof this._hiTileLru.get>>] | null =
+        null;
       for (const entry of this._hiTileLru.entries()) {
         const v = entry[1];
         if (
@@ -5668,17 +5713,6 @@ export class PaperForgePdfView extends ItemView {
     }
     this._pageBaseSizes.clear();
     this._pageImageRects.clear();
-    this._modePillBtns.clear();
-    this._reconstructLayoutBtns.clear();
-    this._reconstructLangBtns.clear();
-    this._pdfRightPdfOnlyEls = [];
-    this._pdfNavClusterEl = null;
-    this._pdfHistoryClusterEl = null;
-    this._pdfZoomClusterEl = null;
-    this._reconstructControlsEl = null;
-    this._reconstructFontLabelEl = null;
-    this._getLayerStack()?.unregister(`${this._layerPrefix}:search`);
-    this._removeFallbackEscListener();
     const availW = (this._scrollEl?.clientWidth || 0) - 16;
     if (
       !this._fitWidth &&

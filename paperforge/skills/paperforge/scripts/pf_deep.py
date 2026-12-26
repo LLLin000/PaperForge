@@ -1697,11 +1697,13 @@ def prepare_deep_reading(vault: Path, zotero_key: str, force: bool = False) -> d
                     domain = entry.get("domain")
                     title = entry.get("title", "")
                     note_hint = entry.get("note_path")
-                    note_analyze = (
-                        _read_frontmatter_bool(Path(note_hint), "analyze")
-                        if isinstance(note_hint, str) and note_hint
-                        else False
-                    )
+                    if isinstance(note_hint, str) and note_hint:
+                        note_path = Path(note_hint)
+                        if not note_path.is_absolute():
+                            note_path = vault / note_path
+                        note_analyze = _read_frontmatter_bool(note_path, "analyze")
+                    else:
+                        note_analyze = False
                     if not entry.get("analyze") and not note_analyze:
                         result["message"] = (
                             f"[ERROR] analyze=False for {zotero_key}. "

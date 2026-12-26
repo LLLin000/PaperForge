@@ -80,6 +80,12 @@ export interface CompanionBinarySpec {
   readonly archiveAssets?: Partial<Record<string, string>>;
   /** Optional sibling asset directories extracted next to the binary (e.g. `["fonts"]`). */
   readonly bundleSubdirs?: readonly string[];
+  /**
+   * Optional sibling files (matched by case-insensitive basename at any archive
+   * depth) extracted atomically directly into `binDir` beside the binary
+   * (e.g. `["libpdfium.so", "libpdfium.dylib", "pdfium.dll"]`).
+   */
+  readonly bundleRootFiles?: readonly string[];
 }
 
 export const MAX_COMPANION_BINARY_BYTES = 64 * 1024 * 1024;
@@ -150,6 +156,7 @@ export const COMPANION_BINARY_SPECS: Readonly<
       "linux-x64": "PaperForge-trans-{tag}-linux-x86_64.zip",
     },
     bundleSubdirs: ["fonts"],
+    bundleRootFiles: ["libpdfium.so", "libpdfium.dylib", "pdfium.dll"],
   },
 };
 
@@ -181,6 +188,42 @@ const defaultLogger: CompanionLogger = (level, message) => {
   }
 };
 
+const _lastCompanionErrors = new Map<CompanionBinaryName, string>();
+
+/**
+ * Return the most recent actionable diagnostic message for a companion binary
+ * install attempt (e.g. unsupported architecture), or `null` when healthy.
+ */
+export function getLastCompanionBinaryError(
+  name: CompanionBinaryName
+): string | null {
+  return _lastCompanionErrors.get(name) ?? null;
+}
+
+/**
+ * Diagnose whether a companion binary has a published release asset for the
+ * given `(platform, arch)`. Returns `null` when supported, or an actionable
+ * `"Unsupported architecture (<platform>-<arch>) for <name>"` message.
+ */
+export function diagnoseCompanionBinaryTarget(
+  name: CompanionBinaryName,
+  platform: NodeJS.Platform = process.platform,
+  arch: string = process.arch,
+  tag?: string
+): string | null {
+  const spec = COMPANION_BINARY_SPECS[name];
+  if (!spec) {
+    return `Unknown companion binary '${String(name)}'`;
+  }
+  if (companionBinaryAssetName(name, platform, arch, tag)) {
+    return null;
+  }
+  const supported = spec.archiveAssets
+    ? Object.keys(spec.archiveAssets).join(", ")
+    : "win32-x64, win32-arm64, darwin-arm64, darwin-x64, linux-x64, linux-arm64";
+  return `Unsupported architecture (${platform}-${arch}) for ${name}. Supported targets: ${supported}.`;
+}
+
 export function companionBinDir(
   home?: string,
   platform: NodeJS.Platform = process.platform
@@ -205,8 +248,8 @@ export function companionBinaryAssetName(
   const triple = nativeDaemonTargetTriple(platform, arch);
   if (!triple) return null;
   const resolvedTriple =
-    platform === "linux" && spec.linuxLibc === "gnu"
-      ? triple.replace(/-musl$/, "-gnu")
+    platform === "linux"
+      ? triple.replace(/-(musl|gnu)$/, `-${spec.linuxLibc ?? "musl"}`)
       : triple;
   const ext = platform === "win32" ? ".exe" : "";
   return `${spec.assetPrefix}-${resolvedTriple}${ext}`;
@@ -537,6 +580,36 @@ function matchBundleSubdirRel(
   return null;
 }
 
+function matchBundleRootFile(
+  cleanPath: string,
+  bundleRootFiles: readonly string[]
+): string | null {
+  if (!bundleRootFiles.length) return null;
+  const base = path.posix.basename(cleanPath);
+  if (!base || base === "." || base === "..") return null;
+  const baseLower = base.toLowerCase();
+  for (const candidate of bundleRootFiles) {
+    if (candidate.toLowerCase() === baseLower) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+function isSharedLibBasename(cleanPath: string): boolean {
+  const lower = path.posix.basename(cleanPath).toLowerCase();
+  return lower.endsWith(".so") || lower.endsWith(".dylib");
+}
+
+function applyExecutablePerms(filePath: string, plat: NodeJS.Platform): void {
+  if (plat === "win32") return;
+  try {
+    fs.chmodSync(filePath, 0o755);
+  } catch {
+    ensureExecutableMode(filePath, plat);
+  }
+}
+
 function readExactFromFd(fd: number, offset: number, length: number): Buffer {
   const buf = Buffer.allocUnsafe(length);
   let read = 0;
@@ -552,8 +625,9 @@ function readExactFromFd(fd: number, offset: number, length: number): Buffer {
 
 /**
  * Pure Node.js `.zip` extractor using fd-based slice reads (bounded RAM,
- * zero `child_process`). Extracts only the target executable and optional
- * `bundleSubdirs` (e.g. `fonts/`) atomically into `binDir`.
+ * zero `child_process`). Extracts only the target executable, optional
+ * `bundleSubdirs` (e.g. `fonts/`), and optional `bundleRootFiles` (e.g.
+ * `libpdfium.so`) atomically into `binDir`.
  */
 function extractCompanionZip(
   archivePath: string,
@@ -561,11 +635,13 @@ function extractCompanionZip(
   destExePath: string,
   bundleSubdirs: readonly string[],
   binDir: string,
-  plat: NodeJS.Platform
+  plat: NodeJS.Platform,
+  bundleRootFiles: readonly string[] = []
 ): string {
   const targetLower = targetExeName.toLowerCase();
   const fd = fs.openSync(archivePath, "r");
   let stagedExeTmp: string | null = null;
+  const extractedRootDepth = new Map<string, number>();
   try {
     const fileSize = fs.fstatSync(fd).size;
     if (fileSize < 22) throw new Error("ZIP archive is truncated");
@@ -622,10 +698,19 @@ function extractCompanionZip(
       const isTargetExe =
         path.posix.basename(clean).toLowerCase() === targetLower &&
         !stagedExeTmp;
-      const bundleMatch = isTargetExe
+      const rootFileMatch = isTargetExe
         ? null
-        : matchBundleSubdirRel(clean, bundleSubdirs);
-      if (!isTargetExe && !bundleMatch) continue;
+        : matchBundleRootFile(clean, bundleRootFiles);
+      const rootDepth = clean.split("/").length;
+      const shouldExtractRoot =
+        rootFileMatch !== null &&
+        (!extractedRootDepth.has(rootFileMatch) ||
+          rootDepth < extractedRootDepth.get(rootFileMatch)!);
+      const bundleMatch =
+        isTargetExe || rootFileMatch
+          ? null
+          : matchBundleSubdirRel(clean, bundleSubdirs);
+      if (!isTargetExe && !shouldExtractRoot && !bundleMatch) continue;
 
       if (uncompSize > MAX_EXTRACTED_FILE_BYTES) {
         throw new Error(`Archive entry ${clean} exceeds maximum allowed size`);
@@ -664,10 +749,30 @@ function extractCompanionZip(
         throw new Error("Archive extraction exceeds total allowed size");
       }
 
+      const preserveExec =
+        plat !== "win32" &&
+        (((extAttrs >>> 16) & 0o111) !== 0 || isSharedLibBasename(clean));
+
       if (isTargetExe) {
         stagedExeTmp = `${destExePath}.${process.pid}.${Date.now()}.tmp`;
         fs.writeFileSync(stagedExeTmp, outBuf, { mode: 0o755 });
-        ensureExecutableMode(stagedExeTmp, plat);
+        applyExecutablePerms(stagedExeTmp, plat);
+      } else if (shouldExtractRoot && rootFileMatch) {
+        const destRoot = path.join(binDir, rootFileMatch);
+        const tmpRoot = `${destRoot}.${process.pid}.${Date.now()}.tmp`;
+        try {
+          fs.writeFileSync(
+            tmpRoot,
+            outBuf,
+            preserveExec ? { mode: 0o755 } : undefined
+          );
+          if (preserveExec) applyExecutablePerms(tmpRoot, plat);
+          fs.renameSync(tmpRoot, destRoot);
+          if (preserveExec) applyExecutablePerms(destRoot, plat);
+          extractedRootDepth.set(rootFileMatch, rootDepth);
+        } finally {
+          unlinkQuiet(tmpRoot);
+        }
       } else if (bundleMatch) {
         const destBundle = path.join(
           binDir,
@@ -677,8 +782,14 @@ function extractCompanionZip(
         fs.mkdirSync(path.dirname(destBundle), { recursive: true });
         const tmpBundle = `${destBundle}.${process.pid}.${Date.now()}.tmp`;
         try {
-          fs.writeFileSync(tmpBundle, outBuf);
+          fs.writeFileSync(
+            tmpBundle,
+            outBuf,
+            preserveExec ? { mode: 0o755 } : undefined
+          );
+          if (preserveExec) applyExecutablePerms(tmpBundle, plat);
           fs.renameSync(tmpBundle, destBundle);
+          if (preserveExec) applyExecutablePerms(destBundle, plat);
         } finally {
           unlinkQuiet(tmpBundle);
         }
@@ -692,7 +803,7 @@ function extractCompanionZip(
     }
     fs.renameSync(stagedExeTmp, destExePath);
     stagedExeTmp = null;
-    ensureExecutableMode(destExePath, plat);
+    applyExecutablePerms(destExePath, plat);
     return destExePath;
   } finally {
     unlinkQuiet(stagedExeTmp);
@@ -718,8 +829,8 @@ function readTarOctal(buf: Buffer, start: number, len: number): number {
 
 /**
  * Pure Node.js streaming `.tar.gz` extractor (bounded RAM, zero
- * `child_process`). Extracts only the target executable and optional
- * `bundleSubdirs` atomically into `binDir`.
+ * `child_process`). Extracts only the target executable, optional
+ * `bundleSubdirs`, and optional `bundleRootFiles` atomically into `binDir`.
  */
 async function extractCompanionTarGz(
   archivePath: string,
@@ -727,12 +838,14 @@ async function extractCompanionTarGz(
   destExePath: string,
   bundleSubdirs: readonly string[],
   binDir: string,
-  plat: NodeJS.Platform
+  plat: NodeJS.Platform,
+  bundleRootFiles: readonly string[] = []
 ): Promise<string> {
   const targetLower = targetExeName.toLowerCase();
   fs.mkdirSync(binDir, { recursive: true });
   let stagedExeTmp: string | null = null;
   let totalExtracted = 0;
+  const extractedRootDepth = new Map<string, number>();
 
   try {
     await new Promise<void>((resolve, reject) => {
@@ -746,6 +859,7 @@ async function extractCompanionTarGz(
       let activeChunks: Buffer[] = [];
       let activeTargetPath = "";
       let activeTmpPath = "";
+      let activePreserveExec = false;
       let pendingLongName: string | null = null;
       let failed = false;
 
@@ -766,7 +880,7 @@ async function extractCompanionTarGz(
           fs.writeFileSync(activeTmpPath, Buffer.concat(activeChunks), {
             mode: 0o755,
           });
-          ensureExecutableMode(activeTmpPath, plat);
+          applyExecutablePerms(activeTmpPath, plat);
           stagedExeTmp = activeTmpPath;
         } else if (
           activeType === "bundle" &&
@@ -775,8 +889,15 @@ async function extractCompanionTarGz(
         ) {
           fs.mkdirSync(path.dirname(activeTargetPath), { recursive: true });
           try {
-            fs.writeFileSync(activeTmpPath, Buffer.concat(activeChunks));
+            fs.writeFileSync(
+              activeTmpPath,
+              Buffer.concat(activeChunks),
+              activePreserveExec ? { mode: 0o755 } : undefined
+            );
+            if (activePreserveExec) applyExecutablePerms(activeTmpPath, plat);
             fs.renameSync(activeTmpPath, activeTargetPath);
+            if (activePreserveExec)
+              applyExecutablePerms(activeTargetPath, plat);
           } finally {
             unlinkQuiet(activeTmpPath);
           }
@@ -785,6 +906,7 @@ async function extractCompanionTarGz(
         activeChunks = [];
         activeTargetPath = "";
         activeTmpPath = "";
+        activePreserveExec = false;
       };
 
       const processBuffer = () => {
@@ -799,6 +921,7 @@ async function extractCompanionTarGz(
             }
             const namePart = readTarString(hdr, 0, 100);
             const prefix = readTarString(hdr, 345, 155);
+            const mode = readTarOctal(hdr, 100, 8);
             const size = readTarOctal(hdr, 124, 12);
             const typeFlag = String.fromCharCode(hdr[156] || 48);
             const fullRaw =
@@ -817,11 +940,20 @@ async function extractCompanionTarGz(
                 Boolean(clean) &&
                 !stagedExeTmp &&
                 path.posix.basename(clean!).toLowerCase() === targetLower;
-              const bundleMatch =
+              const rootFileMatch =
                 clean && !isTargetExe
+                  ? matchBundleRootFile(clean, bundleRootFiles)
+                  : null;
+              const rootDepth = clean ? clean.split("/").length : 0;
+              const shouldExtractRoot =
+                rootFileMatch !== null &&
+                (!extractedRootDepth.has(rootFileMatch) ||
+                  rootDepth < extractedRootDepth.get(rootFileMatch)!);
+              const bundleMatch =
+                clean && !isTargetExe && !rootFileMatch
                   ? matchBundleSubdirRel(clean, bundleSubdirs)
                   : null;
-              if (isTargetExe || bundleMatch) {
+              if (isTargetExe || shouldExtractRoot || bundleMatch) {
                 if (size > MAX_EXTRACTED_FILE_BYTES) {
                   fail(
                     new Error(`Archive entry ${clean} exceeds maximum size`)
@@ -834,9 +966,18 @@ async function extractCompanionTarGz(
                 }
                 totalExtracted += size;
                 activeChunks = [];
+                activePreserveExec =
+                  plat !== "win32" &&
+                  ((mode & 0o111) !== 0 ||
+                    (Boolean(clean) && isSharedLibBasename(clean!)));
                 if (isTargetExe) {
                   activeType = "exe";
                   activeTmpPath = `${destExePath}.${process.pid}.${Date.now()}.tmp`;
+                } else if (shouldExtractRoot && rootFileMatch) {
+                  activeType = "bundle";
+                  activeTargetPath = path.join(binDir, rootFileMatch);
+                  activeTmpPath = `${activeTargetPath}.${process.pid}.${Date.now()}.tmp`;
+                  extractedRootDepth.set(rootFileMatch, rootDepth);
                 } else if (bundleMatch) {
                   activeType = "bundle";
                   activeTargetPath = path.join(
@@ -981,6 +1122,8 @@ export interface EnsureCompanionBinaryOptions {
     maxBytes: number
   ) => Promise<string>;
   logger?: CompanionLogger;
+  /** Optional callback receiving actionable diagnostic messages (e.g. unsupported architecture). */
+  onDiagnostic?: (message: string) => void;
 }
 
 /**
@@ -1000,6 +1143,7 @@ export async function ensureCompanionBinary(
     log("warn", `companion-bins: unknown binary '${String(name)}'`);
     return null;
   }
+  _lastCompanionErrors.delete(name);
 
   if (process.env.PAPERFORGE_DISABLE_COMPANION_DOWNLOAD === "1") {
     return locateCompanionBinary(name, {
@@ -1064,10 +1208,12 @@ export async function ensureCompanionBinary(
   }
 
   if (!assetName || !wantTag) {
-    log(
-      "warn",
-      `companion-bins: unsupported target (${plat}/${arch}) for ${name}`
-    );
+    const diag =
+      diagnoseCompanionBinaryTarget(name, plat, arch, wantTag) ??
+      `Unsupported architecture (${plat}-${arch}) for ${name}`;
+    _lastCompanionErrors.set(name, diag);
+    opts.onDiagnostic?.(diag);
+    log("warn", `companion-bins: ${diag}`);
     return existingCorrupted ? null : existingPath;
   }
 
@@ -1194,6 +1340,7 @@ export async function ensureCompanionBinary(
         }
 
         const bundleSubdirs = spec.bundleSubdirs ?? [];
+        const bundleRootFiles = spec.bundleRootFiles ?? [];
         if (archiveKind === "zip") {
           extractCompanionZip(
             tmpPath,
@@ -1201,7 +1348,8 @@ export async function ensureCompanionBinary(
             destPath,
             bundleSubdirs,
             binDir,
-            plat
+            plat,
+            bundleRootFiles
           );
         } else {
           await extractCompanionTarGz(
@@ -1210,7 +1358,8 @@ export async function ensureCompanionBinary(
             destPath,
             bundleSubdirs,
             binDir,
-            plat
+            plat,
+            bundleRootFiles
           );
         }
         unlinkQuiet(tmpPath);
@@ -1307,6 +1456,36 @@ export async function ensureCompanionBinaryById(
   const name = COMPANION_ID_TO_NAME[id];
   if (!name) return null;
   return ensureCompanionBinary(name, opts);
+}
+
+export interface EnsureCompanionBinaryResult {
+  path: string | null;
+  error?: string;
+}
+
+/**
+ * Structured variant of `ensureCompanionBinary` returning both the installed
+ * binary path and any actionable diagnostic message (such as
+ * `"Unsupported architecture (<platform>-<arch>) for <name>"`).
+ */
+export async function ensureCompanionBinaryDetailed(
+  name: CompanionBinaryName,
+  opts: EnsureCompanionBinaryOptions = {}
+): Promise<EnsureCompanionBinaryResult> {
+  let diag: string | undefined;
+  const binPath = await ensureCompanionBinary(name, {
+    ...opts,
+    onDiagnostic: (msg) => {
+      diag = msg;
+      opts.onDiagnostic?.(msg);
+    },
+  });
+  const recorded = diag ?? getLastCompanionBinaryError(name) ?? undefined;
+  return binPath
+    ? { path: binPath }
+    : recorded
+      ? { path: null, error: recorded }
+      : { path: null };
 }
 
 export interface EnsureAllCompanionBinariesOptions extends Omit<
