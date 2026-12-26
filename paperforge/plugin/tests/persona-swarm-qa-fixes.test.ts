@@ -356,9 +356,9 @@ describe("7-Day Persona Swarm QA Fixes (Plugin UI, PDF, Settings, Companion)", (
     });
   });
 
-  it("PF-P1-02 + CN-10: paperforge-trans pins v0.4.3 and stale .*.tmp sweeper cleans only >1h tmp files", () => {
+  it("PF-P1-02 + CN-10: paperforge-trans pins v0.4.4 and stale .*.tmp sweeper cleans only >1h tmp files", () => {
     expect(COMPANION_BINARY_SPECS["paperforge-trans"].defaultTag).toBe(
-      "v0.4.3"
+      "v0.4.4"
     );
     const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), "pf-sweep-"));
     tmpDirs.push(fakeHome);

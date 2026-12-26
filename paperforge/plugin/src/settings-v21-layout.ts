@@ -303,6 +303,9 @@ export interface V21SettingsHost {
   setActiveTab: (tab: V21SettingsTabId) => void;
   /** Read Zotero collections detected by host cache (fallback when RPC unavailable). */
   getCachedCollections: () => V21ZoteroCollectionItem[];
+  /** Read unified org_ops managed inbox state (pf-inbox / escalated PF-INBOX). */
+  getInboxState?: () =>
+    import("./client/paperforge-client").InboxEngineStateDto | null;
   /** Trigger Zotero directory auto-detect / rescan. */
   rescanZotero: () => void;
   /** Pick folder path via native dialog if supported. */
@@ -1673,7 +1676,7 @@ export function renderKernelStateStrip(
     strip.textContent = "";
     const caps = state?.engine_capabilities;
     const daemonOk = caps?.daemon?.available ?? true;
-    const daemonVer = caps?.daemon?.version || host.version || "2.1.11";
+    const daemonVer = caps?.daemon?.version || host.version || "2.1.12";
     const pyReq = caps?.python_optional?.required === true;
     const ocrOk = caps?.ocr_rs?.available ?? false;
     const embedOk = caps?.embed?.available ?? false;
@@ -2074,12 +2077,52 @@ export function renderV21ZoteroTab(
           }
           const nextArr = Array.from(selected);
           s.zotero_selected_collections = nextArr;
-          void persistConfigField(
-            host,
-            "zotero_selected_collections",
-            nextArr.join(","),
-            colStatus
-          );
+          void (async () => {
+            setInlineStatus(
+              colStatus,
+              "idle",
+              host.isZh ? "保存中…" : "Saving…"
+            );
+            try {
+              const cli = host.getClient();
+              if (cli && typeof cli.configSet === "function") {
+                try {
+                  await cli.configSet(
+                    "zotero_selected_collections",
+                    JSON.stringify(nextArr)
+                  );
+                } catch (cfgErr) {
+                  const msg = String(
+                    (cfgErr as { message?: unknown })?.message ?? cfgErr ?? ""
+                  );
+                  const code = String(
+                    (cfgErr as { code?: unknown })?.code ?? ""
+                  );
+                  const isUninitializedVault =
+                    code === "config.not_found" ||
+                    /paperforge\.json|config\.not_found|not initialized/i.test(
+                      `${code} ${msg}`
+                    );
+                  if (!isUninitializedVault) throw cfgErr;
+                }
+              }
+              s.zotero_selected_collections = nextArr;
+              await host.saveSettings();
+              setInlineStatus(colStatus, "ok", host.isZh ? "已保存" : "Saved");
+            } catch (err) {
+              const code = String((err as { code?: unknown })?.code ?? "");
+              applyReactionToSlot(
+                colStatus,
+                {
+                  code: code || undefined,
+                  stage: "save",
+                  hasInlineSlot: true,
+                  rawMessage: (err as { message?: unknown })?.message ?? err,
+                },
+                host.isZh
+              );
+            }
+          })();
         });
       }
     };
@@ -3367,7 +3410,7 @@ export function renderV21FetchTab(
   };
   const probeBtn = el(netRow.ctrl, "button", {
     cls: "pf-set-btn is-ghost",
-    text: isZh ? "检测" : "Check",
+    text: isZh ? "重新检测" : "Re-check",
     attr: { type: "button", "data-pf-testid": "v21-fetch-diagnostics-btn" },
   }) as HTMLButtonElement;
 
@@ -3471,7 +3514,14 @@ export function renderV21FetchTab(
         if (schoolSelect.querySelector(`option[value="${resolvedId}"]`)) {
           schoolSelect.value = resolvedId;
         }
+      } else {
+        lastSchoolId = "";
+        schoolSelect.value = "";
+        if (d.webvpn_base && !customWebvpnInput.value) {
+          customWebvpnInput.value = d.webvpn_base;
+        }
       }
+      syncCustomWebvpnVisibility();
       if (
         d.institution_mode === "auto" ||
         d.institution_mode === "direct" ||
@@ -3601,6 +3651,14 @@ export function renderV21FetchTab(
     ) {
       schoolSelect.value = resolvedLast;
     }
+    syncCustomWebvpnVisibility();
+  };
+  let customWebvpnRowEl: HTMLElement | null = null;
+  const syncCustomWebvpnVisibility = () => {
+    if (!customWebvpnRowEl) return;
+    const isCustom = !schoolSelect.value && !lastSchoolId;
+    customWebvpnRowEl.classList.toggle("pf-is-hidden", !isCustom);
+    customWebvpnRowEl.hidden = !isCustom;
   };
   fillSchools([]);
   const instSeg = createSegmentedControl<"auto" | "direct" | "webvpn">(
@@ -3627,6 +3685,8 @@ export function renderV21FetchTab(
   );
   schoolSelect.addEventListener("change", () => {
     const picked = schoolsCache.find((sc) => sc.id === schoolSelect.value);
+    lastSchoolId = picked?.id ?? "";
+    syncCustomWebvpnVisibility();
     if (cli) {
       const cached = fetchTabCacheByClient.get(cli);
       if (cached?.diag) {
@@ -3638,16 +3698,19 @@ export function renderV21FetchTab(
       }
       invalidateV21ClientCaches(cli, "fetch");
     }
-    void cli?.nativeFetchConfigure?.(
+    const cfgPromise = cli?.nativeFetchConfigure?.(
       picked
         ? {
             school_id: picked.id,
             school_name: picked.chinese_name || picked.name,
-            webvpn_base: picked.webvpn_base || "",
-            webvpn_kind: picked.kind || "",
           }
         : { school_id: "", school_name: "" }
     );
+    if (cfgPromise) {
+      void cfgPromise.then(() => {
+        if (netPill.isConnected) runDiag(true);
+      });
+    }
   });
   const loginBtn = el(schoolRow.ctrl, "button", {
     cls: "pf-set-btn",
@@ -3660,16 +3723,142 @@ export function renderV21FetchTab(
         : "Opens Chrome for campus/WebVPN SSO; stores encrypted cookies only, never passwords",
     },
   }) as HTMLButtonElement;
+  const loginStatus = el(schoolRow.ctrl, "span", {
+    cls: "pf-set-inline-status",
+    attr: { "data-pf-testid": "v21-fetch-login-status" },
+  });
+  let focusRefreshHandler: (() => void) | null = null;
   loginBtn.addEventListener("click", () => {
     loginBtn.disabled = true;
-    void cli?.nativeFetchLogin?.("webvpn").finally(() => {
+    const p = cli?.nativeFetchLogin?.("webvpn");
+    if (!p) {
       loginBtn.disabled = false;
-    });
+      return;
+    }
+    void p
+      .then(() => {
+        if (!netPill.isConnected) return;
+        setInlineStatus(
+          loginStatus,
+          "idle",
+          isZh
+            ? "已打开 Chrome，登录完成后点「重新检测」刷新状态"
+            : "Chrome opened — click Re-check after signing in"
+        );
+        if (typeof window !== "undefined") {
+          if (focusRefreshHandler) {
+            window.removeEventListener("focus", focusRefreshHandler);
+          }
+          const onFocus = () => {
+            window.removeEventListener("focus", onFocus);
+            if (focusRefreshHandler === onFocus) focusRefreshHandler = null;
+            if (netPill.isConnected) {
+              runDiag(true);
+            }
+          };
+          focusRefreshHandler = onFocus;
+          window.addEventListener("focus", onFocus, { once: true });
+        }
+      })
+      .finally(() => {
+        loginBtn.disabled = false;
+      });
   });
 
-  // Row 3: Default Zotero collection
+  // Row 2b: Custom WebVPN URL (visible only when "自定义" is active)
+  const customWebvpnRow = createRow(sec, {
+    label: isZh ? "自定义 WebVPN 地址" : "Custom WebVPN URL",
+    testId: "v21-fetch-custom-webvpn-row",
+  });
+  customWebvpnRowEl = customWebvpnRow.row;
+  const customWebvpnInput = el(customWebvpnRow.ctrl, "input", {
+    cls: "pf-set-input is-mono",
+    attr: {
+      type: "url",
+      placeholder: "https://webvpn.example.edu.cn",
+      "data-pf-testid": "v21-fetch-custom-webvpn-input",
+    },
+  }) as HTMLInputElement;
+  const customWebvpnStatus = el(customWebvpnRow.ctrl, "span", {
+    cls: "pf-set-inline-status",
+    attr: { "data-pf-testid": "v21-fetch-custom-webvpn-status" },
+  });
+  const customWebvpnSaveBtn = el(customWebvpnRow.ctrl, "button", {
+    cls: "pf-set-btn",
+    text: isZh ? "保存" : "Save",
+    attr: { type: "button", "data-pf-testid": "v21-fetch-custom-webvpn-save" },
+  }) as HTMLButtonElement;
+  customWebvpnSaveBtn.addEventListener("click", () => {
+    const rawUrl = customWebvpnInput.value.trim();
+    if (!rawUrl) {
+      customWebvpnSaveBtn.disabled = true;
+      if (cli) invalidateV21ClientCaches(cli, "fetch");
+      void cli
+        ?.nativeFetchConfigure?.({
+          school_id: "",
+          school_name: "",
+          webvpn_base: "",
+          institution_enabled: false,
+        })
+        .then((res) => {
+          if (!customWebvpnStatus.isConnected) return;
+          setInlineStatus(
+            customWebvpnStatus,
+            res ? "ok" : "err",
+            res ? (isZh ? "已清除" : "Cleared") : isZh ? "保存失败" : "Failed"
+          );
+          if (res && netPill.isConnected) runDiag(true);
+        })
+        .finally(() => {
+          customWebvpnSaveBtn.disabled = false;
+        });
+      return;
+    }
+    let validHttps = false;
+    try {
+      const parsed = new URL(rawUrl);
+      validHttps = parsed.protocol === "https:" && Boolean(parsed.hostname);
+    } catch {
+      validHttps = false;
+    }
+    if (!validHttps) {
+      setInlineStatus(
+        customWebvpnStatus,
+        "warn",
+        isZh ? "请输入有效的 https:// 地址" : "Enter a valid https:// URL"
+      );
+      return;
+    }
+    customWebvpnSaveBtn.disabled = true;
+    if (cli) invalidateV21ClientCaches(cli, "fetch");
+    void cli
+      ?.nativeFetchConfigure?.({
+        school_id: "",
+        school_name: "",
+        webvpn_base: rawUrl,
+        institution_enabled: true,
+      })
+      .then((res) => {
+        if (!customWebvpnStatus.isConnected) return;
+        setInlineStatus(
+          customWebvpnStatus,
+          res ? "ok" : "err",
+          res ? (isZh ? "已保存" : "Saved") : isZh ? "保存失败" : "Failed"
+        );
+        if (res && netPill.isConnected) runDiag(true);
+      })
+      .finally(() => {
+        customWebvpnSaveBtn.disabled = false;
+      });
+  });
+  syncCustomWebvpnVisibility();
+
+  // Row 3: Default Zotero inbox collection
   const colRow = createRow(sec, {
-    label: isZh ? "默认写回集合" : "Default collection",
+    label: isZh ? "Zotero 默认收件夹" : "Zotero default inbox",
+    desc: isZh
+      ? "抓文献默认写入该 Zotero 文件夹，再在 Obsidian 按「我的项目」分类，两边解耦互不影响。"
+      : "Fetched papers land in this Zotero folder by default; organize them into Obsidian Projects independently.",
     field: "fetch_default_collection",
   });
   const colSelect = el(colRow.ctrl, "select", {
@@ -3680,15 +3869,30 @@ export function renderV21FetchTab(
   const curCol = readStringSetting(s, "fetch_default_collection", "");
   const fillCollections = (items: V21ZoteroCollectionItem[]) => {
     colSelect.textContent = "";
+    const inboxSt = host.getInboxState?.();
+    const managedName =
+      inboxSt && !inboxSt.user_override && inboxSt.zotero_name
+        ? inboxSt.zotero_name
+        : "pf-inbox";
+    const escalatedSuffix =
+      inboxSt && !inboxSt.user_override && inboxSt.collision_from
+        ? isZh
+          ? `（已避让同名 ${inboxSt.collision_from}）`
+          : ` (auto-escalated from ${inboxSt.collision_from})`
+        : isZh
+          ? "（默认托管）"
+          : " (managed default)";
     const autoOpt = el(colSelect, "option", {
-      text: isZh ? "自动（PaperForge Inbox）" : "Auto (PaperForge Inbox)",
+      text: `${managedName}${escalatedSuffix}`,
     });
     autoOpt.value = "";
     let seenCur = curCol === "";
     for (const c of items) {
-      const opt = el(colSelect, "option", { text: c.name });
-      opt.value = c.key;
-      if (c.key === curCol || c.name === curCol) {
+      const colVal = (c.path || c.name || "").trim();
+      if (!colVal) continue;
+      const opt = el(colSelect, "option", { text: colVal });
+      opt.value = colVal;
+      if (colVal === curCol || c.name === curCol || c.key === curCol) {
         opt.selected = true;
         seenCur = true;
       }

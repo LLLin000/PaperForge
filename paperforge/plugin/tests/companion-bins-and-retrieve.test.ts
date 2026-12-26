@@ -202,7 +202,7 @@ describe("companion-bins asset naming & install paths", () => {
     });
     expect(COMPANION_BINARY_SPECS["paperforge-ocr-rs"]).toMatchObject({
       repo: "LLLin000/PaperForge-ocr",
-      defaultTag: "v0.2.1",
+      defaultTag: "v0.2.2",
       assetPrefix: "paperforge-ocr-rs",
       stableFilenameBase: "paperforge-ocr-rs",
       linuxLibc: "gnu",
@@ -215,7 +215,7 @@ describe("companion-bins asset naming & install paths", () => {
     });
     expect(COMPANION_BINARY_SPECS["paperforge-trans"]).toMatchObject({
       repo: "LLLin000/PaperForge-trans",
-      defaultTag: "v0.4.3",
+      defaultTag: "v0.4.4",
       checksumFilename: "SHA256SUMS.txt",
       maxBinaryBytes: MAX_COMPANION_ARCHIVE_BYTES,
       bundleSubdirs: ["fonts"],
@@ -240,16 +240,16 @@ describe("companion-bins asset naming & install paths", () => {
     ).toBeNull();
 
     expect(companionBinaryAssetName("paperforge-trans", "win32", "x64")).toBe(
-      "PaperForge-trans-v0.4.3-windows-x86_64.zip"
+      "PaperForge-trans-v0.4.4-windows-x86_64.zip"
     );
     expect(
       companionBinaryAssetName("paperforge-trans", "darwin", "arm64")
-    ).toBe("PaperForge-trans-v0.4.3-macos-aarch64.zip");
+    ).toBe("PaperForge-trans-v0.4.4-macos-aarch64.zip");
     expect(companionBinaryAssetName("paperforge-trans", "darwin", "x64")).toBe(
-      "PaperForge-trans-v0.4.3-macos-x86_64.zip"
+      "PaperForge-trans-v0.4.4-macos-x86_64.zip"
     );
     expect(companionBinaryAssetName("paperforge-trans", "linux", "x64")).toBe(
-      "PaperForge-trans-v0.4.3-linux-x86_64.zip"
+      "PaperForge-trans-v0.4.4-linux-x86_64.zip"
     );
 
     const home = "/tmp/fake-home";

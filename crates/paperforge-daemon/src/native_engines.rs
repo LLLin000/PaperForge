@@ -406,10 +406,28 @@ pub fn handle_native_zotero_discover(params: &Value) -> Value {
 }
 
 /// Read the Zotero collection hierarchy using a lock-free RAII SQLite snapshot.
-pub fn handle_native_zotero_collections(params: &Value) -> Value {
+pub fn handle_native_zotero_collections(params: &Value, vault: Option<&Path>) -> Value {
     let explicit_dir =
         non_empty_str(params, &["zotero_data_dir", "zotero_dir"]).map(PathBuf::from);
-    let zotero_dir = explicit_dir.or_else(env_or_auto_detect_zotero_data_dir);
+    let vault_cfg_dir = if explicit_dir.is_none() {
+        vault.and_then(|v| {
+            crate::config_ops::load_canonical_config(v)
+                .ok()
+                .and_then(|cfg| {
+                    cfg.doc
+                        .get("zotero_data_dir")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(PathBuf::from)
+                })
+        })
+    } else {
+        None
+    };
+    let zotero_dir = explicit_dir
+        .or(vault_cfg_dir)
+        .or_else(env_or_auto_detect_zotero_data_dir);
 
     let Some(dir) = zotero_dir else {
         return pf_err(
@@ -649,9 +667,12 @@ mod tests {
         assert_eq!(disc["data"]["location_status"], "inside_vault");
 
         // Verify collections reads hierarchy via lock-free RAII snapshot and excludes deleted item 3.
-        let cols_resp = handle_native_zotero_collections(&json!({
-            "zotero_data_dir": zot_dir.to_string_lossy()
-        }));
+        let cols_resp = handle_native_zotero_collections(
+            &json!({
+                "zotero_data_dir": zot_dir.to_string_lossy()
+            }),
+            None,
+        );
         assert_eq!(cols_resp["ok"], true, "cols_resp={cols_resp}");
         assert_eq!(cols_resp["data"]["found"], true);
         assert_eq!(cols_resp["data"]["snapshot_mode"], "lock_free_ro");
@@ -683,9 +704,12 @@ mod tests {
         assert_eq!(sub["top_level"], false);
 
         // Missing directory returns structured pf_err.
-        let missing = handle_native_zotero_collections(&json!({
-            "zotero_data_dir": dir.join("missing").to_string_lossy()
-        }));
+        let missing = handle_native_zotero_collections(
+            &json!({
+                "zotero_data_dir": dir.join("missing").to_string_lossy()
+            }),
+            None,
+        );
         assert_eq!(missing["ok"], false);
         assert_eq!(missing["error"]["code"], "ZOTERO_SQLITE_NOT_FOUND");
 

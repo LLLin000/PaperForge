@@ -1,6 +1,24 @@
 {
   "versions": [
     {
+      "version": "2.1.12",
+      "date": "2026-12-26",
+      "title": "统一 pf-inbox 收件箱状态机 · Fetch 抓取与项目文件树联动 · 伴生组件纯 Rust 同步 / Unified pf-inbox State Machine · Fetch & Project Tree Linkage · Zero-Python Companion Sync",
+      "breaking_or_migration": [],
+      "new_features": [
+        "统一 pf-inbox 托管收件箱状态机（并入 paperforge.db 组织引擎与 org-snapshot.json v2）：默认托管 pf-inbox（遇同名自动避让升格至 PF-INBOX / PF-INBOX-2，按不可变 Zotero collectionKey 追踪且支持灾备自动恢复），并在收件箱 Base 中用颜色明确区分已移入未导入 Zotero 子分类的文献 / Unified pf-inbox managed inbox state machine in paperforge.db + org-snapshot.json v2 with collision escalation (pf-inbox -> PF-INBOX), immutable Zotero collectionKey tracking, disaster recovery & out-of-scope move pills",
+        "统一 Obsidian 侧术语为「项目文件树 / 我的项目 / 收件箱 (Inbox)」，打通 WebVPN 高校预设、悬浮球快速抓取、Zotero 集合解耦同步与跨 Base 项目归属联动 / Unified Obsidian terminology to Project Tree & Inbox, wiring WebVPN presets, Floating Orb Fetch, decoupled Zotero sync & cross-Base project organization",
+        "同步伴生 Rust 二进制至 PaperForge-ocr v0.2.2（内置仲裁模型、零 Python）与 PaperForge-trans v0.4.4（纯 Rust、复用 sibling paperforge-ocr-rs、首页版式加固） / Synced companion binaries to PaperForge-ocr v0.2.2 (embedded arbiter, Zero-Python) & PaperForge-trans v0.4.4 (Zero-Python Rust-only, sibling OCR reuse)"
+      ],
+      "fixes": [
+        "修复设置页勾选 Zotero 同步集合持久化、同步后自动刷新 Base 快照、原生 probe lineage 检测、Tab 5 自定义行显隐优先级，以及 Zotero 集合弹层被单元格裁切等问题 / Fixed Tab 2 Zotero collection checkbox persistence, post-sync Base refresh, native probe lineage, Tab 5 visibility specificity & portaled Zotero collection popover",
+        "修复跨平台（Windows/macOS/Linux）不区分大小写文件系统下的托管 .base 文件冲突保护，并将全界面生产包优化至 < 1500 KiB（0 处 i18n 键泄漏） / Hardened cross-OS case-insensitive .base collision safety and kept production bundle under 1500 KiB with zero i18n key leaks"
+      ],
+      "recommended_actions": [
+        "重载 Obsidian，插件将自动更新 paperforge-daemon 2.1.12 与 paperforge-ocr-rs v0.2.2 / paperforge-trans v0.4.4 / Reload Obsidian to auto-update paperforge-daemon 2.1.12, paperforge-ocr-rs v0.2.2 & paperforge-trans v0.4.4"
+      ]
+    },
+    {
       "version": "2.1.11",
       "date": "2026-12-25",
       "title": "零 Python 纯 Rust 内核 · 统一文献整理工作台 · AsterLab C1 工艺 / Zero-Python Rust Core · Literature Organizer · AsterLab C1",

@@ -2334,6 +2334,83 @@ fn derive_maintenance_native(modules: &Map<String, Value>) -> Value {
     env
 }
 
+/// Native `probe lineage --json`: reports orphan residual papers (if any) in
+/// the same envelope shape expected by `checkOrphanState` (`residuals.papers`).
+fn probe_lineage_native(vault: &Path) -> Value {
+    let mut active_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let cfg_doc = load_canonical_config(vault)
+        .map(|c| c.doc)
+        .unwrap_or_default();
+    let engine_dir = resolve_vault_paths(vault, &cfg_doc)
+        .get("engine_dir")
+        .and_then(Value::as_str)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| vault.join(".paperforge"));
+    let lib_path = engine_dir.join("formal-library.json");
+    if let Ok(raw) = fs::read_to_string(&lib_path) {
+        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+            if let Some(items) = val.get("items").and_then(Value::as_object) {
+                for k in items.keys() {
+                    active_keys.insert(k.clone());
+                }
+            } else if let Some(arr) = val.get("papers").and_then(Value::as_array) {
+                for p in arr {
+                    if let Some(k) = p.get("zotero_key").and_then(Value::as_str) {
+                        active_keys.insert(k.to_string());
+                    }
+                }
+            }
+        }
+    }
+    let mut orphans: Vec<Value> = Vec::new();
+    if !active_keys.is_empty() {
+        let ocr_dir = engine_dir.join("ocr");
+        if let Ok(rd) = fs::read_dir(&ocr_dir) {
+            for ent in rd.flatten() {
+                if !ent.path().is_dir() {
+                    continue;
+                }
+                let key = ent.file_name().to_string_lossy().to_string();
+                if !key.is_empty() && !key.starts_with('.') && !active_keys.contains(&key) {
+                    orphans.push(json!({ "key": key, "title": key }));
+                }
+            }
+        }
+    }
+    let severity = if orphans.is_empty() { "ok" } else { "warning" };
+    let state = if orphans.is_empty() { "ready" } else { "needs_action" };
+    let mut env = build_envelope(
+        "lineage",
+        state,
+        severity,
+        if orphans.is_empty() {
+            "library.no_orphans"
+        } else {
+            "library.orphans_present"
+        },
+        if orphans.is_empty() {
+            "No orphaned library artifacts detected."
+        } else {
+            "Orphaned OCR artifacts detected."
+        },
+        state,
+        "core",
+        !orphans.is_empty(),
+        Value::Null,
+        false,
+        None,
+        TTL_LIBRARY,
+        vec![],
+    );
+    if let Some(m) = env.as_object_mut() {
+        m.insert(
+            "residuals".into(),
+            json!({ "papers": orphans }),
+        );
+    }
+    env
+}
+
 // ── Unified CLI dispatcher ─────────────────────────────────────────────────
 
 /// Handle `probe`, `ocr list|test-connection`, and `embed status|test-connection|list-models`
@@ -2438,6 +2515,7 @@ pub fn try_handle_probe_cli(
                 }
                 "installation" => probe_installation_native(python_available),
                 "library" => probe_library_native(vault, last_exit_code),
+                "lineage" => probe_lineage_native(vault),
                 "ocr" => probe_ocr_native(vault),
                 "memory" => probe_memory_native(vault),
                 "help" => probe_help_native(vault),

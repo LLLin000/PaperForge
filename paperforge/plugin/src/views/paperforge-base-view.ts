@@ -70,6 +70,8 @@ export interface PaperForgeBasesHost {
     propName: string,
     value: string
   ) => Promise<void>;
+  setActiveOrgFolderId?: (folderId: string | null) => void;
+  addZoteroCollectionToSyncScope?: (colName: string) => Promise<void> | void;
   _ocrProgress?: { current: number; total: number; key: string };
 }
 
@@ -529,7 +531,7 @@ const DEFAULT_COLUMN_LABEL_KEYS: Record<string, string> = {
 
 function defaultColumnLabel(key: string, isZh = true): string | undefined {
   if (key === "impact_factor") return isZh ? "IF / 分区" : "IF / Q";
-  if (key === "projects") return isZh ? "课题归属" : "Projects";
+  if (key === "projects") return isZh ? "项目归属" : "Projects";
   const i18nKey = DEFAULT_COLUMN_LABEL_KEYS[key];
   return i18nKey ? t(i18nKey) : undefined;
 }
@@ -808,6 +810,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
   plugin: PaperForgeBasesHost;
   private _loadingSnapshot = false;
   private _stateRef: obsidian.EventRef | null = null;
+  private _focusFilterRef: obsidian.EventRef | null = null;
   private _selectedKeys = new Set<string>();
   private _lastSelectedIdx: number | null = null;
   private _focusedRowIdx = -1;
@@ -893,6 +896,11 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     | { kind: "rename"; folderId: string; currentName: string }
     | null = null;
   private _openDockPopover: "move" | "export" | null = null;
+  private _projectFetchBtnEl: HTMLButtonElement | null = null;
+  private _inboxHeaderDetected: boolean | null = null;
+  private _inboxHeaderCheckedPath = "";
+  private _zcolPopoverEl: HTMLElement | null = null;
+  private _zcolPopoverOutsideHandler: ((ev: MouseEvent) => void) | null = null;
   private _fillPdfBusy = false;
   private _memoryCache = new Map<string, PaperMemoryCardDto | null>();
   private _abstractCache = new Map<string, string>();
@@ -1132,10 +1140,79 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     return "default";
   }
 
+  private _isInboxBaseFileSync(): boolean {
+    if (this._inboxHeaderDetected === true) return true;
+    const self = this as unknown as {
+      file?: { path?: string; name?: string };
+      controller?: { file?: { path?: string; name?: string } };
+    };
+    const managedRel =
+      this.plugin
+        .getBaseSnapshotCache?.()
+        ?.inbox_state?.base_rel_path?.trim() ||
+      this.plugin.getBaseSnapshotCache?.()?.inbox_base_path?.trim() ||
+      "";
+    const candidates = [
+      self.file?.path,
+      self.file?.name,
+      self.controller?.file?.path,
+      self.controller?.file?.name,
+      this._resolveActiveBaseFile()?.path,
+    ].filter((v): v is string => typeof v === "string" && v.trim().length > 0);
+    return candidates.some((p) => {
+      const clean = p.trim();
+      if (managedRel && clean === managedRel) return true;
+      return /(?:^|\/)(?:pf-inbox(?:-\d+)?|inbox)\.base$/i.test(clean);
+    });
+  }
+
+  private _probeInboxBaseHeader(): void {
+    if (this._isInboxBaseFileSync()) return;
+    const baseFile = this._resolveActiveBaseFile();
+    const path = baseFile?.path?.trim() || "";
+    if (!baseFile || !path || path === this._inboxHeaderCheckedPath) return;
+    this._inboxHeaderCheckedPath = path;
+    const vault = (this.app ?? this.plugin.app)?.vault as unknown as {
+      cachedRead?: (file: obsidian.TFile) => Promise<string>;
+      read?: (file: obsidian.TFile) => Promise<string>;
+    };
+    const reader = vault?.cachedRead ?? vault?.read;
+    if (typeof reader !== "function") return;
+    void reader
+      .call(vault, baseFile)
+      .then((raw: string) => {
+        const text = String(raw || "");
+        const isInbox =
+          /^#\s*paperforge-managed:\s*__pf_managed_inbox_v1__\b/im.test(text) ||
+          /^#\s*paperforge-base-view:\s*inbox\b/im.test(text);
+        this._inboxHeaderDetected = isInbox;
+        if (!isInbox) return;
+        const cur = this._getFilters();
+        if (!cur.orgFolderId && !cur.collection && !cur.smartView) {
+          this._localFilters = { ...cur, smartView: "uncategorized" };
+          this.plugin.setBaseFilters?.(this._filterKey(), this._localFilters);
+          this._sidebarSig = "";
+          this._scheduleRender();
+        }
+      })
+      .catch(() => {
+        // Ignore read failures on non-vault or mock files
+      });
+  }
+
   private _getFilters(): BaseFilterState {
     if (this._localFilters) return this._localFilters;
     const loaded = this.plugin.getBaseFilters?.(this._filterKey()) ?? {};
-    this._localFilters = { ...loaded };
+    const next: BaseFilterState = { ...loaded };
+    if (
+      !next.orgFolderId &&
+      !next.collection &&
+      !next.smartView &&
+      this._isInboxBaseFileSync()
+    ) {
+      next.smartView = "uncategorized";
+    }
+    this._localFilters = next;
     return this._localFilters;
   }
 
@@ -1158,6 +1235,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     if (!next.smartView || next.smartView === "all") delete next.smartView;
     this._localFilters = next;
     this.plugin.setBaseFilters?.(this._filterKey(), next);
+    this.plugin.setActiveOrgFolderId?.(next.orgFolderId || null);
     this._syncKitFilterStateFromBase(next);
 
     if (opts?.preserveSearchFocus && this._shellMounted && this._filterSlotEl) {
@@ -1339,16 +1417,43 @@ export class PaperForgeBasesView extends RuntimeBasesView {
   onload(): void {
     const app = this.app ?? this.plugin.app;
     const ws = app?.workspace as unknown as {
-      on?: (
-        name: string,
-        cb: (payload?: { changedKeys?: string[] }) => void
-      ) => obsidian.EventRef;
+      on?: (name: string, cb: (payload?: unknown) => void) => obsidian.EventRef;
     };
     if (typeof ws?.on === "function") {
       this._stateRef = ws.on("paperforge:state-changed", (payload) => {
         this._handleStateChanged(payload as StateChangedPayload | undefined);
       });
+      this._focusFilterRef = ws.on(
+        "paperforge:base-focus-filter",
+        (payload) => {
+          const p = payload as
+            { filter?: string; orgFolderId?: string } | undefined;
+          if (!p) return;
+          if (p.filter === "missing_pdf") {
+            this._missingPdfHintDismissed = false;
+            this._updateFilters({
+              smartView: "missing_pdf",
+              orgFolderId: "",
+              collection: "",
+            });
+          } else if (p.filter === "inbox" || p.filter === "uncategorized") {
+            this._updateFilters({
+              smartView: "uncategorized",
+              orgFolderId: "",
+              collection: "",
+            });
+          } else if (p.orgFolderId) {
+            this._updateFilters({
+              orgFolderId: p.orgFolderId,
+              smartView: "all",
+              collection: "",
+            });
+          }
+        }
+      );
     }
+    this._probeInboxBaseHeader();
+    this.plugin.setActiveOrgFolderId?.(this._getFilters().orgFolderId || null);
     if (!this.plugin.getBaseSnapshotCache() && !this._loadingSnapshot) {
       this._loadingSnapshot = true;
       void this.plugin
@@ -1575,6 +1680,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     this._activeResizeCleanup?.();
     this._activeResizeCleanup = null;
     this._closeDockPopover();
+    this._closeZcolPopover();
     this.plugin.layerStack?.unregister("pf-base-filterbar-picker");
     this._sidePeek?.destroy();
     this._sidePeek = null;
@@ -1590,6 +1696,10 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       ws.offref(this._stateRef);
     }
     this._stateRef = null;
+    if (this._focusFilterRef && typeof ws?.offref === "function") {
+      ws.offref(this._focusFilterRef);
+    }
+    this._focusFilterRef = null;
   }
 
   private _scheduleRender(): void {
@@ -2122,7 +2232,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       parentText = parts.length > 1 ? parts.slice(0, -1).join(" / ") : "Zotero";
       currentText = parts[parts.length - 1] || filters.collection;
     } else if (filters.smartView === "uncategorized") {
-      currentText = isZh ? "未归类" : "Uncategorized";
+      currentText = isZh ? "收件箱 (Inbox)" : "Inbox";
     } else if (filters.smartView === "missing_pdf") {
       currentText = isZh ? "缺少 PDF" : "Missing PDF";
     }
@@ -2218,6 +2328,12 @@ export class PaperForgeBasesView extends RuntimeBasesView {
         filters
       );
     }
+    if (this._projectFetchBtnEl) {
+      this._projectFetchBtnEl.classList.toggle(
+        "pf-is-hidden",
+        !filters.orgFolderId
+      );
+    }
     if (this._sidebarExpandBtnEl) {
       this._sidebarExpandBtnEl.style.display = this._sidebarCollapsed
         ? ""
@@ -2307,6 +2423,29 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       cls: "pf-topbar-breadcrumb",
       attr: { "data-pf-testid": "base-breadcrumb" },
     });
+
+    const projFetchBtn = mkEl(left, "button", {
+      cls: `pf-base-project-fetch-btn${filters.orgFolderId ? "" : " pf-is-hidden"}`,
+      text: isZh ? "+ 抓取文献" : "+ Fetch Paper",
+      attr: {
+        type: "button",
+        "data-pf-testid": "base-fetch-into-project",
+        title: isZh
+          ? "抓取新文献并自动归入当前项目文件夹"
+          : "Fetch papers directly into this project folder",
+      },
+    }) as HTMLButtonElement;
+    projFetchBtn.addEventListener("click", () => {
+      const ws = (this.app ?? this.plugin.app)?.workspace as unknown as {
+        trigger?: (name: string, payload?: unknown) => void;
+      };
+      const activeFolderId = this._getFilters().orgFolderId || null;
+      ws?.trigger?.("paperforge:open-orb-tool", {
+        tool: "fetch",
+        orgFolderId: activeFolderId,
+      });
+    });
+    this._projectFetchBtnEl = projFetchBtn;
 
     mkEl(left, "span", { cls: "pf-topbar-vsep" });
 
@@ -2524,8 +2663,8 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     } else {
       this._notifyToast(
         isZh
-          ? `已创建课题「${created.name}」`
-          : `Created folder "${created.name}"`,
+          ? `已创建项目「${created.name}」`
+          : `Created project "${created.name}"`,
         "success"
       );
     }
@@ -2604,8 +2743,8 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     }
     this._notifyToast(
       isZh
-        ? `已删除课题「${folder.name}」（论文笔记不受影响）`
-        : `Deleted folder "${folder.name}" (notes preserved)`,
+        ? `已删除项目「${folder.name}」（论文笔记不受影响）`
+        : `Deleted project "${folder.name}" (notes preserved)`,
       "info"
     );
     this._sidebarSig = "";
@@ -2847,16 +2986,16 @@ export class PaperForgeBasesView extends RuntimeBasesView {
 
     const scroll = mkEl(host, "div", { cls: "pf-org-sidebar-scroll" });
 
-    // Section 1: 我的课题
+    // Section 1: 项目文件树
     const projSec = mkEl(scroll, "section", { cls: "pf-org-section" });
     const projHead = mkEl(projSec, "div", { cls: "pf-org-section-head" });
     mkEl(projHead, "span", {
       cls: "pf-org-section-label",
-      text: isZh ? "我的课题" : "My Projects",
+      text: isZh ? "项目文件树" : "Project Tree",
     });
     const addFolderBtn = createPfIconBtn(projHead, {
       icon: "plus",
-      label: isZh ? "新建课题文件夹" : "New Project Folder",
+      label: isZh ? "新建项目文件夹" : "New Project Folder",
       size: 13,
       testid: "org-create-folder-btn",
     });
@@ -2996,7 +3135,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     ) {
       this._renderInlineFolderInput(
         projSec,
-        isZh ? "新建课题文件夹…" : "New project folder…",
+        isZh ? "新建项目文件夹…" : "New project folder…",
         "",
         (val) => void this._createOrgFolder(val, null)
       );
@@ -3087,13 +3226,14 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       renderZotNodes("", 0);
     }
 
-    // Bottom Smart Views: 全部文献 · 未归类 · 缺少 PDF
+    // Bottom Smart Views: 全部文献 · 收件箱 (Inbox) · 缺少 PDF
     const footer = mkEl(host, "div", { cls: "pf-org-sidebar-footer" });
     const addSmart = (
       id: "all" | "uncategorized" | "missing_pdf",
       label: string,
       count: number,
-      amber: boolean
+      amber: boolean,
+      tooltip?: string
     ) => {
       const isAllActive =
         id === "all" &&
@@ -3101,13 +3241,15 @@ export class PaperForgeBasesView extends RuntimeBasesView {
         !filters.collection &&
         (!filters.smartView || filters.smartView === "all");
       const active = isAllActive || (id !== "all" && filters.smartView === id);
+      const btnAttr: Record<string, string> = {
+        type: "button",
+        "data-pf-smart": id,
+        "data-pf-testid": `org-smart-${id}`,
+      };
+      if (tooltip) btnAttr.title = tooltip;
       const btn = mkEl(footer, "button", {
         cls: `pf-org-smart-row${active ? " is-active" : ""}`,
-        attr: {
-          type: "button",
-          "data-pf-smart": id,
-          "data-pf-testid": `org-smart-${id}`,
-        },
+        attr: btnAttr,
       });
       if (amber) {
         mkEl(btn, "span", { cls: "pf-org-tree-dot is-amber" });
@@ -3131,9 +3273,12 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     addSmart("all", isZh ? "全部文献" : "All Papers", totalCount, false);
     addSmart(
       "uncategorized",
-      isZh ? "未归类" : "Uncategorized",
+      isZh ? "收件箱 (Inbox)" : "Inbox",
       uncategorizedCount,
-      false
+      false,
+      isZh
+        ? "尚未归入任何项目文件夹的文献"
+        : "Papers not yet assigned to any project folder"
     );
     addSmart(
       "missing_pdf",
@@ -3292,7 +3437,11 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     const isZh = getActiveLang(this.app ?? this.plugin.app) === "zh";
     if (targets.length === 0 || this._fillPdfBusy) return;
     const client = this.plugin.getClient?.() as
-      { nativeFetchRun?: PaperForgeClient["nativeFetchRun"] } | undefined;
+      | {
+          nativeFetchRun?: PaperForgeClient["nativeFetchRun"];
+          sync?: () => Promise<unknown>;
+        }
+      | undefined;
     if (typeof client?.nativeFetchRun !== "function") {
       this._notifyToast(
         isZh
@@ -3314,7 +3463,10 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     try {
       for (const row of targets) {
         const query = (row.doi || "").trim() || row.title || row.zotero_key;
-        const res = await client.nativeFetchRun(query, { autoSync: true });
+        const res = await client.nativeFetchRun(query, {
+          autoSync: false,
+          targetZoteroKey: row.zotero_key,
+        });
         if (!res) continue;
         const fetchObj = res.fetch || {};
         const statusStr = String(fetchObj.status || "").toLowerCase();
@@ -3325,13 +3477,24 @@ export class PaperForgeBasesView extends RuntimeBasesView {
           statusStr === "not_entitled" ||
           statusStr === "blocked_by_host";
         if (!failed) okCount += 1;
+        const zoteroStatus = String(
+          res.zotero_status || fetchObj.zotero_status || ""
+        ).toLowerCase();
         if (
-          res.synced === false ||
+          res.local_pdf_archived === true ||
+          zoteroStatus === "staged_locally" ||
           fetchObj.zotero_offline === true ||
           fetchObj.local_fallback === true ||
           String(fetchObj.fallback || "").includes("local")
         ) {
           localFallbackCount += 1;
+        }
+      }
+      if (okCount > 0 && typeof client.sync === "function") {
+        try {
+          await client.sync();
+        } catch {
+          // Zotero may be offline; local PDFs are already archived
         }
       }
       if (localFallbackCount > 0) {
@@ -3356,7 +3519,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
           "warning"
         );
       }
-      void this.plugin.refreshBaseSnapshot(targets.map((r) => r.zotero_key));
+      await this.plugin.refreshBaseSnapshot(targets.map((r) => r.zotero_key));
     } finally {
       this._fillPdfBusy = false;
     }
@@ -3535,7 +3698,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     if (this._dockCountTextEl!.textContent !== countLabel) {
       this._dockCountTextEl!.textContent = countLabel;
     }
-    const moveLabel = isZh ? "移入课题 ▾" : "Move to Folder ▾";
+    const moveLabel = isZh ? "移入项目 ▾" : "Move to Project ▾";
     if (this._dockMoveBtnEl!.textContent !== moveLabel) {
       this._dockMoveBtnEl!.textContent = moveLabel;
     }
@@ -3628,7 +3791,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       this._dockPopoverEl = pop;
       const head = mkEl(pop, "div", { cls: "pf-dock-pop-head" });
       mkEl(head, "span", {
-        text: isZh ? "归属课题文件夹" : "Assign to Project Folder",
+        text: isZh ? "归属项目文件夹" : "Assign to Project Folder",
       });
       mkEl(head, "span", {
         cls: "pf-tnum",
@@ -3643,8 +3806,8 @@ export class PaperForgeBasesView extends RuntimeBasesView {
         mkEl(list, "div", {
           cls: "pf-dock-pop-hint",
           text: isZh
-            ? "尚无课题文件夹，可在下方新建"
-            : "No folders yet — create one below",
+            ? "尚无项目文件夹，可在下方新建"
+            : "No project folders yet — create one below",
         });
       }
       for (const f of folders) {
@@ -3683,7 +3846,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       const createInput = mkEl(createWrap, "input", {
         attr: {
           type: "text",
-          placeholder: isZh ? "+ 新建课题文件夹…" : "+ New project folder…",
+          placeholder: isZh ? "+ 新建项目文件夹…" : "+ New project folder…",
           "data-pf-testid": "dock-create-folder-input",
         },
       }) as HTMLInputElement;
@@ -3806,6 +3969,259 @@ export class PaperForgeBasesView extends RuntimeBasesView {
           )
       );
     }
+  }
+
+  private _isViewingInbox(): boolean {
+    return this._getFilters().smartView === "uncategorized";
+  }
+
+  private _classifyZoteroCollectionPills(row: BasePaperRowDto): Array<{
+    fullName: string;
+    label: string;
+    tone: "synced" | "inbox" | "out-of-scope";
+  }> {
+    const snapshot = this.plugin.getBaseSnapshotCache();
+    const inboxPool = String(
+      snapshot?.inbox_state?.zotero_name ||
+        row.inbox_collection ||
+        snapshot?.inbox_collection ||
+        "pf-inbox"
+    ).trim();
+    const selectedCols = Array.isArray(snapshot?.selected_zotero_collections)
+      ? snapshot!.selected_zotero_collections
+          .map((c) => String(c || "").trim())
+          .filter(Boolean)
+      : [];
+    const outSet = new Set(
+      (Array.isArray(row.out_of_scope_collections)
+        ? row.out_of_scope_collections
+        : []
+      )
+        .map((c) => String(c || "").trim())
+        .filter(Boolean)
+    );
+    const seen = new Set<string>();
+    const combined: string[] = [];
+    for (const c of [
+      ...(Array.isArray(row.collections) ? row.collections : []),
+      ...Array.from(outSet),
+    ]) {
+      const clean = String(c || "").trim();
+      if (!clean || seen.has(clean)) continue;
+      seen.add(clean);
+      combined.push(clean);
+    }
+    return combined.map((fullName) => {
+      // Strictly case-sensitive so escalated `PF-INBOX` NEVER matches an unmanaged user `pf-inbox`!
+      const isInbox =
+        Boolean(inboxPool) &&
+        (fullName === inboxPool || fullName.startsWith(`${inboxPool}/`));
+      const inSelected =
+        selectedCols.length === 0 ||
+        selectedCols.some(
+          (sel) => fullName === sel || fullName.startsWith(`${sel}/`)
+        );
+      let tone: "synced" | "inbox" | "out-of-scope";
+      if (
+        outSet.has(fullName) ||
+        (row.zotero_out_of_scope === true && !isInbox && !inSelected) ||
+        (row.zotero_out_of_scope === true &&
+          !isInbox &&
+          outSet.size === 0 &&
+          selectedCols.length === 0)
+      ) {
+        tone = "out-of-scope";
+      } else if (isInbox) {
+        tone = "inbox";
+      } else {
+        tone = "synced";
+      }
+      const label = fullName.split("/").pop() || fullName;
+      return { fullName, label, tone };
+    });
+  }
+
+  private _closeZcolPopover(): void {
+    if (this._zcolPopoverEl) {
+      this._zcolPopoverEl.remove();
+      this._zcolPopoverEl = null;
+    }
+    if (this._zcolPopoverOutsideHandler) {
+      const doc = this.containerEl?.ownerDocument || document;
+      doc.removeEventListener(
+        "mousedown",
+        this._zcolPopoverOutsideHandler,
+        true
+      );
+      this._zcolPopoverOutsideHandler = null;
+    }
+    this.plugin.layerStack?.unregister("pf-base-zcol-popover");
+  }
+
+  private _openZcolOutOfScopePopover(
+    wrapEl: HTMLElement,
+    row: BasePaperRowDto,
+    colName: string
+  ): void {
+    this._closeZcolPopover();
+    const isZh = getActiveLang(this.app ?? this.plugin.app) === "zh";
+    const doc = wrapEl.ownerDocument || document;
+    const pop = mkEl(doc.body, "div", {
+      cls: "pf-zcol-popover",
+      attr: {
+        role: "menu",
+        "data-pf-testid": "zcol-out-of-scope-popover",
+      },
+    });
+    mkEl(pop, "div", {
+      cls: "pf-zcol-popover-head",
+      text: isZh
+        ? `Zotero 未同步分类「${colName}」`
+        : `Unimported Zotero "${colName}"`,
+    });
+
+    const addScopeBtn = mkEl(pop, "button", {
+      cls: "pf-zcol-popover-item",
+      text: isZh ? "将该分类加入同步范围" : "Add collection to sync scope",
+      attr: { type: "button", "data-pf-testid": "zcol-add-sync-scope" },
+    });
+    addScopeBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      this._closeZcolPopover();
+      const host = this.plugin as PaperForgeBasesHost;
+      if (typeof host.addZoteroCollectionToSyncScope === "function") {
+        void host.addZoteroCollectionToSyncScope(colName);
+      } else {
+        this._notifyToast(
+          isZh
+            ? `请在设置中将「${colName}」加入 Zotero 同步范围`
+            : `Add "${colName}" to Zotero sync scope in Settings`,
+          "info"
+        );
+      }
+    });
+
+    const assignBtn = mkEl(pop, "button", {
+      cls: "pf-zcol-popover-item",
+      text: isZh ? "归入本地项目…" : "Assign to local project…",
+      attr: { type: "button", "data-pf-testid": "zcol-assign-project" },
+    });
+    assignBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      this._closeZcolPopover();
+      this._selectedKeys.add(row.zotero_key);
+      this._openDockPopover = "move";
+      this.plugin.layerStack?.register("pf-base-dock-move", () => {
+        this._closeDockPopover();
+      });
+      this._syncSelectionUi();
+    });
+
+    // Anchor as a viewport-clamped fixed portal immune to table cell overflow:hidden
+    const anchorRect = wrapEl.getBoundingClientRect();
+    const vw = doc.defaultView?.innerWidth || 1280;
+    const vh = doc.defaultView?.innerHeight || 800;
+    const popRect = pop.getBoundingClientRect();
+    const popW = popRect.width || 220;
+    const popH = popRect.height || 104;
+    let left = Math.round(anchorRect.left);
+    if (left + popW > vw - 12) {
+      left = Math.max(12, Math.round(vw - popW - 12));
+    }
+    let top = Math.round(anchorRect.bottom + 4);
+    if (top + popH > vh - 12 && anchorRect.top - popH - 4 > 12) {
+      top = Math.round(anchorRect.top - popH - 4);
+    }
+    pop.style.left = `${left}px`;
+    pop.style.top = `${top}px`;
+
+    this._zcolPopoverEl = pop;
+    this.plugin.layerStack?.register("pf-base-zcol-popover", () => {
+      this._closeZcolPopover();
+    });
+    const onOutside = (ev: MouseEvent) => {
+      const target = ev.target as Node | null;
+      if (target && (pop.contains(target) || wrapEl.contains(target))) return;
+      this._closeZcolPopover();
+    };
+    this._zcolPopoverOutsideHandler = onOutside;
+    doc.addEventListener("mousedown", onOutside, true);
+  }
+
+  private _renderZoteroSourcePills(
+    host: HTMLElement,
+    row: BasePaperRowDto,
+    inline: boolean
+  ): boolean {
+    const pills = this._classifyZoteroCollectionPills(row);
+    if (pills.length === 0) return false;
+    const isZh = getActiveLang(this.app ?? this.plugin.app) === "zh";
+    const wrap = mkEl(host, "div", {
+      cls: `pf-zcol-pills${inline ? " pf-zcol-pills-inline" : ""}`,
+      attr: { "data-pf-testid": "zcol-source-pills" },
+    });
+    for (const pill of pills.slice(0, 3)) {
+      if (pill.tone === "out-of-scope") {
+        const anchorWrap = mkEl(wrap, "span", { cls: "pf-zcol-pill-wrap" });
+        const tip = isZh
+          ? `已在 Zotero 移至未导入同步的分类「${pill.fullName}」· 点击可归入项目或加入同步`
+          : `Moved in Zotero to unimported collection "${pill.fullName}" · Click to assign project or add to sync`;
+        const btn = mkEl(anchorWrap, "button", {
+          cls: "pf-zcol-pill is-out-of-scope",
+          text: pill.label,
+          attr: {
+            type: "button",
+            title: tip,
+            "data-pf-zcol-tone": "out-of-scope",
+            "data-pf-zcol-name": pill.fullName,
+            "data-pf-testid": "zcol-out-of-scope-pill",
+          },
+        });
+        btn.addEventListener("click", (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          this._openZcolOutOfScopePopover(anchorWrap, row, pill.fullName);
+        });
+      } else {
+        const inboxSt = this.plugin.getBaseSnapshotCache()?.inbox_state;
+        const collisionNote =
+          pill.tone === "inbox" && inboxSt?.collision_from
+            ? isZh
+              ? `（已自动避让同名「${inboxSt.collision_from}」）`
+              : ` (auto-escalated from "${inboxSt.collision_from}")`
+            : "";
+        const tip =
+          pill.tone === "inbox"
+            ? isZh
+              ? `PaperForge 托管收件夹「${pill.fullName}」${collisionNote}`
+              : `PaperForge managed inbox "${pill.fullName}"${collisionNote}`
+            : isZh
+              ? `已同步 Zotero 集合「${pill.fullName}」`
+              : `Synced Zotero collection "${pill.fullName}"`;
+        mkEl(wrap, "span", {
+          cls: `pf-zcol-pill is-${pill.tone}`,
+          text: pill.label,
+          attr: {
+            title: tip,
+            "data-pf-zcol-tone": pill.tone,
+            "data-pf-zcol-name": pill.fullName,
+            ...(pill.tone === "inbox"
+              ? {
+                  "data-pf-managed":
+                    inboxSt?.managed_marker || "__pf_managed_inbox_v1__",
+                }
+              : {}),
+          },
+        });
+      }
+    }
+    if (pills.length > 3) {
+      mkEl(wrap, "span", {
+        cls: "pf-zcol-pill is-synced pf-tnum",
+        text: `+${pills.length - 3}`,
+      });
+    }
+    return true;
   }
 
   private _renderCell(
@@ -3938,6 +4354,20 @@ export class PaperForgeBasesView extends RuntimeBasesView {
           e.stopPropagation();
           this._openRowContextMenu(e, row);
         });
+        // Show Zotero source pills inline under title in Inbox (or out-of-scope) unless the projects column is in the initial visible viewport (first 3 columns)
+        const projectsColIdx = this._currentColumns.findIndex(
+          (c) => c.key === "projects"
+        );
+        const showZcolInVisibleProjectsCol =
+          projectsColIdx >= 0 &&
+          projectsColIdx <= 2 &&
+          this._folderNamesForPaper(row).length === 0;
+        if (
+          (this._isViewingInbox() || row.zotero_out_of_scope === true) &&
+          !showZcolInVisibleProjectsCol
+        ) {
+          this._renderZoteroSourcePills(td, row, true);
+        }
         // Compact 2-line metadata subline revealed strictly at <540px narrow split-pane
         const compactMeta = [
           row.first_author,
@@ -4022,7 +4452,17 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       case "projects": {
         const names = this._folderNamesForPaper(row);
         if (names.length === 0) {
-          mkEl(td, "span", { cls: "pf-base-muted", text: "—" });
+          const projectsColIdx = this._currentColumns.findIndex(
+            (c) => c.key === "projects"
+          );
+          const showZcolInThisCol = projectsColIdx >= 0 && projectsColIdx <= 2;
+          const renderedPills =
+            showZcolInThisCol &&
+            (this._isViewingInbox() || row.zotero_out_of_scope === true) &&
+            this._renderZoteroSourcePills(td, row, false);
+          if (!renderedPills) {
+            mkEl(td, "span", { cls: "pf-base-muted", text: "—" });
+          }
         } else {
           const wrap = mkEl(td, "div", { cls: "pf-proj-pills" });
           for (const n of names.slice(0, 2)) {
@@ -4689,6 +5129,9 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       for (const n of this._folderNamesForPaper(row).slice(0, 2)) {
         mkEl(footerLeft, "span", { cls: "pf-proj-tag", text: n });
       }
+      if (this._isViewingInbox() || row.zotero_out_of_scope === true) {
+        this._renderZoteroSourcePills(footerLeft, row, true);
+      }
       const rawOcr = row.ocr_status || "pending";
       const isRunning = Boolean(
         this.plugin.isOcrRunningForKey?.(row.zotero_key)
@@ -4772,7 +5215,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       }
       const moveCardBtn = mkEl(acts, "button", {
         cls: "pf-card-act-btn",
-        text: isZh ? "移入课题" : "Folder",
+        text: isZh ? "移入项目" : "Project",
         attr: { type: "button", "data-pf-testid": "card-move-folder" },
       });
       moveCardBtn.addEventListener("click", (e) => {

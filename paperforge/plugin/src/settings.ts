@@ -943,7 +943,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       brand.createSpan({ cls: "pf-set-brand-name", text: "PaperForge" });
       brand.createSpan({
         cls: "pf-set-brand-ver",
-        text: `v${this.plugin?.manifest?.version ?? "2.1.11"}`,
+        text: `v${this.plugin?.manifest?.version ?? "2.1.12"}`,
       });
       containerEl.createEl("p", {
         cls: "pf-set-note",
@@ -1024,7 +1024,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     );
     const v21Host: V21SettingsHost = {
       isZh,
-      version: this.plugin.manifest?.version ?? "2.1.11",
+      version: this.plugin.manifest?.version ?? "2.1.12",
       settings: this.plugin.settings,
       getClient: () => {
         try {
@@ -1064,6 +1064,15 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           top_level: (c as { top_level?: boolean }).top_level,
         }));
       },
+      getInboxState: () =>
+        (
+          this.plugin as unknown as {
+            getBaseSnapshotCache?: () => {
+              inbox_state?:
+                import("./client/paperforge-client").InboxEngineStateDto | null;
+            } | null;
+          }
+        )?.getBaseSnapshotCache?.()?.inbox_state ?? null,
       rescanZotero: () => {
         this._maybeAutoDetectZotero(true);
       },
@@ -2003,6 +2012,18 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           Boolean(this._getVaultBasePath()) &&
           !resolveVaultPaths(this._getVaultBasePath())?.configWarning;
         const defaultSysDir = hydrated ? "System" : ".paperforge";
+        const preSetupCollections: string[] =
+          settings.zotero_source_mode === "bbt"
+            ? normalizeZoteroScopeSelection(
+                settings.zotero_selected_collections
+              )
+            : v21ExplicitBlankAsAll
+              ? ["*"]
+              : v21ExplicitKeys.length > 0
+                ? v21ExplicitKeys
+                : setupScopeEval.explicitAll
+                  ? ["*"]
+                  : setupScopeEval.selectedKeys;
         const handle = client.setup(
           {
             systemDir: settings.system_dir?.trim() || defaultSysDir,
@@ -2010,6 +2031,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
             literatureDir: settings.literature_dir?.trim() || "Literature",
             baseDir: settings.base_dir?.trim() || "Bases",
             zoteroData: effectiveZoteroDir || undefined,
+            zoteroSelectedCollections:
+              preSetupCollections.length > 0 ? preSetupCollections : undefined,
             agent: settings.agent_platform || "opencode",
             modular: true,
           },
@@ -8721,7 +8744,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     if (!caps?.daemon?.available) return false;
     const isZh = getActiveLang(this.app) === "zh";
     const ver =
-      caps.daemon.version || this.plugin.manifest?.version || "2.1.11";
+      caps.daemon.version || this.plugin.manifest?.version || "2.1.12";
     const now = new Date().toISOString();
     const zoteroDir = (this.plugin.settings.zotero_data_dir || "").trim();
     const snapRows = (

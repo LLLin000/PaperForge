@@ -29,6 +29,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const DB_WRITE_LOCK_TIMEOUT_MS: u64 = 10_000;
 static ID_SEQ: AtomicU64 = AtomicU64::new(1);
 
+pub const PF_INBOX_SLOT_KEY: &str = "pf_inbox";
+pub const PF_INBOX_DEFAULT_NAME: &str = "pf-inbox";
+pub const PF_INBOX_ESCALATED_NAME: &str = "PF-INBOX";
+pub const PF_INBOX_MANAGED_MARKER: &str = "__pf_managed_inbox_v1__";
+
 pub const ORG_SCHEMA_DDL: &str = r#"
 CREATE TABLE IF NOT EXISTS org_folders (
     id         TEXT PRIMARY KEY,
@@ -48,9 +53,52 @@ CREATE TABLE IF NOT EXISTS org_memberships (
     FOREIGN KEY (folder_id) REFERENCES org_folders(id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS org_engine_state (
+    slot           TEXT PRIMARY KEY,
+    state          TEXT NOT NULL,
+    managed_marker TEXT NOT NULL,
+    zotero_key     TEXT DEFAULT '',
+    zotero_name    TEXT NOT NULL,
+    base_rel_path  TEXT NOT NULL,
+    collision_from TEXT DEFAULT '',
+    user_override  INTEGER DEFAULT 0,
+    updated_at     TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_org_folders_parent ON org_folders(parent_id, sort_order);
 CREATE INDEX IF NOT EXISTS idx_org_memberships_paper ON org_memberships(paper_key);
 "#;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InboxEngineState {
+    pub slot: String,
+    /// State machine phase:
+    /// `uninitialized` | `bound_default` | `bound_escalated` | `bound_custom` | `rebound_by_key` | `missing_in_zotero`
+    pub state: String,
+    /// Special ownership marker distinguishing PaperForge-managed inbox from user collections/files.
+    pub managed_marker: String,
+    /// Immutable Zotero `collectionKey` once created/bound (empty before first creation).
+    #[serde(default)]
+    pub zotero_key: String,
+    /// Resolved Zotero collection name (`pf-inbox`, escalated `PF-INBOX` / `PF-INBOX-2`, or explicit user choice).
+    pub zotero_name: String,
+    /// Managed Obsidian Base relative path (`Bases/pf-inbox.base`, escalated `Bases/PF-INBOX.base`, etc.).
+    pub base_rel_path: String,
+    /// Non-empty when auto-escalated because an unmanaged user collection/file already held this name.
+    #[serde(default)]
+    pub collision_from: String,
+    /// True when the user explicitly selected a custom Zotero collection in Settings Tab 5.
+    #[serde(default)]
+    pub user_override: bool,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveZoteroCol {
+    pub key: String,
+    pub name: String,
+    pub path: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OrgFolderRow {
@@ -78,6 +126,8 @@ struct OrgSnapshotFile {
     updated_at: String,
     folders: Vec<OrgFolderRow>,
     memberships: Vec<OrgMembershipRow>,
+    #[serde(default)]
+    inbox_state: Option<InboxEngineState>,
 }
 
 fn now_utc_iso() -> String {
@@ -159,14 +209,21 @@ fn open_org_rw_db(vault: &Path) -> Result<(Connection, crate::platform::Advisory
     Ok((conn, lock))
 }
 
-/// Auto-restore `org_folders` and `org_memberships` from `.paperforge/config/org-snapshot.json`
-/// if `org_folders` is currently empty while a non-empty snapshot exists on disk.
+/// Auto-restore `org_folders`, `org_memberships`, and `org_engine_state` from
+/// `.paperforge/config/org-snapshot.json` if empty in SQLite while a snapshot exists.
 pub fn maybe_restore_org_snapshot(conn: &mut Connection, vault: &Path) -> Result<bool, String> {
     ensure_org_tables(conn).map_err(|e| format!("Failed to ensure org tables: {e}"))?;
-    let existing: i64 = conn
+    let existing_folders: i64 = conn
         .query_row("SELECT COUNT(*) FROM org_folders", [], |r| r.get(0))
         .unwrap_or(0);
-    if existing > 0 {
+    let existing_engine: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM org_engine_state WHERE slot = ?1",
+            [PF_INBOX_SLOT_KEY],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if existing_folders > 0 && existing_engine > 0 {
         return Ok(false);
     }
     let snap_file = snapshot_path(vault);
@@ -181,7 +238,9 @@ pub fn maybe_restore_org_snapshot(conn: &mut Connection, vault: &Path) -> Result
         Ok(v) => v,
         Err(_) => return Ok(false),
     };
-    if snap.folders.is_empty() {
+    let restore_folders = existing_folders == 0 && !snap.folders.is_empty();
+    let restore_inbox = existing_engine == 0 && snap.inbox_state.is_some();
+    if !restore_folders && !restore_inbox {
         return Ok(false);
     }
 
@@ -190,40 +249,71 @@ pub fn maybe_restore_org_snapshot(conn: &mut Connection, vault: &Path) -> Result
         .map_err(|e| format!("Failed to begin org snapshot restore tx: {e}"))?;
     tx.execute_batch("PRAGMA foreign_keys=OFF;")
         .map_err(|e| format!("Failed to pause FK during snapshot restore: {e}"))?;
-    let mut valid_folder_ids = HashSet::with_capacity(snap.folders.len());
-    for f in &snap.folders {
-        if f.id.trim().is_empty() || f.name.trim().is_empty() {
-            continue;
+    if restore_folders {
+        let mut valid_folder_ids = HashSet::with_capacity(snap.folders.len());
+        for f in &snap.folders {
+            if f.id.trim().is_empty() || f.name.trim().is_empty() {
+                continue;
+            }
+            tx.execute(
+                "INSERT OR IGNORE INTO org_folders (id, parent_id, name, color, sort_order, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    f.id,
+                    f.parent_id,
+                    f.name,
+                    f.color,
+                    f.sort_order,
+                    f.created_at,
+                    f.updated_at,
+                ],
+            )
+            .map_err(|e| format!("Failed to restore org_folder {}: {e}", f.id))?;
+            valid_folder_ids.insert(f.id.as_str());
         }
-        tx.execute(
-            "INSERT OR IGNORE INTO org_folders (id, parent_id, name, color, sort_order, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                f.id,
-                f.parent_id,
-                f.name,
-                f.color,
-                f.sort_order,
-                f.created_at,
-                f.updated_at,
-            ],
-        )
-        .map_err(|e| format!("Failed to restore org_folder {}: {e}", f.id))?;
-        valid_folder_ids.insert(f.id.as_str());
+        for m in &snap.memberships {
+            if m.folder_id.trim().is_empty()
+                || m.paper_key.trim().is_empty()
+                || !valid_folder_ids.contains(m.folder_id.as_str())
+            {
+                continue;
+            }
+            tx.execute(
+                "INSERT OR IGNORE INTO org_memberships (folder_id, paper_key, added_at)
+                 VALUES (?1, ?2, ?3)",
+                params![m.folder_id, m.paper_key, m.added_at],
+            )
+            .map_err(|e| format!("Failed to restore org_membership: {e}"))?;
+        }
     }
-    for m in &snap.memberships {
-        if m.folder_id.trim().is_empty()
-            || m.paper_key.trim().is_empty()
-            || !valid_folder_ids.contains(m.folder_id.as_str())
-        {
-            continue;
+    if restore_inbox {
+        if let Some(ref st) = snap.inbox_state {
+            tx.execute(
+                "INSERT OR IGNORE INTO org_engine_state
+                 (slot, state, managed_marker, zotero_key, zotero_name, base_rel_path, collision_from, user_override, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    if st.slot.trim().is_empty() {
+                        PF_INBOX_SLOT_KEY
+                    } else {
+                        st.slot.as_str()
+                    },
+                    st.state,
+                    if st.managed_marker.trim().is_empty() {
+                        PF_INBOX_MANAGED_MARKER
+                    } else {
+                        st.managed_marker.as_str()
+                    },
+                    st.zotero_key,
+                    st.zotero_name,
+                    st.base_rel_path,
+                    st.collision_from,
+                    if st.user_override { 1i64 } else { 0i64 },
+                    st.updated_at,
+                ],
+            )
+            .map_err(|e| format!("Failed to restore org_engine_state: {e}"))?;
         }
-        tx.execute(
-            "INSERT OR IGNORE INTO org_memberships (folder_id, paper_key, added_at)
-             VALUES (?1, ?2, ?3)",
-            params![m.folder_id, m.paper_key, m.added_at],
-        )
-        .map_err(|e| format!("Failed to restore org_membership: {e}"))?;
     }
     tx.execute_batch("PRAGMA foreign_keys=ON;")
         .map_err(|e| format!("Failed to re-enable FK after snapshot restore: {e}"))?;
@@ -311,19 +401,666 @@ pub fn compute_folder_paths(folders: &[OrgFolderRow]) -> HashMap<String, String>
     out
 }
 
+fn load_inbox_state(conn: &Connection) -> Option<InboxEngineState> {
+    if !table_exists(conn, "org_engine_state") {
+        return None;
+    }
+    conn.query_row(
+        "SELECT slot, state, managed_marker, COALESCE(zotero_key, ''), zotero_name, base_rel_path,
+                COALESCE(collision_from, ''), COALESCE(user_override, 0), updated_at
+         FROM org_engine_state
+         WHERE slot = ?1",
+        [PF_INBOX_SLOT_KEY],
+        |r| {
+            Ok(InboxEngineState {
+                slot: r.get(0)?,
+                state: r.get(1)?,
+                managed_marker: r.get(2)?,
+                zotero_key: r.get(3)?,
+                zotero_name: r.get(4)?,
+                base_rel_path: r.get(5)?,
+                collision_from: r.get(6)?,
+                user_override: r.get::<_, i64>(7)? != 0,
+                updated_at: r.get(8)?,
+            })
+        },
+    )
+    .ok()
+}
+
+fn save_inbox_state(conn: &Connection, st: &InboxEngineState) -> Result<(), String> {
+    ensure_org_tables(conn).map_err(|e| format!("Failed to ensure org_engine_state: {e}"))?;
+    conn.execute(
+        "INSERT INTO org_engine_state
+         (slot, state, managed_marker, zotero_key, zotero_name, base_rel_path, collision_from, user_override, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT(slot) DO UPDATE SET
+           state = excluded.state,
+           managed_marker = excluded.managed_marker,
+           zotero_key = excluded.zotero_key,
+           zotero_name = excluded.zotero_name,
+           base_rel_path = excluded.base_rel_path,
+           collision_from = excluded.collision_from,
+           user_override = excluded.user_override,
+           updated_at = excluded.updated_at",
+        params![
+            st.slot,
+            st.state,
+            st.managed_marker,
+            st.zotero_key,
+            st.zotero_name,
+            st.base_rel_path,
+            st.collision_from,
+            if st.user_override { 1i64 } else { 0i64 },
+            st.updated_at,
+        ],
+    )
+    .map_err(|e| format!("Failed to persist org_engine_state: {e}"))?;
+    Ok(())
+}
+
 /// Persist disaster-recovery snapshot `.paperforge/config/org-snapshot.json` atomically.
 pub fn write_org_snapshot(conn: &Connection, vault: &Path) -> Result<(), String> {
     let folders = load_all_folders(conn)?;
     let memberships = load_all_memberships(conn)?;
+    let inbox_state = load_inbox_state(conn);
     let snap = OrgSnapshotFile {
-        version: 1,
+        version: 2,
         updated_at: now_utc_iso(),
         folders,
         memberships,
+        inbox_state,
     };
     let bytes = serde_json::to_vec_pretty(&snap)
         .map_err(|e| format!("Failed to serialize org-snapshot.json: {e}"))?;
     atomic_write_bytes(&snapshot_path(vault), &bytes)
+}
+
+fn inbox_state_logical_eq(a: &InboxEngineState, b: &InboxEngineState) -> bool {
+    a.slot == b.slot
+        && a.state == b.state
+        && a.managed_marker == b.managed_marker
+        && a.zotero_key == b.zotero_key
+        && a.zotero_name == b.zotero_name
+        && a.base_rel_path == b.base_rel_path
+        && a.collision_from == b.collision_from
+        && a.user_override == b.user_override
+}
+
+fn exact_col_exists(cols: &[LiveZoteroCol], candidate: &str) -> bool {
+    cols.iter()
+        .any(|c| c.path.trim() == candidate || (!candidate.contains('/') && c.name.trim() == candidate))
+}
+
+fn find_exact_col<'a>(cols: &'a [LiveZoteroCol], candidate: &str) -> Option<&'a LiveZoteroCol> {
+    cols.iter()
+        .find(|c| c.path.trim() == candidate)
+        .or_else(|| {
+            if candidate.contains('/') {
+                None
+            } else {
+                cols.iter().find(|c| c.name.trim() == candidate)
+            }
+        })
+}
+
+fn resolve_base_dir_rel(cfg_doc: &Map<String, Value>) -> String {
+    let raw = cfg_doc
+        .get("base_dir")
+        .or_else(|| cfg_doc.get("bases_dir"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("Bases");
+    let cleaned = raw.replace('\\', "/").trim_matches('/').to_string();
+    if cleaned.is_empty() {
+        "Bases".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn base_file_has_managed_marker(path: &Path) -> bool {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return false;
+    };
+    let head: String = raw.lines().take(12).collect::<Vec<_>>().join("\n");
+    head.contains(PF_INBOX_MANAGED_MARKER) || head.contains("paperforge-base-view: inbox")
+}
+
+fn find_case_insensitive_collision(dir: &Path, target_filename: &str) -> Option<PathBuf> {
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.eq_ignore_ascii_case(target_filename) {
+            return Some(entry.path());
+        }
+    }
+    None
+}
+
+fn resolve_managed_base_rel_path(
+    vault: &Path,
+    cfg_doc: &Map<String, Value>,
+    escalated: bool,
+    prev_rel: Option<&str>,
+) -> String {
+    let base_dir_rel = resolve_base_dir_rel(cfg_doc);
+    // Keep existing managed Base file if it already belongs to PaperForge.
+    if let Some(prev) = prev_rel.map(str::trim).filter(|s| !s.is_empty()) {
+        let abs = vault.join(prev);
+        if abs.is_file() && base_file_has_managed_marker(&abs) {
+            return prev.to_string();
+        }
+    }
+    let primary_stem = if escalated {
+        PF_INBOX_ESCALATED_NAME
+    } else {
+        PF_INBOX_DEFAULT_NAME
+    };
+    let mut candidates = vec![primary_stem.to_string()];
+    if !escalated {
+        candidates.push(PF_INBOX_ESCALATED_NAME.to_string());
+    }
+    for n in 2..=9 {
+        candidates.push(format!("{PF_INBOX_ESCALATED_NAME}-{n}"));
+    }
+    let base_dir_abs = vault.join(&base_dir_rel);
+    for stem in candidates {
+        let filename = format!("{stem}.base");
+        let rel = format!("{base_dir_rel}/{filename}");
+        let abs = vault.join(&rel);
+        // Check both exact path AND case-insensitive sibling entries so Windows/macOS
+        // (case-insensitive filesystems) and Linux/iCloud/OneDrive sync vaults never collide.
+        if let Some(existing) = find_case_insensitive_collision(&base_dir_abs, &filename) {
+            if base_file_has_managed_marker(&existing) {
+                if let Some(existing_name) = existing.file_name().and_then(|s| s.to_str()) {
+                    return format!("{base_dir_rel}/{existing_name}");
+                }
+                return rel;
+            }
+            continue;
+        }
+        if !abs.exists() || base_file_has_managed_marker(&abs) {
+            return rel;
+        }
+    }
+    format!("{base_dir_rel}/{PF_INBOX_ESCALATED_NAME}.base")
+}
+
+/// Read live Zotero collections from `cfg_doc.zotero_data_dir` (lock-free).
+/// Returns `None` when Zotero directory is unconfigured or offline.
+pub fn live_zotero_cols_from_cfg(cfg_doc: &Map<String, Value>) -> Option<Vec<LiveZoteroCol>> {
+    let zdir = cfg_doc
+        .get("zotero_data_dir")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)?;
+    let listing = crate::native_engines::list_collections_lock_free(&zdir, None).ok()?;
+    if !listing.found {
+        return None;
+    }
+    Some(
+        listing
+            .collections
+            .into_iter()
+            .map(|c| LiveZoteroCol {
+                key: c.key,
+                name: c.name,
+                path: c.path,
+            })
+            .collect(),
+    )
+}
+
+/// Unified state-machine reconciliation for PaperForge's managed inbox (`pf-inbox`).
+///
+/// Single source of truth inside `paperforge.db` (`org_engine_state`) + `org-snapshot.json`:
+/// - Default name is `pf-inbox` (avoids colliding with user's own `Inbox` or `PaperForge` collections).
+/// - If an unmanaged user Zotero collection named `pf-inbox` ALREADY exists at initial binding,
+///   automatically escalates to `PF-INBOX` (or `PF-INBOX-2`...) with `state = "bound_escalated"`
+///   and `collision_from = "pf-inbox"`.
+/// - Once created/bound in Zotero, tracks ownership by immutable `zotero_key` + special marker
+///   `__pf_managed_inbox_v1__`, following user renames (`rebound_by_key`) without breaking.
+/// - Same collision-safe marker check applies to `Bases/pf-inbox.base` -> `Bases/PF-INBOX.base`.
+pub fn reconcile_inbox_state(
+    vault: &Path,
+    cfg_doc: &Map<String, Value>,
+    live_cols: Option<&[LiveZoteroCol]>,
+) -> InboxEngineState {
+    let mut prev: Option<InboxEngineState> = None;
+    if let Ok((mut conn, _lock)) = open_org_rw_db(vault) {
+        let _ = maybe_restore_org_snapshot(&mut conn, vault);
+        prev = load_inbox_state(&conn);
+    }
+
+    let raw_cfg_col = cfg_doc
+        .get("fetch_default_collection")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    // Empty or auto-managed default names defer to the unified state machine;
+    // any other non-empty explicit setting is honored as `bound_custom`.
+    let explicit_custom = if raw_cfg_col.is_empty()
+        || raw_cfg_col == PF_INBOX_DEFAULT_NAME
+        || raw_cfg_col == PF_INBOX_ESCALATED_NAME
+    {
+        None
+    } else {
+        Some(raw_cfg_col.to_string())
+    };
+
+    let now = now_utc_iso();
+    let next: InboxEngineState = if let Some(custom) = explicit_custom {
+        let resolved_col = live_cols.and_then(|cols| {
+            cols.iter()
+                .find(|c| c.key.eq_ignore_ascii_case(&custom))
+                .or_else(|| find_exact_col(cols, &custom))
+        });
+        let zkey = resolved_col
+            .map(|c| c.key.clone())
+            .unwrap_or_else(|| {
+                prev.as_ref()
+                    .filter(|p| p.user_override && p.zotero_name == custom)
+                    .map(|p| p.zotero_key.clone())
+                    .unwrap_or_default()
+            });
+        let zname = resolved_col
+            .map(|c| {
+                if !c.path.trim().is_empty() {
+                    c.path.clone()
+                } else {
+                    c.name.clone()
+                }
+            })
+            .unwrap_or(custom);
+        let base_rel = resolve_managed_base_rel_path(
+            vault,
+            cfg_doc,
+            false,
+            prev.as_ref().map(|p| p.base_rel_path.as_str()),
+        );
+        InboxEngineState {
+            slot: PF_INBOX_SLOT_KEY.to_string(),
+            state: "bound_custom".to_string(),
+            managed_marker: PF_INBOX_MANAGED_MARKER.to_string(),
+            zotero_key: zkey,
+            zotero_name: zname,
+            base_rel_path: base_rel,
+            collision_from: String::new(),
+            user_override: true,
+            updated_at: now,
+        }
+    } else {
+        // Automatic managed mode (`pf-inbox` -> `PF-INBOX` -> `PF-INBOX-2`...)
+        let reusable_prev = prev.as_ref().filter(|p| !p.user_override);
+
+        if let Some(p) = reusable_prev.filter(|p| !p.zotero_key.trim().is_empty()) {
+            // Authoritative key-bound state: follow immutable Zotero collectionKey!
+            if let Some(cols) = live_cols {
+                if let Some(live) = cols
+                    .iter()
+                    .find(|c| c.key.eq_ignore_ascii_case(&p.zotero_key))
+                {
+                    let live_name = if !live.path.trim().is_empty() {
+                        live.path.clone()
+                    } else {
+                        live.name.clone()
+                    };
+                    let state = if live_name != p.zotero_name {
+                        "rebound_by_key".to_string()
+                    } else if p.state == "missing_in_zotero" || p.state == "uninitialized" {
+                        if p.collision_from.is_empty() {
+                            "bound_default".to_string()
+                        } else {
+                            "bound_escalated".to_string()
+                        }
+                    } else {
+                        p.state.clone()
+                    };
+                    let escalated = !p.collision_from.is_empty()
+                        || live_name.starts_with(PF_INBOX_ESCALATED_NAME);
+                    let base_rel = resolve_managed_base_rel_path(
+                        vault,
+                        cfg_doc,
+                        escalated,
+                        Some(&p.base_rel_path),
+                    );
+                    InboxEngineState {
+                        slot: PF_INBOX_SLOT_KEY.to_string(),
+                        state,
+                        managed_marker: PF_INBOX_MANAGED_MARKER.to_string(),
+                        zotero_key: live.key.clone(),
+                        zotero_name: live_name,
+                        base_rel_path: base_rel,
+                        collision_from: p.collision_from.clone(),
+                        user_override: false,
+                        updated_at: now,
+                    }
+                } else {
+                    // Managed Zotero collection was deleted in Zotero: clear stale key,
+                    // keep safe non-colliding name ready for next creation.
+                    let mut zname = p.zotero_name.clone();
+                    let mut collision_from = p.collision_from.clone();
+                    if exact_col_exists(cols, &zname) {
+                        collision_from = PF_INBOX_DEFAULT_NAME.to_string();
+                        zname = pick_free_escalated_name(cols);
+                    }
+                    let escalated = !collision_from.is_empty()
+                        || zname.starts_with(PF_INBOX_ESCALATED_NAME);
+                    let base_rel = resolve_managed_base_rel_path(
+                        vault,
+                        cfg_doc,
+                        escalated,
+                        Some(&p.base_rel_path),
+                    );
+                    InboxEngineState {
+                        slot: PF_INBOX_SLOT_KEY.to_string(),
+                        state: "missing_in_zotero".to_string(),
+                        managed_marker: PF_INBOX_MANAGED_MARKER.to_string(),
+                        zotero_key: String::new(),
+                        zotero_name: zname,
+                        base_rel_path: base_rel,
+                        collision_from,
+                        user_override: false,
+                        updated_at: now,
+                    }
+                }
+            } else {
+                // Zotero offline: keep bound state intact.
+                p.clone()
+            }
+        } else if let Some(p) = reusable_prev
+            .filter(|p| p.state == "bound_default" || p.state == "bound_escalated")
+        {
+            // Already resolved & reserved name when Zotero had no conflicting collection:
+            // if our reserved exact name now exists in Zotero, bind its immutable key!
+            if let Some(cols) = live_cols {
+                if let Some(live) = find_exact_col(cols, &p.zotero_name) {
+                    let escalated = !p.collision_from.is_empty()
+                        || p.zotero_name.starts_with(PF_INBOX_ESCALATED_NAME);
+                    let base_rel = resolve_managed_base_rel_path(
+                        vault,
+                        cfg_doc,
+                        escalated,
+                        Some(&p.base_rel_path),
+                    );
+                    InboxEngineState {
+                        slot: PF_INBOX_SLOT_KEY.to_string(),
+                        state: p.state.clone(),
+                        managed_marker: PF_INBOX_MANAGED_MARKER.to_string(),
+                        zotero_key: live.key.clone(),
+                        zotero_name: if !live.path.trim().is_empty() {
+                            live.path.clone()
+                        } else {
+                            live.name.clone()
+                        },
+                        base_rel_path: base_rel,
+                        collision_from: p.collision_from.clone(),
+                        user_override: false,
+                        updated_at: now,
+                    }
+                } else {
+                    p.clone()
+                }
+            } else {
+                p.clone()
+            }
+        } else if let Some(cols) = live_cols {
+            // First-time Zotero inspection (prev is None / uninitialized / missing_in_zotero / former custom):
+            // If an unmanaged user collection named `pf-inbox` already exists -> escalate to `PF-INBOX`!
+            if exact_col_exists(cols, PF_INBOX_DEFAULT_NAME) {
+                let escalated_name = pick_free_escalated_name(cols);
+                let base_rel = resolve_managed_base_rel_path(
+                    vault,
+                    cfg_doc,
+                    true,
+                    prev.as_ref().map(|p| p.base_rel_path.as_str()),
+                );
+                InboxEngineState {
+                    slot: PF_INBOX_SLOT_KEY.to_string(),
+                    state: "bound_escalated".to_string(),
+                    managed_marker: PF_INBOX_MANAGED_MARKER.to_string(),
+                    zotero_key: String::new(),
+                    zotero_name: escalated_name,
+                    base_rel_path: base_rel,
+                    collision_from: PF_INBOX_DEFAULT_NAME.to_string(),
+                    user_override: false,
+                    updated_at: now,
+                }
+            } else {
+                let base_rel = resolve_managed_base_rel_path(
+                    vault,
+                    cfg_doc,
+                    false,
+                    prev.as_ref().map(|p| p.base_rel_path.as_str()),
+                );
+                InboxEngineState {
+                    slot: PF_INBOX_SLOT_KEY.to_string(),
+                    state: "bound_default".to_string(),
+                    managed_marker: PF_INBOX_MANAGED_MARKER.to_string(),
+                    zotero_key: String::new(),
+                    zotero_name: PF_INBOX_DEFAULT_NAME.to_string(),
+                    base_rel_path: base_rel,
+                    collision_from: String::new(),
+                    user_override: false,
+                    updated_at: now,
+                }
+            }
+        } else {
+            // Zotero not yet configured/available: mark uninitialized with default `pf-inbox`.
+            let base_rel = resolve_managed_base_rel_path(
+                vault,
+                cfg_doc,
+                false,
+                prev.as_ref().map(|p| p.base_rel_path.as_str()),
+            );
+            InboxEngineState {
+                slot: PF_INBOX_SLOT_KEY.to_string(),
+                state: "uninitialized".to_string(),
+                managed_marker: PF_INBOX_MANAGED_MARKER.to_string(),
+                zotero_key: String::new(),
+                zotero_name: PF_INBOX_DEFAULT_NAME.to_string(),
+                base_rel_path: base_rel,
+                collision_from: String::new(),
+                user_override: false,
+                updated_at: now,
+            }
+        }
+    };
+
+    let changed = match &prev {
+        Some(p) => !inbox_state_logical_eq(p, &next),
+        None => true,
+    };
+    if changed {
+        if let Ok((conn, _lock)) = open_org_rw_db(vault) {
+            if save_inbox_state(&conn, &next).is_ok() {
+                let _ = write_org_snapshot(&conn, vault);
+                let _ = bump_vault_state_seq(vault, "org.inbox.reconcile", &[]);
+            }
+        }
+    }
+    next
+}
+
+fn pick_free_escalated_name(cols: &[LiveZoteroCol]) -> String {
+    if !exact_col_exists(cols, PF_INBOX_ESCALATED_NAME) {
+        return PF_INBOX_ESCALATED_NAME.to_string();
+    }
+    for n in 2..=99 {
+        let cand = format!("{PF_INBOX_ESCALATED_NAME}-{n}");
+        if !exact_col_exists(cols, &cand) {
+            return cand;
+        }
+    }
+    format!("{PF_INBOX_ESCALATED_NAME}-managed")
+}
+
+/// Convenience wrapper loading canonical `paperforge.json` and live Zotero collections.
+pub fn reconcile_inbox_state_from_vault(vault: &Path) -> InboxEngineState {
+    let cfg_doc = crate::config_ops::load_canonical_config(vault)
+        .map(|c| c.doc)
+        .unwrap_or_default();
+    let live_cols = live_zotero_cols_from_cfg(&cfg_doc);
+    reconcile_inbox_state(vault, &cfg_doc, live_cols.as_deref())
+}
+
+/// After `fetch.run` creates/attaches to the managed inbox collection in Zotero,
+/// capture its immutable Zotero `collectionKey` into `org_engine_state` + `org-snapshot.json`.
+pub fn bind_inbox_collection_after_fetch(
+    vault: &Path,
+    cfg_doc: &Map<String, Value>,
+    target_name_or_key: &str,
+) -> InboxEngineState {
+    let live_cols = live_zotero_cols_from_cfg(cfg_doc);
+    let mut state = reconcile_inbox_state(vault, cfg_doc, live_cols.as_deref());
+    let target = target_name_or_key.trim();
+    if target.is_empty() {
+        return state;
+    }
+    if let Some(cols) = live_cols.as_deref() {
+        let matched = cols
+            .iter()
+            .find(|c| c.key.eq_ignore_ascii_case(target))
+            .or_else(|| find_exact_col(cols, target));
+        if let Some(live) = matched {
+            let live_name = if !live.path.trim().is_empty() {
+                live.path.clone()
+            } else {
+                live.name.clone()
+            };
+            if state.zotero_key != live.key || state.zotero_name != live_name {
+                state.zotero_key = live.key.clone();
+                state.zotero_name = live_name;
+                if state.state == "uninitialized" || state.state == "missing_in_zotero" {
+                    state.state = if state.collision_from.is_empty() {
+                        "bound_default".to_string()
+                    } else {
+                        "bound_escalated".to_string()
+                    };
+                }
+                state.updated_at = now_utc_iso();
+                if let Ok((conn, _lock)) = open_org_rw_db(vault) {
+                    if save_inbox_state(&conn, &state).is_ok() {
+                        let _ = write_org_snapshot(&conn, vault);
+                        let _ = bump_vault_state_seq(vault, "org.inbox.bind", &[]);
+                    }
+                }
+            }
+        }
+    }
+    state
+}
+
+/// Find the live Zotero collection belonging to our managed inbox state
+/// (authoritative by `zotero_key` first; exact case-sensitive fallback before key binding).
+pub fn find_managed_inbox_live_col<'a>(
+    cols: &'a [LiveZoteroCol],
+    inbox_state: &InboxEngineState,
+) -> Option<&'a LiveZoteroCol> {
+    if !inbox_state.zotero_key.trim().is_empty() {
+        if let Some(found) = cols
+            .iter()
+            .find(|c| c.key.eq_ignore_ascii_case(&inbox_state.zotero_key))
+        {
+            return Some(found);
+        }
+    }
+    find_exact_col(cols, &inbox_state.zotero_name)
+}
+
+/// Exact ownership match for managed inbox pills / out-of-scope filtering.
+/// Strictly case-sensitive when comparing names so escalated `PF-INBOX` NEVER
+/// collides with a user's pre-existing lowercase `pf-inbox` collection!
+pub fn matches_managed_inbox(
+    collection_path: &str,
+    collection_key: Option<&str>,
+    inbox_state: &InboxEngineState,
+) -> bool {
+    if let (Some(ck), false) = (
+        collection_key.map(str::trim).filter(|s| !s.is_empty()),
+        inbox_state.zotero_key.trim().is_empty(),
+    ) {
+        if ck.eq_ignore_ascii_case(&inbox_state.zotero_key) {
+            return true;
+        }
+    }
+    let c = collection_path.trim();
+    let target = inbox_state.zotero_name.trim();
+    if c.is_empty() || target.is_empty() {
+        return false;
+    }
+    c == target
+        || c.strip_prefix(target)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Create the managed Inbox Base file (`Bases/pf-inbox.base`, or escalated `Bases/PF-INBOX.base`)
+/// carrying `# paperforge-managed: __pf_managed_inbox_v1__`. Never overwrites an existing file.
+pub fn ensure_managed_inbox_base(
+    vault: &Path,
+    lit_dir_rel: &str,
+    inbox_state: &InboxEngineState,
+) -> Result<bool, String> {
+    let rel = inbox_state.base_rel_path.trim();
+    if rel.is_empty() {
+        return Ok(false);
+    }
+    let inbox_path = vault.join(rel);
+    if inbox_path.exists() {
+        return Ok(false);
+    }
+    let clean_filter = lit_dir_rel
+        .trim()
+        .replace('\\', "/")
+        .trim_matches('/')
+        .replace('"', "\\\"");
+    let folder_filter = if clean_filter.is_empty() {
+        "Resources/Literature".to_string()
+    } else {
+        clean_filter
+    };
+    let view_name = inbox_state.zotero_name.replace('"', "\\\"");
+    let content = format!(
+        "# paperforge-base-schema: 2\n\
+# paperforge-managed: {PF_INBOX_MANAGED_MARKER}\n\
+# paperforge-base-view: inbox\n\
+# paperforge-inbox-slot: {PF_INBOX_SLOT_KEY}\n\
+filters:\n  and:\n    - file.inFolder(\"{folder_filter}\")\n    - file.ext == \"md\"\n    - \"!zotero_key.isEmpty()\"\n\
+properties:\n\
+  zotero_key:\n    displayName: \"Zotero Key\"\n\
+  title:\n    displayName: \"标题\"\n\
+  year:\n    displayName: \"年份\"\n\
+  first_author:\n    displayName: \"第一作者\"\n\
+  journal:\n    displayName: \"期刊\"\n\
+  impact_factor:\n    displayName: \"IF\"\n\
+  projects:\n    displayName: \"项目归属\"\n\
+  domain:\n    displayName: \"领域\"\n\
+  has_pdf:\n    displayName: \"附件\"\n\
+  do_ocr:\n    displayName: \"OCR\"\n\
+  analyze:\n    displayName: \"精读\"\n\
+  ocr_status:\n    displayName: \"状态\"\n\
+  ocr_time:\n    displayName: \"解析时间\"\n\
+  deep_reading_status:\n    displayName: \"精读状态\"\n\
+  pdf_path:\n    displayName: \"PDF 路径\"\n\
+views:\n\
+# PAPERFORGE_VIEW: {view_name}\n\
+  - type: paperforge-table\n\
+    name: \"{view_name}\"\n\
+    order:\n\
+      - title\n\
+      - projects\n\
+      - first_author\n\
+      - year\n\
+      - journal\n\
+      - impact_factor\n\
+      - ocr_status\n"
+    );
+    atomic_write_bytes(&inbox_path, content.as_bytes())
+        .map_err(|e| format!("Failed to write managed inbox Base ({rel}): {e}"))?;
+    Ok(true)
 }
 
 /// Single fast read of all paper -> `(sorted hierarchical paths, sorted folder_ids)`.
@@ -742,10 +1479,12 @@ fn build_tree_value(conn: &Connection, vault: &Path) -> Result<Value, String> {
     for (k, v) in memberships_by_paper {
         mem_map.insert(k, json!(v));
     }
+    let inbox_state = load_inbox_state(conn);
 
     Ok(json!({
         "folders": folder_json,
         "memberships": Value::Object(mem_map),
+        "inbox_state": inbox_state,
         "counts": {
             "total": total,
             "uncategorized": uncategorized,
@@ -1580,5 +2319,146 @@ mod tests {
         assert_eq!(tree["data"]["memberships"], json!({}));
 
         let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn pf_inbox_state_machine_collision_escalation_key_binding_and_recovery() {
+        let vault = make_test_vault("pf-inbox-sm");
+        let cfg = Map::new();
+
+        // 1. Normal user who ALREADY has a Zotero `Inbox` collection -> no collision with `pf-inbox`!
+        let cols_user_inbox = vec![
+            LiveZoteroCol {
+                key: "USRINBX1".into(),
+                name: "Inbox".into(),
+                path: "Inbox".into(),
+            },
+            LiveZoteroCol {
+                key: "RAD00001".into(),
+                name: "Radiology".into(),
+                path: "Radiology".into(),
+            },
+        ];
+        let st1 = reconcile_inbox_state(&vault, &cfg, Some(&cols_user_inbox));
+        assert_eq!(st1.state, "bound_default");
+        assert_eq!(st1.zotero_name, "pf-inbox");
+        assert_eq!(st1.base_rel_path, "Bases/pf-inbox.base");
+        assert_eq!(st1.managed_marker, PF_INBOX_MANAGED_MARKER);
+        assert_eq!(st1.collision_from, "");
+        assert!(!matches_managed_inbox("Inbox", Some("USRINBX1"), &st1));
+        assert!(matches_managed_inbox("pf-inbox", None, &st1));
+
+        // 2a. Collision case (Zotero only): user ALREADY has an unmanaged `pf-inbox` Zotero collection,
+        // no unmanaged Bases/pf-inbox.base on disk -> escalates cleanly to `PF-INBOX` + `Bases/PF-INBOX.base`!
+        let vault_col = make_test_vault("pf-inbox-collision");
+        let cols_collision = vec![
+            LiveZoteroCol {
+                key: "USRPFINB".into(),
+                name: "pf-inbox".into(),
+                path: "pf-inbox".into(),
+            },
+            LiveZoteroCol {
+                key: "RAD00001".into(),
+                name: "Radiology".into(),
+                path: "Radiology".into(),
+            },
+        ];
+        let st_esc = reconcile_inbox_state(&vault_col, &cfg, Some(&cols_collision));
+        assert_eq!(st_esc.state, "bound_escalated");
+        assert_eq!(st_esc.zotero_name, "PF-INBOX");
+        assert_eq!(st_esc.collision_from, "pf-inbox");
+        assert_eq!(st_esc.base_rel_path, "Bases/PF-INBOX.base");
+        assert_eq!(st_esc.managed_marker, PF_INBOX_MANAGED_MARKER);
+        // Strictly case-sensitive: user's lowercase `pf-inbox` MUST NOT match escalated `PF-INBOX`!
+        assert!(!matches_managed_inbox("pf-inbox", Some("USRPFINB"), &st_esc));
+        assert!(matches_managed_inbox("PF-INBOX", None, &st_esc));
+
+        // Managed Base creation writes Bases/PF-INBOX.base with marker!
+        let created = ensure_managed_inbox_base(&vault_col, "Literature", &st_esc).unwrap();
+        assert!(created);
+        let esc_base = fs::read_to_string(vault_col.join("Bases/PF-INBOX.base")).unwrap();
+        assert!(esc_base.contains(PF_INBOX_MANAGED_MARKER));
+        assert!(esc_base.contains("name: \"PF-INBOX\""));
+
+        // 2b. Cross-OS case-insensitive disk safety: if user ALREADY has an unmanaged `Bases/pf-inbox.base`,
+        // we skip BOTH `pf-inbox.base` and `PF-INBOX.base` (which alias on Windows/macOS/iCloud) and pick `Bases/PF-INBOX-2.base`!
+        let vault_disk_col = make_test_vault("pf-inbox-disk-collision");
+        fs::create_dir_all(vault_disk_col.join("Bases")).unwrap();
+        fs::write(vault_disk_col.join("Bases/pf-inbox.base"), "# user's own file\n").unwrap();
+        let st_disk = reconcile_inbox_state(&vault_disk_col, &cfg, Some(&cols_collision));
+        assert_eq!(st_disk.state, "bound_escalated");
+        assert_eq!(st_disk.zotero_name, "PF-INBOX");
+        assert_eq!(st_disk.base_rel_path, "Bases/PF-INBOX-2.base");
+        let created_disk = ensure_managed_inbox_base(&vault_disk_col, "Literature", &st_disk).unwrap();
+        assert!(created_disk);
+        assert_eq!(
+            fs::read_to_string(vault_disk_col.join("Bases/pf-inbox.base")).unwrap(),
+            "# user's own file\n"
+        );
+        let esc_disk_base = fs::read_to_string(vault_disk_col.join("Bases/PF-INBOX-2.base")).unwrap();
+        assert!(esc_disk_base.contains(PF_INBOX_MANAGED_MARKER));
+        let _ = fs::remove_dir_all(&vault_disk_col);
+
+        // 3. Once PaperForge creates `PF-INBOX` in Zotero -> key `MGDKEY01` is bound!
+        let cols_after_create = vec![
+            LiveZoteroCol {
+                key: "USRPFINB".into(),
+                name: "pf-inbox".into(),
+                path: "pf-inbox".into(),
+            },
+            LiveZoteroCol {
+                key: "MGDKEY01".into(),
+                name: "PF-INBOX".into(),
+                path: "PF-INBOX".into(),
+            },
+        ];
+        let st_bound = reconcile_inbox_state(&vault_col, &cfg, Some(&cols_after_create));
+        assert_eq!(st_bound.state, "bound_escalated");
+        assert_eq!(st_bound.zotero_key, "MGDKEY01");
+        assert_eq!(st_bound.zotero_name, "PF-INBOX");
+
+        // 4. User renames managed collection in Zotero -> follows immutable key (`rebound_by_key`)!
+        let cols_renamed = vec![
+            LiveZoteroCol {
+                key: "USRPFINB".into(),
+                name: "pf-inbox".into(),
+                path: "pf-inbox".into(),
+            },
+            LiveZoteroCol {
+                key: "MGDKEY01".into(),
+                name: "My-PF-Drop".into(),
+                path: "My-PF-Drop".into(),
+            },
+        ];
+        let st_renamed = reconcile_inbox_state(&vault_col, &cfg, Some(&cols_renamed));
+        assert_eq!(st_renamed.state, "rebound_by_key");
+        assert_eq!(st_renamed.zotero_key, "MGDKEY01");
+        assert_eq!(st_renamed.zotero_name, "My-PF-Drop");
+
+        // 5. Disaster recovery: wipe org_engine_state in paperforge.db -> auto-restored from org-snapshot.json!
+        {
+            let (conn, _lock) = open_org_rw_db(&vault_col).unwrap();
+            conn.execute("DELETE FROM org_engine_state", []).unwrap();
+        }
+        let tree_restored = handle_org_tree(&vault_col);
+        assert_eq!(tree_restored["ok"], true);
+        assert_eq!(tree_restored["data"]["inbox_state"]["zotero_key"], "MGDKEY01");
+        assert_eq!(tree_restored["data"]["inbox_state"]["zotero_name"], "My-PF-Drop");
+        assert_eq!(tree_restored["data"]["inbox_state"]["state"], "rebound_by_key");
+
+        // 6. Triple collision: user has BOTH `pf-inbox` AND `PF-INBOX` -> escalates to `PF-INBOX-2`!
+        let vault_col2 = make_test_vault("pf-inbox-col2");
+        let cols_both = vec![
+            LiveZoteroCol { key: "K1".into(), name: "pf-inbox".into(), path: "pf-inbox".into() },
+            LiveZoteroCol { key: "K2".into(), name: "PF-INBOX".into(), path: "PF-INBOX".into() },
+        ];
+        let st_esc2 = reconcile_inbox_state(&vault_col2, &cfg, Some(&cols_both));
+        assert_eq!(st_esc2.state, "bound_escalated");
+        assert_eq!(st_esc2.zotero_name, "PF-INBOX-2");
+        assert_eq!(st_esc2.collision_from, "pf-inbox");
+
+        let _ = fs::remove_dir_all(&vault);
+        let _ = fs::remove_dir_all(&vault_col);
+        let _ = fs::remove_dir_all(&vault_col2);
     }
 }
