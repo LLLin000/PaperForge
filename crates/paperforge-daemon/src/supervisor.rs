@@ -4810,8 +4810,7 @@ fn run_native_setup_cli(
 
     let lit_dir_rel = crate::sync_ops::resolve_lit_dir_rel(vault);
     let _ = crate::sync_ops::ensure_literature_hub_base(vault, &lit_dir_rel);
-    let inbox_state = crate::org_ops::reconcile_inbox_state_from_vault(vault);
-    let _ = crate::org_ops::ensure_managed_inbox_base(vault, &lit_dir_rel, &inbox_state);
+    let _ = crate::org_ops::reconcile_inbox_state_from_vault(vault);
     let _ = crate::sync_ops::ensure_canonical_v2_manifest_if_fresh(vault);
 
     update_progress(1, 2, "sync", "zotero");
@@ -6913,24 +6912,21 @@ for line in sys.stdin:
         ];
         let _ = run_native_setup_cli(&vault, &argv, &|_, _, _, _| {}, &|_| {});
 
-        let hub_path = vault.join("Bases").join("Literature Hub.base");
-        assert!(hub_path.is_file(), "setup must create Bases/Literature Hub.base");
+        let hub_path = vault.join("Bases").join("PaperForge Hub.base");
+        assert!(hub_path.is_file(), "setup must create Bases/PaperForge Hub.base");
         let base_yaml = fs::read_to_string(&hub_path).unwrap();
         assert!(base_yaml.contains("file.inFolder(\"Resources/Papers\")"), "{base_yaml}");
         assert!(base_yaml.contains("type: paperforge-table"));
         assert!(base_yaml.contains("name: \"文献库\""));
 
         let inbox_path = vault.join("Bases").join("pf-inbox.base");
-        assert!(inbox_path.is_file(), "setup must create Bases/pf-inbox.base");
-        let inbox_content = fs::read_to_string(&inbox_path).unwrap_or_default();
         assert!(
-            inbox_content.contains(crate::org_ops::PF_INBOX_MANAGED_MARKER),
-            "managed inbox base must contain ownership marker"
+            !inbox_path.exists(),
+            "single unified Base design must not create redundant Bases/pf-inbox.base"
         );
-        let inbox_yaml = fs::read_to_string(&inbox_path).unwrap();
-        assert!(inbox_yaml.contains("# paperforge-base-schema: 2"));
-        assert!(inbox_yaml.contains("# paperforge-base-view: inbox"));
-        assert!(inbox_yaml.contains("name: \"pf-inbox\""));
+        let inbox_state = crate::org_ops::reconcile_inbox_state_from_vault(&vault);
+        assert_eq!(inbox_state.zotero_name, "pf-inbox");
+        assert_eq!(inbox_state.managed_marker, crate::org_ops::PF_INBOX_MANAGED_MARKER);
 
         let manifest_path = vault.join(".paperforge").join("vault-manifest.json");
         assert!(manifest_path.is_file(), "setup must write .paperforge/vault-manifest.json");

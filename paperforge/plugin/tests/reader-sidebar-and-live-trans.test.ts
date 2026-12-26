@@ -764,23 +764,14 @@ describe("PaperForgeStatusView v2.1 Unified Companion Sidebar", () => {
     ];
     view._renderGlobalMode();
 
-    // Zotero tree loads from nativeZoteroCollections
-    await vi.waitFor(() => {
-      expect(
-        view.containerEl.querySelector(
-          '[data-pf-testid="library-collection-C1"]'
-        )
-      ).not.toBeNull();
-    });
-    view.containerEl
-      .querySelector<HTMLButtonElement>(
-        '[data-pf-testid="library-collection-C1"]'
-      )!
-      .click();
-    expect(trigger).toHaveBeenCalledWith("paperforge:filter-collection", {
-      key: "C1",
-      name: "宫颈癌",
-    });
+    // Redundant Zotero collections tree was removed from right Global sidebar (lives in Base left organizer cards)
+    expect(
+      view.containerEl.querySelector('[data-pf-testid="library-zotero-tree"]')
+    ).toBeNull();
+    expect(trigger).not.toHaveBeenCalledWith(
+      "paperforge:open-collection-base",
+      expect.anything()
+    );
 
     // Todo Radar shows compact actionable rows
     expect(

@@ -626,10 +626,16 @@ export class PaperForgeFloatingOrb {
   private _fetchExplicitTargetSet = false;
   private _chromeSessionReady: boolean | null = null;
   private _fetchAvailable: boolean | null = null;
+  private _webvpnValid = false;
   private _webvpnExpired = false;
   private _webvpnBase = "";
-  private _fetchMetaLoaded = false;
+  private _webvpnLoginWaiting = false;
+  private _fetchMetaLoadedAt = 0;
   private _fetchMetaInFlight = false;
+  private _webvpnPollTimer: ReturnType<typeof setInterval> | null = null;
+  private _webvpnPollDeadline = 0;
+  private _webvpnFocusHandler: (() => void) | null = null;
+  private _fetchStatusEventHandler: (() => void) | null = null;
   private _fetchInputEl: HTMLTextAreaElement | null = null;
   private _fetchProjectSelectEl: HTMLSelectElement | null = null;
   private _fetchBatchBarEl: HTMLElement | null = null;
@@ -1770,7 +1776,53 @@ export class PaperForgeFloatingOrb {
     });
   }
 
-  private async _loadFetchMetadata(): Promise<void> {
+  private _stopWebvpnLoginWatch(): void {
+    if (this._webvpnPollTimer) {
+      clearInterval(this._webvpnPollTimer);
+      this._webvpnPollTimer = null;
+    }
+    if (this._webvpnFocusHandler && typeof window !== "undefined") {
+      window.removeEventListener("focus", this._webvpnFocusHandler);
+      this._webvpnFocusHandler = null;
+    }
+    this._webvpnPollDeadline = 0;
+  }
+
+  private _ensureFetchStatusEventBridge(): void {
+    if (this._fetchStatusEventHandler || typeof window === "undefined") return;
+    const handler = () => {
+      if (this._destroyed) return;
+      this._fetchMetaLoadedAt = 0;
+      void this._loadFetchMetadata(true);
+    };
+    this._fetchStatusEventHandler = handler;
+    window.addEventListener("paperforge:fetch-status-changed", handler);
+  }
+
+  private _startWebvpnLoginWatch(): void {
+    this._stopWebvpnLoginWatch();
+    this._webvpnLoginWaiting = true;
+    this._webvpnPollDeadline = Date.now() + 180_000;
+    this._syncFetchMetaDom();
+    const tick = () => {
+      if (this._destroyed || Date.now() > this._webvpnPollDeadline) {
+        this._webvpnLoginWaiting = false;
+        this._stopWebvpnLoginWatch();
+        this._syncFetchMetaDom();
+        return;
+      }
+      void this._loadFetchMetadata(true);
+    };
+    this._webvpnPollTimer = setInterval(tick, 3000);
+    if (typeof window !== "undefined") {
+      const onFocus = () => tick();
+      this._webvpnFocusHandler = onFocus;
+      window.addEventListener("focus", onFocus);
+    }
+  }
+
+  private async _loadFetchMetadata(force = false): Promise<void> {
+    this._ensureFetchStatusEventBridge();
     if (this._fetchMetaInFlight) return;
     const client = this._opts.getClient?.();
     const clientAny = client as
@@ -1799,7 +1851,11 @@ export class PaperForgeFloatingOrb {
             ? clientAny.orgTree().catch(() => null)
             : Promise.resolve(null);
 
-      if (this._fetchMetaLoaded) {
+      const cacheFresh =
+        !force &&
+        this._fetchMetaLoadedAt > 0 &&
+        Date.now() - this._fetchMetaLoadedAt < 30_000;
+      if (cacheFresh) {
         const tree = await orgTreePromise;
         if (this._destroyed) return;
         if (tree && Array.isArray(tree.folders)) {
@@ -1863,15 +1919,31 @@ export class PaperForgeFloatingOrb {
           webvpnState === "unconfigured" ||
           webvpnState === "none" ||
           webvpnState === "disabled";
+        const isValidNow =
+          stRec.webvpn_valid === true ||
+          diagRec?.webvpn_valid === true ||
+          diagRec?.network_mode === "webvpn";
+        this._webvpnValid = isValidNow;
         this._webvpnExpired =
+          !isValidNow &&
           !isUnconfiguredOrMissing &&
           (stRec.webvpn_expired === true ||
             diagRec?.webvpn_expired === true ||
             webvpnState === "expired");
-        this._fetchMetaLoaded = true;
+        this._fetchMetaLoadedAt = Date.now();
+        if (isValidNow && this._webvpnLoginWaiting) {
+          this._webvpnLoginWaiting = false;
+          this._stopWebvpnLoginWatch();
+          if (typeof window !== "undefined") {
+            window.dispatchEvent(
+              new CustomEvent("paperforge:fetch-status-changed")
+            );
+          }
+        }
       } else {
         this._fetchAvailable = false;
         this._chromeSessionReady = false;
+        this._webvpnValid = false;
         this._webvpnExpired = false;
       }
 
@@ -1888,7 +1960,25 @@ export class PaperForgeFloatingOrb {
     const zh = this._isZh();
     if (this._fetchChromeMetaEl) {
       this._fetchChromeMetaEl.textContent = "";
-      if (this._webvpnExpired) {
+      if (this._webvpnLoginWaiting) {
+        const badge = this._el(
+          this._fetchChromeMetaEl,
+          "span",
+          "pf-orb-webvpn-badge is-warning",
+          undefined,
+          "floating-orb-webvpn-waiting"
+        );
+        this._el(badge, "span", "pf-orb-chrome-dot").setAttribute(
+          "data-tone",
+          "idle"
+        );
+        this._el(
+          badge,
+          "span",
+          "",
+          zh ? "等待 Chrome 登录…" : "Waiting for Chrome sign-in…"
+        );
+      } else if (this._webvpnExpired) {
         const badge = this._el(
           this._fetchChromeMetaEl,
           "span",
@@ -1922,12 +2012,28 @@ export class PaperForgeFloatingOrb {
             | (PaperForgeClient & {
                 nativeFetchLogin?: (
                   kind?: "webvpn" | "publisher"
-                ) => Promise<unknown>;
+                ) => Promise<{ launched?: boolean } | null>;
               })
             | null
             | undefined;
           if (typeof c?.nativeFetchLogin === "function") {
-            void c.nativeFetchLogin("webvpn");
+            this._startWebvpnLoginWatch();
+            void c
+              .nativeFetchLogin("webvpn")
+              .then((res) => {
+                if (this._destroyed) return;
+                if (!res?.launched) {
+                  this._webvpnLoginWaiting = false;
+                  this._stopWebvpnLoginWatch();
+                  this._syncFetchMetaDom();
+                }
+              })
+              .catch(() => {
+                if (this._destroyed) return;
+                this._webvpnLoginWaiting = false;
+                this._stopWebvpnLoginWatch();
+                this._syncFetchMetaDom();
+              });
           } else if (this._opts.onOpenChrome) {
             this._opts.onOpenChrome();
           } else {
@@ -1938,11 +2044,13 @@ export class PaperForgeFloatingOrb {
         const [tone, lz, le] =
           this._fetchAvailable === false
             ? ["warning", "抓取组件未安装", "Fetch not installed"]
-            : this._chromeSessionReady
-              ? ["ready", "Chrome 会话就绪", "Chrome ready"]
-              : this._chromeSessionReady === false
-                ? ["warning", "Chrome 需登录", "Chrome sign-in"]
-                : ["idle", "检测 Chrome…", "Checking Chrome…"];
+            : this._webvpnValid
+              ? ["ready", "WebVPN 有效", "WebVPN active"]
+              : this._chromeSessionReady
+                ? ["ready", "Chrome 会话就绪", "Chrome ready"]
+                : this._chromeSessionReady === false
+                  ? ["warning", "Chrome 需登录", "Chrome sign-in"]
+                  : ["idle", "检测 Chrome…", "Checking Chrome…"];
         this._el(
           this._fetchChromeMetaEl,
           "span",
@@ -3948,6 +4056,14 @@ export class PaperForgeFloatingOrb {
     }
     for (const t of this._copyFeedbackTimers) clearTimeout(t);
     this._copyFeedbackTimers = [];
+    this._stopWebvpnLoginWatch();
+    if (this._fetchStatusEventHandler && typeof window !== "undefined") {
+      window.removeEventListener(
+        "paperforge:fetch-status-changed",
+        this._fetchStatusEventHandler
+      );
+      this._fetchStatusEventHandler = null;
+    }
     this._opts.layerStack?.unregister(`${this._layerPrefix}:morph`);
     this._opts.layerStack?.unregister(`${this._layerPrefix}:popover`);
     this._opts.layerStack?.unregister(`${this._layerPrefix}:fanout`);

@@ -934,28 +934,41 @@ describe("Literature Organizer Workbench (Tree, Card View, Export, LayerStack, S
       ).not.toBeNull();
     });
 
-    // 1. Standardized Chinese terminology + PF-INBOX.base auto-default to 收件箱 (Inbox)
+    // 1. Standardized Chinese terminology + PF-INBOX.base auto-default to 收件箱 (PF-INBOX) distinct from 未归入项目
     const sidebarText =
       container.querySelector('[data-pf-testid="org-sidebar"]')?.textContent ??
       "";
     expect(sidebarText).toContain("项目文件树");
-    expect(sidebarText).toContain("收件箱 (Inbox)");
+    expect(sidebarText).toContain("收件箱 (PF-INBOX)");
+    expect(sidebarText).toContain("未归入项目");
     expect(sidebarText).not.toContain("我的课题");
     expect(sidebarText).not.toContain("未归类");
     const inboxSmartBtn = container.querySelector<HTMLButtonElement>(
+      '[data-pf-testid="org-smart-inbox"]'
+    )!;
+    expect(inboxSmartBtn).not.toBeNull();
+    expect(inboxSmartBtn.classList.contains("is-active")).toBe(true);
+    expect(inboxSmartBtn.getAttribute("title")).toContain("PF-INBOX");
+    const uncatSmartBtn = container.querySelector<HTMLButtonElement>(
       '[data-pf-testid="org-smart-uncategorized"]'
     )!;
-    expect(inboxSmartBtn.classList.contains("is-active")).toBe(true);
-    expect(inboxSmartBtn.getAttribute("title")).toContain(
-      "尚未归入任何项目文件夹的文献"
-    );
+    expect(uncatSmartBtn).not.toBeNull();
+    expect(uncatSmartBtn.classList.contains("is-active")).toBe(false);
+    // Disconnected floating cards + click-title panel collapse + independent scroll containers
+    expect(
+      container.querySelector('[data-pf-testid="org-card-projects"]')
+    ).not.toBeNull();
+    expect(
+      container.querySelector('[data-pf-testid="org-card-zotero"]')
+    ).not.toBeNull();
+    expect(
+      container.querySelector('[data-pf-testid="org-projects-scroll"]')
+    ).not.toBeNull();
+    expect(
+      container.querySelector('[data-pf-testid="org-zotero-scroll"]')
+    ).not.toBeNull();
 
     // 2. 3-tone Zotero collection source pills in Inbox (including strict case isolation of PF-INBOX vs user pf-inbox)
-    expect(
-      container.querySelector(
-        '.pf-zcol-pill.is-synced[data-pf-zcol-name="骨科"]'
-      )
-    ).not.toBeNull();
     const managedPill = container.querySelector<HTMLElement>(
       '.pf-zcol-pill.is-inbox[data-pf-zcol-name="PF-INBOX"]'
     );
@@ -1019,7 +1032,56 @@ describe("Literature Organizer Workbench (Tree, Card View, Export, LayerStack, S
       orgFolderId: "f_proj",
     });
 
-    // 5. Workspace event paperforge:base-focus-filter switches directly to missing_pdf
+    // 5. Independent scroll preservation + click-title panel collapse + one-click Zotero expand/collapse all
+    const projScrollBefore = container.querySelector<HTMLElement>(
+      '[data-pf-testid="org-projects-scroll"]'
+    )!;
+    const zotScrollBefore = container.querySelector<HTMLElement>(
+      '[data-pf-testid="org-zotero-scroll"]'
+    )!;
+    projScrollBefore.scrollTop = 140;
+    zotScrollBefore.scrollTop = 210;
+    // Clicking a project folder must preserve BOTH independent scroll positions (zero jump-to-top!)
+    container
+      .querySelector<HTMLElement>('[data-pf-testid="org-folder-f_proj"]')!
+      .click();
+    expect(
+      container.querySelector<HTMLElement>(
+        '[data-pf-testid="org-projects-scroll"]'
+      )?.scrollTop
+    ).toBe(140);
+    expect(
+      container.querySelector<HTMLElement>(
+        '[data-pf-testid="org-zotero-scroll"]'
+      )?.scrollTop
+    ).toBe(210);
+
+    // Click panel title to collapse & re-expand Zotero floating card
+    container
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="org-zotero-panel-toggle"]'
+      )!
+      .click();
+    expect(
+      container
+        .querySelector('[data-pf-testid="org-card-zotero"]')
+        ?.classList.contains("is-panel-collapsed")
+    ).toBe(true);
+    expect(
+      container.querySelector('[data-pf-testid="org-zotero-scroll"]')
+    ).toBeNull();
+    container
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="org-zotero-panel-toggle"]'
+      )!
+      .click();
+    expect(
+      container
+        .querySelector('[data-pf-testid="org-card-zotero"]')
+        ?.classList.contains("is-panel-collapsed")
+    ).toBe(false);
+
+    // 6. Workspace event paperforge:base-focus-filter switches directly to missing_pdf
     for (const cb of wsHandlers.get("paperforge:base-focus-filter") ?? []) {
       cb({ filter: "missing_pdf" });
     }

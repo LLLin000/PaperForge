@@ -1676,7 +1676,7 @@ export function renderKernelStateStrip(
     strip.textContent = "";
     const caps = state?.engine_capabilities;
     const daemonOk = caps?.daemon?.available ?? true;
-    const daemonVer = caps?.daemon?.version || host.version || "2.1.12";
+    const daemonVer = caps?.daemon?.version || host.version || "2.1.13";
     const pyReq = caps?.python_optional?.required === true;
     const ocrOk = caps?.ocr_rs?.available ?? false;
     const embedOk = caps?.embed?.available ?? false;
@@ -3548,12 +3548,19 @@ export function renderV21FetchTab(
     }
     if (cli && typeof cli.nativeFetchDiagnostics === "function") {
       void fetchDiagCached(cli, force).then((d) => {
-        if (d) paintDiag(d);
-        else
+        if (d) {
+          paintDiag(d);
+          if (force && typeof window !== "undefined") {
+            window.dispatchEvent(
+              new CustomEvent("paperforge:fetch-status-changed")
+            );
+          }
+        } else {
           void safeRpcJson<CompanionStatusSnapshot>(
             cli,
             "native.fetch.status"
           ).then((st) => paintDiag(null, st));
+        }
       });
     } else {
       void safeRpcJson<CompanionStatusSnapshot>(
@@ -3728,6 +3735,47 @@ export function renderV21FetchTab(
     attr: { "data-pf-testid": "v21-fetch-login-status" },
   });
   let focusRefreshHandler: (() => void) | null = null;
+  let loginPollTimer: ReturnType<typeof setInterval> | null = null;
+  const stopLoginWatch = () => {
+    if (loginPollTimer) {
+      clearInterval(loginPollTimer);
+      loginPollTimer = null;
+    }
+    if (focusRefreshHandler && typeof window !== "undefined") {
+      window.removeEventListener("focus", focusRefreshHandler);
+      focusRefreshHandler = null;
+    }
+  };
+  const checkAfterLogin = () => {
+    if (!netPill.isConnected) {
+      stopLoginWatch();
+      return;
+    }
+    if (!cli || typeof cli.nativeFetchDiagnostics !== "function") return;
+    void fetchDiagCached(cli, true).then((d) => {
+      if (!netPill.isConnected) {
+        stopLoginWatch();
+        return;
+      }
+      if (d) {
+        paintDiag(d);
+        if (typeof window !== "undefined") {
+          window.dispatchEvent(
+            new CustomEvent("paperforge:fetch-status-changed")
+          );
+        }
+        const dRec = d as unknown as Record<string, unknown>;
+        if (d.webvpn_valid === true || dRec.network_mode === "webvpn") {
+          stopLoginWatch();
+          setInlineStatus(
+            loginStatus,
+            "ok",
+            isZh ? "WebVPN 登录成功" : "WebVPN signed in"
+          );
+        }
+      }
+    });
+  };
   loginBtn.addEventListener("click", () => {
     loginBtn.disabled = true;
     const p = cli?.nativeFetchLogin?.("webvpn");
@@ -3736,28 +3784,48 @@ export function renderV21FetchTab(
       return;
     }
     void p
-      .then(() => {
+      .then((res) => {
         if (!netPill.isConnected) return;
+        const launched =
+          res === undefined || res === null
+            ? true
+            : (res as { launched?: boolean }).launched !== false;
+        if (!launched) {
+          setInlineStatus(
+            loginStatus,
+            "warn",
+            isZh
+              ? "未能启动 Chrome，请检查浏览器配置"
+              : "Failed to launch Chrome — check browser setup"
+          );
+          return;
+        }
         setInlineStatus(
           loginStatus,
           "idle",
           isZh
-            ? "已打开 Chrome，登录完成后点「重新检测」刷新状态"
-            : "Chrome opened — click Re-check after signing in"
+            ? "已打开 Chrome，登录完成后将自动刷新状态…"
+            : "Chrome opened — status refreshes automatically after sign-in…"
         );
-        if (typeof window !== "undefined") {
-          if (focusRefreshHandler) {
-            window.removeEventListener("focus", focusRefreshHandler);
+        stopLoginWatch();
+        const deadline = Date.now() + 180_000;
+        loginPollTimer = setInterval(() => {
+          if (!netPill.isConnected || Date.now() > deadline) {
+            stopLoginWatch();
+            return;
           }
+          checkAfterLogin();
+        }, 3000);
+        if (typeof window !== "undefined") {
           const onFocus = () => {
-            window.removeEventListener("focus", onFocus);
-            if (focusRefreshHandler === onFocus) focusRefreshHandler = null;
-            if (netPill.isConnected) {
-              runDiag(true);
+            if (!netPill.isConnected || Date.now() > deadline) {
+              stopLoginWatch();
+              return;
             }
+            checkAfterLogin();
           };
           focusRefreshHandler = onFocus;
-          window.addEventListener("focus", onFocus, { once: true });
+          window.addEventListener("focus", onFocus);
         }
       })
       .finally(() => {

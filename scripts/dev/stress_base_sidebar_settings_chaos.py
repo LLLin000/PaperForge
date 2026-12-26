@@ -275,7 +275,21 @@ if (!proto.createSpan) proto.createSpan = function (opts?: any) {{ return this.c
       }},
       vault: {{ getAbstractFileByPath: () => null }},
     }},
-    getClient: () => ({{}}),
+    getClient: () => ({{
+      orgTree: async () => ({{
+        folders: Array.from({{ length: 18 }}, (_, idx) => ({{
+          id: idx === 0 ? "f_root" : `f_${{idx}}`,
+          parent_id: idx === 0 ? null : idx <= 5 ? "f_root" : null,
+          name: idx === 0 ? "骨科生物力学" : `课题分组 #${{idx}}`,
+          color: "",
+          sort_order: idx,
+          path: idx === 0 ? "骨科生物力学" : idx <= 5 ? `骨科生物力学/课题分组 #${{idx}}` : `课题分组 #${{idx}}`,
+          count: 10 + idx,
+        }})),
+        memberships: {{}},
+        counts: {{ total: 2000, uncategorized: 1200, missing_pdf: 0 }},
+      }}),
+    }}),
     getBaseSnapshotCache: () => snapshot,
     refreshBaseSnapshot: async () => snapshot,
     isOcrRunningForKey: () => false,
@@ -483,6 +497,14 @@ if (!proto.createSpan) proto.createSpan = function (opts?: any) {{ return this.c
       {{ key: "PAPER_SLOW", title: "Slow Loading Legacy Study", authors: ["Old Author A", "Old Author B"], year: "2020", journal: "Old Journal", collections: ["HCC MRI"], ocr_status: "done" }},
       {{ key: "PAPER_FAST", title: "MERIS Fast Winning Paper Title", authors: ["Wei Zhang", "Lin Chen", "Kenji Tanaka", "Maria Garcia", "David Kim"], year: "2026", journal: "Radiology", journal_partition: "Q1 · 中科院1区", impact_factor: "15.2", collections: ["HCC MRI", "MERIS Validation"], ocr_status: "done" }},
     ],
+    getBaseSnapshotCache: () => ({{
+      seq: 1,
+      updated_at: "2026-12-26T00:00:00Z",
+      rows: {{
+        PAPER_SLOW: {{ zotero_key: "PAPER_SLOW", title: "Slow Loading Legacy Study", first_author: "Old Author A", year: "2020", journal: "Old Journal", has_pdf: true, ocr_status: "done", collections: ["HCC MRI"] }},
+        PAPER_FAST: {{ zotero_key: "PAPER_FAST", title: "MERIS Fast Winning Paper Title", first_author: "Wei Zhang", year: "2026", journal: "Radiology", has_pdf: true, ocr_status: "done", collections: ["HCC MRI"] }},
+      }},
+    }}),
   }};
 
   const fakeApp: any = {{
@@ -743,6 +765,76 @@ def main() -> int:
                 f"Base sort/filter/clear stays virtualized over 2,000 rows ({interact_res})",
             )
 
+            # 1d. Dual floating organizer cards: physical separation gap, independent scroll preservation (zero jump-to-top), click-title collapse & expand/collapse-all
+            org_res = page.evaluate(
+                """async () => {
+                    const projCard = document.querySelector('[data-pf-testid="org-card-projects"]');
+                    const zotCard = document.querySelector('[data-pf-testid="org-card-zotero"]');
+                    const projScroll = document.querySelector('[data-pf-testid="org-projects-scroll"]');
+                    if (!projCard || !zotCard || !projScroll) return { ok: false, reason: 'missing_cards' };
+                    const pRect = projCard.getBoundingClientRect();
+                    const zRect = zotCard.getBoundingClientRect();
+                    const cardGap = Math.round(zRect.top - pRect.bottom);
+                    // Scroll project card down and click a lower folder; scrollTop MUST NOT reset to 0!
+                    const canScroll = projScroll.scrollHeight > projScroll.clientHeight + 20;
+                    let scrollBefore = 0;
+                    let scrollAfter = 0;
+                    if (canScroll) {
+                        projScroll.scrollTop = 100;
+                        scrollBefore = projScroll.scrollTop;
+                        const targetBtn = document.querySelector('[data-pf-testid="org-folder-f_12"]');
+                        if (targetBtn) targetBtn.click();
+                        await new Promise(r => setTimeout(r, 60));
+                        const nextScroll = document.querySelector('[data-pf-testid="org-projects-scroll"]');
+                        scrollAfter = nextScroll ? nextScroll.scrollTop : -1;
+                    }
+                    // One-click collapse-all / expand-all on project tree
+                    const toggleAll = document.querySelector('[data-pf-testid="org-projects-toggle-all"]');
+                    let collapsedChildren = false;
+                    let expandedChildren = false;
+                    if (toggleAll) {
+                        toggleAll.click();
+                        await new Promise(r => setTimeout(r, 30));
+                        collapsedChildren = !document.querySelector('[data-pf-testid="org-folder-f_2"]');
+                        document.querySelector('[data-pf-testid="org-projects-toggle-all"]')?.click();
+                        await new Promise(r => setTimeout(r, 30));
+                        expandedChildren = !!document.querySelector('[data-pf-testid="org-folder-f_2"]');
+                    }
+                    // Click-title panel collapse
+                    const headToggle = document.querySelector('[data-pf-testid="org-projects-panel-toggle"]');
+                    let cardCollapsed = false;
+                    if (headToggle) {
+                        headToggle.click();
+                        await new Promise(r => setTimeout(r, 30));
+                        const pAfter = document.querySelector('[data-pf-testid="org-card-projects"]');
+                        cardCollapsed = !!pAfter?.classList.contains('is-panel-collapsed')
+                            && document.querySelector('[data-pf-testid="org-projects-panel-toggle"]')?.getAttribute('aria-expanded') === 'false';
+                        document.querySelector('[data-pf-testid="org-projects-panel-toggle"]')?.click();
+                    }
+                    return {
+                        ok: true,
+                        cardGap,
+                        canScroll,
+                        scrollBefore,
+                        scrollAfter,
+                        scrollDrift: Math.abs(scrollAfter - scrollBefore),
+                        collapsedChildren,
+                        expandedChildren,
+                        cardCollapsed,
+                    };
+                }"""
+            )
+            print("  Organizer floating cards:", json.dumps(org_res))
+            check(
+                org_res.get("ok")
+                and org_res.get("cardGap", 0) >= 6
+                and (not org_res.get("canScroll") or org_res.get("scrollDrift", 999) <= 2)
+                and org_res.get("collapsedChildren")
+                and org_res.get("expandedChildren")
+                and org_res.get("cardCollapsed"),
+                f"Organizer floating cards keep physical gap, preserve scrollTop on folder click, and support collapse-all + title collapse ({org_res})",
+            )
+
             # =====================================================================
             # SUITE 2: Settings V2.1 6-Tab Torture (720px & 1180px, Ollama Keyless, Single-Box Model)
             # =====================================================================
@@ -871,15 +963,14 @@ def main() -> int:
 
             lib_check = page.evaluate(
                 """() => {
-                    const txt = document.body.textContent || '';
-                    const hasC1 = txt.includes('HCC MRI');
-                    const hasUnsel = txt.includes('Unselected Group 5');
+                    const hasLegacyZoteroTree = !!document.querySelector('[data-pf-testid="library-zotero-tree"]');
+                    const hasRecent = !!document.querySelector('[data-pf-testid="library-recent-reading"]');
                     const overflowX = Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth);
-                    return { hasC1, hasUnsel, overflowX };
+                    return { hasLegacyZoteroTree, hasRecent, overflowX };
                 }"""
             )
             print("  Library sidebar 260px:", json.dumps(lib_check))
-            check(lib_check["hasC1"] and not lib_check["hasUnsel"], f"Library sidebar strictly scopes Zotero collections to selected tree ({lib_check})")
+            check(not lib_check["hasLegacyZoteroTree"] and lib_check["hasRecent"], f"Library sidebar omits redundant Zotero tree and shows compact Recent Reading ({lib_check})")
             check(lib_check["overflowX"] <= 2, f"Library sidebar at 260px has zero horizontal overflow (got {lib_check['overflowX']}px)")
 
             # Companion paper mode + out-of-order async paper switch race + narrow 260px check + lens tab rapid switching

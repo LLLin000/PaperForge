@@ -209,7 +209,7 @@ describe("companion-bins asset naming & install paths", () => {
     });
     expect(COMPANION_BINARY_SPECS["paperforge-fetch"]).toMatchObject({
       repo: "LLLin000/paperforge-fetch",
-      defaultTag: "v0.1.5",
+      defaultTag: "v0.1.6",
       checksumFilename: "checksums.txt",
       stableFilenameBase: "paperforge-fetch",
     });

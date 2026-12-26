@@ -1,6 +1,25 @@
 {
   "versions": [
     {
+      "version": "2.1.13",
+      "date": "2026-12-26",
+      "title": "悬浮分卡项目文件树 · 收件箱精准分流 · 统一单总表 · WebVPN 登录自动刷新 · PMID 抓取修复 / Floating Organizer Cards · True Inbox Split · Single Base · WebVPN Auto-Sync · PMID Fetch Fix",
+      "breaking_or_migration": [],
+      "new_features": [
+        "Base 左侧重构为独立悬浮分卡：顶部快捷视图（全部文献 / 收件箱 pf-inbox / 未归入项目 / 缺少 PDF）+ 上下分离的「项目文件树」与「Zotero 集合」两张独立悬浮卡片，各自独立滚动零回弹、点标题一键收缩面板、右上角一键全展开/全收起，并去掉 Obsidian 默认按钮白底阴影 / Redesigned Base sidebar into disconnected floating cards (Quick Views, Project Tree, Zotero Collections) with independent scroll preservation, click-title panel collapse & one-click expand/collapse all",
+        "收件箱精准分流与 PaperForge Hub.base 单总表统一：「收件箱 (pf-inbox)」严格仅展示 Zotero pf-inbox 待分拣文献，历史未分项目文献独立归入「未归入项目」；统一为单个 PaperForge Hub.base 总表（兼容已有 Literature Hub.base 绝不删旧文件），项目归属与 Zotero 来源标签独立成「项目归属」列保持标题严格单行，并移除右侧栏重复的扁平 Zotero 集合列表 / Separated managed Inbox (pf-inbox) from Unassigned legacy papers, unified on single PaperForge Hub.base with a dedicated Projects column (strict single-line titles) & removed redundant flat Zotero list from right sidebar",
+        "同步升级 paperforge-fetch v0.1.6：修复纯 PMID / PMCID 走 PMC OA JATS XML 下载误报 expected identifier required 的校验缺陷 / Synced paperforge-fetch v0.1.6 fixing bare PMID/PMCID JATS XML verification"
+      ],
+      "fixes": [
+        "修复点击项目文件树/Zotero 节点时滚动条跳回顶部的 UX 问题 / Fixed sidebar jumping back to top on folder or collection click",
+        "修复悬浮球与设置页 WebVPN 登录后状态不自动刷新的问题：改为 3 秒自动轮询 + 窗口回焦探测，登录成功后两处同步自动变绿 / Fixed WebVPN login status auto-refresh across both Floating Orb and Settings Tab 5",
+        "设置概览页历史 legacy-conflicts 提示改为温和可关闭说明，附「打开目录」与「已核对，不再提示」按钮 / Made legacy-conflicts backup notice calm and dismissible with Open Folder and Dismiss actions"
+      ],
+      "recommended_actions": [
+        "重载 Obsidian，插件将自动更新 paperforge-daemon 2.1.13 与 paperforge-fetch v0.1.6 / Reload Obsidian to auto-update paperforge-daemon 2.1.13 & paperforge-fetch v0.1.6"
+      ]
+    },
+    {
       "version": "2.1.12",
       "date": "2026-12-26",
       "title": "统一 pf-inbox 收件箱状态机 · Fetch 抓取与项目文件树联动 · 伴生组件纯 Rust 同步 / Unified pf-inbox State Machine · Fetch & Project Tree Linkage · Zero-Python Companion Sync",
