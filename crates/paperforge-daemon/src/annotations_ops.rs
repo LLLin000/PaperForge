@@ -255,9 +255,13 @@ fn normalize_style(raw: Option<&Value>) -> Result<Map<String, Value>, String> {
     Ok(out)
 }
 
-fn err_resp(msg: &str) -> (i32, String, String) {
-    let out = pf_err("annotations", "VALIDATION_ERROR", msg, json!({}), &[]);
+fn err_code_resp(code: &str, msg: &str) -> (i32, String, String) {
+    let out = pf_err("annotations", code, msg, json!({}), &[]);
     (1, format!("{out}\n"), String::new())
+}
+
+fn err_resp(msg: &str) -> (i32, String, String) {
+    err_code_resp("VALIDATION_ERROR", msg)
 }
 
 fn ok_resp(data: Value) -> (i32, String, String) {
@@ -322,20 +326,52 @@ struct PaperContext {
     pdf_locator: String,
 }
 
-fn resolve_paper_context(vault: &Path, paper_key: &str) -> Option<PaperContext> {
+fn validate_paper_key(paper_key: &str) -> Result<(), (&'static str, String)> {
     if paper_key.is_empty()
         || paper_key.contains('\0')
         || paper_key.contains('/')
         || paper_key.contains('\\')
         || paper_key == "."
         || paper_key == ".."
+        || paper_key.contains("..")
     {
-        return None;
+        return Err((
+            "VALIDATION_ERROR",
+            format!("Invalid paper key '{paper_key}'"),
+        ));
     }
-    let vault_root = strip_verbatim_prefix(&fs::canonicalize(vault).ok()?);
-    let cfg = load_canonical_config(&vault_root).ok()?;
+    Ok(())
+}
+
+fn resolve_paper_context(
+    vault: &Path,
+    paper_key: &str,
+) -> Result<PaperContext, (&'static str, String)> {
+    validate_paper_key(paper_key)?;
+    let canon = fs::canonicalize(vault).map_err(|e| {
+        (
+            "VALIDATION_ERROR",
+            format!("Invalid vault path {}: {e}", vault.display()),
+        )
+    })?;
+    let vault_root = strip_verbatim_prefix(&canon);
+    let cfg = load_canonical_config(&vault_root).map_err(|e| {
+        (
+            "CONFIG_ERROR",
+            format!("Vault config error ({}): paperforge.json missing or invalid", e.code()),
+        )
+    })?;
     let paths = resolve_vault_paths(&vault_root, &cfg.doc);
-    let engine = PathBuf::from(paths.get("paperforge").and_then(Value::as_str)?);
+    let engine = paths
+        .get("paperforge")
+        .and_then(Value::as_str)
+        .map(PathBuf::from)
+        .ok_or_else(|| {
+            (
+                "CONFIG_ERROR",
+                "Could not resolve PaperForge engine directory from vault config".to_string(),
+            )
+        })?;
 
     let mut pdf_locator = String::new();
     let mut paper_root = String::new();
@@ -420,7 +456,7 @@ fn resolve_paper_context(vault: &Path, paper_key: &str) -> Option<PaperContext> 
     }
 
     if !found_item || paper_root.is_empty() {
-        return None;
+        return Err(("PAPER_NOT_FOUND", format!("Paper not found: {paper_key}")));
     }
 
     let ws_rel = paper_root.replace('\\', "/").trim_end_matches('/').to_string();
@@ -429,13 +465,19 @@ fn resolve_paper_context(vault: &Path, paper_key: &str) -> Option<PaperContext> 
         .filter(|seg| !seg.is_empty())
         .fold(vault_root.clone(), |acc, seg| acc.join(seg));
     if is_symlink_or_reparse(&ws_dir) {
-        return None;
+        return Err((
+            "VALIDATION_ERROR",
+            format!("Paper workspace is a symlink or reparse point for '{paper_key}'"),
+        ));
     }
     if ws_dir.exists() && canonical_inside_root(&ws_dir, &vault_root).is_none() {
-        return None;
+        return Err((
+            "VALIDATION_ERROR",
+            format!("Paper workspace escapes vault boundary for '{paper_key}'"),
+        ));
     }
 
-    Some(PaperContext {
+    Ok(PaperContext {
         vault_root,
         paths,
         engine,
@@ -961,8 +1003,15 @@ pub fn try_handle_annotations_mutation_cli(
 
 fn handle_promote(vault: &Path, argv: &[String]) -> Option<(i32, String, String)> {
     let pos = parse_positional_args(argv, 2);
-    let paper_key = pos.first().map(|s| s.trim()).filter(|s| !s.is_empty())?;
-    let ann_id = pos.get(1).map(|s| s.trim()).filter(|s| !s.is_empty())?;
+    let Some(paper_key) = pos.first().map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+        return Some(err_code_resp("VALIDATION_ERROR", "paper_key is required"));
+    };
+    if let Err((code, msg)) = validate_paper_key(paper_key) {
+        return Some(err_code_resp(code, &msg));
+    }
+    let Some(ann_id) = pos.get(1).map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+        return Some(err_code_resp("VALIDATION_ERROR", "ann_id is required"));
+    };
     let usage = parse_flag_value(argv, 2, "--usage");
     let project = parse_flag_value(argv, 2, "--project");
     match crate::memory_log_ops::promote_annotation_native(
@@ -979,13 +1028,40 @@ fn handle_promote(vault: &Path, argv: &[String]) -> Option<(i32, String, String)
 
 fn handle_fulltext_preview(vault: &Path, argv: &[String]) -> Option<(i32, String, String)> {
     let pos = parse_positional_args(argv, 2);
-    let paper_key = pos.first().map(|s| s.trim()).filter(|s| !s.is_empty())?;
-    let vault_root = strip_verbatim_prefix(&fs::canonicalize(vault).ok()?);
-    let cfg = load_canonical_config(&vault_root).ok()?;
+    let Some(paper_key) = pos.first().map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+        return Some(err_code_resp("VALIDATION_ERROR", "paper_key is required"));
+    };
+    if let Err((code, msg)) = validate_paper_key(paper_key) {
+        return Some(err_code_resp(code, &msg));
+    }
+    let canon = match fs::canonicalize(vault) {
+        Ok(p) => p,
+        Err(e) => {
+            return Some(err_code_resp(
+                "VALIDATION_ERROR",
+                &format!("Invalid vault path {}: {e}", vault.display()),
+            ))
+        }
+    };
+    let vault_root = strip_verbatim_prefix(&canon);
+    let cfg = match load_canonical_config(&vault_root) {
+        Ok(c) => c,
+        Err(e) => {
+            return Some(err_code_resp(
+                "CONFIG_ERROR",
+                &format!("Vault config error ({})", e.code()),
+            ))
+        }
+    };
     let paths = resolve_vault_paths(&vault_root, &cfg.doc);
-    let ocr_root = PathBuf::from(paths.get("ocr").and_then(Value::as_str)?);
+    let Some(ocr_root) = paths.get("ocr").and_then(Value::as_str).map(PathBuf::from) else {
+        return Some(err_code_resp("CONFIG_ERROR", "Could not resolve OCR path"));
+    };
     let Some(ft_path) = crate::ocr_artifact::resolve_fulltext_md(&ocr_root.join(paper_key)) else {
-        return Some(err_resp(&format!("OCR markdown not found for {paper_key}")));
+        return Some(err_code_resp(
+            "PAPER_NOT_FOUND",
+            &format!("OCR markdown not found for {paper_key}"),
+        ));
     };
     let raw = match fs::read_to_string(&ft_path) {
         Ok(s) => s,
@@ -1014,8 +1090,13 @@ fn handle_fulltext_preview(vault: &Path, argv: &[String]) -> Option<(i32, String
 
 fn handle_add(vault: &Path, argv: &[String]) -> Option<(i32, String, String)> {
     let pos = parse_positional_args(argv, 2);
-    let paper_key = pos.first().map(|s| s.trim()).filter(|s| !s.is_empty())?;
-    let ctx = resolve_paper_context(vault, paper_key)?;
+    let Some(paper_key) = pos.first().map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+        return Some(err_code_resp("VALIDATION_ERROR", "paper_key is required"));
+    };
+    let ctx = match resolve_paper_context(vault, paper_key) {
+        Ok(c) => c,
+        Err((code, msg)) => return Some(err_code_resp(code, &msg)),
+    };
 
     let page_raw = match parse_flag_value(argv, 2, "--page") {
         Some(s) => s,
@@ -1075,7 +1156,12 @@ fn handle_add(vault: &Path, argv: &[String]) -> Option<(i32, String, String)> {
 
     let pdf_opt = match resolve_pdf_for_key(&ctx.vault_root, &ctx.paths, paper_key, &ctx.pdf_locator) {
         Ok(o) => o,
-        Err(()) => return None,
+        Err(()) => {
+            return Some(err_code_resp(
+                "VALIDATION_ERROR",
+                &format!("PDF locator could not be resolved safely for '{paper_key}'"),
+            ))
+        }
     };
 
     let pdf_sha = match pdf_opt {
@@ -1184,9 +1270,16 @@ fn handle_add(vault: &Path, argv: &[String]) -> Option<(i32, String, String)> {
 
 fn handle_update(vault: &Path, argv: &[String]) -> Option<(i32, String, String)> {
     let pos = parse_positional_args(argv, 2);
-    let paper_key = pos.first().map(|s| s.trim()).filter(|s| !s.is_empty())?;
-    let ann_id = pos.get(1).map(|s| s.trim()).filter(|s| !s.is_empty())?;
-    let ctx = resolve_paper_context(vault, paper_key)?;
+    let Some(paper_key) = pos.first().map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+        return Some(err_code_resp("VALIDATION_ERROR", "paper_key is required"));
+    };
+    let Some(ann_id) = pos.get(1).map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+        return Some(err_code_resp("VALIDATION_ERROR", "ann_id is required"));
+    };
+    let ctx = match resolve_paper_context(vault, paper_key) {
+        Ok(c) => c,
+        Err((code, msg)) => return Some(err_code_resp(code, &msg)),
+    };
 
     let mut patch = Map::new();
     if let Some(color) = parse_flag_value(argv, 2, "--color") {
@@ -1239,7 +1332,12 @@ fn handle_update(vault: &Path, argv: &[String]) -> Option<(i32, String, String)>
 
     let pdf_sha = match current_pdf_sha(&ctx, paper_key) {
         Ok(s) => s,
-        Err(()) => return None,
+        Err(()) => {
+            return Some(err_code_resp(
+                "VALIDATION_ERROR",
+                &format!("PDF locator could not be resolved safely for '{paper_key}'"),
+            ))
+        }
     };
 
     let jsonl_path = ctx.ws_dir.join("annotations.jsonl");
@@ -1289,9 +1387,16 @@ fn handle_update(vault: &Path, argv: &[String]) -> Option<(i32, String, String)>
 
 fn handle_delete(vault: &Path, argv: &[String]) -> Option<(i32, String, String)> {
     let pos = parse_positional_args(argv, 2);
-    let paper_key = pos.first().map(|s| s.trim()).filter(|s| !s.is_empty())?;
-    let ann_id = pos.get(1).map(|s| s.trim()).filter(|s| !s.is_empty())?;
-    let ctx = resolve_paper_context(vault, paper_key)?;
+    let Some(paper_key) = pos.first().map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+        return Some(err_code_resp("VALIDATION_ERROR", "paper_key is required"));
+    };
+    let Some(ann_id) = pos.get(1).map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+        return Some(err_code_resp("VALIDATION_ERROR", "ann_id is required"));
+    };
+    let ctx = match resolve_paper_context(vault, paper_key) {
+        Ok(c) => c,
+        Err((code, msg)) => return Some(err_code_resp(code, &msg)),
+    };
 
     let jsonl_path = ctx.ws_dir.join("annotations.jsonl");
     let lock_path = ctx.ws_dir.join("annotations.jsonl.lock");
@@ -1321,12 +1426,24 @@ fn handle_delete(vault: &Path, argv: &[String]) -> Option<(i32, String, String)>
 
 fn handle_adopt(vault: &Path, argv: &[String]) -> Option<(i32, String, String)> {
     let pos = parse_positional_args(argv, 2);
-    let paper_key = pos.first().map(|s| s.trim()).filter(|s| !s.is_empty())?;
-    let ann_id = pos.get(1).map(|s| s.trim()).filter(|s| !s.is_empty())?;
-    let ctx = resolve_paper_context(vault, paper_key)?;
+    let Some(paper_key) = pos.first().map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+        return Some(err_code_resp("VALIDATION_ERROR", "paper_key is required"));
+    };
+    let Some(ann_id) = pos.get(1).map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+        return Some(err_code_resp("VALIDATION_ERROR", "ann_id is required"));
+    };
+    let ctx = match resolve_paper_context(vault, paper_key) {
+        Ok(c) => c,
+        Err((code, msg)) => return Some(err_code_resp(code, &msg)),
+    };
     let pdf_sha = match current_pdf_sha(&ctx, paper_key) {
         Ok(s) => s,
-        Err(()) => return None,
+        Err(()) => {
+            return Some(err_code_resp(
+                "VALIDATION_ERROR",
+                &format!("PDF locator could not be resolved safely for '{paper_key}'"),
+            ))
+        }
     };
 
     let jsonl_path = ctx.ws_dir.join("annotations.jsonl");
@@ -1363,8 +1480,13 @@ fn handle_adopt(vault: &Path, argv: &[String]) -> Option<(i32, String, String)> 
 
 fn handle_clear_agent(vault: &Path, argv: &[String]) -> Option<(i32, String, String)> {
     let pos = parse_positional_args(argv, 2);
-    let paper_key = pos.first().map(|s| s.trim()).filter(|s| !s.is_empty())?;
-    let ctx = resolve_paper_context(vault, paper_key)?;
+    let Some(paper_key) = pos.first().map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+        return Some(err_code_resp("VALIDATION_ERROR", "paper_key is required"));
+    };
+    let ctx = match resolve_paper_context(vault, paper_key) {
+        Ok(c) => c,
+        Err((code, msg)) => return Some(err_code_resp(code, &msg)),
+    };
     let lens_filter = parse_flag_value(argv, 2, "--lens")
         .unwrap_or_default()
         .trim()
@@ -1756,6 +1878,48 @@ mod tests {
         let active = replay_active_annotations(&ws, "");
         assert_eq!(active.len(), 1);
         assert_eq!(active[0]["ann_id"], r["data"]["ann_id"]);
+        let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn annotations_invalid_key_and_missing_paper_return_domain_errors() {
+        let (vault, _ws) = mk_vault_with_paper("domain_err", false);
+
+        // Path traversal key -> VALIDATION_ERROR (never None / UNSUPPORTED_COMMAND)
+        let (rc_v, out_v, _) = try_handle_annotations_mutation_cli(
+            &vault,
+            &[
+                "annotations".into(),
+                "add".into(),
+                "../escape".into(),
+                "--page".into(),
+                "1".into(),
+                "--rects-json".into(),
+                "[[0.1,0.1,0.2,0.2]]".into(),
+                "--json".into(),
+            ],
+        )
+        .expect("path traversal key must return Some(VALIDATION_ERROR)");
+        assert_eq!(rc_v, 1);
+        let vv: Value = serde_json::from_str(&out_v).unwrap();
+        assert_eq!(vv["error"]["code"], "VALIDATION_ERROR", "{vv}");
+
+        // Non-existent paper -> PAPER_NOT_FOUND (never None / UNSUPPORTED_COMMAND)
+        let (rc_m, out_m, _) = try_handle_annotations_mutation_cli(
+            &vault,
+            &[
+                "annotations".into(),
+                "delete".into(),
+                "MISSING99".into(),
+                "ann_123456789012".into(),
+                "--json".into(),
+            ],
+        )
+        .expect("missing paper must return Some(PAPER_NOT_FOUND)");
+        assert_eq!(rc_m, 1);
+        let vm: Value = serde_json::from_str(&out_m).unwrap();
+        assert_eq!(vm["error"]["code"], "PAPER_NOT_FOUND", "{vm}");
+
         let _ = fs::remove_dir_all(&vault);
     }
 }

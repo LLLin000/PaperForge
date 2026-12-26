@@ -1847,20 +1847,86 @@ pub fn try_handle_retrieve_cli(
     if !json_out {
         return None;
     }
+    let fallback_bm25 = |vault: &Path,
+                         query: &str,
+                         limit: i64,
+                         offset: i64,
+                         paper_key: Option<&str>,
+                         domain: Option<&str>,
+                         org_folder: Option<&str>|
+     -> Option<(i32, String, String)> {
+        let lim = limit.max(1) as usize;
+        let off = offset.max(0) as usize;
+        let fetch_limit = lim.saturating_add(off).min(50);
+        match crate::board_ops::try_retrieve_bm25_native(
+            vault,
+            query,
+            fetch_limit,
+            paper_key,
+            domain,
+            org_folder,
+            true,
+        ) {
+            Some(Ok(mut data)) => {
+                if off > 0 {
+                    if let Some(arr) = data.get_mut("matches").and_then(Value::as_array_mut) {
+                        let sliced: Vec<Value> = arr.iter().skip(off).take(lim).cloned().collect();
+                        let count = sliced.len();
+                        *arr = sliced;
+                        if let Some(obj) = data.as_object_mut() {
+                            obj.insert("count".into(), json!(count));
+                        }
+                    }
+                }
+                let out = pf_ok("retrieve", data);
+                Some((0, format!("{out}\n"), String::new()))
+            }
+            Some(Err(msg)) => {
+                let err = pf_err("retrieve", "VALIDATION_ERROR", &msg, json!({}), &[]);
+                Some((1, format!("{err}\n"), String::new()))
+            }
+            None => None,
+        }
+    };
+
     // Check bridge availability without spawning any process.
     let status = daemon.embed_bridge().status(None);
     if status["data"]["available"].as_bool() != Some(true) {
-        return None;
+        return fallback_bm25(
+            vault,
+            &query,
+            limit,
+            offset,
+            paper_key.as_deref(),
+            domain.as_deref(),
+            org_folder.as_deref(),
+        );
     }
     // Strictly use dedicated embed.db when present and non-empty.
     // NEVER pass paperforge.db to paperforge-embed (prevents split-brain pollution).
     let db_path = crate::embed_bridge::resolve_embed_db_path(vault);
     if !db_path.is_file() {
-        return None;
+        return fallback_bm25(
+            vault,
+            &query,
+            limit,
+            offset,
+            paper_key.as_deref(),
+            domain.as_deref(),
+            org_folder.as_deref(),
+        );
     }
     let db_len = fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
     if db_len == 0 {
-        return None;
+        return fallback_bm25(
+            vault,
+            &query,
+            limit,
+            offset,
+            paper_key.as_deref(),
+            domain.as_deref(),
+            org_folder.as_deref(),
+        );
     }
 
     let mut req = json!({
@@ -1883,7 +1949,15 @@ pub fn try_handle_retrieve_cli(
     }
     let resp = daemon.embed_bridge().handle_search(&req);
     if resp.get("ok").and_then(Value::as_bool) != Some(true) {
-        return None;
+        return fallback_bm25(
+            vault,
+            &query,
+            limit,
+            offset,
+            paper_key.as_deref(),
+            domain.as_deref(),
+            org_folder.as_deref(),
+        );
     }
     let inner = resp
         .get("data")
@@ -2129,6 +2203,7 @@ pub fn handle_zero_python_upgrade_plan(vault: &Path) -> (i32, String, String) {
     let mut legacy_rel: Option<String> = None;
     let mut legacy_dirs_found: Vec<PathBuf> = Vec::new();
     let mut configured_sys_dir = String::new();
+    let mut cfg_schema_version: i64 = 0;
     let mut config_migration_keys: Option<Vec<String>> = None;
     for (cand, label) in [
         (&legacy_sys, "System/PaperForge"),
@@ -2159,6 +2234,10 @@ pub fn handle_zero_python_upgrade_plan(vault: &Path) -> (i32, String, String) {
             .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
         {
             Some(Value::Object(obj)) => {
+                cfg_schema_version = obj
+                    .get("schema_version")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
                 if PF_CONFIG_PROVENANCE_KEYS.iter().any(|k| obj.contains_key(*k))
                     && !tier1_evidence.iter().any(|s| s == "paperforge.json")
                 {
@@ -2275,9 +2354,21 @@ pub fn handle_zero_python_upgrade_plan(vault: &Path) -> (i32, String, String) {
         has_legacy_dir = legacy_dirs_found.iter().any(|p| has_legacy_engine_artifacts(p));
     }
 
+    let has_any_legacy_v15_dir = has_legacy_dir
+        || vault.join("00_Control").is_dir()
+        || vault.join("99_System").is_dir()
+        || vault.join("exports").is_dir();
+
+    let canonical_v2_without_manifest = cfg_schema_version >= CURRENT_LAYOUT_VERSION
+        && config_migration_keys.is_none()
+        && !has_any_legacy_v15_dir
+        && !manifest_heavy_pending
+        && !tier1_evidence.iter().any(|s| s == "paperforge.json:corrupt");
+
     let mut tier2_evidence: Vec<String> = Vec::new();
-    let (state, needs_upgrade) = if manifest_present
-        && manifest_layout_version >= CURRENT_LAYOUT_VERSION
+    let (state, needs_upgrade) = if ((manifest_present
+        && manifest_layout_version >= CURRENT_LAYOUT_VERSION)
+        || canonical_v2_without_manifest)
         && !has_legacy_dir
         && !manifest_heavy_pending
         && config_migration_keys.is_none()
@@ -2296,7 +2387,10 @@ pub fn handle_zero_python_upgrade_plan(vault: &Path) -> (i32, String, String) {
 
     let mut signals = tier1_evidence.clone();
     signals.extend(tier2_evidence.clone());
-    if state == "standard_current" && !signals.iter().any(|s| s == "vault_manifest_v2") {
+    if state == "standard_current"
+        && manifest_present
+        && !signals.iter().any(|s| s == "vault_manifest_v2")
+    {
         signals.push("vault_manifest_v2".to_string());
     }
 
@@ -3575,6 +3669,97 @@ mod table_columns_tests {
     }
 
     #[test]
+    fn try_handle_retrieve_cli_falls_back_to_fts5_bm25_when_embed_db_missing() {
+        let dir = uniq_dir("retrieve-bm25-fallback");
+        let indexes = dir.join(".paperforge").join("indexes");
+        fs::create_dir_all(&indexes).unwrap();
+        fs::write(
+            dir.join("paperforge.json"),
+            serde_json::to_string_pretty(&json!({
+                "schema_version": 2,
+                "vault_config": {
+                    "system_dir": ".paperforge",
+                    "resources_dir": "Resources",
+                    "literature_dir": "Literature"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Seed OCR bundle + paperforge.db with body_units & body_units_fts (NO embed.db!).
+        let ocr_dir = dir.join(".paperforge").join("ocr").join("RET001");
+        fs::create_dir_all(ocr_dir.join("derived")).unwrap();
+        fs::create_dir_all(ocr_dir.join("exports")).unwrap();
+        fs::write(
+            ocr_dir.join("meta.json"),
+            r#"{"zotero_key":"RET001","ocr_status":"done"}"#,
+        )
+        .unwrap();
+        fs::write(
+            ocr_dir.join("exports").join("fulltext.md"),
+            "# Quantum Dot Photoluminescence\n",
+        )
+        .unwrap();
+        fs::write(
+            ocr_dir.join("exports").join("structure-tree.json"),
+            r#"{"nodes":[{"id":"sec1","title":"Results"}]}"#,
+        )
+        .unwrap();
+        fs::write(
+            ocr_dir.join("derived").join("blocks.structured.jsonl"),
+            r#"{"block_id":"b1","page":2,"role":"text","text":"Perovskite nanocrystals achieved external quantum efficiency of 28.4 percent.","section_path":"Results"}"#,
+        )
+        .unwrap();
+
+        let idx_path = indexes.join("formal-library.json");
+        fs::write(
+            &idx_path,
+            serde_json::to_string_pretty(&json!({
+                "schema_version": "2",
+                "generated_at": "2026-12-26T00:00:00Z",
+                "paper_count": 1,
+                "items": [{
+                    "zotero_key": "RET001",
+                    "citation_key": "chen2026",
+                    "title": "Quantum Dot Photoluminescence",
+                    "year": "2026",
+                    "has_pdf": true,
+                    "ocr_status": "done",
+                    "deep_reading_status": "pending"
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let (brc, _) = crate::index_ops::build_memory_db(&dir, None);
+        assert_eq!(brc, 0);
+        assert!(!indexes.join("embed.db").exists());
+
+        let daemon = crate::supervisor::NativeControlDaemon::new(None, None);
+        let argv = vec![
+            "retrieve".to_string(),
+            "Perovskite".to_string(),
+            "--json".to_string(),
+        ];
+        let (rc, out, err) = try_handle_retrieve_cli(&daemon, &dir, &argv)
+            .expect("retrieve CLI must fall back to native FTS5 BM25 when embed.db is missing");
+        assert_eq!(rc, 0, "stderr={err} stdout={out}");
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["ok"], true, "{parsed}");
+        assert_eq!(parsed["command"], "retrieve");
+        assert_eq!(parsed["data"]["count"], 1, "{parsed}");
+        assert_eq!(parsed["data"]["matches"][0]["paper_id"], "RET001");
+        assert_eq!(
+            parsed["data"]["route_explanation"]["primary_arm"],
+            "rust_bm25_fts"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn upgrade_plan_emits_config_migrate_v2_for_15x_fixture() {
         let dir = uniq_dir("upgrade-15x");
         let dot_pf = dir.join(".paperforge");
@@ -3675,5 +3860,65 @@ mod table_columns_tests {
         assert_eq!(v4["data"]["count"], 2, "v4={v4}");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upgrade_plan_classifies_fresh_v2_without_manifest_as_current_and_preserves_legacy_detection() {
+        // 1. Brand-new v2 vault with paperforge.json (schema_version >= 2) and .paperforge/indexes
+        //    but NO vault-manifest.json and ZERO legacy v1.5 dirs -> standard_current, needs_upgrade=false!
+        let fresh = uniq_dir("upgrade-fresh-v2");
+        fs::create_dir_all(fresh.join(".paperforge").join("indexes")).unwrap();
+        fs::write(
+            fresh.join("paperforge.json"),
+            serde_json::to_string_pretty(&json!({
+                "schema_version": 2,
+                "vault_config": {
+                    "system_dir": ".paperforge",
+                    "resources_dir": "Resources",
+                    "literature_dir": "Literature"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let (rc, out, stderr) = handle_zero_python_upgrade_plan(&fresh);
+        assert_eq!(rc, 0, "stderr={stderr}");
+        let parsed: Value = serde_json::from_str(out.trim()).unwrap();
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(
+            parsed["data"]["provenance"]["state"], "standard_current",
+            "brand-new v2 vault must NOT be misclassified as veteran_legacy: {parsed}"
+        );
+        assert_eq!(parsed["data"]["provenance"]["needs_upgrade"], false);
+        let _ = fs::remove_dir_all(&fresh);
+
+        // 2. Same v2 paperforge.json PLUS a legacy v1.5 directory -> MUST still trigger veteran_legacy!
+        for legacy_dir in ["System/PaperForge", "00_Control", "99_System", "exports"] {
+            let leg = uniq_dir(&format!("upgrade-leg-{}", legacy_dir.replace('/', "_")));
+            fs::create_dir_all(leg.join(legacy_dir)).unwrap();
+            fs::write(
+                leg.join("paperforge.json"),
+                serde_json::to_string_pretty(&json!({
+                    "schema_version": 2,
+                    "vault_config": {
+                        "system_dir": ".paperforge",
+                        "resources_dir": "Resources",
+                        "literature_dir": "Literature"
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let (lrc, lout, _) = handle_zero_python_upgrade_plan(&leg);
+            assert_eq!(lrc, 0);
+            let lparsed: Value = serde_json::from_str(lout.trim()).unwrap();
+            assert_eq!(
+                lparsed["data"]["provenance"]["state"], "veteran_legacy",
+                "legacy dir {legacy_dir} must still be detected: {lparsed}"
+            );
+            assert_eq!(lparsed["data"]["provenance"]["needs_upgrade"], true);
+            let _ = fs::remove_dir_all(&leg);
+        }
     }
 }

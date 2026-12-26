@@ -999,20 +999,25 @@ fn compute_embed_status(vault: &Path) -> Value {
     let embed_db_exists = embed_snap.has_vectors() || embed_snap.size_bytes > 4096;
     let embed_db_size_bytes = embed_snap.size_bytes;
 
-    let (provider_type, mut model, local_enabled, api_base) = match load_canonical_config(vault) {
-        Ok(cfg) => (
-            cfg_str(&cfg.doc, "vector_db_provider_type"),
-            cfg_str(&cfg.doc, "vector_db_api_model"),
-            cfg_bool(&cfg.doc, "local_embedding_enabled"),
-            cfg_str(&cfg.doc, "vector_db_api_base"),
-        ),
-        Err(_) => (
-            "openai_sdk".to_string(),
-            "text-embedding-3-small".to_string(),
-            false,
-            String::new(),
-        ),
-    };
+    let (vault_configured, provider_type, mut model, local_enabled, api_base, emb_profile) =
+        match load_canonical_config(vault) {
+            Ok(cfg) => (
+                true,
+                cfg_str(&cfg.doc, "vector_db_provider_type"),
+                cfg_str(&cfg.doc, "vector_db_api_model"),
+                cfg_bool(&cfg.doc, "local_embedding_enabled"),
+                cfg_str(&cfg.doc, "vector_db_api_base"),
+                cfg_str(&cfg.doc, "embedding_profile"),
+            ),
+            Err(_) => (
+                false,
+                "onnx_local".to_string(),
+                "potion-multilingual-128M".to_string(),
+                true,
+                String::new(),
+                "default".to_string(),
+            ),
+        };
 
     let mut chunk_count = 0i64;
     let mut body_chunk_count = 0i64;
@@ -1021,6 +1026,7 @@ fn compute_embed_status(vault: &Path) -> Value {
     let mut valid_object = 0i64;
     let mut dimension = 0i64;
     let mut healthy = true;
+    let mut corrupted = false;
     let mut error = String::new();
     let mut build_state = json!({"status": "idle", "current": 0, "total": 0});
 
@@ -1082,13 +1088,14 @@ fn compute_embed_status(vault: &Path) -> Value {
         }
     } else if db_path.exists() {
         healthy = false;
+        corrupted = true;
         error = "unable to open paperforge.db read-only".into();
     }
 
     let raw_total = body_chunk_count + object_chunk_count;
     let total_valid = valid_body + valid_object;
     let bs_status = build_state["status"].as_str().unwrap_or("idle");
-    let vector_state = if !healthy {
+    let vector_state = if corrupted {
         "stale"
     } else if total_valid > 0 || embed_db_exists {
         "ready"
@@ -1105,14 +1112,41 @@ fn compute_embed_status(vault: &Path) -> Value {
     let is_local = provider_type.eq_ignore_ascii_case("onnx_local")
         || api_base.starts_with("local://")
         || local_enabled;
+    if is_local
+        && embed_snap.model.is_empty()
+        && (model.is_empty() || model == "text-embedding-3-small")
+    {
+        model = "potion-multilingual-128M".to_string();
+    }
     let embed_bin = resolve_embed_binary();
     let models_dir = default_models_dir();
     let local_model_ready = models_dir.as_deref().is_some_and(has_local_model_files);
-    let vector_available = if is_local {
+    let api_ready = is_ollama_url(&api_base)
+        || auth_ops::read_secret("embedding", Some(&emb_profile)).is_some();
+    let vector_available = if !vault_configured {
+        false
+    } else if is_local {
         embed_bin.is_some() && local_model_ready
     } else {
-        true
+        api_ready
     };
+    if !vault_configured {
+        healthy = false;
+        if error.is_empty() {
+            error = "vault not initialized (paperforge.json not found or invalid)".into();
+        }
+    } else if !corrupted
+        && !embed_db_exists
+        && total_valid == 0
+        && bs_status != "completed"
+        && embed_bin.is_none()
+        && !api_ready
+    {
+        healthy = false;
+        if error.is_empty() {
+            error = "embedding runtime unavailable (no paperforge-embed binary, embed.db, or API key)".into();
+        }
+    }
 
     json!({
         "db_exists": db_exists,
@@ -1130,7 +1164,7 @@ fn compute_embed_status(vault: &Path) -> Value {
         "local_model_ready": local_model_ready,
         "embed_binary_available": embed_bin.is_some(),
         "healthy": healthy,
-        "corrupted": !healthy,
+        "corrupted": corrupted,
         "error": error,
         "valid_body_chunk_count": valid_body,
         "valid_object_chunk_count": valid_object,
@@ -1161,6 +1195,11 @@ fn handle_embed_test_connection(vault: &Path) -> (i32, String, String) {
         || api_base.starts_with("local://")
         || (local_enabled && api_base.is_empty());
     if is_local {
+        let local_model = if model.is_empty() || model == "text-embedding-3-small" {
+            "potion-multilingual-128M".to_string()
+        } else {
+            model
+        };
         let bin = resolve_embed_binary();
         let models_dir = default_models_dir();
         let has_model = models_dir.as_deref().is_some_and(has_local_model_files);
@@ -1169,7 +1208,7 @@ fn handle_embed_test_connection(vault: &Path) -> (i32, String, String) {
             let out = pf_ok(
                 "embed test-connection",
                 json!({
-                    "model": model,
+                    "model": local_model,
                     "base_url": if api_base.is_empty() { "local://model2vec".into() } else { api_base },
                     "dimension": 0,
                     "latency_ms": latency_ms,
@@ -1785,6 +1824,9 @@ fn probe_ocr_native(vault: &Path) -> Value {
         }
     };
 
+    let ocr_provider = cfg_str(&cfg.doc, "ocr_provider").to_ascii_lowercase();
+    let is_local_native_pdf = ocr_provider == "native_pdf";
+    let ocr_rs_bin = crate::tool_bridges::resolve_sibling_ocr_rs_bin(None);
     let ocr_profile = cfg_str(&cfg.doc, "ocr_profile");
     let has_key = auth_ops::read_secret("ocr", Some(&ocr_profile)).is_some();
 
@@ -1852,7 +1894,23 @@ fn probe_ocr_native(vault: &Path) -> Value {
             TTL_OCR,
             vec![],
         )
-    } else if !has_key {
+    } else if is_local_native_pdf && ocr_rs_bin.is_none() {
+        build_envelope(
+            "ocr",
+            "missing_input",
+            "warning",
+            "ocr.binary_missing",
+            "Local native_pdf OCR selected, but paperforge-ocr-rs binary was not found",
+            "not_enabled",
+            "optional",
+            false,
+            build_action("ocr.configure", "set_config", "Configure OCR", "module", 1),
+            false,
+            None,
+            TTL_OCR,
+            vec![],
+        )
+    } else if !is_local_native_pdf && !has_key {
         build_envelope(
             "ocr",
             "missing_input",
@@ -1905,7 +1963,14 @@ fn probe_ocr_native(vault: &Path) -> Value {
 
     if let Some(m) = env.as_object_mut() {
         m.insert("ocr_counts".into(), ocr_counts);
-        m.insert("details".into(), json!({ "api_key_configured": has_key }));
+        m.insert(
+            "details".into(),
+            json!({
+                "api_key_configured": has_key,
+                "ocr_provider": ocr_provider,
+                "ocr_binary_available": ocr_rs_bin.is_some(),
+            }),
+        );
     }
     env
 }
@@ -1934,12 +1999,26 @@ fn probe_memory_native(vault: &Path) -> Value {
 
     let emb_profile = cfg_str(&cfg.doc, "embedding_profile");
     let api_key_configured = auth_ops::read_secret("embedding", Some(&emb_profile)).is_some();
+    let provider_type = cfg_str(&cfg.doc, "vector_db_provider_type");
+    let api_base = cfg_str(&cfg.doc, "vector_db_api_base");
+    let local_enabled = cfg_bool(&cfg.doc, "local_embedding_enabled");
+    let is_local = provider_type.eq_ignore_ascii_case("onnx_local")
+        || api_base.starts_with("local://")
+        || local_enabled;
+    let embed_bin = resolve_embed_binary();
+    let local_model_ready = default_models_dir()
+        .as_deref()
+        .is_some_and(has_local_model_files);
+    let api_ready = is_ollama_url(&api_base) || api_key_configured;
+    let provider_ready = if is_local {
+        embed_bin.is_some() && local_model_ready
+    } else {
+        api_ready
+    };
+
     let (engine_dir, _ocr_root, index_path) = resolve_engine_and_ocr(vault);
     let db_path = engine_dir.join("indexes").join("paperforge.db");
     let embed_db_path = engine_dir.join("indexes").join("embed.db");
-    let embed_db_ready = fs::metadata(&embed_db_path)
-        .map(|m| m.is_file() && m.len() > 4096)
-        .unwrap_or(false);
 
     let paper_count_index = read_json_file(&index_path)
         .and_then(|v| {
@@ -1972,6 +2051,10 @@ fn probe_memory_native(vault: &Path) -> Value {
                     "api_key_configured": api_key_configured,
                     "paper_count_db": 0,
                     "paper_count_index": paper_count_index,
+                    "vector_count": 0,
+                    "embed_db_exists": embed_db_path.is_file(),
+                    "local_model_ready": local_model_ready,
+                    "provider_ready": provider_ready,
                     "build_state": {"status": "idle", "current": 0, "total": 0},
                 }),
             );
@@ -2017,12 +2100,12 @@ fn probe_memory_native(vault: &Path) -> Value {
     } else {
         0
     };
-    let vec_ready = embed_snap.has_vectors() || vec_body_count > 0 || embed_db_ready;
+    let vec_ready = embed_snap.has_vectors() || vec_body_count > 0;
     let bs_status = build_state["status"].as_str().unwrap_or("idle");
 
-    let mut env = if vec_ready || bs_status == "completed" {
+    let mut env = if vec_ready || (bs_status == "completed" && provider_ready) {
         let mut notices = Vec::new();
-        if !api_key_configured && !cfg_bool(&cfg.doc, "local_embedding_enabled") {
+        if !api_key_configured && !local_enabled {
             notices.push(json!({
                 "level": "warning",
                 "message": "API key not configured — search works, but the next rebuild needs one",
@@ -2059,6 +2142,24 @@ fn probe_memory_native(vault: &Path) -> Value {
             TTL_MEMORY,
             vec![],
         )
+    } else if !provider_ready {
+        build_envelope(
+            "memory",
+            "missing_input",
+            "warning",
+            "memory.unconfigured",
+            &format!(
+                "Semantic vector index not configured ({paper_count_db} papers, 0 vectors; configure embedding API key or local ONNX model)"
+            ),
+            "not_enabled",
+            "optional",
+            false,
+            build_action("memory.configure", "set_config", "Configure embedding", "module", 1),
+            false,
+            None,
+            TTL_MEMORY,
+            vec![],
+        )
     } else {
         build_envelope(
             "memory",
@@ -2087,6 +2188,10 @@ fn probe_memory_native(vault: &Path) -> Value {
                 "api_key_configured": api_key_configured,
                 "paper_count_db": paper_count_db,
                 "paper_count_index": paper_count_index,
+                "vector_count": vec_body_count + embed_snap.object_units,
+                "embed_db_exists": embed_db_path.is_file(),
+                "local_model_ready": local_model_ready,
+                "provider_ready": provider_ready,
                 "build_state": build_state,
             }),
         );
@@ -2589,5 +2694,197 @@ mod tests {
         env::remove_var("PAPERFORGE_CREDENTIAL_OCR__DEFAULT");
         env::remove_var("PAPERFORGE_CREDENTIAL_EMBEDDING__DEFAULT");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn embed_status_blank_vault_is_not_healthy_and_local_onnx_reports_potion_model() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let old_emb_bin = env::var_os("PAPERFORGE_EMBED_BIN");
+        let old_emb_cred = env::var_os("PAPERFORGE_CREDENTIAL_EMBEDDING__DEFAULT");
+        env::remove_var("PAPERFORGE_CREDENTIAL_EMBEDDING__DEFAULT");
+
+        let blank = env::temp_dir().join(format!("pf-probe-blank-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&blank);
+        fs::create_dir_all(&blank).unwrap();
+
+        let (rc_b, out_b, _) = try_handle_probe_cli(
+            &blank,
+            &["embed".into(), "status".into(), "--json".into()],
+            false,
+        )
+        .unwrap();
+        assert_eq!(rc_b, 0, "{out_b}");
+        let bval: Value = serde_json::from_str(&out_b).unwrap();
+        assert_eq!(bval["data"]["healthy"], false, "{bval}");
+        assert_eq!(bval["data"]["vector_available"], false, "{bval}");
+        assert_eq!(bval["data"]["mode"], "local_onnx", "{bval}");
+        assert_eq!(bval["data"]["model"], "potion-multilingual-128M", "{bval}");
+
+        // Configured local_onnx vault with default API model must report potion-multilingual-128M
+        let local_vault = setup_vault(
+            "local-onnx",
+            json!({
+                "vector_db_provider_type": "onnx_local",
+                "local_embedding_enabled": true,
+            }),
+        );
+        let (rc_l, out_l, _) = try_handle_probe_cli(
+            &local_vault,
+            &["embed".into(), "status".into(), "--json".into()],
+            false,
+        )
+        .unwrap();
+        assert_eq!(rc_l, 0, "{out_l}");
+        let lval: Value = serde_json::from_str(&out_l).unwrap();
+        assert_eq!(lval["data"]["mode"], "local_onnx", "{lval}");
+        assert_eq!(lval["data"]["model"], "potion-multilingual-128M", "{lval}");
+
+        if let Some(v) = old_emb_bin {
+            env::set_var("PAPERFORGE_EMBED_BIN", v);
+        }
+        if let Some(v) = old_emb_cred {
+            env::set_var("PAPERFORGE_CREDENTIAL_EMBEDDING__DEFAULT", v);
+        }
+        let _ = fs::remove_dir_all(&blank);
+        let _ = fs::remove_dir_all(&local_vault);
+    }
+
+    #[test]
+    fn probe_all_honesty_zero_vector_memory_and_native_pdf_ocr() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let old_pf_home = env::var_os("PAPERFORGE_HOME");
+        let old_ocr_cred = env::var_os("PAPERFORGE_CREDENTIAL_OCR__DEFAULT");
+        let old_emb_cred = env::var_os("PAPERFORGE_CREDENTIAL_EMBEDDING__DEFAULT");
+        let old_ocr_bin = env::var_os("PAPERFORGE_OCR_BIN");
+        let old_ocr_prov = env::var_os("PAPERFORGE_OCR_PROVIDER");
+        env::remove_var("PAPERFORGE_CREDENTIAL_OCR__DEFAULT");
+        env::remove_var("PAPERFORGE_CREDENTIAL_EMBEDDING__DEFAULT");
+        env::remove_var("PAPERFORGE_OCR_BIN");
+        env::remove_var("PAPERFORGE_OCR_PROVIDER");
+
+        let root = env::temp_dir().join(format!(
+            "pf-probe-honesty-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let fake_home = root.join("pf_home");
+        fs::create_dir_all(&fake_home).unwrap();
+        env::set_var("PAPERFORGE_HOME", &fake_home);
+
+        // 1. Fresh vault with paperforge.db (0 vectors, no embed.db), default paddleocr (no key), no embedding key.
+        let vault = root.join("vault");
+        fs::create_dir_all(vault.join(".paperforge").join("indexes")).unwrap();
+        fs::create_dir_all(vault.join("Zotero")).unwrap();
+        fs::write(
+            vault.join("paperforge.json"),
+            serde_json::to_string_pretty(&json!({
+                "schema_version": 2,
+                "vault_config": { "system_dir": ".paperforge" },
+                "zotero_data_dir": vault.join("Zotero").to_string_lossy(),
+                "ocr_provider": "paddleocr",
+                "vector_db_provider_type": "openai_sdk",
+                "local_embedding_enabled": false
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            vault.join(".paperforge").join("indexes").join("formal-library.json"),
+            json!({"paper_count": 1, "items": [{"key": "K1", "title": "Sample Paper"}]}).to_string(),
+        )
+        .unwrap();
+        {
+            let conn = Connection::open(
+                vault.join(".paperforge").join("indexes").join("paperforge.db"),
+            )
+            .unwrap();
+            conn.execute_batch(
+                "CREATE TABLE papers (zotero_key TEXT PRIMARY KEY, title TEXT, ocr_status TEXT, has_pdf INTEGER);
+                 INSERT INTO papers VALUES ('K1', 'Sample Paper', 'pending', 1);
+                 CREATE TABLE vec_body_meta (rowid INTEGER PRIMARY KEY, paper_id TEXT NOT NULL, unit_id TEXT NOT NULL DEFAULT '');
+                 CREATE TABLE build_state (key TEXT PRIMARY KEY, value TEXT);",
+            )
+            .unwrap();
+        }
+
+        let (rc, out, _) = try_handle_probe_cli(
+            &vault,
+            &["probe".into(), "all".into(), "--json".into()],
+            false,
+        )
+        .unwrap();
+        assert_eq!(rc, 0, "{out}");
+        let p: Value = serde_json::from_str(&out).unwrap();
+        assert_ne!(
+            p["modules"]["memory"]["user_state"], "ready",
+            "0-vector unconfigured vault must NOT report memory ready: {p}"
+        );
+        assert_eq!(p["modules"]["memory"]["user_state"], "not_enabled");
+        assert_eq!(p["modules"]["memory"]["capability_state"], "missing_input");
+        assert_eq!(p["modules"]["memory"]["reason"]["code"], "memory.unconfigured");
+        assert_eq!(p["modules"]["ocr"]["user_state"], "not_enabled");
+        assert_eq!(p["modules"]["ocr"]["capability_state"], "missing_input");
+
+        // 2. Switching to native_pdf with paperforge-ocr-rs binary available -> ocr.user_state == "ready" (no cloud key needed).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let fake_ocr = root.join("paperforge-ocr-rs");
+            fs::write(&fake_ocr, "#!/bin/sh\nexit 0\n").unwrap();
+            let mut perms = fs::metadata(&fake_ocr).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&fake_ocr, perms).unwrap();
+            env::set_var("PAPERFORGE_OCR_BIN", &fake_ocr);
+            fs::write(
+                vault.join("paperforge.json"),
+                serde_json::to_string_pretty(&json!({
+                    "schema_version": 2,
+                    "vault_config": { "system_dir": ".paperforge" },
+                    "zotero_data_dir": vault.join("Zotero").to_string_lossy(),
+                    "ocr_provider": "native_pdf",
+                    "vector_db_provider_type": "openai_sdk",
+                    "local_embedding_enabled": false
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+
+            let (rc2, out2, _) = try_handle_probe_cli(
+                &vault,
+                &["probe".into(), "all".into(), "--json".into()],
+                false,
+            )
+            .unwrap();
+            assert_eq!(rc2, 0, "{out2}");
+            let p2: Value = serde_json::from_str(&out2).unwrap();
+            assert_eq!(
+                p2["modules"]["ocr"]["user_state"], "ready",
+                "native_pdf + available paperforge-ocr-rs must report ready: {p2}"
+            );
+            assert_eq!(p2["modules"]["ocr"]["capability_state"], "ready");
+            assert_eq!(p2["modules"]["ocr"]["details"]["ocr_provider"], "native_pdf");
+            assert_eq!(p2["modules"]["ocr"]["details"]["ocr_binary_available"], true);
+        }
+
+        if let Some(v) = old_pf_home {
+            env::set_var("PAPERFORGE_HOME", v);
+        } else {
+            env::remove_var("PAPERFORGE_HOME");
+        }
+        if let Some(v) = old_ocr_cred {
+            env::set_var("PAPERFORGE_CREDENTIAL_OCR__DEFAULT", v);
+        }
+        if let Some(v) = old_emb_cred {
+            env::set_var("PAPERFORGE_CREDENTIAL_EMBEDDING__DEFAULT", v);
+        }
+        if let Some(v) = old_ocr_bin {
+            env::set_var("PAPERFORGE_OCR_BIN", v);
+        } else {
+            env::remove_var("PAPERFORGE_OCR_BIN");
+        }
+        if let Some(v) = old_ocr_prov {
+            env::set_var("PAPERFORGE_OCR_PROVIDER", v);
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 }

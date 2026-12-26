@@ -22,18 +22,45 @@ pub struct OcrManifestMeta {
     pub source: &'static str,
 }
 
+fn bundle_search_roots(ocr_dir: &Path) -> [PathBuf; 2] {
+    [ocr_dir.to_path_buf(), ocr_dir.join(".pfocr-bundle")]
+}
+
 fn first_existing(ocr_dir: &Path, candidates: &[&str]) -> Option<PathBuf> {
-    for rel in candidates {
-        let p = ocr_dir.join(rel);
-        if p.is_file() {
-            return Some(p);
+    for root in bundle_search_roots(ocr_dir) {
+        if !root.is_dir() {
+            continue;
+        }
+        for rel in candidates {
+            let p = root.join(rel);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// Resolve the derived/structure directory across both `<ocr_dir>/` and `<ocr_dir>/.pfocr-bundle/`:
+/// `derived/` -> `structure/` -> `.pfocr-bundle/derived/` -> `.pfocr-bundle/structure/`.
+pub fn resolve_derived_dir(ocr_dir: &Path) -> Option<PathBuf> {
+    for root in bundle_search_roots(ocr_dir) {
+        if !root.is_dir() {
+            continue;
+        }
+        for rel in ["derived", "structure"] {
+            let p = root.join(rel);
+            if p.is_dir() {
+                return Some(p);
+            }
         }
     }
     None
 }
 
 /// Resolve rendered Markdown fulltext:
-/// `exports/fulltext.md` -> `render/fulltext.md` -> `fulltext.md`.
+/// `exports/fulltext.md` -> `render/fulltext.md` -> `fulltext.md`
+/// (probing both `<ocr_dir>/` and `<ocr_dir>/.pfocr-bundle/`).
 pub fn resolve_fulltext_md(ocr_dir: &Path) -> Option<PathBuf> {
     first_existing(
         ocr_dir,
@@ -41,21 +68,28 @@ pub fn resolve_fulltext_md(ocr_dir: &Path) -> Option<PathBuf> {
     )
 }
 
-/// Return `true` if any recognized fulltext Markdown path exists and is non-empty.
+/// Return `true` if any recognized fulltext Markdown path exists and is non-empty
+/// under `<ocr_dir>/` or `<ocr_dir>/.pfocr-bundle/`.
 pub fn has_nonempty_fulltext(ocr_dir: &Path) -> bool {
-    for rel in ["exports/fulltext.md", "render/fulltext.md", "fulltext.md"] {
-        if fs::metadata(ocr_dir.join(rel))
-            .map(|m| m.is_file() && m.len() > 0)
-            .unwrap_or(false)
-        {
-            return true;
+    for root in bundle_search_roots(ocr_dir) {
+        if !root.is_dir() {
+            continue;
+        }
+        for rel in ["exports/fulltext.md", "render/fulltext.md", "fulltext.md"] {
+            if fs::metadata(root.join(rel))
+                .map(|m| m.is_file() && m.len() > 0)
+                .unwrap_or(false)
+            {
+                return true;
+            }
         }
     }
     false
 }
 
 /// Resolve structure tree JSON:
-/// `exports/structure-tree.json` -> `index/structure-tree.json` -> `structure-tree.json`.
+/// `exports/structure-tree.json` -> `index/structure-tree.json` -> `structure-tree.json`
+/// (probing both `<ocr_dir>/` and `<ocr_dir>/.pfocr-bundle/`).
 pub fn resolve_structure_tree(ocr_dir: &Path) -> Option<PathBuf> {
     first_existing(
         ocr_dir,
@@ -68,7 +102,8 @@ pub fn resolve_structure_tree(ocr_dir: &Path) -> Option<PathBuf> {
 }
 
 /// Resolve structured blocks JSONL:
-/// `derived/blocks.structured.jsonl` -> `structure/blocks.structured.jsonl` -> `blocks.structured.jsonl`.
+/// `derived/blocks.structured.jsonl` -> `structure/blocks.structured.jsonl` -> `blocks.structured.jsonl`
+/// (probing both `<ocr_dir>/` and `<ocr_dir>/.pfocr-bundle/`).
 pub fn resolve_structured_blocks(ocr_dir: &Path) -> Option<PathBuf> {
     first_existing(
         ocr_dir,
@@ -83,7 +118,7 @@ pub fn resolve_structured_blocks(ocr_dir: &Path) -> Option<PathBuf> {
 /// Resolve the directory containing a `paperforge-trans`-readable OCR bundle:
 /// 1. `<ocr_dir>/.pfocr-bundle` when `<ocr_dir>/.pfocr-bundle/bundle.manifest.json` is a file
 /// 2. `<ocr_dir>` when `<ocr_dir>/bundle.manifest.json` is a file
-/// 3. `<ocr_dir>` fallback when structured blocks JSONL exists (`resolve_structured_blocks`)
+/// 3. `<ocr_dir>/.pfocr-bundle` or `<ocr_dir>` fallback when structured blocks JSONL exists (`resolve_structured_blocks`)
 /// 4. `None` otherwise
 pub fn resolve_trans_bundle_dir(ocr_dir: &Path) -> Option<PathBuf> {
     let nested = ocr_dir.join(".pfocr-bundle");
@@ -93,14 +128,18 @@ pub fn resolve_trans_bundle_dir(ocr_dir: &Path) -> Option<PathBuf> {
     if ocr_dir.join("bundle.manifest.json").is_file() {
         return Some(ocr_dir.to_path_buf());
     }
-    if resolve_structured_blocks(ocr_dir).is_some() {
+    if let Some(blocks_path) = resolve_structured_blocks(ocr_dir) {
+        if blocks_path.starts_with(&nested) {
+            return Some(nested);
+        }
         return Some(ocr_dir.to_path_buf());
     }
     None
 }
 
 /// Resolve figure inventory JSON:
-/// `derived/figure_inventory.json` -> `structure/figure_inventory.json` -> `figure_inventory.json`.
+/// `derived/figure_inventory.json` -> `structure/figure_inventory.json` -> `figure_inventory.json`
+/// (probing both `<ocr_dir>/` and `<ocr_dir>/.pfocr-bundle/`).
 pub fn resolve_figure_inventory(ocr_dir: &Path) -> Option<PathBuf> {
     first_existing(
         ocr_dir,
@@ -113,7 +152,8 @@ pub fn resolve_figure_inventory(ocr_dir: &Path) -> Option<PathBuf> {
 }
 
 /// Resolve table inventory JSON:
-/// `derived/table_inventory.json` -> `structure/table_inventory.json` -> `table_inventory.json`.
+/// `derived/table_inventory.json` -> `structure/table_inventory.json` -> `table_inventory.json`
+/// (probing both `<ocr_dir>/` and `<ocr_dir>/.pfocr-bundle/`).
 pub fn resolve_table_inventory(ocr_dir: &Path) -> Option<PathBuf> {
     first_existing(
         ocr_dir,
@@ -126,20 +166,28 @@ pub fn resolve_table_inventory(ocr_dir: &Path) -> Option<PathBuf> {
 }
 
 /// Resolve published result hash file:
-/// `result-hash.txt` -> `index/result-hash.txt`.
+/// `result-hash.txt` -> `index/result-hash.txt`
+/// (probing both `<ocr_dir>/` and `<ocr_dir>/.pfocr-bundle/`).
 pub fn resolve_result_hash(ocr_dir: &Path) -> Option<PathBuf> {
     first_existing(ocr_dir, &["result-hash.txt", "index/result-hash.txt"])
 }
 
 /// Return `true` if a publisher commit marker (`result-hash.pending`) exists
-/// at either v2 bundle root or legacy `index/`.
+/// at either v2 bundle root or legacy `index/` (under `<ocr_dir>/` or `<ocr_dir>/.pfocr-bundle/`).
 pub fn is_result_hash_pending(ocr_dir: &Path) -> bool {
-    ocr_dir.join("result-hash.pending").exists()
-        || ocr_dir.join("index").join("result-hash.pending").exists()
+    for root in bundle_search_roots(ocr_dir) {
+        if root.join("result-hash.pending").exists()
+            || root.join("index").join("result-hash.pending").exists()
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Resolve tier-0 raw truth artifact:
-/// `raw/raw_document.json` -> `json/result.json` -> `blocks.raw.jsonl`.
+/// `raw/raw_document.json` -> `json/result.json` -> `blocks.raw.jsonl`
+/// (probing both `<ocr_dir>/` and `<ocr_dir>/.pfocr-bundle/`).
 pub fn resolve_raw_truth(ocr_dir: &Path) -> Option<PathBuf> {
     first_existing(
         ocr_dir,
@@ -148,7 +196,8 @@ pub fn resolve_raw_truth(ocr_dir: &Path) -> Option<PathBuf> {
 }
 
 /// Generic OCR artifact resolver delegating known names to typed resolvers,
-/// otherwise searching `derived/` -> `structure/` -> root.
+/// otherwise searching `derived/` -> `structure/` -> root
+/// (probing both `<ocr_dir>/` and `<ocr_dir>/.pfocr-bundle/`).
 pub fn resolve_ocr_artifact(ocr_dir: &Path, filename: &str) -> Option<PathBuf> {
     match filename {
         "fulltext.md" => resolve_fulltext_md(ocr_dir),
@@ -162,6 +211,8 @@ pub fn resolve_ocr_artifact(ocr_dir: &Path, filename: &str) -> Option<PathBuf> {
             &[
                 &format!("derived/{filename}"),
                 &format!("structure/{filename}"),
+                &format!("exports/{filename}"),
+                &format!("raw/{filename}"),
                 filename,
             ],
         ),
@@ -213,8 +264,11 @@ fn extract_pdf_fingerprint(obj: &serde_json::Map<String, Value>) -> Option<Strin
 /// - When `bundle.manifest.json` is valid and omits explicit `status`/`ocr_status`,
 ///   infers `"done"` when `result_hash` or `schema_version` is present.
 pub fn read_ocr_manifest(ocr_dir: &Path) -> Option<OcrManifestMeta> {
-    let meta_res = read_json_object(&ocr_dir.join("meta.json"));
-    let manifest_res = read_json_object(&ocr_dir.join("bundle.manifest.json"));
+    let nested = ocr_dir.join(".pfocr-bundle");
+    let meta_res = read_json_object(&ocr_dir.join("meta.json"))
+        .or_else(|| read_json_object(&nested.join("meta.json")));
+    let manifest_res = read_json_object(&ocr_dir.join("bundle.manifest.json"))
+        .or_else(|| read_json_object(&nested.join("bundle.manifest.json")));
 
     let (meta_obj, meta_corrupt) = match meta_res {
         Some(Ok(m)) => (Some(m), false),
@@ -258,7 +312,8 @@ pub fn read_ocr_manifest(ocr_dir: &Path) -> Option<OcrManifestMeta> {
             .map(|s| s.to_ascii_lowercase())
             .or_else(|| {
                 let has_hash = non_empty_str_field(m, &["result_hash"]).is_some();
-                let has_schema = non_empty_str_field(m, &["schema_version"]).is_some();
+                let has_schema = non_empty_str_field(m, &["schema_version"]).is_some()
+                    || m.get("schema_version").and_then(Value::as_i64).is_some();
                 if has_hash || has_schema {
                     Some("done".to_string())
                 } else {
@@ -314,14 +369,21 @@ pub fn read_ocr_manifest(ocr_dir: &Path) -> Option<OcrManifestMeta> {
         })
         .unwrap_or_default();
 
-    let meta_pages = meta_obj
-        .as_ref()
-        .and_then(|m| m.get("page_count").and_then(Value::as_i64))
-        .unwrap_or(0);
-    let manifest_pages = manifest_obj
-        .as_ref()
-        .and_then(|m| m.get("page_count").and_then(Value::as_i64))
-        .unwrap_or(0);
+    let extract_pages = |m: &serde_json::Map<String, Value>| -> i64 {
+        m.get("page_count")
+            .or_else(|| m.get("total_pages"))
+            .or_else(|| m.get("pages"))
+            .and_then(Value::as_i64)
+            .or_else(|| {
+                m.get("summary")
+                    .and_then(Value::as_object)
+                    .and_then(|s| s.get("page_count").or_else(|| s.get("pages")))
+                    .and_then(Value::as_i64)
+            })
+            .unwrap_or(0)
+    };
+    let meta_pages = meta_obj.as_ref().map(extract_pages).unwrap_or(0);
+    let manifest_pages = manifest_obj.as_ref().map(extract_pages).unwrap_or(0);
     let page_count = if meta_pages > 0 {
         meta_pages
     } else {
@@ -588,6 +650,91 @@ mod tests {
         fs::create_dir_all(&nested).unwrap();
         fs::write(nested.join("bundle.manifest.json"), "{}").unwrap();
         assert_eq!(resolve_trans_bundle_dir(&dir), Some(nested));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nested_pfocr_bundle_resolves_across_all_helpers() {
+        let dir = make_temp_dir("nested_pfocr");
+        let nested = dir.join(".pfocr-bundle");
+        for sub in ["exports", "derived", "raw"] {
+            fs::create_dir_all(nested.join(sub)).unwrap();
+        }
+        fs::write(nested.join("exports/fulltext.md"), "# Nested Title\n").unwrap();
+        fs::write(nested.join("exports/structure-tree.json"), r#"{"nodes":[]}"#).unwrap();
+        fs::write(nested.join("derived/blocks.structured.jsonl"), "{}\n").unwrap();
+        fs::write(
+            nested.join("derived/figure_inventory.json"),
+            r#"{"matched_figures":[]}"#,
+        )
+        .unwrap();
+        fs::write(
+            nested.join("derived/table_inventory.json"),
+            r#"{"tables":[]}"#,
+        )
+        .unwrap();
+        fs::write(nested.join("raw/raw_document.json"), r#"{"pages":[]}"#).unwrap();
+        fs::write(nested.join("result-hash.txt"), "cafebabe\n").unwrap();
+        fs::write(
+            nested.join("bundle.manifest.json"),
+            r#"{
+                "schema_version": 2,
+                "engine_version": "0.3.1",
+                "provider_name": "native_pdf",
+                "result_hash": "cafebabe",
+                "page_count": 9
+            }"#,
+        )
+        .unwrap();
+
+        assert_eq!(resolve_derived_dir(&dir), Some(nested.join("derived")));
+        assert_eq!(
+            resolve_fulltext_md(&dir),
+            Some(nested.join("exports/fulltext.md"))
+        );
+        assert!(has_nonempty_fulltext(&dir));
+        assert_eq!(
+            resolve_structure_tree(&dir),
+            Some(nested.join("exports/structure-tree.json"))
+        );
+        assert_eq!(
+            resolve_structured_blocks(&dir),
+            Some(nested.join("derived/blocks.structured.jsonl"))
+        );
+        assert_eq!(
+            resolve_figure_inventory(&dir),
+            Some(nested.join("derived/figure_inventory.json"))
+        );
+        assert_eq!(
+            resolve_table_inventory(&dir),
+            Some(nested.join("derived/table_inventory.json"))
+        );
+        assert_eq!(
+            resolve_result_hash(&dir),
+            Some(nested.join("result-hash.txt"))
+        );
+        assert_eq!(
+            resolve_raw_truth(&dir),
+            Some(nested.join("raw/raw_document.json"))
+        );
+        assert_eq!(
+            resolve_ocr_artifact(&dir, "blocks.structured.jsonl"),
+            Some(nested.join("derived/blocks.structured.jsonl"))
+        );
+        assert_eq!(resolve_trans_bundle_dir(&dir), Some(nested.clone()));
+
+        let meta = read_ocr_manifest(&dir).expect("nested manifest parsed");
+        assert!(!meta.corrupt);
+        assert_eq!(meta.source, "bundle.manifest.json");
+        assert_eq!(meta.status, "done");
+        assert_eq!(meta.engine_version, "0.3.1");
+        assert_eq!(meta.provider, "native_pdf");
+        assert_eq!(meta.result_hash, "cafebabe");
+        assert_eq!(meta.page_count, 9);
+
+        fs::write(nested.join("result-hash.pending"), "").unwrap();
+        assert!(is_result_hash_pending(&dir));
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -156,13 +156,15 @@ fn real_mono_secs() -> f64 {
     MONO_ORIGIN.get_or_init(Instant::now).elapsed().as_secs_f64()
 }
 
-/// Normalize a journal name to lowercase ASCII alphanumeric tokens separated by single spaces.
+/// Normalize a journal name to lowercase Unicode alphanumeric tokens separated by single spaces.
 pub fn norm_journal_name(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     let mut prev_space = true;
     for ch in name.chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
             prev_space = false;
         } else if !prev_space {
             out.push(' ');
@@ -1963,5 +1965,21 @@ mod tests {
         assert_eq!(hooks.calls.borrow().len(), 1);
 
         let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn cjk_journal_names_are_preserved_by_norm_journal_name() {
+        assert_eq!(norm_journal_name("中华肝脏病杂志"), "中华肝脏病杂志");
+        assert_eq!(
+            norm_journal_name("中华骨科杂志 (Chinese Journal of Orthopaedics)"),
+            "中华骨科杂志 chinese journal of orthopaedics"
+        );
+        assert_eq!(norm_journal_name("Nature Medicine"), "nature medicine");
+        assert_eq!(norm_journal_name("Life-Basel"), "life basel");
+        assert_eq!(normalize_journal_key("中华肝脏病杂志", ""), "中华肝脏病杂志");
+        assert_ne!(
+            normalize_journal_key("中华肝脏病杂志", ""),
+            normalize_journal_key("中华骨科杂志", "")
+        );
     }
 }

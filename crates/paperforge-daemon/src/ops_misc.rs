@@ -1667,10 +1667,14 @@ fn resolve_ocr_plan_provider(vault: &Path) -> (String, String, bool, bool) {
         "paddleocr" => "PaddleOCR".to_string(),
         other => other.to_string(),
     };
-    let cred_ok = crate::auth_ops::credential_status_json("ocr", None)
-        .get("configured")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let ocr_profile = cfg_doc
+        .as_ref()
+        .and_then(|d| d.get("ocr_profile"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let cred_ok = crate::auth_ops::read_secret("ocr", ocr_profile.as_deref()).is_some();
     let env_key_ok = [
         "PAPERFORGE_OCR_API_KEY",
         "PADDLEOCR_ACCESS_TOKEN",
@@ -1706,10 +1710,14 @@ fn resolve_embed_plan_provider(vault: &Path) -> (bool, bool, String) {
             "Local ONNX (potion-multilingual-128M)".to_string(),
         );
     }
-    let cred_ok = crate::auth_ops::credential_status_json("embed", None)
-        .get("configured")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let emb_profile = cfg_doc
+        .as_ref()
+        .and_then(|d| d.get("embedding_profile"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let cred_ok = crate::auth_ops::read_secret("embedding", emb_profile.as_deref()).is_some();
     let base_url = cfg_doc
         .as_ref()
         .and_then(|d| d.get("vector_db_api_base"))
@@ -1722,7 +1730,7 @@ fn resolve_embed_plan_provider(vault: &Path) -> (bool, bool, String) {
         || base_url.contains("://[::1]");
     let model = cfg_doc
         .as_ref()
-        .and_then(|d| d.get("vector_db_model"))
+        .and_then(|d| d.get("vector_db_api_model").or_else(|| d.get("vector_db_model")))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -2520,6 +2528,107 @@ mod tests {
         let raw2: Value = serde_json::from_str(&out2).unwrap();
         assert_eq!(raw2["state"], "FAILED");
 
+        let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn ocr_dry_run_native_pdf_is_configured_and_local_offline() {
+        let _lock = crate::platform::env_test_lock();
+        let old_prov = std::env::var_os("PAPERFORGE_OCR_PROVIDER");
+        let old_cred = std::env::var_os("PAPERFORGE_CREDENTIAL_OCR__DEFAULT");
+        std::env::remove_var("PAPERFORGE_OCR_PROVIDER");
+        std::env::remove_var("PAPERFORGE_CREDENTIAL_OCR__DEFAULT");
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let vault = std::env::temp_dir().join(format!("pf_ocr_dry_run_native_pdf_{nanos}"));
+        let _ = fs::remove_dir_all(&vault);
+        fs::create_dir_all(vault.join(".paperforge/indexes")).unwrap();
+        fs::create_dir_all(vault.join("Papers/PEND01")).unwrap();
+        fs::write(
+            vault.join("paperforge.json"),
+            json!({
+                "schema_version": 2,
+                "vault_config": { "system_dir": ".paperforge", "literature_dir": "Papers" },
+                "ocr_provider": "native_pdf",
+                "local_embedding_enabled": false,
+                "vector_db_provider_type": "openai_sdk"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            vault.join("Papers/PEND01/paper.pdf"),
+            b"%PDF-1.4\n1 0 obj << /Type /Page >> endobj\n",
+        )
+        .unwrap();
+        let db = vault.join(".paperforge/indexes/paperforge.db");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE papers (
+                zotero_key TEXT PRIMARY KEY, title TEXT, domain TEXT, collection_path TEXT,
+                has_pdf INTEGER, pdf_path TEXT, ocr_status TEXT, page_count INTEGER
+            );
+            INSERT INTO papers VALUES ('PEND01', 'Offline Paper', 'Bio', 'Lab', 1, 'Papers/PEND01/paper.pdf', 'pending', 2);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let (rc, out, _) = try_handle_ocr_dry_run_cli(
+            &vault,
+            &["ocr".into(), "--dry-run".into(), "--json".into(), "--all".into()],
+        )
+        .expect("ocr --dry-run handled");
+        assert_eq!(rc, 0, "out={out}");
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["data"]["ocr_provider"], "native_pdf");
+        assert_eq!(parsed["data"]["ocr_configured"], true, "{parsed}");
+        assert_eq!(parsed["data"]["requires_remote_upload"], false, "{parsed}");
+        assert!(
+            parsed["data"]["upload_disclosure"]
+                .as_str()
+                .unwrap_or("")
+                .contains("0 云端上传"),
+            "{parsed}"
+        );
+
+        // Cloud provider with credential configured via canonical env var -> ocr_configured == true.
+        fs::write(
+            vault.join("paperforge.json"),
+            json!({
+                "schema_version": 2,
+                "vault_config": { "system_dir": ".paperforge", "literature_dir": "Papers" },
+                "ocr_provider": "paddleocr",
+                "local_embedding_enabled": false,
+                "vector_db_provider_type": "openai_sdk"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::env::set_var("PAPERFORGE_CREDENTIAL_OCR__DEFAULT", "tok_test_123");
+        let (rc_c, out_c, _) = try_handle_ocr_dry_run_cli(
+            &vault,
+            &["ocr".into(), "--dry-run".into(), "--json".into(), "--all".into()],
+        )
+        .unwrap();
+        assert_eq!(rc_c, 0);
+        let parsed_c: Value = serde_json::from_str(&out_c).unwrap();
+        assert_eq!(parsed_c["data"]["ocr_configured"], true, "{parsed_c}");
+        assert_eq!(parsed_c["data"]["requires_remote_upload"], true, "{parsed_c}");
+
+        if let Some(v) = old_prov {
+            std::env::set_var("PAPERFORGE_OCR_PROVIDER", v);
+        } else {
+            std::env::remove_var("PAPERFORGE_OCR_PROVIDER");
+        }
+        if let Some(v) = old_cred {
+            std::env::set_var("PAPERFORGE_CREDENTIAL_OCR__DEFAULT", v);
+        } else {
+            std::env::remove_var("PAPERFORGE_CREDENTIAL_OCR__DEFAULT");
+        }
         let _ = fs::remove_dir_all(&vault);
     }
 }

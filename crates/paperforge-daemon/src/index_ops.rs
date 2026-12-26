@@ -14,12 +14,12 @@
 
 use crate::config_ops::{pf_err, pf_ok, PF_VERSION};
 use crate::mcp::{bump_vault_state_seq, format_unix_iso_utc};
-use crate::platform::acquire_advisory_lock;
+use crate::platform::{acquire_advisory_lock, atomic_write_bytes};
 use crate::query_ops::{open_readonly_db, resolve_engine_dir, table_exists};
 use rusqlite::{params, Connection, OpenFlags};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -956,13 +956,210 @@ fn extract_object_units(paper_id: &str, ocr_dir: &Path) -> Vec<ObjectUnitRow> {
     rows
 }
 
+struct OcrCatalogRow {
+    ocr_status: String,
+    tier0_truth_intact: i64,
+    result_json_sha256: String,
+    has_blocks_raw: i64,
+    has_blocks_structured: i64,
+    has_fulltext: i64,
+    pipeline_version: String,
+    salvage_action: String,
+    ocr_engine_version: String,
+    stage_versions_json: String,
+    signal_flags: i64,
+    plan_facts_json: String,
+    updated_at: String,
+}
+
+fn read_small_json_obj(path: &Path) -> Option<serde_json::Map<String, Value>> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > 512 * 1024 {
+        return None;
+    }
+    let raw = fs::read_to_string(path).ok()?;
+    match serde_json::from_str::<Value>(&raw).ok()? {
+        Value::Object(m) => Some(m),
+        _ => None,
+    }
+}
+
+fn extract_stage_versions_map(obj: Option<&serde_json::Map<String, Value>>) -> BTreeMap<String, u32> {
+    let mut out = BTreeMap::new();
+    let Some(map) = obj
+        .and_then(|m| m.get("stage_versions"))
+        .and_then(Value::as_object)
+    else {
+        return out;
+    };
+    for (k, v) in map {
+        if let Some(n) = v.as_u64() {
+            out.insert(k.clone(), n as u32);
+        }
+    }
+    out
+}
+
+fn normalize_vault_rel(vault: &Path, path: &Path) -> String {
+    if let Ok(rel) = path.strip_prefix(vault) {
+        return rel.to_string_lossy().replace('\\', "/");
+    }
+    let clean = |p: &Path| {
+        let c = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let s = c.to_string_lossy().replace('\\', "/");
+        s.strip_prefix("//?/").map(ToOwned::to_owned).unwrap_or(s)
+    };
+    let v_s = clean(vault);
+    let p_s = clean(path);
+    let v_prefix = format!("{}/", v_s.trim_end_matches('/'));
+    if let Some(rest) = p_s.strip_prefix(&v_prefix) {
+        return rest.to_string();
+    }
+    p_s
+}
+
+/// Reconcile an entry's `ocr_status` (and empty OCR asset paths) from verified
+/// `.paperforge/ocr/<KEY>/meta.json` or `bundle.manifest.json`.
+/// Returns `true` if `entry` was mutated.
+fn reconcile_entry_ocr_from_disk(vault: &Path, ocr_root: &Path, entry: &mut Value) -> bool {
+    let Some(obj) = entry.as_object_mut() else {
+        return false;
+    };
+    let key = obj
+        .get("zotero_key")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    if key.is_empty() {
+        return false;
+    }
+    let ocr_dir = ocr_root.join(&key);
+    if !ocr_dir.is_dir() {
+        return false;
+    }
+    let Some(manifest) = crate::ocr_artifact::read_ocr_manifest(&ocr_dir).filter(|m| !m.corrupt)
+    else {
+        return false;
+    };
+    let disk_status = manifest.status.trim().to_ascii_lowercase();
+    if !matches!(disk_status.as_str(), "done" | "done_degraded") {
+        return false;
+    }
+
+    let mut changed = false;
+    let cur_status = obj
+        .get("ocr_status")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if cur_status != disk_status {
+        obj.insert("ocr_status".into(), json!(disk_status));
+        changed = true;
+    }
+
+    let disk_ft = crate::ocr_artifact::resolve_fulltext_md(&ocr_dir)
+        .map(|p| normalize_vault_rel(vault, &p))
+        .unwrap_or_default();
+    if !disk_ft.is_empty() {
+        for field in ["fulltext_path", "ocr_md_path"] {
+            let empty = obj
+                .get(field)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty();
+            if empty {
+                obj.insert(field.into(), json!(disk_ft));
+                changed = true;
+            }
+        }
+    }
+
+    let disk_json = crate::ocr_artifact::resolve_raw_truth(&ocr_dir)
+        .or_else(|| crate::ocr_artifact::resolve_structured_blocks(&ocr_dir))
+        .map(|p| normalize_vault_rel(vault, &p))
+        .unwrap_or_default();
+    if !disk_json.is_empty() {
+        let empty = obj
+            .get("ocr_json_path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty();
+        if empty {
+            obj.insert("ocr_json_path".into(), json!(disk_json));
+            changed = true;
+        }
+    }
+
+    changed
+}
+
+fn sync_reconciled_formal_library(
+    idx_path: &Path,
+    reconciled_updates: &HashMap<String, Value>,
+) -> Result<(), String> {
+    if reconciled_updates.is_empty() || !idx_path.is_file() {
+        return Ok(());
+    }
+    let lock_path = PathBuf::from(format!("{}.lock", idx_path.to_string_lossy()));
+    let _guard = acquire_advisory_lock(&lock_path, DB_WRITE_LOCK_TIMEOUT_MS)
+        .map_err(|e| format!("Failed to lock formal-library.json: {e}"))?;
+    let raw = fs::read_to_string(idx_path)
+        .map_err(|e| format!("Failed to read formal-library.json: {e}"))?;
+    let mut doc: Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("Failed to parse formal-library.json: {e}"))?;
+
+    let items_arr = match &mut doc {
+        Value::Array(arr) => Some(arr),
+        Value::Object(map) => map.get_mut("items").and_then(Value::as_array_mut),
+        _ => None,
+    };
+    let Some(items) = items_arr else {
+        return Ok(());
+    };
+    let mut patched = false;
+    for item in items.iter_mut() {
+        let key = item
+            .get("zotero_key")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if let Some(updated) = reconciled_updates.get(key) {
+            if let (Some(dst), Some(src)) = (item.as_object_mut(), updated.as_object()) {
+                for field in ["ocr_status", "fulltext_path", "ocr_md_path", "ocr_json_path"] {
+                    if let Some(val) = src.get(field) {
+                        if dst.get(field) != Some(val) {
+                            dst.insert(field.into(), val.clone());
+                            patched = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if patched {
+        let bytes = serde_json::to_vec_pretty(&doc)
+            .map_err(|e| format!("Failed to serialize formal-library.json: {e}"))?;
+        atomic_write_bytes(idx_path, &bytes)
+            .map_err(|e| format!("Failed to write formal-library.json: {e}"))?;
+    }
+    Ok(())
+}
+
 fn read_ocr_catalog_row(
-    _paper_id: &str,
+    entry: &Value,
     entry_ocr_status: &str,
     ocr_dir: &Path,
     now_iso: &str,
-) -> (String, i64, String, i64, i64, i64, String, String, String, String) {
+    upgrade_manifest: &crate::ocr_upgrade_eval::EngineUpgradeManifest,
+) -> OcrCatalogRow {
     let manifest = crate::ocr_artifact::read_ocr_manifest(ocr_dir).filter(|m| !m.corrupt);
+    let meta_obj = read_small_json_obj(&ocr_dir.join("meta.json"));
+    let bundle_obj = read_small_json_obj(&ocr_dir.join("bundle.manifest.json"));
+    let health_obj = read_small_json_obj(&ocr_dir.join("health").join("ocr_health.json"));
+
     let ocr_status = manifest
         .as_ref()
         .map(|m| m.status.as_str())
@@ -972,10 +1169,6 @@ fn read_ocr_catalog_row(
     let pipeline_version = manifest
         .as_ref()
         .map(|m| m.pipeline_version.clone())
-        .unwrap_or_default();
-    let engine_version = manifest
-        .as_ref()
-        .map(|m| m.engine_version.clone())
         .unwrap_or_default();
     let raw_truth = crate::ocr_artifact::resolve_raw_truth(ocr_dir);
     let result_sha = raw_truth
@@ -991,27 +1184,153 @@ fn read_ocr_catalog_row(
     let has_fulltext = i64::from(crate::ocr_artifact::resolve_fulltext_md(ocr_dir).is_some());
     let tier0_intact = i64::from(has_raw == 1 || raw_truth.is_some());
     let salvage_action = if has_structured == 1 && has_fulltext == 1 {
-        "ok"
+        "current"
     } else if has_raw == 1 {
-        "rebuild_derived"
+        "rebuild_derived_local"
+    } else if raw_truth.is_some() {
+        "backfill_from_result_json"
     } else if ocr_status == "done" {
-        "needs_review"
+        "re_ocr_needed"
     } else {
         ""
     }
     .to_string();
-    (
+
+    let mut engine_version = manifest
+        .as_ref()
+        .map(|m| m.engine_version.clone())
+        .unwrap_or_default();
+    if engine_version.is_empty() {
+        if let Some(ev) = health_obj
+            .as_ref()
+            .and_then(|h| h.get("ocr_engine_version").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            engine_version = ev.to_string();
+        } else if has_structured == 1 && has_fulltext == 1 {
+            engine_version = upgrade_manifest.version.clone();
+        }
+    }
+
+    // Stage versions: meta.json -> bundle.manifest.json -> ocr_health.json -> lock defaults
+    let mut stage_versions = extract_stage_versions_map(meta_obj.as_ref());
+    if stage_versions.is_empty() {
+        stage_versions = extract_stage_versions_map(bundle_obj.as_ref());
+    }
+    if stage_versions.is_empty() {
+        stage_versions = extract_stage_versions_map(health_obj.as_ref());
+    }
+    if stage_versions.is_empty()
+        && (has_structured == 1 && has_fulltext == 1 || ocr_status == "done")
+    {
+        stage_versions = upgrade_manifest.stage_versions.clone();
+    }
+    let stage_versions_json =
+        serde_json::to_string(&stage_versions).unwrap_or_else(|_| "{}".to_string());
+
+    // Signal flags: ocr_health.json -> meta.json -> HAS_SIGNAL_FINGERPRINT for completed bundles
+    let signal_flags: u64 = if let Some(ref h_map) = health_obj {
+        let h_val = Value::Object(h_map.clone());
+        if let Some(sf) = h_map.get("signal_flags").and_then(Value::as_u64) {
+            if (sf & crate::ocr_upgrade_eval::HAS_SIGNAL_FINGERPRINT) != 0 {
+                sf
+            } else {
+                crate::ocr_upgrade_eval::derive_signal_flags_from_health_json(
+                    &h_val,
+                    upgrade_manifest,
+                )
+            }
+        } else {
+            crate::ocr_upgrade_eval::derive_signal_flags_from_health_json(&h_val, upgrade_manifest)
+        }
+    } else if let Some(sf) = meta_obj
+        .as_ref()
+        .and_then(|m| m.get("signal_flags").and_then(Value::as_u64))
+    {
+        sf
+    } else if has_structured == 1 && has_fulltext == 1 {
+        crate::ocr_upgrade_eval::HAS_SIGNAL_FINGERPRINT
+    } else {
+        0
+    };
+
+    // Build plan_facts_json matching `ocr_upgrade_eval/plan.rs::Facts`.
+    let has_pdf = entry.get("has_pdf").and_then(Value::as_bool);
+    let pdf_path = str_field(entry, "pdf_path");
+    let locator_hash = sha256_hex(pdf_path.as_bytes());
+    let source_issue = if has_pdf == Some(false) {
+        "no_pdf"
+    } else if entry
+        .get("pdf_selection_conflict")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        "source_conflict"
+    } else {
+        ""
+    };
+    let meta_str = |k: &str| -> String {
+        meta_obj
+            .as_ref()
+            .and_then(|m| m.get(k).and_then(Value::as_str))
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string()
+    };
+    let meta_bool = |k: &str| -> bool {
+        meta_obj
+            .as_ref()
+            .and_then(|m| m.get(k).and_then(Value::as_bool))
+            .unwrap_or(false)
+    };
+    let has_job = !str_field(entry, "ocr_job_id").is_empty() || meta_bool("has_job");
+    let stale = manifest.as_ref().is_some_and(|m| m.derived_stale);
+    let quality = {
+        let q = meta_str("quality");
+        if !q.is_empty() {
+            q
+        } else {
+            health_obj
+                .as_ref()
+                .and_then(|h| {
+                    h.get("quality_tier")
+                        .or_else(|| h.get("quality"))
+                        .and_then(Value::as_str)
+                })
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string()
+        }
+    };
+    let plan_facts = json!({
+        "source_issue": source_issue,
+        "locator_hash": locator_hash,
+        "submission": meta_str("submission"),
+        "has_job": has_job,
+        "rate_limited": meta_bool("rate_limited"),
+        "error_stage": meta_str("error_stage"),
+        "stale": stale,
+        "quality": quality,
+        "quality_checked": meta_bool("quality_checked"),
+    });
+    let plan_facts_json = serde_json::to_string(&plan_facts).unwrap_or_default();
+
+    OcrCatalogRow {
         ocr_status,
-        tier0_intact,
-        result_sha,
-        has_raw,
-        has_structured,
+        tier0_truth_intact: tier0_intact,
+        result_json_sha256: result_sha,
+        has_blocks_raw: has_raw,
+        has_blocks_structured: has_structured,
         has_fulltext,
         pipeline_version,
         salvage_action,
-        engine_version,
-        now_iso.to_string(),
-    )
+        ocr_engine_version: engine_version,
+        stage_versions_json,
+        signal_flags: signal_flags as i64,
+        plan_facts_json,
+        updated_at: now_iso.to_string(),
+    }
 }
 
 fn upsert_paper_metadata(
@@ -1244,6 +1563,7 @@ fn upsert_paper_and_children(
     entry: &Value,
     ocr_root: &Path,
     now_iso: &str,
+    upgrade_manifest: &crate::ocr_upgrade_eval::EngineUpgradeManifest,
 ) -> rusqlite::Result<(usize, usize, usize, usize, usize)> {
     let key = str_field(entry, "zotero_key");
     if key.is_empty() {
@@ -1318,8 +1638,7 @@ fn upsert_paper_and_children(
         }
         obj_cnt = obj_units.len();
 
-        let (cat_status, tier0, res_sha, has_raw, has_struct, has_ft, pipe_ver, salvage, eng_ver, upd) =
-            read_ocr_catalog_row(&key, &ocr_status_eff, &ocr_dir, now_iso);
+        let cat = read_ocr_catalog_row(entry, &ocr_status_eff, &ocr_dir, now_iso, upgrade_manifest);
         tx.execute(
             "INSERT OR REPLACE INTO ocr_catalog (
                 zotero_key, ocr_status, tier0_truth_intact, result_json_sha256,
@@ -1328,19 +1647,22 @@ fn upsert_paper_and_children(
                 ocr_engine_version, stage_versions_json, signal_flags,
                 upgrade_error_class, upgrade_error_code, upgrade_error_msg,
                 upgrade_failed_sig, plan_facts_json, upgrade_retry_count, updated_at
-            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,'[]',?10,'{}',0,'','','','','',0,?11)",
+            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,'[]',?10,?11,?12,'','','','',?13,0,?14)",
             params![
                 key,
-                cat_status,
-                tier0,
-                res_sha,
-                has_raw,
-                has_struct,
-                has_ft,
-                pipe_ver,
-                salvage,
-                eng_ver,
-                upd,
+                cat.ocr_status,
+                cat.tier0_truth_intact,
+                cat.result_json_sha256,
+                cat.has_blocks_raw,
+                cat.has_blocks_structured,
+                cat.has_fulltext,
+                cat.pipeline_version,
+                cat.salvage_action,
+                cat.ocr_engine_version,
+                cat.stage_versions_json,
+                cat.signal_flags,
+                cat.plan_facts_json,
+                cat.updated_at,
             ],
         )?;
         catalog_cnt = 1;
@@ -1356,6 +1678,83 @@ fn rebuild_fts_indexes(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
         [],
     )?;
     Ok(())
+}
+
+fn is_sqlite_corrupt_err(err: &rusqlite::Error) -> bool {
+    if let Some(code) = err.sqlite_error_code() {
+        if matches!(
+            code,
+            rusqlite::ErrorCode::NotADatabase | rusqlite::ErrorCode::DatabaseCorrupt
+        ) {
+            return true;
+        }
+    }
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("file is not a database")
+        || msg.contains("database disk image is malformed")
+        || msg.contains("not a database")
+}
+
+fn try_open_and_init_memory_db(db_path: &Path) -> rusqlite::Result<Connection> {
+    let conn = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_CREATE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    let _ = conn.busy_timeout(Duration::from_millis(5000));
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;",
+    )?;
+    let qc: String = conn.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
+    if !qc.eq_ignore_ascii_case("ok") {
+        return Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+            Some(format!("database disk image is malformed: {qc}")),
+        ));
+    }
+    ensure_schema(&conn)?;
+    Ok(conn)
+}
+
+fn quarantine_corrupt_db(db_path: &Path) -> Result<PathBuf, String> {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO)
+        .as_secs();
+    let base = db_path.to_string_lossy();
+    let mut quarantine = PathBuf::from(format!("{base}.corrupt.{ts}"));
+    let mut suffix = 1u32;
+    while quarantine.exists() {
+        quarantine = PathBuf::from(format!("{base}.corrupt.{ts}.{suffix}"));
+        suffix += 1;
+    }
+    fs::rename(db_path, &quarantine).map_err(|e| {
+        format!(
+            "Failed to quarantine corrupt paperforge.db -> {}: {e}",
+            quarantine.display()
+        )
+    })?;
+    for sidecar in ["-wal", "-shm"] {
+        let sp = PathBuf::from(format!("{base}{sidecar}"));
+        if sp.exists() {
+            let _ = fs::remove_file(&sp);
+        }
+    }
+    Ok(quarantine)
+}
+
+fn open_or_heal_memory_db(db_path: &Path) -> Result<(Connection, Option<PathBuf>), String> {
+    match try_open_and_init_memory_db(db_path) {
+        Ok(conn) => Ok((conn, None)),
+        Err(err) if db_path.is_file() && is_sqlite_corrupt_err(&err) => {
+            let quarantined = quarantine_corrupt_db(db_path)?;
+            let conn = try_open_and_init_memory_db(db_path)
+                .map_err(|e| format!("Failed to rebuild paperforge.db after quarantine: {e}"))?;
+            Ok((conn, Some(quarantined)))
+        }
+        Err(err) => Err(format!("Failed to initialize paperforge.db: {err}")),
+    }
 }
 
 /// Project paper metadata into `paperforge.db` (`papers`, `paper_aliases`,
@@ -1404,9 +1803,118 @@ pub fn refresh_papers_in_db(vault: &Path, items: &[Value]) -> Result<usize, Stri
     Ok(updated)
 }
 
+/// Full-library projection called by native `sync`:
+/// - Always initializes `paperforge.db` schema even when `items` is empty (0 papers).
+/// - When `prune_missing` is true (full/unscoped sync), prunes papers deleted from Zotero
+///   out of `papers`, `paper_fts`, `paper_aliases`, and `paper_assets` without touching
+///   `org_folders`, `org_memberships`, or `ocr_catalog`.
+/// - Updates `meta.canonical_index_hash` and `meta.last_full_build_at` so `memory status`
+///   immediately reports `fresh: true, hash_match: true, needs_rebuild: false`.
+pub fn refresh_papers_in_db_full(
+    vault: &Path,
+    items: &[Value],
+    prune_missing: bool,
+    generated_at: &str,
+) -> Result<(usize, Vec<String>), String> {
+    let engine = resolve_engine_dir(vault);
+    let indexes_dir = engine.join("indexes");
+    fs::create_dir_all(&indexes_dir)
+        .map_err(|e| format!("Failed to create indexes directory: {e}"))?;
+    let db_path = indexes_dir.join("paperforge.db");
+    let lock_path = PathBuf::from(format!("{}.write.lock", db_path.to_string_lossy()));
+    let _lock = acquire_advisory_lock(&lock_path, DB_WRITE_LOCK_TIMEOUT_MS)
+        .map_err(|e| format!("Failed to acquire memory DB write lock: {e}"))?;
+
+    let mut conn = Connection::open_with_flags(
+        &db_path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_CREATE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| format!("Failed to open paperforge.db: {e}"))?;
+    let _ = conn.busy_timeout(Duration::from_millis(5000));
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;",
+    )
+    .map_err(|e| format!("Failed to configure paperforge.db pragmas: {e}"))?;
+    ensure_schema(&conn).map_err(|e| format!("Failed to initialize paperforge.db schema: {e}"))?;
+    let _ = crate::org_ops::maybe_restore_org_snapshot(&mut conn, vault);
+
+    let now_iso = now_utc_iso();
+    let canonical_hash = compute_index_hash(items);
+    let tx = conn
+        .transaction()
+        .map_err(|e| format!("Failed to begin transaction: {e}"))?;
+
+    let mut pruned_keys: Vec<String> = Vec::new();
+    let mut updated = 0usize;
+
+    (|| -> rusqlite::Result<()> {
+        tx.execute_batch("PRAGMA foreign_keys=OFF;")?;
+
+        if prune_missing {
+            let live_keys: HashSet<String> = items
+                .iter()
+                .filter_map(|e| e.get("zotero_key").and_then(Value::as_str).map(ToOwned::to_owned))
+                .filter(|k| !k.is_empty())
+                .collect();
+            let existing_keys: Vec<String> = {
+                let mut stmt = tx.prepare("SELECT zotero_key FROM papers")?;
+                let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                rows.filter_map(Result::ok).collect()
+            };
+            for old_key in existing_keys {
+                if !live_keys.contains(&old_key) {
+                    tx.execute("DELETE FROM paper_assets WHERE paper_id = ?1", [&old_key])?;
+                    tx.execute("DELETE FROM paper_aliases WHERE paper_id = ?1", [&old_key])?;
+                    tx.execute("DELETE FROM papers WHERE zotero_key = ?1", [&old_key])?;
+                    pruned_keys.push(old_key);
+                }
+            }
+        }
+
+        for entry in items {
+            if str_field(entry, "zotero_key").is_empty() {
+                continue;
+            }
+            upsert_paper_metadata(&tx, vault, entry, &now_iso)?;
+            updated += 1;
+        }
+
+        tx.execute("INSERT INTO paper_fts(paper_fts) VALUES('rebuild')", [])?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?1)",
+            [CURRENT_SCHEMA_VERSION.to_string()],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('paperforge_version', ?1)",
+            [PF_VERSION],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('last_full_build_at', ?1)",
+            [&now_iso],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('canonical_index_hash', ?1)",
+            [&canonical_hash],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('canonical_index_generated_at', ?1)",
+            [generated_at],
+        )?;
+        tx.execute_batch("PRAGMA foreign_keys=ON;")?;
+        Ok(())
+    })()
+    .map_err(|e| format!("Failed to project synced library into paperforge.db: {e}"))?;
+
+    tx.commit()
+        .map_err(|e| format!("Failed to commit paperforge.db transaction: {e}"))?;
+    Ok((updated, pruned_keys))
+}
+
 /// Execute native `memory build` on `vault`.
 pub fn build_memory_db(vault: &Path, keys: Option<&[String]>) -> (i32, Value) {
-    let Some((items, generated_at, _idx_path)) = read_formal_library_envelope(vault) else {
+    let Some((mut items, generated_at, idx_path)) = read_formal_library_envelope(vault) else {
         return (
             1,
             pf_err(
@@ -1419,7 +1927,11 @@ pub fn build_memory_db(vault: &Path, keys: Option<&[String]>) -> (i32, Value) {
         );
     };
 
-    let target_items: Vec<Value> = if let Some(req_keys) = keys {
+    let pre_reconcile_hash = compute_index_hash(&items);
+    let engine = resolve_engine_dir(vault);
+    let ocr_root = engine.join("ocr");
+
+    let mut target_items: Vec<Value> = if let Some(req_keys) = keys {
         let canonical_keys: HashSet<String> = items
             .iter()
             .filter_map(|e| e.get("zotero_key").and_then(Value::as_str).map(ToOwned::to_owned))
@@ -1458,7 +1970,34 @@ pub fn build_memory_db(vault: &Path, keys: Option<&[String]>) -> (i32, Value) {
         items.clone()
     };
 
-    let engine = resolve_engine_dir(vault);
+    // Reconcile verified on-disk OCR terminal status (`meta.json` / `bundle.manifest.json`)
+    // into target entries AND `formal-library.json` so `papers.ocr_status` never lags behind
+    // native OCR (eliminates false `projection_stale` blocks in `board_ops.rs` / `retrieve`).
+    let mut reconciled_updates: HashMap<String, Value> = HashMap::new();
+    for entry in &mut target_items {
+        if reconcile_entry_ocr_from_disk(vault, &ocr_root, entry) {
+            let k = str_field(entry, "zotero_key");
+            if !k.is_empty() {
+                reconciled_updates.insert(k, entry.clone());
+            }
+        }
+    }
+    if !reconciled_updates.is_empty() {
+        for item in &mut items {
+            let k = str_field(item, "zotero_key");
+            if let Some(updated) = reconciled_updates.get(&k) {
+                if let (Some(dst), Some(src)) = (item.as_object_mut(), updated.as_object()) {
+                    for field in ["ocr_status", "fulltext_path", "ocr_md_path", "ocr_json_path"] {
+                        if let Some(val) = src.get(field) {
+                            dst.insert(field.into(), val.clone());
+                        }
+                    }
+                }
+            }
+        }
+        let _ = sync_reconciled_formal_library(&idx_path, &reconciled_updates);
+    }
+
     let indexes_dir = engine.join("indexes");
     if let Err(e) = fs::create_dir_all(&indexes_dir) {
         return (
@@ -1490,60 +2029,39 @@ pub fn build_memory_db(vault: &Path, keys: Option<&[String]>) -> (i32, Value) {
         }
     };
 
-    let mut conn = match Connection::open_with_flags(
-        &db_path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE
-            | OpenFlags::SQLITE_OPEN_CREATE
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    ) {
-        Ok(c) => c,
+    let (mut conn, quarantined_corrupt_db) = match open_or_heal_memory_db(&db_path) {
+        Ok(res) => res,
         Err(e) => {
             return (
                 1,
                 pf_err(
                     "memory build",
                     "INTERNAL_ERROR",
-                    &format!("Failed to open paperforge.db: {e}"),
+                    &e,
                     json!({ "db_path": db_path.to_string_lossy() }),
                     &[],
                 ),
             );
         }
     };
-    let _ = conn.busy_timeout(Duration::from_millis(5000));
-    if let Err(e) = conn.execute_batch(
-        "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;",
-    ) {
-        return (
-            1,
-            pf_err(
-                "memory build",
-                "INTERNAL_ERROR",
-                &format!("Failed to configure paperforge.db pragmas: {e}"),
-                json!({}),
-                &[],
-            ),
-        );
-    }
-    if let Err(e) = ensure_schema(&conn) {
-        return (
-            1,
-            pf_err(
-                "memory build",
-                "INTERNAL_ERROR",
-                &format!("Failed to initialize paperforge.db schema: {e}"),
-                json!({}),
-                &[],
-            ),
-        );
-    }
     // Auto-restore user literature organizer folders from disaster-recovery snapshot
-    // if `org_folders` is empty (e.g. after DB recreation). Never touches vector tables.
+    // if `org_folders` is empty (e.g. after DB recreation or corrupt DB self-heal).
+    // Never touches vector tables.
     let _ = crate::org_ops::maybe_restore_org_snapshot(&mut conn, vault);
 
-    let ocr_root = engine.join("ocr");
     let now_iso = now_utc_iso();
     let canonical_hash = compute_index_hash(&items);
+    let upgrade_manifest = crate::ocr_upgrade_eval::load_engine_upgrade_manifest(Some(vault));
+
+    // If a corrupt DB was just rebuilt from scratch during a scoped build, index the full
+    // library so `papers` is not left incomplete.
+    let effective_full_build = keys.is_none() || quarantined_corrupt_db.is_some();
+    if quarantined_corrupt_db.is_some() && keys.is_some() {
+        target_items = items.clone();
+        for entry in &mut target_items {
+            let _ = reconcile_entry_ocr_from_disk(vault, &ocr_root, entry);
+        }
+    }
 
     let tx = match conn.transaction() {
         Ok(t) => t,
@@ -1574,7 +2092,7 @@ pub fn build_memory_db(vault: &Path, keys: Option<&[String]>) -> (i32, Value) {
         // Tier-0 rows referencing surviving zotero_keys are never cascaded/blocked.
         tx.execute_batch("PRAGMA foreign_keys=OFF;")?;
 
-        if keys.is_none() {
+        if effective_full_build {
             let live_keys: HashSet<String> = items
                 .iter()
                 .filter_map(|e| e.get("zotero_key").and_then(Value::as_str).map(ToOwned::to_owned))
@@ -1603,8 +2121,14 @@ pub fn build_memory_db(vault: &Path, keys: Option<&[String]>) -> (i32, Value) {
             if k.is_empty() {
                 continue;
             }
-            let (a, al, b, o, c) =
-                upsert_paper_and_children(&tx, vault, entry, &ocr_root, &now_iso)?;
+            let (a, al, b, o, c) = upsert_paper_and_children(
+                &tx,
+                vault,
+                entry,
+                &ocr_root,
+                &now_iso,
+                &upgrade_manifest,
+            )?;
             assets_indexed += a;
             aliases_indexed += al;
             body_units_indexed += b;
@@ -1623,7 +2147,7 @@ pub fn build_memory_db(vault: &Path, keys: Option<&[String]>) -> (i32, Value) {
             "INSERT OR REPLACE INTO meta (key, value) VALUES ('paperforge_version', ?1)",
             [PF_VERSION],
         )?;
-        if keys.is_none() {
+        if effective_full_build {
             tx.execute(
                 "INSERT OR REPLACE INTO meta (key, value) VALUES ('last_full_build_at', ?1)",
                 [&now_iso],
@@ -1636,6 +2160,21 @@ pub fn build_memory_db(vault: &Path, keys: Option<&[String]>) -> (i32, Value) {
                 "INSERT OR REPLACE INTO meta (key, value) VALUES ('canonical_index_generated_at', ?1)",
                 [&generated_at],
             )?;
+        } else if !reconciled_updates.is_empty() {
+            // Keep canonical_index_hash fresh if DB was already aligned with pre-reconcile index.
+            let stored_hash: String = tx
+                .query_row(
+                    "SELECT value FROM meta WHERE key = 'canonical_index_hash'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or_default();
+            if stored_hash == pre_reconcile_hash {
+                tx.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES ('canonical_index_hash', ?1)",
+                    [&canonical_hash],
+                )?;
+            }
         }
         tx.execute_batch("PRAGMA foreign_keys=ON;")?;
         Ok(())
@@ -1671,7 +2210,7 @@ pub fn build_memory_db(vault: &Path, keys: Option<&[String]>) -> (i32, Value) {
     let key_refs: Vec<&str> = successful_keys.iter().map(String::as_str).collect();
     bump_vault_state_seq(vault, "memory.build", &key_refs);
 
-    let data = json!({
+    let mut data = json!({
         "db_path": db_path.to_string_lossy(),
         "papers_indexed": papers_total,
         "assets_indexed": assets_indexed,
@@ -1687,6 +2226,14 @@ pub fn build_memory_db(vault: &Path, keys: Option<&[String]>) -> (i32, Value) {
         "failed": [],
         "engine": "rust-native",
     });
+    if let Some(qpath) = quarantined_corrupt_db {
+        if let Some(m) = data.as_object_mut() {
+            m.insert(
+                "quarantined_corrupt_db".into(),
+                json!(qpath.to_string_lossy()),
+            );
+        }
+    }
     (0, pf_ok("memory build", data))
 }
 
@@ -1798,15 +2345,33 @@ pub fn get_memory_status(vault: &Path) -> (i32, Value) {
     )
 }
 
-/// CLI fast-path for `paperforge memory build [--json] [--key K...]` and
+/// CLI fast-path for `paperforge memory build [--rebuild] [--json] [--key K...]` and
 /// `paperforge memory status [--json]`.
-/// Returns `None` for `--embed`, `restore-backup`, or any unhandled flag so
-/// Python continues to handle those seamlessly.
+/// Returns `None` for `--embed` so embedding handoff continues seamlessly; returns
+/// `VALIDATION_ERROR` for unrecognized `memory` flags or subcommands.
 pub fn try_handle_memory_cli(vault: &Path, argv: &[String]) -> Option<(i32, String, String)> {
     if argv.first().map(String::as_str) != Some("memory") {
         return None;
     }
-    let sub = argv.get(1).map(String::as_str)?;
+    let wants_json = argv.iter().any(|a| a == "--json");
+    let Some(sub) = argv.get(1).map(String::as_str) else {
+        let err = pf_err(
+            "memory",
+            "VALIDATION_ERROR",
+            "Missing `memory` subcommand (expected `build` or `status`).",
+            json!({ "supported": ["build", "status"] }),
+            &[],
+        );
+        return if wants_json {
+            Some((2, format!("{err}\n"), String::new()))
+        } else {
+            Some((
+                2,
+                String::new(),
+                "Error: missing `memory` subcommand (expected `build` or `status`).\n".to_string(),
+            ))
+        };
+    };
     match sub {
         "build" => {
             let mut json_out = false;
@@ -1816,21 +2381,56 @@ pub fn try_handle_memory_cli(vault: &Path, argv: &[String]) -> Option<(i32, Stri
                 let arg = argv[i].as_str();
                 match arg {
                     "--json" => json_out = true,
+                    "--rebuild" => {}
+                    "--embed" => return None,
                     "--key" => {
-                        let k = argv.get(i + 1)?.trim();
+                        let Some(k) = argv.get(i + 1).map(|s| s.trim()) else {
+                            let err = pf_err(
+                                "memory build",
+                                "VALIDATION_ERROR",
+                                "`--key` requires a paper key argument",
+                                json!({ "flag": "--key" }),
+                                &[],
+                            );
+                            return if wants_json {
+                                Some((2, format!("{err}\n"), String::new()))
+                            } else {
+                                Some((
+                                    2,
+                                    String::new(),
+                                    "Error: `--key` requires a paper key argument\n".to_string(),
+                                ))
+                            };
+                        };
                         if !k.is_empty() {
                             keys.push(k.to_string());
                         }
                         i += 1;
                     }
                     s if s.starts_with("--key=") => {
-                        let k = s.strip_prefix("--key=")?.trim();
+                        let k = s.strip_prefix("--key=").unwrap_or("").trim();
                         if !k.is_empty() {
                             keys.push(k.to_string());
                         }
                     }
-                    // Exotic / embedding flags fall through to Python.
-                    _ => return None,
+                    other => {
+                        let err = pf_err(
+                            "memory build",
+                            "VALIDATION_ERROR",
+                            &format!("Unknown argument for `memory build`: {other}"),
+                            json!({ "argument": other }),
+                            &[],
+                        );
+                        return if wants_json {
+                            Some((2, format!("{err}\n"), String::new()))
+                        } else {
+                            Some((
+                                2,
+                                String::new(),
+                                format!("Error: unknown argument for `memory build`: {other}\n"),
+                            ))
+                        };
+                    }
                 }
                 i += 1;
             }
@@ -1861,16 +2461,53 @@ pub fn try_handle_memory_cli(vault: &Path, argv: &[String]) -> Option<(i32, Stri
                 if arg == "--json" {
                     json_out = true;
                 } else {
-                    return None;
+                    let err = pf_err(
+                        "memory status",
+                        "VALIDATION_ERROR",
+                        &format!("Unknown argument for `memory status`: {arg}"),
+                        json!({ "argument": arg }),
+                        &[],
+                    );
+                    return if wants_json {
+                        Some((2, format!("{err}\n"), String::new()))
+                    } else {
+                        Some((
+                            2,
+                            String::new(),
+                            format!("Error: unknown argument for `memory status`: {arg}\n"),
+                        ))
+                    };
                 }
             }
-            if !json_out {
-                return None;
-            }
             let (rc, payload) = get_memory_status(vault);
-            Some((rc, format!("{payload}\n"), String::new()))
+            if json_out {
+                Some((rc, format!("{payload}\n"), String::new()))
+            } else {
+                Some((
+                    rc,
+                    format!("Memory status: {}\n", payload["data"]),
+                    String::new(),
+                ))
+            }
         }
-        _ => None,
+        other => {
+            let err = pf_err(
+                "memory",
+                "VALIDATION_ERROR",
+                &format!("Unknown `memory` subcommand: {other}"),
+                json!({ "subcommand": other, "supported": ["build", "status"] }),
+                &[],
+            );
+            if wants_json {
+                Some((2, format!("{err}\n"), String::new()))
+            } else {
+                Some((
+                    2,
+                    String::new(),
+                    format!("Error: unknown `memory` subcommand: {other}\n"),
+                ))
+            }
+        }
     }
 }
 
@@ -2190,5 +2827,235 @@ mod tests {
 
         let _ = fs::remove_dir_all(&vault);
         let _ = fs::remove_dir_all(&ext_dir);
+    }
+
+    #[test]
+    fn build_memory_db_reconciles_ocr_status_populates_plan_facts_and_makes_upgrade_plan_complete() {
+        let vault = make_temp_vault("ocr-reconcile-plan");
+        let idx_path = vault
+            .join(".paperforge")
+            .join("indexes")
+            .join("formal-library.json");
+        let envelope = json!({
+            "schema_version": "2",
+            "generated_at": "2026-12-26T00:00:00Z",
+            "paper_count": 1,
+            "items": [{
+                "zotero_key": "OCR001",
+                "citation_key": "lin2026",
+                "title": "Single-Cell Biomarker Discovery",
+                "year": "2026",
+                "has_pdf": true,
+                "pdf_path": "Attachments/lin2026.pdf",
+                "ocr_status": "pending",
+                "deep_reading_status": "pending"
+            }]
+        });
+        fs::write(&idx_path, serde_json::to_string_pretty(&envelope).unwrap()).unwrap();
+
+        // First full build while OCR is still pending
+        let (rc0, _) = build_memory_db(&vault, None);
+        assert_eq!(rc0, 0);
+
+        // Simulate native OCR completing and writing meta.json + raw + derived + exports
+        let ocr_dir = vault.join(".paperforge").join("ocr").join("OCR001");
+        fs::create_dir_all(ocr_dir.join("raw")).unwrap();
+        fs::create_dir_all(ocr_dir.join("derived")).unwrap();
+        fs::create_dir_all(ocr_dir.join("exports")).unwrap();
+        fs::write(
+            ocr_dir.join("meta.json"),
+            r#"{"zotero_key":"OCR001","provider":"native_pdf","ocr_status":"done"}"#,
+        )
+        .unwrap();
+        fs::write(ocr_dir.join("raw").join("raw_document.json"), r#"{"pages":[]}"#).unwrap();
+        fs::write(
+            ocr_dir.join("derived").join("blocks.structured.jsonl"),
+            r#"{"block_id":"b1","page":1,"role":"text","text":"Single-cell biomarker signature predicts response with 96% specificity.","section_path":"Results"}"#,
+        )
+        .unwrap();
+        fs::write(ocr_dir.join("exports").join("fulltext.md"), "# Single-Cell Biomarker\n").unwrap();
+        fs::write(
+            ocr_dir.join("exports").join("structure-tree.json"),
+            r#"{"nodes":[{"id":"sec1","title":"Results"}]}"#,
+        )
+        .unwrap();
+
+        // Scoped memory build (same call native OCR makes!)
+        let (rc1, resp1) = build_memory_db(&vault, Some(&["OCR001".to_string()]));
+        assert_eq!(rc1, 0, "{resp1}");
+
+        // 1. papers.ocr_status reconciled to "done" AND formal-library.json updated
+        let db_path = vault
+            .join(".paperforge")
+            .join("indexes")
+            .join("paperforge.db");
+        let conn = Connection::open(&db_path).unwrap();
+        let db_status: String = conn
+            .query_row(
+                "SELECT ocr_status FROM papers WHERE zotero_key = 'OCR001'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(db_status, "done");
+
+        let idx_after: Value =
+            serde_json::from_str(&fs::read_to_string(&idx_path).unwrap()).unwrap();
+        assert_eq!(idx_after["items"][0]["ocr_status"], "done");
+        assert_eq!(
+            idx_after["items"][0]["fulltext_path"],
+            ".paperforge/ocr/OCR001/exports/fulltext.md"
+        );
+
+        // 2. ocr_catalog carries valid plan_facts_json (with matching locator_hash) & stage_versions_json
+        let (pf_json, sv_json, salvage): (String, String, String) = conn
+            .query_row(
+                "SELECT plan_facts_json, stage_versions_json, salvage_action FROM ocr_catalog WHERE zotero_key = 'OCR001'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert!(!pf_json.is_empty());
+        let pf_val: Value = serde_json::from_str(&pf_json).unwrap();
+        assert_eq!(
+            pf_val["locator_hash"],
+            sha256_hex(b"Attachments/lin2026.pdf")
+        );
+        assert_eq!(salvage, "current");
+        let sv_val: Value = serde_json::from_str(&sv_json).unwrap();
+        assert!(sv_val.as_object().is_some_and(|m| !m.is_empty()));
+
+        // 3. ocr-upgrades evaluates plan_complete == true (NOT catalog_refresh_pending!)
+        let manifest = crate::ocr_upgrade_eval::load_engine_upgrade_manifest(Some(&vault));
+        let report =
+            crate::ocr_upgrade_eval::evaluate_vault_ocr_upgrades(&vault, Some(&conn), &manifest);
+        assert!(report.plan_complete, "report={report:?}");
+        assert!(!report.catalog_refresh_needed, "report={report:?}");
+
+        // 4. Native BM25 retrieve immediately returns hit without false projection_stale
+        let ret = crate::board_ops::try_retrieve_bm25_native(
+            &vault,
+            "biomarker",
+            5,
+            None,
+            None,
+            None,
+            true,
+        )
+        .expect("retrieve handled")
+        .expect("retrieve ok");
+        assert_eq!(ret["count"], 1, "{ret}");
+        assert_eq!(ret["matches"][0]["paper_id"], "OCR001");
+
+        // 5. memory status stays fresh after scoped OCR reconciliation
+        let (_, st) = get_memory_status(&vault);
+        assert_eq!(st["data"]["fresh"], true, "{st}");
+        assert_eq!(st["data"]["hash_match"], true, "{st}");
+
+        let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn memory_build_self_heals_corrupt_db_restores_org_snapshot_and_validates_cli_flags() {
+        let vault = make_temp_vault("corrupt-self-heal");
+        let idx_path = vault
+            .join(".paperforge")
+            .join("indexes")
+            .join("formal-library.json");
+        fs::write(
+            &idx_path,
+            serde_json::to_string_pretty(&json!({
+                "schema_version": "2",
+                "generated_at": "2026-12-26T00:00:00Z",
+                "paper_count": 1,
+                "items": [{
+                    "zotero_key": "HEAL01",
+                    "citation_key": "heal2026",
+                    "title": "Resilient Index Architecture",
+                    "year": "2026",
+                    "has_pdf": false
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Build clean DB + create an organizer folder so org-snapshot.json exists.
+        let (rc0, _) = build_memory_db(&vault, None);
+        assert_eq!(rc0, 0);
+        let created = crate::org_ops::handle_org_folder_create(
+            &vault,
+            &json!({ "name": "SurvivesCorruptDB" }),
+        );
+        assert_eq!(created["ok"], true, "{created}");
+        let fid = created["data"]["folder"]["id"].as_str().unwrap().to_string();
+        let assigned = crate::org_ops::handle_org_assign(
+            &vault,
+            &json!({ "folder_id": fid, "add_keys": ["HEAL01"] }),
+        );
+        assert_eq!(assigned["ok"], true, "{assigned}");
+
+        // Corrupt paperforge.db and plant stale -wal / -shm sidecars.
+        let db_path = vault
+            .join(".paperforge")
+            .join("indexes")
+            .join("paperforge.db");
+        fs::write(&db_path, b"this is definitely not a sqlite database file!").unwrap();
+        let wal_path = PathBuf::from(format!("{}-wal", db_path.to_string_lossy()));
+        let shm_path = PathBuf::from(format!("{}-shm", db_path.to_string_lossy()));
+        fs::write(&wal_path, b"stale wal").unwrap();
+        fs::write(&shm_path, b"stale shm").unwrap();
+
+        // `memory build --rebuild --json` must self-heal, quarantine corrupt file, and restore org snapshot!
+        let (rc, out, err) = try_handle_memory_cli(
+            &vault,
+            &[
+                "memory".into(),
+                "build".into(),
+                "--rebuild".into(),
+                "--json".into(),
+            ],
+        )
+        .expect("memory build --rebuild handled");
+        assert_eq!(rc, 0, "stderr={err} stdout={out}");
+        let resp: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(resp["ok"], true, "{resp}");
+        assert_eq!(resp["data"]["papers_indexed"], 1);
+        let qpath = resp["data"]["quarantined_corrupt_db"]
+            .as_str()
+            .expect("quarantined_corrupt_db must be reported");
+        assert!(Path::new(qpath).is_file());
+
+        // Org folder & membership must be losslessly restored!
+        let tree = crate::org_ops::handle_org_tree(&vault);
+        assert_eq!(tree["ok"], true, "{tree}");
+        assert_eq!(tree["data"]["folders"][0]["name"], "SurvivesCorruptDB");
+        assert_eq!(tree["data"]["memberships"]["HEAL01"][0], json!(fid));
+
+        // Unknown flags and subcommands return VALIDATION_ERROR (rc=2) instead of None
+        let (rc_bad_flag, out_bad_flag, _) = try_handle_memory_cli(
+            &vault,
+            &[
+                "memory".into(),
+                "build".into(),
+                "--bogus-flag".into(),
+                "--json".into(),
+            ],
+        )
+        .expect("unknown flag returns VALIDATION_ERROR");
+        assert_eq!(rc_bad_flag, 2);
+        let bad_flag_json: Value = serde_json::from_str(&out_bad_flag).unwrap();
+        assert_eq!(bad_flag_json["error"]["code"], "VALIDATION_ERROR");
+
+        let (rc_bad_sub, out_bad_sub, _) = try_handle_memory_cli(
+            &vault,
+            &["memory".into(), "unknown-sub".into(), "--json".into()],
+        )
+        .expect("unknown subcommand returns VALIDATION_ERROR");
+        assert_eq!(rc_bad_sub, 2);
+        let bad_sub_json: Value = serde_json::from_str(&out_bad_sub).unwrap();
+        assert_eq!(bad_sub_json["error"]["code"], "VALIDATION_ERROR");
+
+        let _ = fs::remove_dir_all(&vault);
     }
 }

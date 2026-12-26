@@ -658,6 +658,52 @@ fn validate_profile_name(s: &str, key: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_vector_dimensions(s: &str, key: &str) -> Result<(), String> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let n = trimmed
+        .parse::<i64>()
+        .map_err(|_| format!("value for '{key}' must be a positive integer between 1 and 65536"))?;
+    if !(1..=65536).contains(&n) {
+        return Err(format!(
+            "value for '{key}' must be a positive integer between 1 and 65536"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_selected_collections(s: &str, key: &str) -> Result<(), String> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if trimmed.contains('\0') {
+        return Err(format!("value for '{key}' cannot contain NUL bytes"));
+    }
+    if trimmed.starts_with('[')
+        || trimmed.starts_with('{')
+        || trimmed.ends_with(']')
+        || trimmed.ends_with('}')
+    {
+        let parsed: Value = serde_json::from_str(trimmed).map_err(|_| {
+            format!(
+                "value for '{key}' must be a valid JSON array of strings (or comma-separated collection names)"
+            )
+        })?;
+        let arr = parsed.as_array().ok_or_else(|| {
+            format!("value for '{key}' JSON value must be an array of strings")
+        })?;
+        if !arr.iter().all(Value::is_string) {
+            return Err(format!(
+                "value for '{key}' JSON array must contain only strings"
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_scalar(spec: &FieldSpec, val: &Value) -> Result<Value, String> {
     match spec.value_type {
         "boolean" => match val {
@@ -708,6 +754,10 @@ pub fn validate_scalar(spec: &FieldSpec, val: &Value) -> Result<Value, String> {
                 validate_vector_api_base(s, spec.key)?;
             } else if matches!(spec.key, "ocr_profile" | "embedding_profile") {
                 validate_profile_name(s, spec.key)?;
+            } else if spec.key == "vector_db_dimensions" && !s.trim().is_empty() {
+                validate_vector_dimensions(s, spec.key)?;
+            } else if spec.key == "zotero_selected_collections" && !s.trim().is_empty() {
+                validate_selected_collections(s, spec.key)?;
             }
             Ok(Value::String(s.to_string()))
         }
@@ -1029,12 +1079,13 @@ fn value_as_display(v: &Value) -> String {
     }
 }
 
-fn migrate_transform(data: &Map<String, Value>) -> Result<(bool, Map<String, Value>, Vec<String>), ConfigIssue> {
-    validate_secret_free_tree(data)?;
-
+fn migrate_transform(
+    data: &Map<String, Value>,
+) -> Result<(bool, Map<String, Value>, Vec<String>, Vec<String>), ConfigIssue> {
     let mut candidate = data.clone();
     let mut migrated: Vec<String> = Vec::new();
     let mut conflicts: Vec<String> = Vec::new();
+    let mut stripped_secrets: Vec<String> = Vec::new();
 
     if let Some(nested) = candidate.get("vault_config") {
         if !nested.is_object() {
@@ -1044,6 +1095,41 @@ fn migrate_transform(data: &Map<String, Value>) -> Result<(bool, Map<String, Val
             ));
         }
     }
+
+    // Gracefully strip legacy plaintext secret keys (quarantined in timestamped backup).
+    // Never apply `is_secret_like` to `vault_config` or `ocr_main_pdfs` citekeys.
+    let mut top_secret_keys: Vec<String> = candidate
+        .keys()
+        .filter(|k| k.as_str() != "vault_config" && k.as_str() != "ocr_main_pdfs" && is_secret_like(k))
+        .cloned()
+        .collect();
+    top_secret_keys.sort();
+    for k in top_secret_keys {
+        candidate.remove(&k);
+        migrated.push(format!("strip_secret.{k}"));
+        stripped_secrets.push(k.clone());
+        conflicts.push(format!(
+            "stripped_secret.{k}: legacy plaintext secret '{k}' removed from paperforge.json and quarantined in timestamped backup; reconfigure via 'paperforge auth set'"
+        ));
+    }
+    if let Some(vc) = candidate.get_mut("vault_config").and_then(Value::as_object_mut) {
+        let mut nested_secret_keys: Vec<String> = vc
+            .keys()
+            .filter(|k| is_secret_like(k))
+            .cloned()
+            .collect();
+        nested_secret_keys.sort();
+        for k in nested_secret_keys {
+            vc.remove(&k);
+            let dotted = format!("vault_config.{k}");
+            migrated.push(format!("strip_secret.{dotted}"));
+            stripped_secrets.push(dotted.clone());
+            conflicts.push(format!(
+                "stripped_secret.{dotted}: legacy plaintext secret '{dotted}' removed from paperforge.json and quarantined in timestamped backup; reconfigure via 'paperforge auth set'"
+            ));
+        }
+    }
+
     if !candidate.contains_key("vault_config") {
         candidate.insert("vault_config".into(), json!({}));
     }
@@ -1176,7 +1262,7 @@ fn migrate_transform(data: &Map<String, Value>) -> Result<(bool, Map<String, Val
     }
 
     let changed = !migrated.is_empty() || candidate != *data;
-    Ok((changed, candidate, conflicts))
+    Ok((changed, candidate, conflicts, stripped_secrets))
 }
 
 fn validate_candidate_doc(obj: &Map<String, Value>) -> Result<Vec<String>, ConfigIssue> {
@@ -1277,7 +1363,7 @@ pub fn migrate_config_native(vault: &Path, dry_run: bool) -> Result<Value, Confi
     if dry_run {
         let (obj, _raw) = read_raw_config_obj(vault)?;
         check_not_future_schema(&obj)?;
-        let (changed, candidate, conflicts) = migrate_transform(&obj)?;
+        let (changed, candidate, conflicts, stripped_secrets) = migrate_transform(&obj)?;
         let unknown_keys = validate_candidate_doc(&candidate)?;
         let mut bytes = serde_json::to_vec_pretty(&Value::Object(candidate))
             .map_err(|e| ConfigIssue::Invalid("paperforge.json".into(), e.to_string()))?;
@@ -1290,6 +1376,7 @@ pub fn migrate_config_native(vault: &Path, dry_run: bool) -> Result<Value, Confi
             "changed": changed,
             "dry_run": true,
             "warnings": conflicts,
+            "stripped_secrets": stripped_secrets,
         }));
     }
 
@@ -1299,7 +1386,7 @@ pub fn migrate_config_native(vault: &Path, dry_run: bool) -> Result<Value, Confi
     let cfg_file = vault.join(CONFIG_FILE);
     let (obj, prior_bytes) = read_raw_config_obj(vault)?;
     check_not_future_schema(&obj)?;
-    let (changed, candidate, conflicts) = migrate_transform(&obj)?;
+    let (changed, candidate, conflicts, stripped_secrets) = migrate_transform(&obj)?;
     let _unknown_keys = validate_candidate_doc(&candidate)?;
 
     let mut backup_path_out: Option<String> = None;
@@ -1317,6 +1404,11 @@ pub fn migrate_config_native(vault: &Path, dry_run: bool) -> Result<Value, Confi
                 format!("backup write failed: {e}"),
             )
         })?;
+        #[cfg(unix)]
+        if !stripped_secrets.is_empty() {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&backup_path, fs::Permissions::from_mode(0o600));
+        }
         backup_path_out = Some(backup_path.to_string_lossy().into_owned());
 
         let mut bytes = serde_json::to_vec_pretty(&Value::Object(candidate))
@@ -1347,6 +1439,7 @@ pub fn migrate_config_native(vault: &Path, dry_run: bool) -> Result<Value, Confi
         "changed": changed,
         "dry_run": false,
         "warnings": conflicts,
+        "stripped_secrets": stripped_secrets,
     });
     if let Some(bp) = backup_path_out {
         if let Some(m) = data.as_object_mut() {
@@ -1378,11 +1471,29 @@ pub fn try_handle_config_cli(vault: &Path, argv: &[String]) -> Option<(i32, Stri
         return None;
     }
 
-    let positional: Vec<&str> = argv[1..]
-        .iter()
-        .filter(|a| !a.starts_with('-'))
-        .map(|s| s.as_str())
-        .collect();
+    let mut positional: Vec<&str> = Vec::new();
+    let mut after_double_dash = false;
+    for arg in &argv[1..] {
+        let s = arg.as_str();
+        if !after_double_dash && s == "--" {
+            after_double_dash = true;
+            continue;
+        }
+        if !after_double_dash && matches!(s, "--json" | "--dry-run") {
+            continue;
+        }
+        if !after_double_dash && s.starts_with('-') {
+            // For `config set <key> <value>`, accept negative numbers / dash-prefixed values
+            // as `<value>` rather than dropping them as unknown CLI flags.
+            let expecting_set_value =
+                positional.first().copied() == Some("set") && positional.len() == 2;
+            if expecting_set_value {
+                positional.push(s);
+            }
+            continue;
+        }
+        positional.push(s);
+    }
     let verb = *positional.first()?;
 
     match verb {
@@ -1962,12 +2073,15 @@ mod tests {
         let noop_json: Value = serde_json::from_str(&out_noop).unwrap();
         assert_eq!(noop_json["data"]["changed"], false);
 
-        // Secret-bearing legacy config must fail closed without leaving secrets in place
+        // Secret-bearing legacy config must strip & quarantine plaintext secrets into
+        // timestamped backup with explicit warnings instead of failing with config.secret_field.
         fs::write(
             dir.join(CONFIG_FILE),
             json!({
                 "system_dir": ".paperforge",
-                "paddleocr_api_token": "secret-123"
+                "paddleocr_api_token": "secret-123",
+                "mineru_api_token": "secret-456",
+                "embedding_api_key": "sk-secret"
             })
             .to_string(),
         )
@@ -1977,10 +2091,35 @@ mod tests {
             &["config".into(), "migrate".into(), "--json".into()],
         )
         .unwrap();
-        assert_eq!(rc_sec, 1);
+        assert_eq!(rc_sec, 0, "{out_sec}");
         let sec_json: Value = serde_json::from_str(&out_sec).unwrap();
-        assert_eq!(sec_json["ok"], false);
-        assert_eq!(sec_json["error"]["message"], "config.secret_field");
+        assert_eq!(sec_json["ok"], true, "{sec_json}");
+        assert_eq!(sec_json["data"]["changed"], true);
+        let stripped = sec_json["data"]["stripped_secrets"]
+            .as_array()
+            .expect("stripped_secrets array");
+        assert!(stripped.contains(&json!("paddleocr_api_token")));
+        assert!(stripped.contains(&json!("mineru_api_token")));
+        assert!(stripped.contains(&json!("embedding_api_key")));
+        let warnings = sec_json["warnings"].as_array().expect("top-level warnings");
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.as_str().unwrap_or("").contains("paddleocr_api_token")),
+            "expected warning for stripped secret: {warnings:?}"
+        );
+        let sec_backup = sec_json["data"]["backup_path"]
+            .as_str()
+            .expect("quarantine backup_path set");
+        assert!(Path::new(sec_backup).is_file());
+        assert!(fs::read_to_string(sec_backup)
+            .unwrap()
+            .contains("secret-123"));
+        let loaded_clean =
+            load_canonical_config(&dir).expect("post-migrate config must load cleanly without secrets");
+        assert!(!loaded_clean.doc.contains_key("paddleocr_api_token"));
+        assert!(!loaded_clean.doc.contains_key("mineru_api_token"));
+        assert!(!loaded_clean.doc.contains_key("embedding_api_key"));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2078,6 +2217,138 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rc, 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_set_strictly_validates_dimensions_collections_and_negative_values() {
+        let dir = env::temp_dir().join(format!("pf-cfg-strict-val-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let (rc_init, _, _) = try_handle_config_cli(
+            &dir,
+            &["config".into(), "init".into(), "--json".into()],
+        )
+        .unwrap();
+        assert_eq!(rc_init, 0);
+
+        // Negative numeric value `-999` must be parsed as `<value>` and rejected with config.invalid (not config.usage)
+        for bad_dim in ["-999", "0", "70000", "notanumber", "12.5"] {
+            let (rc, out, _) = try_handle_config_cli(
+                &dir,
+                &[
+                    "config".into(),
+                    "set".into(),
+                    "vector_db_dimensions".into(),
+                    bad_dim.into(),
+                    "--json".into(),
+                ],
+            )
+            .unwrap();
+            assert_eq!(rc, 1, "bad_dim={bad_dim} out={out}");
+            let parsed: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(parsed["error"]["code"], "VALIDATION_ERROR", "{parsed}");
+            assert_eq!(parsed["error"]["message"], "config.invalid", "{parsed}");
+        }
+
+        // Valid dimensions accepted
+        for ok_dim in ["768", "1536", ""] {
+            let (rc, out, _) = try_handle_config_cli(
+                &dir,
+                &[
+                    "config".into(),
+                    "set".into(),
+                    "vector_db_dimensions".into(),
+                    ok_dim.into(),
+                    "--json".into(),
+                ],
+            )
+            .unwrap();
+            assert_eq!(rc, 0, "ok_dim={ok_dim} out={out}");
+        }
+
+        // Malformed JSON for zotero_selected_collections rejected with VALIDATION_ERROR
+        for bad_col in ["[unclosed json", "[123]", "{\"a\":1}", "Radiology]"] {
+            let (rc, out, _) = try_handle_config_cli(
+                &dir,
+                &[
+                    "config".into(),
+                    "set".into(),
+                    "zotero_selected_collections".into(),
+                    bad_col.into(),
+                    "--json".into(),
+                ],
+            )
+            .unwrap();
+            assert_eq!(rc, 1, "bad_col={bad_col} out={out}");
+            let parsed: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(parsed["error"]["code"], "VALIDATION_ERROR", "{parsed}");
+            assert_eq!(parsed["error"]["message"], "config.invalid", "{parsed}");
+        }
+
+        // Valid JSON arrays and comma-delimited collection names accepted
+        for ok_col in ["[\"*\"]", "[\"Radiology\", \"Cardiology\"]", "Radiology", ""] {
+            let (rc, out, _) = try_handle_config_cli(
+                &dir,
+                &[
+                    "config".into(),
+                    "set".into(),
+                    "zotero_selected_collections".into(),
+                    ok_col.into(),
+                    "--json".into(),
+                ],
+            )
+            .unwrap();
+            assert_eq!(rc, 0, "ok_col={ok_col} out={out}");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_set_and_validate_accepts_native_pdf_ocr_provider() {
+        let dir = env::temp_dir().join(format!(
+            "pf_config_native_pdf_{}_{}",
+            std::process::id(),
+            unix_timestamp_secs()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let (rc_i, out_i, _) = try_handle_config_cli(
+            &dir,
+            &["config".into(), "init".into(), "--json".into()],
+        )
+        .unwrap();
+        assert_eq!(rc_i, 0, "out={out_i}");
+
+        let (rc_s, out_s, _) = try_handle_config_cli(
+            &dir,
+            &[
+                "config".into(),
+                "set".into(),
+                "ocr_provider".into(),
+                "native_pdf".into(),
+                "--json".into(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(rc_s, 0, "out={out_s}");
+        let set_json: Value = serde_json::from_str(&out_s).unwrap();
+        assert_eq!(set_json["ok"], true);
+        assert_eq!(set_json["data"]["field"]["value"], "native_pdf");
+
+        let (rc_v, out_v, _) = try_handle_config_cli(
+            &dir,
+            &["config".into(), "validate".into(), "--json".into()],
+        )
+        .unwrap();
+        assert_eq!(rc_v, 0, "out={out_v}");
+        let val_json: Value = serde_json::from_str(&out_v).unwrap();
+        assert_eq!(val_json["ok"], true);
+        assert_eq!(val_json["data"]["state"], "valid");
 
         let _ = fs::remove_dir_all(&dir);
     }

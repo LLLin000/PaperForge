@@ -258,24 +258,29 @@ pub fn build_dashboard(daemon: &NativeControlDaemon, vault: &Path) -> (i32, Valu
         })
         .unwrap_or(false);
     let (zotero_found, _, _) = detect_zotero_summary(vault);
+    let has_config =
+        vault.join("paperforge.json").is_file() && load_canonical_config(vault).is_ok();
+    let vault_initialized = has_config && db_path.is_file();
     let ocr_bin = resolve_standalone_ocr_rs_bin();
+    let ocr_ready = vault_initialized && ocr_bin.is_some();
     let embed_status = daemon.embed_bridge().status(None);
-    let embed_ready = embed_status["data"]["available"].as_bool().unwrap_or(false);
-    let can_copy_context = probe_writable(&engine);
+    let embed_ready =
+        vault_initialized && embed_status["data"]["available"].as_bool().unwrap_or(false);
+    let can_copy_context = vault_initialized && probe_writable(&engine);
     let jobs = daemon.list_jobs(Some(vault), false);
 
     let data = json!({
         "stats": stats,
         "permissions": {
             "can_sync": has_exports || zotero_found,
-            "can_ocr": ocr_bin.is_some(),
+            "can_ocr": ocr_ready,
             "can_copy_context": can_copy_context,
         },
         "items": items,
         "active_jobs": jobs["active"],
         "runtime": {
             "backend": "rust-native",
-            "ocr_ready": ocr_bin.is_some(),
+            "ocr_ready": ocr_ready,
             "embed_ready": embed_ready,
             "zotero_detected": zotero_found,
         },
@@ -314,8 +319,8 @@ pub fn build_runtime_health(
         layer(
             "blocked",
             vec![format!("paperforge.json not found at {}", vault.display())],
-            "Run paperforge setup to initialize vault",
-            "paperforge setup --modular",
+            "Run paperforge config init to initialize vault",
+            "paperforge config init",
         )
     } else if let Err(e) = load_canonical_config(vault) {
         let msg = e.to_pf_error("runtime-health")["error"]["message"]
@@ -335,8 +340,8 @@ pub fn build_runtime_health(
                 "PaperForge directory not found at {}",
                 engine.display()
             )],
-            "Run setup to create directory structure",
-            "paperforge doctor",
+            "Run paperforge config init to create directory structure",
+            "paperforge config init",
         )
     } else {
         layer(
@@ -346,9 +351,17 @@ pub fn build_runtime_health(
             "",
         )
     };
+    let bootstrap_blocked = bootstrap["status"].as_str() == Some("blocked");
 
-    // 2. Read layer
-    let read = if !index_path.is_file() {
+    // 2. Read layer (optional logs/ directory is created lazily on write and must not degrade read)
+    let read = if bootstrap_blocked {
+        layer(
+            "blocked",
+            vec!["Vault not initialized (paperforge.json missing or invalid)".to_string()],
+            "Run paperforge config init to initialize vault",
+            "paperforge config init",
+        )
+    } else if !index_path.is_file() {
         layer(
             "degraded",
             vec!["Canonical index not found".to_string()],
@@ -362,28 +375,28 @@ pub fn build_runtime_health(
             "Run paperforge memory build",
             "paperforge memory build",
         )
-    } else if !logs_dir.is_dir() {
-        layer(
-            "degraded",
-            vec!["JSONL logs directory missing".to_string()],
-            "Run paperforge sync to initialize logs directory",
-            "paperforge sync",
-        )
     } else {
-        layer(
-            "ok",
-            vec![
-                "Canonical index found".to_string(),
-                "Memory DB exists".to_string(),
-                "JSONL logs dir found".to_string(),
-            ],
-            "",
-            "",
-        )
+        let mut ev = vec![
+            "Canonical index found".to_string(),
+            "Memory DB exists".to_string(),
+        ];
+        if logs_dir.is_dir() {
+            ev.push("JSONL logs dir found".to_string());
+        } else {
+            ev.push("JSONL logs dir optional (created on demand)".to_string());
+        }
+        layer("ok", ev, "", "")
     };
 
-    // 3. Write layer (never creates directories; probes parent if logs/ absent)
-    let write = if logs_dir.is_dir() {
+    // 3. Write layer (never creates directories; blocked on uninitialized vaults)
+    let write = if bootstrap_blocked {
+        layer(
+            "blocked",
+            vec!["Vault not initialized (paperforge.json missing or invalid)".to_string()],
+            "Run paperforge config init to initialize vault",
+            "paperforge config init",
+        )
+    } else if logs_dir.is_dir() {
         if probe_writable(&logs_dir) {
             layer("ok", vec!["JSONL logs dir writable".to_string()], "", "")
         } else {
@@ -472,7 +485,16 @@ pub fn build_runtime_health(
 
     // 5. Vector layer
     let (vector_enabled, vec_settings_err) = read_vector_enabled(vault);
-    let mut vector = if let Some(err) = vec_settings_err {
+    let mut vector = if bootstrap_blocked {
+        let mut obj = layer(
+            "blocked",
+            vec!["Vault not initialized (paperforge.json missing or invalid)".to_string()],
+            "Run paperforge config init to initialize vault",
+            "paperforge config init",
+        );
+        obj["enabled"] = json!(false);
+        obj
+    } else if let Some(err) = vec_settings_err {
         let mut obj = layer(
             "degraded",
             vec![err],
@@ -591,7 +613,11 @@ pub fn build_runtime_health(
         "ok"
     };
 
-    let vec_avail = vector_s == "ok" && vector["enabled"].as_bool().unwrap_or(false);
+    let safe_read = !bootstrap_blocked && read_s == "ok";
+    let safe_write = !bootstrap_blocked && write_s == "ok";
+    let safe_build = !bootstrap_blocked && index_s == "ok";
+    let vec_avail = !bootstrap_blocked && vector_s == "ok" && vector["enabled"].as_bool().unwrap_or(false);
+    let crosslingual_ready = !bootstrap_blocked && db_path.is_file() && embed_available;
     let _ = python_available;
     let data = json!({
         "runtime": {
@@ -610,9 +636,9 @@ pub fn build_runtime_health(
         "summary": {
             "status": overall_status,
             "reason": reasons.join("; "),
-            "safe_read": read_s == "ok",
-            "safe_write": write_s == "ok",
-            "safe_build": index_s == "ok",
+            "safe_read": safe_read,
+            "safe_write": safe_write,
+            "safe_build": safe_build,
             "safe_vector": vec_avail,
         },
         "layers": {
@@ -623,12 +649,12 @@ pub fn build_runtime_health(
             "vector": vector,
         },
         "capabilities": {
-            "paper_context": read_s == "ok",
-            "reading_log_write": write_s == "ok",
-            "project_log_write": write_s == "ok",
-            "fts_search": read_s == "ok",
+            "paper_context": safe_read,
+            "reading_log_write": safe_write,
+            "project_log_write": safe_write,
+            "fts_search": safe_read,
             "vector_retrieve": vec_avail,
-            "crosslingual_retrieval": embed_available,
+            "crosslingual_retrieval": crosslingual_ready,
         },
     });
     (0, pf_ok("runtime-health", data))
@@ -657,7 +683,7 @@ pub fn build_doctor(
             "Vault 结构",
             "fail",
             format!("paperforge.json not found at {}", vault.display()),
-            "Run `paperforge setup --modular` to initialize the vault",
+            "Run `paperforge config init` to initialize the vault",
         );
         None
     } else {
@@ -1076,5 +1102,87 @@ mod tests {
         .is_none());
 
         let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn blank_vault_reports_honest_false_readiness_and_synced_vault_allows_missing_logs() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let blank = std::env::temp_dir().join(format!(
+            "pf-health-blank-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&blank).unwrap();
+        let daemon = NativeControlDaemon::new(None, None);
+
+        // Blank vault dashboard must never fake-green OCR/embed readiness
+        let (drc, dout, _) = try_handle_health_cli(
+            &daemon,
+            &blank,
+            &["dashboard".into(), "--json".into()],
+            false,
+        )
+        .unwrap();
+        assert_eq!(drc, 0);
+        let dval: Value = serde_json::from_str(&dout).unwrap();
+        assert_eq!(dval["data"]["permissions"]["can_ocr"], false, "{dval}");
+        assert_eq!(dval["data"]["runtime"]["ocr_ready"], false, "{dval}");
+        assert_eq!(dval["data"]["runtime"]["embed_ready"], false, "{dval}");
+
+        // Blank vault runtime-health must never fake-green safe_write, crosslingual_retrieval, or layers.vector
+        let (hrc, hout, _) = try_handle_health_cli(
+            &daemon,
+            &blank,
+            &["runtime-health".into(), "--json".into()],
+            false,
+        )
+        .unwrap();
+        assert_eq!(hrc, 0);
+        let hval: Value = serde_json::from_str(&hout).unwrap();
+        assert_eq!(hval["data"]["summary"]["status"], "blocked", "{hval}");
+        assert_eq!(hval["data"]["summary"]["safe_write"], false, "{hval}");
+        assert_eq!(
+            hval["data"]["capabilities"]["crosslingual_retrieval"], false,
+            "{hval}"
+        );
+        assert_ne!(hval["data"]["layers"]["vector"]["status"], "ok", "{hval}");
+        assert!(
+            !hout.contains("--modular"),
+            "retired --modular hint must not appear in runtime-health: {hout}"
+        );
+
+        // Blank vault doctor must not emit retired --modular hint
+        let (_rrc, rout, _) = try_handle_health_cli(
+            &daemon,
+            &blank,
+            &["doctor".into(), "--json".into()],
+            false,
+        )
+        .unwrap();
+        assert!(
+            !rout.contains("--modular"),
+            "retired --modular hint must not appear in doctor: {rout}"
+        );
+
+        let _ = fs::remove_dir_all(&blank);
+
+        // Synced vault without optional logs/ directory must remain ok with safe_read=true
+        let synced = make_temp_vault("synced-no-logs");
+        assert!(!synced.join(".paperforge").join("logs").exists());
+        let (shrc, shout, _) = try_handle_health_cli(
+            &daemon,
+            &synced,
+            &["runtime-health".into(), "--json".into()],
+            false,
+        )
+        .unwrap();
+        assert_eq!(shrc, 0);
+        let shval: Value = serde_json::from_str(&shout).unwrap();
+        assert_eq!(shval["data"]["summary"]["status"], "ok", "{shval}");
+        assert_eq!(shval["data"]["summary"]["safe_read"], true, "{shval}");
+        assert_eq!(shval["data"]["summary"]["safe_write"], true, "{shval}");
+        let _ = fs::remove_dir_all(&synced);
     }
 }
