@@ -94,13 +94,16 @@ L5 Projection (DocumentBundle -> exports/ + quality/ + result-hash.txt)
 
 ## 5. PaperForge 宿主适配层与下游契约
 
-PaperForge 宿主侧通过 [paperforge/integrations/pfocr/](../../paperforge/integrations/pfocr/engine.py) 无缝对接 `paperforge_ocr`：
+> [!NOTE]
+> 自 `PaperForge v2.1.11`（ADR-024）起，历史 Python 宿主与 `paperforge/integrations/pfocr/` 适配层已彻底退役；当前由原生 Rust `paperforge-daemon` 直接调度伴生二进制 `paperforge-ocr-rs`（`LLLin000/PaperForge-ocr`）。以下保留原 Python 过渡期契约说明供历史架构对照。
 
-- **引擎路由接缝**：
-  - [engine.py](../../paperforge/integrations/pfocr/engine.py)：`resolve_ocr_engine()`、`is_pfocr_available()`、`load_ocr_engine_lock()`；包入口 `__init__.py` 对 `adapter.py` 采用懒加载（`__getattr__`），确保在未安装 `paperforge_ocr` 的安装引导期也能安全导入 `runtime_installer` 与 `versioning`。
-  - [ocr.py](../../paperforge/worker/ocr.py) 的 `postprocess_ocr_result()` 与 [ocr_rebuild.py](../../paperforge/worker/ocr_rebuild.py) 的 `rebuild_derived_for_key()` 在入口处分派；`legacy` 实现完整保留为 `*_legacy`。
-- **8 大下游契约兼容**：
-  - [adapter.py](../../paperforge/integrations/pfocr/adapter.py) 调用 `parse_document()` / `derive_document()` 生成位于论文目录 `.pfocr-bundle/` 的标准 `DocumentBundle`（用于 L2 缓存复用），再经 `_project_bundle_to_paperforge_dir()` 投影输出，完整满足 PaperForge 既有契约：
+历史 Python 宿主侧曾通过 `paperforge/integrations/pfocr/` 对接 `paperforge_ocr`：
+
+- **引擎路由接缝（历史参考）**：
+  - `paperforge/integrations/pfocr/engine.py`：`resolve_ocr_engine()`、`is_pfocr_available()`、`load_ocr_engine_lock()`。
+  - `paperforge/worker/ocr.py` 的 `postprocess_ocr_result()` 与 `paperforge/worker/ocr_rebuild.py` 的 `rebuild_derived_for_key()`。
+- **8 大下游契约兼容（已由原生 Rust `paperforge-daemon` + `paperforge-ocr-rs` 完整承接）**：
+  - `paperforge/integrations/pfocr/adapter.py`（现由 `crates/paperforge-daemon/src/ocr_artifact.rs` 与 `tool_bridges.rs` 承接）生成标准 `DocumentBundle` 并投影输出，完整满足 PaperForge 既有契约：
     1. `ocr_hash`（`result-hash.txt` 与 pending 清理）
     2. `ocr_versions`（`raw_version` / `derived_version` 与 `ocr_engine_version` 记录）
     3. `materialization.ocr`（`materialization.provenance.json`）
@@ -127,37 +130,33 @@ PaperForge 宿主侧通过 [paperforge/integrations/pfocr/](../../paperforge/int
 在激活的 PaperForge 运行时中检查当前引擎状态：
 
 ```bash
-python -c "from paperforge.integrations.pfocr.engine import is_pfocr_available, resolve_ocr_engine; print(is_pfocr_available(), resolve_ocr_engine())"
+paperforge-ocr-rs doctor --json
 ```
 
-### 6.2 `paperforge-ocr` 独立 CLI
+### 6.2 `paperforge-ocr-rs` 独立 CLI
 
-安装该 wheel 后可直接独立使用 `paperforge-ocr` 命令行工具：
+安装伴生二进制后可直接独立使用 `paperforge-ocr-rs` 命令行工具：
 
-- `paperforge-ocr doctor --json`：自检 `PdfiumBackend`、ONNX Runtime 与内置模型完整性（`manifest.json` 校验）。
-- `paperforge-ocr providers --json`：查看可用 OCR Provider（`preparsed`、`paddleocr`、`mineru`）。
-- `paperforge-ocr parse <source> --bundle <bundle_dir> [--pdf <pdf_path>]`：从原始输入解析并构建完整 `DocumentBundle`。
-- `paperforge-ocr rebuild <bundle_dir> [--pdf <pdf_path>]`：基于不可变 `raw/` 与 L2 缓存毫秒级重跑派生产物。
-- `paperforge-ocr export <bundle_dir> --output <out_dir> [--format gfm|obsidian] [--mirror-root-markdown]`：将 `DocumentBundle` 投影为独立交付目录。
-- `paperforge-ocr inspect <bundle_dir>` / `paperforge-ocr schema`：检视产物健康状态与冻结 IR JSON Schema。
+- `paperforge-ocr-rs doctor --json`：自检 `PdfiumBackend`、内置仲裁模型完整性（`manifest.json` 校验）。
+- `paperforge-ocr-rs providers --json`：查看可用 OCR Provider（`preparsed`、`native_pdf`、`paddleocr`、`mineru`）。
+- `paperforge-ocr-rs parse <source> --bundle <bundle_dir> [--pdf <pdf_path>]`：从原始输入解析并构建完整 `DocumentBundle`。
+- `paperforge-ocr-rs rebuild <bundle_dir> [--pdf <pdf_path>]`：基于不可变 `raw/` 与 L2 缓存毫秒级重跑派生产物。
+- `paperforge-ocr-rs export <bundle_dir> --output <out_dir> [--format gfm|obsidian] [--mirror-root-markdown]`：将 `DocumentBundle` 投影为独立交付目录。
+- `paperforge-ocr-rs inspect <bundle_dir>` / `paperforge-ocr-rs schema`：检视产物健康状态与冻结 IR JSON Schema。
 
 ---
 
-## 7. 伴随双 Wheel 打包与 3 步日常更新流程
+## 7. 伴生二进制分发与日常更新流程
 
-### 7.1 伴随打包与安装机制
+### 7.1 伴生打包与安装机制
 
-- **版本锁文件**：[ocr-engine.lock.json](../../paperforge/integrations/pfocr/ocr-engine.lock.json) 精确锁定 `package`、`version`、`repo`、`tag`、`commit_sha`、`wheel_filename`、`compat_protocol`、`model_bundle_version` 与 `wheel_sha256`。
-- **依赖指纹联动**：[versioning.py](../../paperforge/core/versioning.py) 的 `compute_deps_lock_hash()` 将 `ocr-engine.lock.json` 的 `(version, wheel_sha256)` 纳入运行时锁哈希，确保 OCR 升级后能准确触发增量同步。
-- **CI 自动合入（[.github/workflows/publish.yml](../../.github/workflows/publish.yml)）**：
-  - **Gate 3**：优先从 `LLLin000/PaperForge-ocr` 对应 Release 下载伴随 wheel（无 Release 时按 `commit_sha` 源码确定性构建），强制核验 `wheel_sha256` 一致、核验 `paperforge-*.whl` 内含锁文件，并在干净隔离环境中执行 `import paperforge, paperforge_ocr, openai, sqlite_vec` 冒烟；
-  - **Gate 4**：将 `paperforge-*.whl` 与 `paperforge_ocr-*.whl` 一并上传至 PaperForge Release，并统一写入 `checksums.txt`。
-- **客户端缓存与零重复下载（[runtime_uv.py](../../paperforge/runtime_uv.py) & [runtime_installer.py](../../paperforge/runtime_installer.py)）**：
-  - 安装器根据锁文件通过 `download_companion_release_wheel()` 下载伴随 wheel，同时强制校验 `checksums.txt` 与 `expected_sha256`；
-  - 若本地 wheel 缓存目录已存在且 SHA-256 匹配，直接 **0 字节命中缓存**，保留 PaperForge 小版本补丁约 2 秒快更体验，并把最终 `ocr_engine_version` 原子写入 `~/.paperforge/runtime/pointer.json`。
+- **版本锚定**：插件在 [`companion-bins.ts`](../../paperforge/plugin/src/services/companion-bins.ts) 中锁定 `paperforge-ocr-rs` 的默认 Release Tag（`vX.Y.Z`），下载后校验 `.sha256` 并写入 `~/.paperforge/bin/.ocr-rs-meta.json`（历史 Python 期的 `ocr-engine.lock.json`、`versioning.py`、`runtime_uv.py` 与 `runtime_installer.py` 已随 ADR-024 退役）。
+- **CI 发布流（[`.github/workflows/publish.yml`](../../.github/workflows/publish.yml)）**：
+  - `LLLin000/PaperForge-ocr` 在打 `vX.Y.Z` tag 时通过 `release.yml` 自动构建 6 平台 `paperforge-ocr-rs` 单文件二进制（内置仲裁模型权重，零外置 Python/ONNX 依赖）并附带 `.sha256` 校验；
+  - `PaperForge` 插件按需从 GitHub Release（国内自动回退镜像）拉取并校验哈希，缓存于 `~/.paperforge/bin/` 复用。
 
 ### 7.2 以后更新 OCR 的 3 步标准 SOP
 
-1. **在 `PaperForge-ocr` 独立仓库开发与发版**：修改代码/模型、更新版本号、运行 `ruff check` + `pytest`，提交并打 `vX.Y.Z` tag 推送触发 `Release` 工作流。
-2. **在 PaperForge 仓库刷新锁文件**：上游 Release 发布后，运行 `python scripts/bump_ocr_engine.py 0.1.5`，或在准备 PaperForge 新版时传入 `python scripts/bump.py patch --ocr-version 0.1.5`。工具校验已发布 wheel 的 SHA-256，再从该 wheel 读取引擎和模型清单写入锁文件；校验失败不会改写锁文件。
-3. **提交并发布 PaperForge**：提交更新后的锁文件并按既有流程发布 PaperForge，CI 与客户端安装器将自动完成校验、打包与无感升级。
+1. **在 `PaperForge-ocr` 独立仓库开发与发版**：修改 Rust 代码/模型、更新 `rust/Cargo.toml` 版本号、运行 `cargo test --locked`，提交并打 `vX.Y.Z` tag 推送触发 `Release` 工作流。
+2. **在 PaperForge 仓库更新伴生标签**：上游 Release 发布后，更新 [`companion-bins.ts`](../../paperforge/plugin/src/services/companion-bins.ts) 中的 `paperforge-ocr-rs` `defaultTag`。
+3. **提交并发布 PaperForge**：运行 `scripts/bump.py` 与 `scripts/preflight.py`，提 PR 合并后按既有流程发布 PaperForge，客户端将自动完成校验与无感升级。

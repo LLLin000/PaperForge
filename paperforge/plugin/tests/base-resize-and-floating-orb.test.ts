@@ -574,68 +574,51 @@ describe("PaperForgeFloatingOrb — Precision Halo, Hover Peek, Fan-Out & Fetch 
       program: "/usr/local/bin/paperforge-fetch",
       chrome_session_ready: true,
     });
-    const nativeZoteroCollections = vi.fn().mockResolvedValue({
-      found: true,
-      snapshot_mode: "lock_free_ro",
-      zotero_data_dir: "/zotero",
-      total_papers: 42,
-      count: 2,
-      collections: [
-        {
-          key: "C1",
-          name: "Cervical Cancer",
-          path: "Cervical Cancer",
-          direct_item_count: 10,
-          item_count: 18,
-          top_level: true,
-        },
-        {
-          key: "C2",
-          name: "PaperForge Inbox",
-          path: "PaperForge Inbox",
-          direct_item_count: 5,
-          item_count: 5,
-          top_level: true,
-        },
+    const getOrgTree = vi.fn().mockResolvedValue({
+      folders: [
+        { id: "f1", name: "HCC 影像组学", parent_id: null },
+        { id: "f2", name: "多参数 MRI", parent_id: "f1" },
       ],
     });
     const nativeFetchRun = vi
       .fn()
       .mockResolvedValueOnce({
         query: "10.1000/oa-paper",
-        zotero_collection: "Cervical Cancer",
-        auto_sync: true,
-        synced: true,
+        zotero_collection: "PaperForge",
+        auto_sync: false,
+        synced: false,
+        resolved_zotero_key: "ZKEY_OA_1",
+        assigned_folder_id: "f2",
         fetch: { status: "OK", source: "PMC OA", title: "OA Trial Paper" },
       })
       .mockResolvedValueOnce({
         query: "10.1000/paywall-paper",
-        zotero_collection: "Cervical Cancer",
-        auto_sync: true,
+        zotero_collection: "PaperForge",
+        auto_sync: false,
         synced: false,
         fetch: { status: "NEEDS_LOGIN", source: "Chrome 机构" },
       });
 
     const onOpenChrome = vi.fn();
-    const onFetchComplete = vi.fn();
+    const onFetchBatchComplete = vi.fn();
     const orb = new PaperForgeFloatingOrb({
       container: mount,
       isZh: true,
-      getActiveDomainCollection: () => "Cervical Cancer",
-      getDefaultCollection: () => "PaperForge Inbox",
+      getOrgTree,
+      getActiveOrgFolderId: () => "f2",
+      getInboxCollectionName: () => "pf-inbox",
       getClient: () =>
         ({
           nativeFetchStatus,
-          nativeZoteroCollections,
           nativeFetchRun,
         }) as unknown as PaperForgeClient,
       onOpenChrome,
-      onFetchComplete,
+      onFetchBatchComplete,
     });
 
     orb.openPopover("fetch");
     await vi.waitFor(() => {
-      expect(nativeZoteroCollections).toHaveBeenCalledTimes(1);
+      expect(getOrgTree).toHaveBeenCalledTimes(1);
       expect(nativeFetchStatus).toHaveBeenCalledTimes(1);
     });
 
@@ -648,9 +631,17 @@ describe("PaperForgeFloatingOrb — Precision Halo, Hover Peek, Fan-Out & Fetch 
     });
 
     const select = root.querySelector<HTMLSelectElement>(
-      '[data-pf-testid="floating-orb-fetch-collection"]'
+      '[data-pf-testid="floating-orb-fetch-project"]'
     )!;
-    expect(select.value).toBe("Cervical Cancer");
+    expect(select.value).toBe("f2");
+    expect(select.textContent).toContain("暂存收件箱（Inbox）");
+    expect(select.textContent).toContain("HCC 影像组学");
+    expect(select.textContent).toContain("└ 多参数 MRI");
+
+    const hint = root.querySelector<HTMLElement>(
+      '[data-pf-testid="floating-orb-fetch-hint"]'
+    )!;
+    expect(hint.textContent).toContain("pf-inbox");
 
     const input = root.querySelector<HTMLTextAreaElement>(
       '[data-pf-testid="floating-orb-fetch-input"]'
@@ -666,22 +657,29 @@ describe("PaperForgeFloatingOrb — Precision Halo, Hover Peek, Fan-Out & Fetch 
     });
 
     expect(nativeFetchRun).toHaveBeenNthCalledWith(1, "10.1000/oa-paper", {
-      zoteroCollection: "Cervical Cancer",
-      autoSync: true,
+      zoteroCollection: "pf-inbox",
+      autoSync: false,
+      orgFolderId: "f2",
     });
-    expect(onFetchComplete).toHaveBeenCalledTimes(1);
+    expect(onFetchBatchComplete).toHaveBeenCalledTimes(1);
+    expect(onFetchBatchComplete).toHaveBeenCalledWith({
+      resolvedKeys: ["ZKEY_OA_1"],
+      orgFolderId: "f2",
+      queries: ["10.1000/oa-paper"],
+      needsSync: true,
+    });
 
     const queueText =
       root.querySelector('[data-pf-testid="floating-orb-fetch-queue"]')
         ?.textContent ?? "";
     expect(queueText).toContain("OA Trial Paper");
     expect(queueText).toContain("PMC OA");
-    expect(queueText).toContain("已写回 Zotero · 已入库");
+    expect(queueText).toContain("已入库并归入项目");
     expect(queueText).toContain("需登录");
 
     // Click inline "打开 Chrome" button
     const chromeBtn = root.querySelector<HTMLButtonElement>(
-      ".pf-orb-inline-link"
+      '[data-pf-testid="floating-orb-fetch-queue"] .pf-orb-inline-link'
     )!;
     chromeBtn.click();
     expect(onOpenChrome).toHaveBeenCalledTimes(1);
@@ -1048,55 +1046,49 @@ describe("PaperForgeFloatingOrb — Precision Halo, Hover Peek, Fan-Out & Fetch 
     orb.destroy();
   });
 
-  it("QA O1/O2: forwards zotero_data_dir, retries after empty cold load, and switches fetch -> search popover cleanly", async () => {
+  it("QA O1/O2: refreshes project tree on reopen, supports openTool(fetch, orgFolderId), batch stop/retry/clear, and switches fetch -> search popover cleanly", async () => {
     vi.useRealTimers();
     const nativeFetchStatus = vi.fn().mockResolvedValue({
       available: true,
       chrome_session_ready: false,
     });
-    const nativeZoteroCollections = vi
+    const getOrgTree = vi
       .fn()
-      .mockResolvedValueOnce({
-        found: false,
-        snapshot_mode: "lock_free_ro",
-        zotero_data_dir: "",
-        total_papers: 0,
-        count: 0,
-        collections: [],
-      })
-      .mockResolvedValueOnce({
-        found: true,
-        snapshot_mode: "lock_free_ro",
-        zotero_data_dir: "D:/custom-zotero",
-        total_papers: 12,
-        count: 2,
-        collections: [
-          {
-            key: "C1",
-            name: "MRI 组学",
-            path: "MRI 组学",
-            direct_item_count: 5,
-            item_count: 5,
-            top_level: true,
-          },
-          {
-            key: "C2",
-            name: "宫颈癌",
-            path: "宫颈癌",
-            direct_item_count: 7,
-            item_count: 7,
-            top_level: true,
-          },
+      .mockResolvedValueOnce({ folders: [] })
+      .mockResolvedValue({
+        folders: [
+          { id: "p_mri", name: "MRI 组学", parent_id: null },
+          { id: "p_cx", name: "宫颈癌", parent_id: "p_mri" },
         ],
       });
+    let releaseFirstFetch: ((val: unknown) => void) | null = null;
+    const nativeFetchRun = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            releaseFirstFetch = resolve;
+          })
+      )
+      .mockResolvedValueOnce({
+        query: "10.1000/second-retry",
+        zotero_collection: "PaperForge",
+        auto_sync: false,
+        synced: false,
+        local_pdf_archived: true,
+        zotero_status: "staged_locally",
+        fetch: { status: "OK", source: "OA", title: "Retried Staged Paper" },
+      });
+    const onFetchBatchComplete = vi.fn();
     const orb = new PaperForgeFloatingOrb({
       container: mount,
       isZh: true,
-      getZoteroDataDir: () => "D:/custom-zotero",
+      getOrgTree,
+      onFetchBatchComplete,
       getClient: () =>
         ({
           nativeFetchStatus,
-          nativeZoteroCollections,
+          nativeFetchRun,
           nativeEmbedSearch: vi.fn().mockResolvedValue({
             query: "mri",
             mode: "hybrid",
@@ -1106,11 +1098,10 @@ describe("PaperForgeFloatingOrb — Precision Halo, Hover Peek, Fan-Out & Fetch 
         }) as unknown as PaperForgeClient,
     });
 
-    // First open gets empty collections -> must NOT latch _fetchMetaLoaded
+    // First open gets empty project folders
     orb.openPopover("fetch");
     await vi.waitFor(() => {
-      expect(nativeZoteroCollections).toHaveBeenCalledTimes(1);
-      expect(nativeZoteroCollections).toHaveBeenCalledWith("D:/custom-zotero");
+      expect(getOrgTree).toHaveBeenCalledTimes(1);
       expect(
         orb
           .getElement()
@@ -1135,18 +1126,92 @@ describe("PaperForgeFloatingOrb — Precision Halo, Hover Peek, Fan-Out & Fetch 
         .querySelector('[data-pf-testid="floating-orb-morph-bar"]')
     ).not.toBeNull();
 
-    // Re-open fetch -> retries and loads live Zotero collections
-    orb.openPopover("fetch");
+    // Re-open fetch via openTool targeting project p_cx -> refreshes project tree & selects p_cx
+    orb.openTool("fetch", { orgFolderId: "p_cx" });
     await vi.waitFor(() => {
-      expect(nativeZoteroCollections).toHaveBeenCalledTimes(2);
+      expect(getOrgTree).toHaveBeenCalledTimes(2);
       const sel = orb
         .getElement()
         .querySelector<HTMLSelectElement>(
-          '[data-pf-testid="floating-orb-fetch-collection"]'
+          '[data-pf-testid="floating-orb-fetch-project"]'
         )!;
       expect(sel.textContent).toContain("MRI 组学");
-      expect(sel.textContent).toContain("宫颈癌");
+      expect(sel.textContent).toContain("└ 宫颈癌");
+      expect(sel.value).toBe("p_cx");
     });
+
+    // Dispatch 2-item batch, click 停止 while item 1 is in flight -> cancels item 2 cleanly
+    const input = orb
+      .getElement()
+      .querySelector<HTMLTextAreaElement>(
+        '[data-pf-testid="floating-orb-fetch-input"]'
+      )!;
+    const submit = orb
+      .getElement()
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="floating-orb-fetch-submit"]'
+      )!;
+    input.value = "10.1000/first-item\n10.1000/second-retry";
+    submit.click();
+
+    await vi.waitFor(() => {
+      expect(
+        orb
+          .getElement()
+          .querySelector('[data-pf-testid="floating-orb-fetch-cancel"]')
+      ).not.toBeNull();
+    });
+    orb
+      .getElement()
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="floating-orb-fetch-cancel"]'
+      )!
+      .click();
+    releaseFirstFetch?.({
+      query: "10.1000/first-item",
+      zotero_collection: "PaperForge",
+      auto_sync: false,
+      synced: false,
+      resolved_zotero_key: "ZK1",
+      fetch: { status: "OK", source: "OA", title: "First Done Paper" },
+    });
+
+    await vi.waitFor(() => {
+      expect(
+        orb
+          .getElement()
+          .querySelector('[data-pf-testid="floating-orb-fetch-retry-failed"]')
+      ).not.toBeNull();
+    });
+    expect(nativeFetchRun).toHaveBeenCalledTimes(1);
+
+    // Click 重试失败项 (1) -> runs the cancelled 2nd item and classifies staged_locally
+    orb
+      .getElement()
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="floating-orb-fetch-retry-failed"]'
+      )!
+      .click();
+    await vi.waitFor(() => {
+      expect(nativeFetchRun).toHaveBeenCalledTimes(2);
+      expect(
+        orb
+          .getElement()
+          .querySelector('[data-pf-testid="floating-orb-fetch-queue"]')
+          ?.textContent
+      ).toContain("已本地归档 · Zotero 离线");
+    });
+
+    // Click 清空已完成 -> clears done items cleanly
+    orb
+      .getElement()
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="floating-orb-fetch-clear-done"]'
+      )!
+      .click();
+    expect(orb.getElement().querySelectorAll(".pf-orb-fetch-row").length).toBe(
+      0
+    );
 
     orb.closePopover();
     expect(orb.getElement().classList.contains("has-popover")).toBe(false);

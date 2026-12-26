@@ -1,6 +1,6 @@
 {
   "name": "paperforge",
-  "version": "2.1.11",
+  "version": "2.1.12",
   "license": "CC-BY-NC-SA-4.0",
   "private": true,
   "main": "main.js",

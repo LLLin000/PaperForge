@@ -587,7 +587,8 @@ describe("Literature Organizer Workbench (Tree, Card View, Export, LayerStack, S
     fillBtn.click();
     await vi.waitFor(() => {
       expect(nativeFetchRunSpy).toHaveBeenCalledWith("10.1021/acsnano.4c0001", {
-        autoSync: true,
+        autoSync: false,
+        targetZoteroKey: "P_NOPDF",
       });
       expect(
         toastQueue.items().some((t) => t.message.includes("Zotero 离线"))
@@ -739,6 +740,295 @@ describe("Literature Organizer Workbench (Tree, Card View, Export, LayerStack, S
     expect(openPaperPdfSpy).toHaveBeenCalledWith("P_NAT", {
       pdfPath: "Attachments/Zhang2024_SI.pdf",
     });
+
+    view.onunload();
+  });
+
+  it("uses 项目文件树 / 收件箱 (Inbox) terminology, auto-defaults Inbox.base, renders 3-tone Zotero source pills with amber popover, and wires project fetch + base-focus-filter", async () => {
+    const wsHandlers = new Map<string, Array<(payload?: unknown) => void>>();
+    const triggerSpy = vi.fn();
+    const setActiveOrgFolderId = vi.fn();
+    const addZoteroCollectionToSyncScope = vi.fn();
+    const container = dom.window.document.createElement("div");
+    dom.window.document.body.appendChild(container);
+    const layerStack = new LayerStack();
+
+    const inboxSnapshot: BaseTableSnapshotDto = {
+      seq: 2,
+      updated_at: "2026-12-26T00:00:00Z",
+      inbox_collection: "PF-INBOX",
+      inbox_base_path: "Bases/PF-INBOX.base",
+      inbox_state: {
+        slot: "pf_inbox",
+        state: "bound_escalated",
+        managed_marker: "__pf_managed_inbox_v1__",
+        zotero_key: "MGDINBX1",
+        zotero_name: "PF-INBOX",
+        base_rel_path: "Bases/PF-INBOX.base",
+        collision_from: "pf-inbox",
+        user_override: false,
+        updated_at: "2026-12-26T00:00:00Z",
+      },
+      selected_zotero_collections: ["骨科"],
+      rows: {
+        P_SYNCED: {
+          zotero_key: "P_SYNCED",
+          title: "Synced Ortho Paper",
+          first_author: "Li",
+          year: "2025",
+          journal: "Bone",
+          impact_factor: "5.2",
+          domain: "Ortho",
+          collections: ["骨科"],
+          projects: [],
+          has_pdf: true,
+          do_ocr: false,
+          analyze: false,
+          ocr_status: "done",
+          deep_reading_status: "pending",
+          main_note_path: "Papers/Li.md",
+          user_ann_count: 0,
+          agent_ann_count: 0,
+          memory_facet_count: 0,
+          memory_updated_at: "",
+          needs_diagnostic: false,
+        },
+        P_INBOX: {
+          zotero_key: "P_INBOX",
+          title: "PaperForge Managed Inbox Paper",
+          first_author: "Wang",
+          year: "2025",
+          journal: "Nature",
+          impact_factor: "50.0",
+          domain: "AI",
+          collections: ["PF-INBOX"],
+          inbox_collection: "PF-INBOX",
+          projects: [],
+          has_pdf: false,
+          do_ocr: false,
+          analyze: false,
+          ocr_status: "pending",
+          deep_reading_status: "pending",
+          main_note_path: "Papers/Wang.md",
+          user_ann_count: 0,
+          agent_ann_count: 0,
+          memory_facet_count: 0,
+          memory_updated_at: "",
+          needs_diagnostic: false,
+        },
+        P_OOS: {
+          zotero_key: "P_OOS",
+          title: "Out Of Scope Zotero Paper",
+          first_author: "Chen",
+          year: "2025",
+          journal: "Cell",
+          impact_factor: "45.0",
+          domain: "Neuro",
+          collections: ["神经外科"],
+          zotero_out_of_scope: true,
+          out_of_scope_collections: ["神经外科"],
+          projects: [],
+          has_pdf: true,
+          do_ocr: false,
+          analyze: false,
+          ocr_status: "done",
+          deep_reading_status: "pending",
+          main_note_path: "Papers/Chen.md",
+          user_ann_count: 0,
+          agent_ann_count: 0,
+          memory_facet_count: 0,
+          memory_updated_at: "",
+          needs_diagnostic: false,
+        },
+        P_USER_PFINBOX: {
+          zotero_key: "P_USER_PFINBOX",
+          title: "User Own Lowercase pf-inbox Paper",
+          first_author: "Zhao",
+          year: "2025",
+          journal: "JAMA",
+          impact_factor: "60.0",
+          domain: "Other",
+          collections: ["pf-inbox"],
+          zotero_out_of_scope: true,
+          out_of_scope_collections: ["pf-inbox"],
+          projects: [],
+          has_pdf: true,
+          do_ocr: false,
+          analyze: false,
+          ocr_status: "done",
+          deep_reading_status: "pending",
+          main_note_path: "Papers/Zhao.md",
+          user_ann_count: 0,
+          agent_ann_count: 0,
+          memory_facet_count: 0,
+          memory_updated_at: "",
+          needs_diagnostic: false,
+        },
+      },
+    };
+
+    const orgTree: OrgTreeDto = {
+      folders: [
+        {
+          id: "f_proj",
+          parent_id: null,
+          name: "HCC 影像组学",
+          color: "",
+          sort_order: 0,
+          path: "HCC 影像组学",
+          count: 0,
+        },
+      ],
+      memberships: {},
+      counts: { total: 4, uncategorized: 4, missing_pdf: 1 },
+    };
+
+    const mockApp = {
+      vault: {
+        getAbstractFileByPath: () => null,
+        adapter: { getResourcePath: (p: string) => p },
+      },
+      workspace: {
+        on: (name: string, cb: (payload?: unknown) => void) => {
+          const list = wsHandlers.get(name) ?? [];
+          list.push(cb);
+          wsHandlers.set(name, list);
+          return { name, cb };
+        },
+        offref: () => {},
+        trigger: triggerSpy,
+        getActiveFile: () => ({ path: "Bases/PF-INBOX.base" }),
+      },
+    };
+
+    const plugin: PaperForgeBasesHost = {
+      app: mockApp as any,
+      layerStack,
+      getBaseSnapshotCache: () => inboxSnapshot,
+      refreshBaseSnapshot: vi.fn().mockResolvedValue(inboxSnapshot),
+      isOcrRunningForKey: () => false,
+      openPaperPdf: vi.fn().mockResolvedValue(undefined),
+      requestOcrRun: vi.fn().mockResolvedValue(undefined),
+      triggerManualSync: vi.fn(),
+      openOcrDiagnostic: vi.fn(),
+      setActiveOrgFolderId,
+      addZoteroCollectionToSyncScope,
+      getClient: () =>
+        ({
+          orgTree: vi.fn().mockResolvedValue(orgTree),
+        }) as unknown as PaperForgeClient,
+    };
+
+    const view = new PaperForgeBasesView(
+      { file: { path: "Bases/PF-INBOX.base" } } as any,
+      container,
+      plugin
+    );
+    (view as any).app = mockApp;
+    (view as any).file = { path: "Bases/PF-INBOX.base" };
+    view.onload();
+
+    await vi.waitFor(() => {
+      expect(
+        container.querySelector('[data-pf-testid="org-folder-f_proj"]')
+      ).not.toBeNull();
+    });
+
+    // 1. Standardized Chinese terminology + PF-INBOX.base auto-default to 收件箱 (Inbox)
+    const sidebarText =
+      container.querySelector('[data-pf-testid="org-sidebar"]')?.textContent ??
+      "";
+    expect(sidebarText).toContain("项目文件树");
+    expect(sidebarText).toContain("收件箱 (Inbox)");
+    expect(sidebarText).not.toContain("我的课题");
+    expect(sidebarText).not.toContain("未归类");
+    const inboxSmartBtn = container.querySelector<HTMLButtonElement>(
+      '[data-pf-testid="org-smart-uncategorized"]'
+    )!;
+    expect(inboxSmartBtn.classList.contains("is-active")).toBe(true);
+    expect(inboxSmartBtn.getAttribute("title")).toContain(
+      "尚未归入任何项目文件夹的文献"
+    );
+
+    // 2. 3-tone Zotero collection source pills in Inbox (including strict case isolation of PF-INBOX vs user pf-inbox)
+    expect(
+      container.querySelector(
+        '.pf-zcol-pill.is-synced[data-pf-zcol-name="骨科"]'
+      )
+    ).not.toBeNull();
+    const managedPill = container.querySelector<HTMLElement>(
+      '.pf-zcol-pill.is-inbox[data-pf-zcol-name="PF-INBOX"]'
+    );
+    expect(managedPill).not.toBeNull();
+    expect(managedPill?.getAttribute("data-pf-managed")).toBe(
+      "__pf_managed_inbox_v1__"
+    );
+    expect(managedPill?.getAttribute("title")).toContain("pf-inbox");
+    expect(
+      container.querySelector(
+        '.pf-zcol-pill.is-out-of-scope[data-pf-zcol-name="pf-inbox"]'
+      )
+    ).not.toBeNull();
+    const oosPill = container.querySelector<HTMLButtonElement>(
+      '[data-pf-testid="zcol-out-of-scope-pill"][data-pf-zcol-name="神经外科"]'
+    )!;
+    expect(oosPill).not.toBeNull();
+    expect(oosPill.getAttribute("title")).toContain("神经外科");
+
+    // 3. Clicking Amber out-of-scope pill opens contextual popover with both actions
+    oosPill.click();
+    const zcolPop = document.querySelector(
+      '[data-pf-testid="zcol-out-of-scope-popover"]'
+    );
+    expect(zcolPop).not.toBeNull();
+    document
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="zcol-add-sync-scope"]'
+      )!
+      .click();
+    expect(addZoteroCollectionToSyncScope).toHaveBeenCalledWith("神经外科");
+
+    // Re-open amber popover and choose "归入本地项目…" -> opens move dock popover
+    oosPill.click();
+    document
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="zcol-assign-project"]'
+      )!
+      .click();
+    expect(
+      container.querySelector('[data-pf-testid="dock-move-popover"]')
+    ).not.toBeNull();
+    expect(
+      container.querySelector('[data-pf-testid="dock-move-folder-btn"]')
+        ?.textContent
+    ).toContain("移入项目");
+
+    // 4. Selecting a project folder reports active orgFolderId and reveals "+ 抓取文献" button
+    const projFetchBtn = container.querySelector<HTMLButtonElement>(
+      '[data-pf-testid="base-fetch-into-project"]'
+    )!;
+    expect(projFetchBtn.classList.contains("pf-is-hidden")).toBe(true);
+    container
+      .querySelector<HTMLElement>('[data-pf-testid="org-folder-f_proj"]')!
+      .click();
+    expect(setActiveOrgFolderId).toHaveBeenLastCalledWith("f_proj");
+    expect(projFetchBtn.classList.contains("pf-is-hidden")).toBe(false);
+    projFetchBtn.click();
+    expect(triggerSpy).toHaveBeenCalledWith("paperforge:open-orb-tool", {
+      tool: "fetch",
+      orgFolderId: "f_proj",
+    });
+
+    // 5. Workspace event paperforge:base-focus-filter switches directly to missing_pdf
+    for (const cb of wsHandlers.get("paperforge:base-focus-filter") ?? []) {
+      cb({ filter: "missing_pdf" });
+    }
+    expect(
+      container
+        .querySelector('[data-pf-testid="org-smart-missing_pdf"]')
+        ?.classList.contains("is-active")
+    ).toBe(true);
+    expect(container.querySelectorAll("tr.pf-base-row").length).toBe(1);
 
     view.onunload();
   });

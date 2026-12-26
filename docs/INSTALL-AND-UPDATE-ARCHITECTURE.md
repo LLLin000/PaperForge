@@ -2,7 +2,7 @@
 
 > **定位**：面向维护者与工程演进的架构设计文档。  
 > **适用范围**：Obsidian 桌面端全平台（**Windows x64/ARM64、macOS Apple Silicon/Intel、Linux x64/ARM64**；移动端 iOS/Android 暂不纳入）。  
-> **当前基线版本**：`2.0.6+`（[`__init__.py`](../paperforge/__init__.py) / [`manifest.json`](../paperforge/plugin/manifest.json) / [`versions.json`](../versions.json) / [`Cargo.toml`](../crates/paperforge-daemon/Cargo.toml)）。
+> **当前基线版本**：`2.0.6+`（[`manifest.json`](../paperforge/plugin/manifest.json) / [`versions.json`](../versions.json) / [`Cargo.toml`](../crates/paperforge-daemon/Cargo.toml)；历史 Python 运行时已于 `v2.1.11` 按 ADR-024 彻底退役）。
 
 > [!IMPORTANT]
 > **当前已上线架构边界说明（Native Rust Sidecar + Single-Channel GitHub Release + v2.0.x 全阶段落地）：**
@@ -53,15 +53,18 @@
 
 ## §2 现状痛点与跨平台真实暗坑复盘
 
-结合当前 [runtime_installer.py](../paperforge/runtime_installer.py)、[installation.py](../paperforge/probes/installation.py)、[runtime-installer-launcher.ts](../paperforge/plugin/src/services/runtime-installer-launcher.ts) 及 [check_version_sync.py](../scripts/check_version_sync.py) 的实现，现有体系已具备“候选目录检验 + `pointer.json` 原子发布 + 保留 1 个旧版本回滚 + `ocr.rebuild_derived` 与 `ocr.run` 解耦”等优良护栏，但在实际桌面发行与快速热修上仍有 **5 个结构性痛点**：
+> [!NOTE]
+> 以下为 v2.0 历史 Python 运行时阶段的痛点复盘（供架构演进留档）；相关 Python 安装脚本与 `runtime-installer-launcher.ts` 已于 `v2.1.11`（ADR-024）随零 Python 纯 Rust 架构全面退役。
+
+结合历史 `paperforge/runtime_installer.py`、`paperforge/probes/installation.py`、`paperforge/plugin/src/services/runtime-installer-launcher.ts` 及 [check_version_sync.py](../scripts/check_version_sync.py) 的实现，现有体系已具备“候选目录检验 + `pointer.json` 原子发布 + 保留 1 个旧版本回滚 + `ocr.rebuild_derived` 与 `ocr.run` 解耦”等优良护栏，但在实际桌面发行与快速热修上仍有 **5 个结构性痛点**：
 
 1. **前置 Python 门槛过重（新手劝退）**：
-   - `discover_base_python()`（[runtime_installer.py](../paperforge/runtime_installer.py)）依赖用户机器已安装 Python >= 3.11。
+   - `discover_base_python()`（历史 `paperforge/runtime_installer.py`）依赖用户机器已安装 Python >= 3.11。
    - **Windows 暗坑**：系统自带的 `C:\Users\...\WindowsApps\python.exe` 是微软商店跳转空壳（exit code 9009），常误导探测或让新手迷失在 `PATH` 勾选。
    - **macOS / Conda 暗坑**：macOS 系统不再自带可用新版 Python（或弹出 Command Line Developer Tools 弹窗）；部分用户有旧版 Anaconda，被卷入全局复杂包冲突。
 2. **版本号 1:1 死锁 + 每次小修全量重装**：
-   - [installation.py](../paperforge/probes/installation.py#L48-L63) 要求 `manifest.json` 版本号与 Python `__version__` 完全相等，改 1 行 CSS（`2.0.0 → 2.0.1`）也会在控制中心红/黄警示 `installation.version_mismatch`。
-   - `_install_runtime_locked()`（[runtime_installer.py](../paperforge/runtime_installer.py#L446-L461)）每次安装都会新建空 `.venv-candidate-<uuid>` 并从零执行 `pip install paperforge[vector]==<version>`，即使第三方依赖一行未改也要重新下载/解压 `pymupdf`、`pillow`、`sqlite-vec`。
+   - 历史 `paperforge/probes/installation.py` 要求 `manifest.json` 版本号与 Python `__version__` 完全相等，改 1 行 CSS（`2.0.0 → 2.0.1`）也会在控制中心红/黄警示 `installation.version_mismatch`。
+   - `_install_runtime_locked()`（历史 `paperforge/runtime_installer.py`）每次安装都会新建空 `.venv-candidate-<uuid>` 并从零执行 `pip install paperforge[vector]==<version>`，即使第三方依赖一行未改也要重新下载/解压 `pymupdf`、`pillow`、`sqlite-vec`。
    - 此外存在 **SemVer `-rc.6` vs PEP 440 `rc6` 比较不一致**（已在本次修复中统一归一化）。
 3. **Windows NTFS 文件句柄锁（`WinError 5: Access is denied`）**：
    - 在 Windows 上，如果后台正运行 `paperforge ocr` / `sync` 或刚被 Obsidian 拉起的守护查重进程仍持有 `_fitz.pyd`（PyMuPDF）、`vec0.dll`（sqlite-vec）或 `python.exe` 句柄，任何“原地升级 `pip install -U`”都会直接报错失败并把原环境留在半残状态。
@@ -69,7 +72,7 @@
 4. **多设备 Vault 同步造成的前后端时间差**：
    - 用户在台式机升级了 Obsidian 插件（Vault 内的 `.obsidian/plugins/paperforge/main.js` 同步到笔记本），但笔记本 AppData 里的 Python 核心还是上一版，打开即触发“版本不匹配”。
 5. **Skill 树与派生缓存升级缺自动联动**：
-   - 后端升级带来 `/pf-deep` 或 `SKILL.md` 修复时，虽然 [skill_deploy.py](../paperforge/services/skill_deploy.py) 已计算 `_skill_tree_digest`，但升级流程完成后缺乏主动检测提示与一键/自动无损刷新（仅保留未被用户定制改写过的覆盖路径）。
+   - 后端升级带来 `/pf-deep` 或 `SKILL.md` 修复时，虽然历史 `paperforge/services/skill_deploy.py` 已计算 `_skill_tree_digest`，但升级流程完成后缺乏主动检测提示与一键/自动无损刷新（仅保留未被用户定制改写过的覆盖路径）。
    - 国内用户在直连 `pypi.org` / `github.com` 时易因连接重置导致安装器中断。
 
 ---

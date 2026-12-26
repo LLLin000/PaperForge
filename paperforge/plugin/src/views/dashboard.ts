@@ -383,7 +383,7 @@ export class PaperForgeStatusView extends ItemView {
     }>;
   } | null> | null = null;
   private _fetchZoteroCollectionsDedup(client: {
-    nativeZoteroCollections?: () => Promise<{
+    nativeZoteroCollections?: (zoteroDataDir?: string) => Promise<{
       collections?: Array<{
         key?: string;
         name?: string;
@@ -415,8 +415,16 @@ export class PaperForgeStatusView extends ItemView {
     if (typeof client.nativeZoteroCollections !== "function") {
       return Promise.resolve(null);
     }
+    const pfPlugin = (
+      this.app as unknown as {
+        plugins?: {
+          plugins?: Record<string, { settings?: { zotero_data_dir?: string } }>;
+        };
+      }
+    )?.plugins?.plugins?.["paperforge"];
+    const zoteroDir = pfPlugin?.settings?.zotero_data_dir?.trim() || undefined;
     const req = client
-      .nativeZoteroCollections()
+      .nativeZoteroCollections(zoteroDir)
       .then((res) => {
         this._zoteroCollectionsCache = { ts: Date.now(), data: res ?? null };
         return res ?? null;
@@ -1640,7 +1648,10 @@ export class PaperForgeStatusView extends ItemView {
           const ws = this.app?.workspace as unknown as {
             trigger?: (name: string, payload?: unknown) => void;
           };
-          ws?.trigger?.("paperforge:open-orb-tool", { tool: "fetch" });
+          ws?.trigger?.("paperforge:open-orb-tool", {
+            tool: "fetch",
+            missingPdf: true,
+          });
         },
       });
     }
@@ -1855,7 +1866,7 @@ export class PaperForgeStatusView extends ItemView {
     renderTreeRows(fallbackRows);
 
     const client = this._getClient() as {
-      nativeZoteroCollections?: () => Promise<{
+      nativeZoteroCollections?: (zoteroDataDir?: string) => Promise<{
         collections?: Array<{
           key?: string;
           name?: string;
@@ -2504,9 +2515,16 @@ export class PaperForgeStatusView extends ItemView {
       if (baseFolder) {
         let baseFile: any = null;
         if ((baseFolder as any).children) {
-          baseFile = (baseFolder as any).children.find(
+          const baseFiles = (baseFolder as any).children.filter(
             (f: any) => f.extension === "base"
           );
+          baseFile =
+            baseFiles.find(
+              (f: any) =>
+                !/(?:^|\/)inbox\.base$/i.test(String(f.name || f.path || ""))
+            ) ??
+            baseFiles[0] ??
+            null;
         }
         if (baseFile) {
           const leaf = this.app.workspace.getLeaf(false);
@@ -2554,6 +2572,34 @@ export class PaperForgeStatusView extends ItemView {
         );
       }
     });
+    const baseDirForInbox = plugin?.settings?.base_dir || "Bases";
+    const baseFolderForInbox =
+      this.app?.vault?.getAbstractFileByPath?.(baseDirForInbox) ?? null;
+    const inboxBaseFile =
+      baseFolderForInbox && Array.isArray((baseFolderForInbox as any).children)
+        ? ((baseFolderForInbox as any).children.find(
+            (f: any) =>
+              f.extension === "base" &&
+              /(?:^|\/)inbox\.base$/i.test(String(f.name || f.path || ""))
+          ) ?? null)
+        : null;
+    if (inboxBaseFile) {
+      const isZhGlobal = getActiveLang(this.app) === "zh";
+      const inboxBtn = btnsRow.createEl("button", {
+        cls: "paperforge-contextual-btn",
+        attr: { "data-pf-testid": "open-inbox-base" },
+      });
+      const inboxIcon = inboxBtn.createEl("span", {
+        cls: "paperforge-contextual-btn-icon",
+      });
+      setPfIcon(inboxIcon, "layers", 14);
+      inboxBtn.createEl("span", { text: isZhGlobal ? "收件箱" : "Inbox" });
+      inboxBtn.addEventListener("click", () => {
+        const leaf = this.app.workspace.getLeaf(false);
+        if (leaf) leaf.openFile(inboxBaseFile);
+        this._clearRecoveryError();
+      });
+    }
     const globalSyncBtn = btnsRow.createEl("button", {
       cls: "paperforge-contextual-btn",
       attr: { "data-pf-testid": "sync-library" },
@@ -8989,6 +9035,24 @@ export class PaperForgeStatusView extends ItemView {
       // Committed mutation → refresh the read model and re-check orphans
       // through the shared client (same behavior as the legacy sync path).
       this._cachedStats = null;
+      this._zoteroCollectionsCache = null;
+      const pfPlugin = (
+        this.app as unknown as {
+          plugins?: {
+            plugins?: Record<
+              string,
+              {
+                refreshBaseSnapshot?: (keys?: string[]) => Promise<unknown>;
+                _emitStateChanged?: () => void;
+              }
+            >;
+          };
+        }
+      )?.plugins?.plugins?.["paperforge"];
+      if (exitOk) {
+        await pfPlugin?.refreshBaseSnapshot?.([]).catch(() => undefined);
+        pfPlugin?._emitStateChanged?.();
+      }
       try {
         await this._loadDashboardData(false);
         await this._refreshCurrentMode();

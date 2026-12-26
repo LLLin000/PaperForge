@@ -2118,6 +2118,222 @@ fn spawn_detached_fetch_login(bin: &Path, args: &[String]) -> std::io::Result<u3
     Ok(child.id())
 }
 
+fn detect_host_chrome_available() -> bool {
+    for env_key in ["PAPERFORGE_FETCH_BROWSER_BIN", "CHROME_PATH", "CHROMIUM_PATH"] {
+        if let Ok(raw) = env::var(env_key) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && is_existing_executable(Path::new(trimmed)) {
+                return true;
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    let candidates: Vec<PathBuf> = {
+        let mut out = Vec::new();
+        for base in [
+            env::var("PROGRAMFILES").ok(),
+            env::var("PROGRAMFILES(X86)").ok(),
+            env::var("LOCALAPPDATA").ok(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            out.push(PathBuf::from(&base).join(r"Google\Chrome\Application\chrome.exe"));
+            out.push(PathBuf::from(&base).join(r"Microsoft\Edge\Application\msedge.exe"));
+            out.push(PathBuf::from(&base).join(r"Chromium\Application\chrome.exe"));
+        }
+        out
+    };
+    #[cfg(target_os = "macos")]
+    let candidates: Vec<PathBuf> = vec![
+        PathBuf::from("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+        PathBuf::from("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
+        PathBuf::from("/Applications/Chromium.app/Contents/MacOS/Chromium"),
+    ];
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let candidates: Vec<PathBuf> = vec![
+        PathBuf::from("/usr/bin/google-chrome"),
+        PathBuf::from("/usr/bin/google-chrome-stable"),
+        PathBuf::from("/usr/bin/chromium"),
+        PathBuf::from("/usr/bin/chromium-browser"),
+        PathBuf::from("/usr/bin/microsoft-edge"),
+    ];
+    if candidates.iter().any(|p| is_existing_executable(p)) {
+        return true;
+    }
+    if let Some(path_env) = env::var_os("PATH") {
+        for dir in env::split_paths(&path_env) {
+            for name in [
+                "google-chrome",
+                "google-chrome-stable",
+                "chromium",
+                "chromium-browser",
+                "microsoft-edge",
+                "chrome.exe",
+                "msedge.exe",
+            ] {
+                if is_existing_executable(&dir.join(name)) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_safe_fetch_key(key: &str) -> bool {
+    let t = key.trim();
+    !t.is_empty()
+        && t.len() <= 128
+        && !t.contains('/')
+        && !t.contains('\\')
+        && !t.contains('\0')
+        && !t.contains("..")
+}
+
+fn is_verified_pdf_file(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    if !path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+    {
+        return false;
+    }
+    let Ok(mut f) = fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 5];
+    use std::io::Read;
+    matches!(f.read_exact(&mut magic), Ok(())) && &magic == b"%PDF-"
+}
+
+fn extract_fetched_pdf_path(
+    fetch_val: &Value,
+    output_dir: &Path,
+    run_started_at: std::time::SystemTime,
+) -> Option<PathBuf> {
+    let mut raw_cands: Vec<&str> = Vec::new();
+    if let Some(s) = fetch_val
+        .get("format_info")
+        .and_then(|f| f.get("synthesized_pdf_path"))
+        .and_then(Value::as_str)
+    {
+        raw_cands.push(s);
+    }
+    for k in ["pdf_path", "file_path", "saved_path", "output_path", "path"] {
+        if let Some(s) = fetch_val.get(k).and_then(Value::as_str) {
+            raw_cands.push(s);
+        }
+    }
+    if let Some(s) = fetch_val
+        .get("artifact")
+        .and_then(|a| a.get("path"))
+        .and_then(Value::as_str)
+    {
+        raw_cands.push(s);
+    }
+    for raw in raw_cands {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let p = PathBuf::from(trimmed);
+        let resolved = if p.is_absolute() {
+            p
+        } else {
+            output_dir.join(&p)
+        };
+        if is_verified_pdf_file(&resolved) {
+            return Some(resolved);
+        }
+    }
+    // Fallback: newest verified `.pdf` created/modified inside `output_dir` during this call.
+    let cutoff = run_started_at
+        .checked_sub(Duration::from_secs(2))
+        .unwrap_or(UNIX_EPOCH);
+    let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
+    if let Ok(rd) = fs::read_dir(output_dir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if !is_verified_pdf_file(&p) {
+                continue;
+            }
+            let Ok(mtime) = ent.metadata().and_then(|m| m.modified()) else {
+                continue;
+            };
+            if mtime >= cutoff
+                && newest
+                    .as_ref()
+                    .map(|(best_t, _)| mtime > *best_t)
+                    .unwrap_or(true)
+            {
+                newest = Some((mtime, p));
+            }
+        }
+    }
+    newest.map(|(_, p)| p)
+}
+
+fn normalize_doi_for_lookup(raw: &str) -> Option<String> {
+    let mut s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    for prefix in [
+        "https://doi.org/",
+        "http://doi.org/",
+        "https://dx.doi.org/",
+        "http://dx.doi.org/",
+        "doi:",
+        "DOI:",
+    ] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim();
+            break;
+        }
+    }
+    if s.starts_with("10.") && s.contains('/') {
+        Some(s.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn lookup_zotero_key_by_doi(vault: &Path, doi_raw: &str) -> Option<String> {
+    let target = normalize_doi_for_lookup(doi_raw)?;
+    let db_path = resolve_engine_dir(vault)
+        .join("indexes")
+        .join("paperforge.db");
+    let conn = crate::query_ops::open_readonly_db(&db_path)?;
+    if !crate::query_ops::table_exists(&conn, "papers") {
+        return None;
+    }
+    if !crate::query_ops::table_columns(&conn, "papers")
+        .iter()
+        .any(|c| c == "doi")
+    {
+        return None;
+    }
+    let mut stmt = conn
+        .prepare("SELECT zotero_key, COALESCE(doi, '') FROM papers WHERE doi IS NOT NULL AND doi <> ''")
+        .ok()?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .ok()?;
+    for (k, d) in rows.flatten() {
+        if normalize_doi_for_lookup(&d).as_deref() == Some(target.as_str()) {
+            let trimmed = k.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
 /// Companion bridge for `paperforge-fetch` Chrome-backed acquisition -> Zotero -> auto sync.
 pub struct FetchBridge;
 
@@ -2136,7 +2352,7 @@ impl FetchBridge {
     }
 
     /// Handle `native.fetch.run`:
-    /// `{ vault, query, zotero_collection?: "...", auto_sync?: true }`.
+    /// `{ vault, query, zotero_collection?: "...", auto_sync?: true, org_folder_id?: "...", target_zotero_key?: "...", browser?: bool, ensure_pdf?: true }`.
     pub fn handle_run(vault: Option<&Path>, params: &Value) -> Value {
         let query = params
             .get("query")
@@ -2152,22 +2368,68 @@ impl FetchBridge {
                 &[],
             );
         }
-        let default_collection = resolve_canonical_string(vault, "fetch_default_collection", "");
-        let zotero_collection = params
+        let target_zotero_key = params
+            .get("target_zotero_key")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let org_folder_id = params
+            .get("org_folder_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let explicit_collection = params
             .get("zotero_collection")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .or_else(|| {
-                let c = default_collection.trim();
-                (!c.is_empty()).then(|| c.to_string())
-            });
+            .map(ToOwned::to_owned);
+        let inbox_state_opt = vault.map(crate::org_ops::reconcile_inbox_state_from_vault);
+        let default_collection = if let Some(ref st) = inbox_state_opt {
+            if !st.zotero_key.trim().is_empty() {
+                st.zotero_key.clone()
+            } else if !st.zotero_name.trim().is_empty() {
+                st.zotero_name.clone()
+            } else {
+                crate::org_ops::PF_INBOX_DEFAULT_NAME.to_string()
+            }
+        } else {
+            let raw = resolve_canonical_string(
+                vault,
+                "fetch_default_collection",
+                crate::org_ops::PF_INBOX_DEFAULT_NAME,
+            );
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                crate::org_ops::PF_INBOX_DEFAULT_NAME.to_string()
+            } else {
+                trimmed.to_string()
+            }
+        };
+        let zotero_collection = if explicit_collection.is_some() {
+            explicit_collection.clone()
+        } else if target_zotero_key.is_some() {
+            // Existing paper missing-PDF fill: attach without moving to another collection
+            // unless the caller explicitly passed `zotero_collection`.
+            None
+        } else {
+            Some(default_collection)
+        };
         let unpaywall_email = resolve_canonical_string(vault, "fetch_unpaywall_email", "");
         let auto_sync = params
             .get("auto_sync")
             .and_then(Value::as_bool)
             .unwrap_or(true);
+        let ensure_pdf = params
+            .get("ensure_pdf")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let browser = params
+            .get("browser")
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| detect_chrome_session_ready() || detect_host_chrome_available());
 
         let Some(bin) = resolve_fetch_binary() else {
             return pf_err(
@@ -2184,15 +2446,23 @@ impl FetchBridge {
 
         let output_dir = resolve_fetch_output_dir(vault, params);
         let _ = fs::create_dir_all(&output_dir);
+        let run_started_at = std::time::SystemTime::now();
 
         let mut cmd = Command::new(&bin);
         cmd.arg("fetch")
             .arg(query)
             .arg("--output-dir")
             .arg(&output_dir)
+            .arg("--zotero-attach")
             .current_dir(&output_dir);
         if let Some(ref col) = zotero_collection {
             cmd.arg("--zotero-collection").arg(col);
+        }
+        if ensure_pdf {
+            cmd.arg("--ensure-pdf");
+        }
+        if browser {
+            cmd.arg("--browser");
         }
         cmd.arg("--jsonl")
             .stdin(Stdio::null())
@@ -2234,6 +2504,34 @@ impl FetchBridge {
         let fetch_val = parse_last_jsonl_object(&output.stdout)
             .or_else(|| parse_json_stdout(&output.stdout))
             .unwrap_or_else(|| json!({}));
+        let zotero_status = fetch_val
+            .get("zotero_status")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
+        // Offline local PDF archive fallback for `target_zotero_key` BEFORE auto_sync,
+        // so sync immediately discovers `<engine_dir>/fetched-pdfs/<target_zotero_key>.pdf`.
+        let mut local_pdf_archived = false;
+        let mut local_pdf_path: Option<String> = None;
+        if let (Some(vp), Some(ref tk)) = (vault, &target_zotero_key) {
+            if is_safe_fetch_key(tk) {
+                if let Some(src_pdf) = extract_fetched_pdf_path(&fetch_val, &output_dir, run_started_at)
+                {
+                    let dest_dir = resolve_engine_dir(vp).join("fetched-pdfs");
+                    let dest_path = dest_dir.join(format!("{tk}.pdf"));
+                    if let Ok(bytes) = fs::read(&src_pdf) {
+                        if fs::create_dir_all(&dest_dir).is_ok()
+                            && atomic_write_bytes(&dest_path, &bytes).is_ok()
+                        {
+                            local_pdf_archived = true;
+                            local_pdf_path = Some(dest_path.to_string_lossy().into_owned());
+                        }
+                    }
+                }
+            }
+        }
 
         let (synced, sync_val) = if auto_sync {
             if let Some(vp) = vault {
@@ -2265,14 +2563,75 @@ impl FetchBridge {
             )
         };
 
+        let resolved_zotero_key = target_zotero_key
+            .clone()
+            .or_else(|| {
+                fetch_val
+                    .get("zotero_key")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            })
+            .or_else(|| {
+                let vp = vault?;
+                let doi_cand = fetch_val
+                    .get("doi")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(query);
+                lookup_zotero_key_by_doi(vp, doi_cand)
+                    .or_else(|| lookup_zotero_key_by_doi(vp, query))
+            });
+
+        let mut assigned_folder_id: Option<String> = None;
+        if auto_sync {
+            if let (Some(vp), Some(ref rkey), Some(ref fid)) =
+                (vault, &resolved_zotero_key, &org_folder_id)
+            {
+                let assign_res = crate::org_ops::handle_org_assign(
+                    vp,
+                    &json!({
+                        "folder_id": fid,
+                        "add_keys": [rkey],
+                    }),
+                );
+                if assign_res.get("ok").and_then(Value::as_bool) == Some(true) {
+                    assigned_folder_id = Some(fid.clone());
+                }
+            }
+        }
+
+        let bound_inbox_state = if explicit_collection.is_none() {
+            if let (Some(vp), Some(ref col)) = (vault, &zotero_collection) {
+                let cfg_doc = crate::config_ops::load_canonical_config(vp)
+                    .map(|c| c.doc)
+                    .unwrap_or_default();
+                Some(crate::org_ops::bind_inbox_collection_after_fetch(
+                    vp, &cfg_doc, col,
+                ))
+            } else {
+                inbox_state_opt
+            }
+        } else {
+            inbox_state_opt
+        };
+
         pf_ok(
             "native.fetch.run",
             json!({
                 "query": query,
                 "output_dir": output_dir.to_string_lossy().into_owned(),
                 "zotero_collection": zotero_collection,
+                "inbox_state": bound_inbox_state,
                 "auto_sync": auto_sync,
                 "synced": synced,
+                "resolved_zotero_key": resolved_zotero_key,
+                "zotero_status": zotero_status,
+                "local_pdf_archived": local_pdf_archived,
+                "local_pdf_path": local_pdf_path,
+                "assigned_folder_id": assigned_folder_id,
                 "fetch": fetch_val,
                 "sync": sync_val,
             }),
@@ -2659,7 +3018,17 @@ impl FetchBridge {
             updated_keys.push("institution_mode".into());
         }
 
-        if let Some(webvpn_base) = explicit_webvpn_base {
+        const PRESET_ONLY_ENV_KEYS: &[&str] = &[
+            "PAPERFORGE_FETCH_WEBVPN_TEMPLATE",
+            "PAPERFORGE_FETCH_CARSI_IDP",
+            "PAPERFORGE_FETCH_WEBVPN_URL_STYLE",
+            "PAPERFORGE_FETCH_WEBVPN_REWRITE_KEY",
+            "PAPERFORGE_FETCH_WEBVPN_REWRITE_IV",
+            "PAPERFORGE_FETCH_WEBVPN_LOGIN_URL",
+            "PAPERFORGE_FETCH_WEBVPN_KIND",
+        ];
+
+        let cleaned_explicit_webvpn_base = if let Some(webvpn_base) = explicit_webvpn_base {
             if let Err(e) = check_no_ctl("webvpn_base", webvpn_base) {
                 return e;
             }
@@ -2672,13 +3041,11 @@ impl FetchBridge {
                     &[],
                 );
             }
-            let cleaned = webvpn_base.trim_end_matches('/').to_string();
-            updates.push((
-                "PAPERFORGE_FETCH_WEBVPN_BASE".into(),
-                (!cleaned.is_empty()).then_some(cleaned),
-            ));
             updated_keys.push("webvpn_base".into());
-        }
+            Some(webvpn_base.trim_end_matches('/').to_string())
+        } else {
+            None
+        };
 
         if let Some(proxy) = params
             .get("network_proxy")
@@ -2713,14 +3080,20 @@ impl FetchBridge {
                 (!sid.is_empty()).then_some(sid.to_string()),
             ));
             updated_keys.push("school_id".into());
-            // Auto-enrich gateway fields from cached school presets when webvpn_base wasn't overridden.
-            if !sid.is_empty() && explicit_webvpn_base.is_none() {
+
+            if !sid.is_empty() {
+                // Always enrich gateway fields from cached school presets whenever `school_id`
+                // is non-empty, clearing stale keys from any prior school first.
+                let mut preset_webvpn_base: Option<String> = None;
                 if let Ok((presets, _)) = load_raw_school_presets(false) {
                     if let Some(preset) = presets.iter().find(|p| {
                         p.get("id")
                             .and_then(Value::as_str)
                             .is_some_and(|id| id.eq_ignore_ascii_case(sid))
                     }) {
+                        for k in PRESET_ONLY_ENV_KEYS {
+                            updates.push(((*k).to_string(), None));
+                        }
                         let mappings = [
                             ("name", "PAPERFORGE_FETCH_SCHOOL_NAME"),
                             ("webvpn_base", "PAPERFORGE_FETCH_WEBVPN_BASE"),
@@ -2739,7 +3112,14 @@ impl FetchBridge {
                                 .map(str::trim)
                                 .filter(|s| !s.is_empty())
                             {
-                                updates.push((env_key.to_string(), Some(v.to_string())));
+                                let clean_v = if src_key == "webvpn_base" {
+                                    let c = v.trim_end_matches('/').to_string();
+                                    preset_webvpn_base = Some(c.clone());
+                                    c
+                                } else {
+                                    v.to_string()
+                                };
+                                updates.push((env_key.to_string(), Some(clean_v)));
                             }
                         }
                         updates.push((
@@ -2748,7 +3128,49 @@ impl FetchBridge {
                         ));
                     }
                 }
+                // If an explicit non-empty `webvpn_base` was also passed and differs from the
+                // preset's `webvpn_base` (or preset wasn't found), let it override ONLY `PAPERFORGE_FETCH_WEBVPN_BASE`.
+                if let Some(ref cleaned) = cleaned_explicit_webvpn_base {
+                    if !cleaned.is_empty()
+                        && preset_webvpn_base.as_deref() != Some(cleaned.as_str())
+                    {
+                        updates.push((
+                            "PAPERFORGE_FETCH_WEBVPN_BASE".into(),
+                            Some(cleaned.clone()),
+                        ));
+                    }
+                }
+            } else {
+                // Switching to Custom / clearing school: always clear stale preset keys.
+                updates.push(("PAPERFORGE_FETCH_SCHOOL_NAME".into(), None));
+                for k in PRESET_ONLY_ENV_KEYS {
+                    updates.push(((*k).to_string(), None));
+                }
+                match cleaned_explicit_webvpn_base.as_deref() {
+                    Some(url) if !url.is_empty() => {
+                        updates.push((
+                            "PAPERFORGE_FETCH_WEBVPN_BASE".into(),
+                            Some(url.to_string()),
+                        ));
+                        updates.push((
+                            "PAPERFORGE_FETCH_INSTITUTION_ENABLED".into(),
+                            Some("1".into()),
+                        ));
+                    }
+                    _ => {
+                        updates.push(("PAPERFORGE_FETCH_WEBVPN_BASE".into(), None));
+                        updates.push((
+                            "PAPERFORGE_FETCH_INSTITUTION_ENABLED".into(),
+                            Some("0".into()),
+                        ));
+                    }
+                }
             }
+        } else if let Some(ref cleaned) = cleaned_explicit_webvpn_base {
+            updates.push((
+                "PAPERFORGE_FETCH_WEBVPN_BASE".into(),
+                (!cleaned.is_empty()).then_some(cleaned.clone()),
+            ));
         }
 
         let plain_fields: &[(&str, &str)] = &[
@@ -5167,6 +5589,233 @@ mod tests {
         }
         if let Some(v) = old_fetch_proxy {
             env::set_var("PAPERFORGE_FETCH_NETWORK_PROXY", v);
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fetch_configure_enriches_zju_preset_even_with_webvpn_base_and_resets_on_custom() {
+        let _g = crate::platform::env_test_lock();
+        let old_data = env::var_os("PAPERFORGE_FETCH_DATA_DIR");
+        let root = make_temp_dir("fetch_cfg_preset_enrich");
+        let data_dir = root.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        env::set_var("PAPERFORGE_FETCH_DATA_DIR", &data_dir);
+
+        // Seed SCHOOLS_CACHE with a full ZJU preset.
+        {
+            let mut c = SCHOOLS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            *c = Some(vec![json!({
+                "id": "zju",
+                "name": "Zhejiang University",
+                "webvpn_base": "https://webvpn.zju.edu.cn",
+                "kind": "wrdvpn",
+                "template": "https://webvpn.zju.edu.cn/{proto}/{host}/{path}",
+                "carsi_idp": "https://idp.zju.edu.cn/idp/shibboleth",
+                "url_style": "wrdvpn_aes",
+                "rewrite_key": "wrdvpnisthebest!",
+                "rewrite_iv": "wrdvpnisthebest!",
+                "login_url": "https://zjuam.zju.edu.cn/cas/login"
+            })]);
+        }
+
+        // 1. Passing BOTH school_id AND webvpn_base must STILL enrich all preset fields!
+        let r1 = FetchBridge::handle_configure(&json!({
+            "school_id": "zju",
+            "webvpn_base": "https://webvpn.zju.edu.cn/",
+        }));
+        assert_eq!(r1["ok"], true, "{r1}");
+        let env_path = fetch_config_env_path(&data_dir);
+        let m1 = read_config_env_map(&env_path);
+        assert_eq!(m1.get("PAPERFORGE_FETCH_SCHOOL_ID").map(String::as_str), Some("zju"));
+        assert_eq!(m1.get("PAPERFORGE_FETCH_SCHOOL_NAME").map(String::as_str), Some("Zhejiang University"));
+        assert_eq!(m1.get("PAPERFORGE_FETCH_WEBVPN_BASE").map(String::as_str), Some("https://webvpn.zju.edu.cn"));
+        assert_eq!(m1.get("PAPERFORGE_FETCH_WEBVPN_KIND").map(String::as_str), Some("wrdvpn"));
+        assert_eq!(m1.get("PAPERFORGE_FETCH_WEBVPN_URL_STYLE").map(String::as_str), Some("wrdvpn_aes"));
+        assert_eq!(m1.get("PAPERFORGE_FETCH_WEBVPN_REWRITE_KEY").map(String::as_str), Some("wrdvpnisthebest!"));
+        assert_eq!(m1.get("PAPERFORGE_FETCH_WEBVPN_REWRITE_IV").map(String::as_str), Some("wrdvpnisthebest!"));
+        assert_eq!(m1.get("PAPERFORGE_FETCH_WEBVPN_LOGIN_URL").map(String::as_str), Some("https://zjuam.zju.edu.cn/cas/login"));
+        assert_eq!(m1.get("PAPERFORGE_FETCH_CARSI_IDP").map(String::as_str), Some("https://idp.zju.edu.cn/idp/shibboleth"));
+        assert_eq!(m1.get("PAPERFORGE_FETCH_INSTITUTION_ENABLED").map(String::as_str), Some("1"));
+
+        // 2. Passing school_id + custom overriding webvpn_base keeps all preset fields and overrides ONLY base.
+        let r2 = FetchBridge::handle_configure(&json!({
+            "school_id": "zju",
+            "webvpn_base": "https://vpn2.zju.edu.cn/",
+        }));
+        assert_eq!(r2["ok"], true, "{r2}");
+        let m2 = read_config_env_map(&env_path);
+        assert_eq!(m2.get("PAPERFORGE_FETCH_WEBVPN_BASE").map(String::as_str), Some("https://vpn2.zju.edu.cn"));
+        assert_eq!(m2.get("PAPERFORGE_FETCH_WEBVPN_REWRITE_KEY").map(String::as_str), Some("wrdvpnisthebest!"));
+        assert_eq!(m2.get("PAPERFORGE_FETCH_WEBVPN_URL_STYLE").map(String::as_str), Some("wrdvpn_aes"));
+        assert_eq!(m2.get("PAPERFORGE_FETCH_INSTITUTION_ENABLED").map(String::as_str), Some("1"));
+
+        // 3. Switching to Custom (school_id: "") with a custom URL clears ALL stale preset keys and keeps enabled=1.
+        let r3 = FetchBridge::handle_configure(&json!({
+            "school_id": "",
+            "webvpn_base": "https://custom.uni.edu/",
+        }));
+        assert_eq!(r3["ok"], true, "{r3}");
+        let m3 = read_config_env_map(&env_path);
+        assert!(!m3.contains_key("PAPERFORGE_FETCH_SCHOOL_ID"));
+        assert!(!m3.contains_key("PAPERFORGE_FETCH_SCHOOL_NAME"));
+        assert!(!m3.contains_key("PAPERFORGE_FETCH_WEBVPN_TEMPLATE"));
+        assert!(!m3.contains_key("PAPERFORGE_FETCH_CARSI_IDP"));
+        assert!(!m3.contains_key("PAPERFORGE_FETCH_WEBVPN_URL_STYLE"));
+        assert!(!m3.contains_key("PAPERFORGE_FETCH_WEBVPN_REWRITE_KEY"));
+        assert!(!m3.contains_key("PAPERFORGE_FETCH_WEBVPN_REWRITE_IV"));
+        assert!(!m3.contains_key("PAPERFORGE_FETCH_WEBVPN_LOGIN_URL"));
+        assert!(!m3.contains_key("PAPERFORGE_FETCH_WEBVPN_KIND"));
+        assert_eq!(m3.get("PAPERFORGE_FETCH_WEBVPN_BASE").map(String::as_str), Some("https://custom.uni.edu"));
+        assert_eq!(m3.get("PAPERFORGE_FETCH_INSTITUTION_ENABLED").map(String::as_str), Some("1"));
+
+        // 4. Clearing school_id: "" with empty webvpn_base clears base and disables institution_enabled=0.
+        let r4 = FetchBridge::handle_configure(&json!({
+            "school_id": "",
+            "webvpn_base": "",
+        }));
+        assert_eq!(r4["ok"], true, "{r4}");
+        let m4 = read_config_env_map(&env_path);
+        assert!(!m4.contains_key("PAPERFORGE_FETCH_WEBVPN_BASE"));
+        assert_eq!(m4.get("PAPERFORGE_FETCH_INSTITUTION_ENABLED").map(String::as_str), Some("0"));
+
+        {
+            let mut c = SCHOOLS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            *c = None;
+        }
+        if let Some(v) = old_data {
+            env::set_var("PAPERFORGE_FETCH_DATA_DIR", v);
+        } else {
+            env::remove_var("PAPERFORGE_FETCH_DATA_DIR");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fetch_run_passes_attach_inbox_flags_archives_offline_pdf_and_assigns_org_folder() {
+        let _g = crate::platform::env_test_lock();
+        let old_fetch = env::var_os("PAPERFORGE_FETCH_BIN");
+        let old_data = env::var_os("PAPERFORGE_FETCH_DATA_DIR");
+        let root = make_temp_dir("fetch_run_inbox_archive_org");
+        let data_dir = root.join("data");
+        let vault = root.join("vault");
+        let idx_dir = vault.join(".paperforge").join("indexes");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&idx_dir).unwrap();
+        env::set_var("PAPERFORGE_FETCH_DATA_DIR", &data_dir);
+
+        // Seed paperforge.json + paperforge.db with a paper and an org_folder.
+        fs::write(
+            vault.join("paperforge.json"),
+            serde_json::to_string_pretty(&json!({
+                "schema_version": 2,
+                "vault_config": { "system_dir": ".paperforge", "resources_dir": "Resources", "literature_dir": "Literature" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let db_path = idx_dir.join("paperforge.db");
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            crate::index_ops::ensure_schema(&conn).unwrap();
+            conn.execute(
+                "INSERT INTO papers (zotero_key, title, doi, has_pdf, ocr_status) VALUES ('EXISTKEY1', 'Existing Paper', '10.1000/exist.2026', 0, 'pending')",
+                [],
+            )
+            .unwrap();
+        }
+        let mk_folder = crate::org_ops::handle_org_folder_create(
+            &vault,
+            &json!({ "name": "Spine Review", "parent_id": Value::Null }),
+        );
+        assert_eq!(mk_folder["ok"], true, "{mk_folder}");
+        let folder_id = mk_folder["data"]["folder"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let args_log = root.join("args.log");
+            let fake_fetch = root.join("fake_fetch_run.sh");
+            let script = format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$@\" > \"{}\"\n\
+                 printf '%%PDF-1.4\\n1 0 obj << >> endobj\\n' > fetched_demo.pdf\n\
+                 echo '{{\"schema\":1,\"status\":\"ready\",\"doi\":\"10.1000/exist.2026\",\"zotero_status\":\"staged_locally\",\"pdf_path\":\"fetched_demo.pdf\"}}'\n\
+                 exit 0\n",
+                args_log.to_string_lossy()
+            );
+            fs::write(&fake_fetch, script).unwrap();
+            let mut perms = fs::metadata(&fake_fetch).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&fake_fetch, perms).unwrap();
+            env::set_var("PAPERFORGE_FETCH_BIN", &fake_fetch);
+
+            // 1. New paper fetch (no target_zotero_key) -> defaults to --zotero-attach, --zotero-collection pf-inbox, --ensure-pdf, --browser.
+            let res_new = FetchBridge::handle_run(
+                Some(&vault),
+                &json!({
+                    "query": "10.1000/exist.2026",
+                    "auto_sync": false,
+                    "browser": true,
+                }),
+            );
+            assert_eq!(res_new["ok"], true, "{res_new}");
+            assert_eq!(res_new["data"]["zotero_collection"], "pf-inbox");
+            assert_eq!(res_new["data"]["zotero_status"], "staged_locally");
+            assert_eq!(res_new["data"]["resolved_zotero_key"], "EXISTKEY1");
+            let logged = fs::read_to_string(&args_log).unwrap();
+            assert!(logged.contains("--zotero-attach"), "args={logged}");
+            assert!(logged.contains("--zotero-collection\npf-inbox"), "args={logged}");
+            assert!(logged.contains("--ensure-pdf"), "args={logged}");
+            assert!(logged.contains("--browser"), "args={logged}");
+
+            // 2. Existing paper missing-PDF fill (target_zotero_key + org_folder_id) ->
+            //    omits --zotero-collection, archives PDF to .paperforge/fetched-pdfs/EXISTKEY1.pdf,
+            //    and assigns EXISTKEY1 to `org_folder_id`!
+            let res_fill = FetchBridge::handle_run(
+                Some(&vault),
+                &json!({
+                    "query": "10.1000/exist.2026",
+                    "target_zotero_key": "EXISTKEY1",
+                    "org_folder_id": folder_id,
+                    "auto_sync": true,
+                    "browser": false,
+                }),
+            );
+            assert_eq!(res_fill["ok"], true, "{res_fill}");
+            assert_eq!(res_fill["data"]["zotero_collection"], Value::Null);
+            assert_eq!(res_fill["data"]["local_pdf_archived"], true, "{res_fill}");
+            assert_eq!(res_fill["data"]["resolved_zotero_key"], "EXISTKEY1");
+            assert_eq!(res_fill["data"]["assigned_folder_id"], folder_id);
+            let archived = vault
+                .join(".paperforge")
+                .join("fetched-pdfs")
+                .join("EXISTKEY1.pdf");
+            assert!(archived.is_file(), "archived PDF must exist at {archived:?}");
+            let logged2 = fs::read_to_string(&args_log).unwrap();
+            assert!(logged2.contains("--zotero-attach"), "args2={logged2}");
+            assert!(!logged2.contains("--zotero-collection"), "args2={logged2}");
+            assert!(!logged2.contains("--browser"), "args2={logged2}");
+
+            // Verify org_memberships in SQLite contains EXISTKEY1 -> folder_id!
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            let map = crate::org_ops::read_all_org_project_paths(&conn);
+            let (_paths, fids) = map.get("EXISTKEY1").expect("EXISTKEY1 assigned to org folder");
+            assert!(fids.contains(&folder_id), "fids={fids:?}");
+        }
+
+        if let Some(v) = old_fetch {
+            env::set_var("PAPERFORGE_FETCH_BIN", v);
+        } else {
+            env::remove_var("PAPERFORGE_FETCH_BIN");
+        }
+        if let Some(v) = old_data {
+            env::set_var("PAPERFORGE_FETCH_DATA_DIR", v);
+        } else {
+            env::remove_var("PAPERFORGE_FETCH_DATA_DIR");
         }
         let _ = fs::remove_dir_all(&root);
     }

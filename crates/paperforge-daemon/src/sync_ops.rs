@@ -439,6 +439,21 @@ fn parse_selected_collections(raw: &str) -> Vec<String> {
     )
 }
 
+pub(crate) fn parse_selected_collections_from_doc(doc: &Map<String, Value>) -> Vec<String> {
+    doc.get("zotero_selected_collections")
+        .map(|v| match v {
+            Value::String(s) => parse_selected_collections(s),
+            Value::Array(arr) => normalize_selected_collections(
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+            ),
+            _ => Vec::new(),
+        })
+        .unwrap_or_default()
+}
+
 /// Mirror Python's `SyncService._finish_post_upgrade_sync()`:
 /// when `vault-manifest.json` has `post_upgrade_sync_pending == true`, project
 /// the synced formal-library items into `paperforge.db` (without clobbering
@@ -846,6 +861,7 @@ fn normalize_rel(vault: &Path, path: &Path) -> String {
 #[allow(clippy::too_many_arguments)]
 fn build_synced_entry(
     vault: &Path,
+    engine: &Path,
     lit_dir: &Path,
     ocr_root: &Path,
     zotero_dir: &Path,
@@ -860,11 +876,11 @@ fn build_synced_entry(
     let authors = item.authors();
     let first_author = authors.first().cloned().unwrap_or_default();
     let col_meta = collection_fields(&item.collections);
-    let has_pdf = item
+    let mut has_pdf = item
         .attachments
         .iter()
         .any(|a| a.content_type == "application/pdf" || a.path.to_ascii_lowercase().ends_with(".pdf"));
-    let pdf_path = item
+    let mut pdf_path = item
         .main_pdf
         .as_deref()
         .map(|p| {
@@ -876,6 +892,35 @@ fn build_synced_entry(
             ))
         })
         .unwrap_or_default();
+
+    // Offline fetched-PDF fallback: when Zotero SQLite has no readable PDF on disk,
+    // check `<engine_dir>/fetched-pdfs/<zotero_key>.pdf`.
+    let zotero_pdf_exists = !pdf_path.trim().is_empty() && {
+        let stripped = pdf_path
+            .trim()
+            .strip_prefix("[[")
+            .and_then(|s| s.strip_suffix("]]"))
+            .unwrap_or(pdf_path.trim());
+        let p = Path::new(stripped);
+        if p.is_absolute() {
+            p.is_file()
+        } else {
+            vault.join(p).is_file()
+        }
+    };
+    if !zotero_pdf_exists {
+        let local_fetched = engine
+            .join("fetched-pdfs")
+            .join(format!("{}.pdf", item.key));
+        if local_fetched
+            .metadata()
+            .map(|m| m.is_file() && m.len() > 0)
+            .unwrap_or(false)
+        {
+            has_pdf = true;
+            pdf_path = normalize_rel(vault, &local_fetched);
+        }
+    }
 
     let ws_dir = find_existing_workspace(vault, lit_dir, &domain, &item.key, existing)
         .unwrap_or_else(|| {
@@ -950,6 +995,7 @@ fn build_synced_entry(
     obj.insert("collections".into(), json!(col_meta.collections));
     obj.insert("collection_tags".into(), json!(col_meta.collection_tags));
     obj.insert("collection_group".into(), json!(col_meta.collection_group));
+    obj.insert("zotero_out_of_scope".into(), json!(false));
     obj.insert("has_pdf".into(), json!(has_pdf));
     obj.insert(
         "pdf_selection_conflict".into(),
@@ -1184,26 +1230,47 @@ pub fn try_handle_sync_cli(
     let selected_cols = if flags.all_collections {
         Vec::new()
     } else {
-        cfg.doc
-            .get("zotero_selected_collections")
-            .map(|v| match v {
-                Value::String(s) => parse_selected_collections(s),
-                Value::Array(arr) => normalize_selected_collections(
-                    arr.iter()
-                        .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
-                        .filter(|s| !s.is_empty())
-                        .collect(),
-                ),
-                _ => Vec::new(),
-            })
-            .unwrap_or_default()
+        parse_selected_collections_from_doc(&cfg.doc)
+    };
+    let live_zotero_cols = crate::org_ops::live_zotero_cols_from_cfg(&cfg.doc);
+    let inbox_state =
+        crate::org_ops::reconcile_inbox_state(vault, &cfg.doc, live_zotero_cols.as_deref());
+    let effective_selected_cols = if selected_cols.is_empty() {
+        Vec::new()
+    } else {
+        let mut cols = selected_cols.clone();
+        if let Some(all_cols) = live_zotero_cols.as_deref() {
+            if let Some(root_inbox) =
+                crate::org_ops::find_managed_inbox_live_col(all_cols, &inbox_state)
+            {
+                let root_path = if !root_inbox.path.trim().is_empty() {
+                    root_inbox.path.trim()
+                } else {
+                    root_inbox.name.trim()
+                };
+                for c in all_cols {
+                    let is_root = c.key.eq_ignore_ascii_case(&root_inbox.key);
+                    let is_descendant = !root_path.is_empty()
+                        && c.path
+                            .trim()
+                            .strip_prefix(root_path)
+                            .is_some_and(|rest| rest.starts_with('/'));
+                    if is_root || is_descendant {
+                        if !cols.iter().any(|x| x.eq_ignore_ascii_case(&c.key)) {
+                            cols.push(c.key.clone());
+                        }
+                    }
+                }
+            }
+        }
+        cols
     };
 
     let opts = LibraryOptions {
-        scope: if selected_cols.is_empty() {
+        scope: if effective_selected_cols.is_empty() {
             ScopeMode::AllowAll
         } else {
-            ScopeMode::Selected(selected_cols.clone())
+            ScopeMode::Selected(effective_selected_cols.clone())
         },
         ..LibraryOptions::default()
     };
@@ -1306,6 +1373,7 @@ pub fn try_handle_sync_cli(
     let allow_journal_network = journal_metrics_mode == "easyscholar"
         && crate::auth_ops::read_secret("easyscholar", None).is_some();
 
+    let mut pruned_deleted_in_scoped = false;
     {
         let _es_batch = crate::journal_metrics::begin_easyscholar_sync_batch();
         for zitem in &library.items {
@@ -1314,8 +1382,9 @@ pub fn try_handle_sync_cli(
                 continue;
             }
             let prev = existing_map.get(&zitem.key);
-            let (entry, ws_dir, main_note_path) = build_synced_entry(
+            let (mut entry, ws_dir, main_note_path) = build_synced_entry(
                 vault,
+                &engine,
                 &lit_dir,
                 &ocr_root,
                 &zotero_dir,
@@ -1326,6 +1395,9 @@ pub fn try_handle_sync_cli(
                 &journal_metrics_mode,
                 allow_journal_network,
             );
+            if let Some(obj) = entry.as_object_mut() {
+                obj.insert("zotero_out_of_scope".into(), json!(false));
+            }
             match prev {
                 None => {
                     added += 1;
@@ -1367,15 +1439,73 @@ pub fn try_handle_sync_cli(
 
             synced_items.push(entry);
         }
-    }
 
-    // Preserve any existing items not returned in this scoped sync? Keep only
-    // synced items on full allow_all; on scoped sync keep items already tracked
-    // outside this sync scope so partial selection never drops unrelated papers.
-    if !selected_cols.is_empty() {
-        for (k, v) in existing_map {
-            if !seen_keys.contains(&k) {
-                synced_items.push(v);
+        // Zero-loss out-of-scope Zotero tracking during selective sync:
+        // For previously synced keys not in the selected scope, inspect the full
+        // non-trashed Zotero library once:
+        //   - Alive in Zotero -> keep (never drop user's notes/OCR/org_memberships!),
+        //     refresh metadata & live `collections`, and mark `zotero_out_of_scope: true`.
+        //   - Absent from Zotero (truly deleted or trashed) -> prune cleanly.
+        if !effective_selected_cols.is_empty() {
+            let missing_existing: Vec<String> = existing_map
+                .keys()
+                .filter(|k| !seen_keys.contains(*k))
+                .cloned()
+                .collect();
+            if !missing_existing.is_empty() {
+                let full_opts = LibraryOptions {
+                    scope: ScopeMode::AllowAll,
+                    ..LibraryOptions::default()
+                };
+                match crate::native_engines::read_library_lock_free(&zotero_dir, &full_opts) {
+                    Ok(full_lib) => {
+                        let full_by_key: HashMap<&str, &ZoteroItem> = full_lib
+                            .items
+                            .iter()
+                            .filter(|it| !it.key.is_empty())
+                            .map(|it| (it.key.as_str(), it))
+                            .collect();
+                        for k in missing_existing {
+                            if let Some(live_zitem) = full_by_key.get(k.as_str()) {
+                                let prev = existing_map.get(&k);
+                                let (mut entry, _ws_dir, _main_note_path) = build_synced_entry(
+                                    vault,
+                                    &engine,
+                                    &lit_dir,
+                                    &ocr_root,
+                                    &zotero_dir,
+                                    base_att_dir.as_deref(),
+                                    live_zitem,
+                                    prev,
+                                    &domain_map,
+                                    &journal_metrics_mode,
+                                    allow_journal_network,
+                                );
+                                if let Some(obj) = entry.as_object_mut() {
+                                    obj.insert("zotero_out_of_scope".into(), json!(true));
+                                }
+                                if prev != Some(&entry) {
+                                    updated += 1;
+                                    changed_keys.push(k.clone());
+                                } else {
+                                    skipped += 1;
+                                }
+                                synced_items.push(entry);
+                            } else {
+                                pruned_deleted_in_scoped = true;
+                                changed_keys.push(k);
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        // Fail-safe: never drop previously tracked papers if full snapshot read fails.
+                        for k in missing_existing {
+                            if let Some(v) = existing_map.get(&k) {
+                                synced_items.push(v.clone());
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -1426,7 +1556,7 @@ pub fn try_handle_sync_cli(
         "embedded": 0,
         "reused": 0,
     });
-    let prune_missing = selected_cols.is_empty();
+    let prune_missing = effective_selected_cols.is_empty() || pruned_deleted_in_scoped;
     if !flags.selection_only && !flags.index_only {
         match finish_post_upgrade_sync(
             vault,
@@ -1479,6 +1609,7 @@ pub fn try_handle_sync_cli(
 
     let lit_dir_rel = resolve_lit_dir_rel(vault);
     let _ = ensure_literature_hub_base(vault, &lit_dir_rel);
+    let _ = crate::org_ops::ensure_managed_inbox_base(vault, &lit_dir_rel, &inbox_state);
     let _ = ensure_canonical_v2_manifest_if_fresh(vault);
 
     let key_refs: Vec<&str> = changed_keys.iter().map(String::as_str).collect();
@@ -1495,6 +1626,7 @@ pub fn try_handle_sync_cli(
         "zotero_data_dir": zotero_dir.to_string_lossy(),
         "source_mode": "sqlite",
         "engine": "rust-native",
+        "inbox_state": inbox_state,
         "metadata_embed": metadata_embed,
     });
     if flags.json_out {
@@ -2501,6 +2633,185 @@ mod tests {
             .join(".paperforge")
             .join("vault-manifest.json")
             .exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_auto_includes_inbox_tracks_out_of_scope_prunes_deleted_uses_fetched_pdf_and_creates_inbox_base() {
+        let root = make_temp_dir("inbox-out-of-scope-fetched-pdf");
+        let vault = root.join("vault");
+        let zdir = root.join("zotero");
+        fs::create_dir_all(vault.join(".paperforge").join("fetched-pdfs")).unwrap();
+        fs::create_dir_all(&zdir).unwrap();
+
+        // Offline local fetched PDF for MOVE01 (no Zotero attachment!).
+        fs::write(
+            vault.join(".paperforge").join("fetched-pdfs").join("MOVE01.pdf"),
+            b"%PDF-1.4\n1 0 obj << >> endobj\n",
+        )
+        .unwrap();
+
+        let zdb = zdir.join("zotero.sqlite");
+        {
+            let conn = Connection::open(&zdb).unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 CREATE TABLE libraries (libraryID INTEGER PRIMARY KEY, type TEXT NOT NULL);
+                 CREATE TABLE itemTypes (itemTypeID INTEGER PRIMARY KEY, typeName TEXT NOT NULL);
+                 CREATE TABLE items (itemID INTEGER PRIMARY KEY, itemTypeID INTEGER NOT NULL, key TEXT NOT NULL, libraryID INTEGER NOT NULL);
+                 CREATE TABLE deletedItems (itemID INTEGER PRIMARY KEY);
+                 CREATE TABLE collections (collectionID INTEGER PRIMARY KEY, collectionName TEXT NOT NULL, parentCollectionID INTEGER, key TEXT NOT NULL, libraryID INTEGER NOT NULL);
+                 CREATE TABLE deletedCollections (collectionID INTEGER PRIMARY KEY);
+                 CREATE TABLE collectionItems (collectionID INTEGER NOT NULL, itemID INTEGER NOT NULL);
+                 CREATE TABLE fields (fieldID INTEGER PRIMARY KEY, fieldName TEXT NOT NULL);
+                 CREATE TABLE itemDataValues (valueID INTEGER PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE itemData (itemID INTEGER NOT NULL, fieldID INTEGER NOT NULL, valueID INTEGER NOT NULL);
+                 CREATE TABLE creatorTypes (creatorTypeID INTEGER PRIMARY KEY, creatorType TEXT NOT NULL);
+                 CREATE TABLE creators (creatorID INTEGER PRIMARY KEY, firstName TEXT, lastName TEXT, fieldMode INTEGER DEFAULT 0);
+                 CREATE TABLE itemCreators (itemID INTEGER NOT NULL, creatorID INTEGER NOT NULL, creatorTypeID INTEGER NOT NULL, orderIndex INTEGER NOT NULL);
+                 CREATE TABLE itemAttachments (itemID INTEGER PRIMARY KEY, parentItemID INTEGER, linkMode INTEGER, contentType TEXT, path TEXT);
+                 CREATE TABLE tags (tagID INTEGER PRIMARY KEY, name TEXT NOT NULL);
+                 CREATE TABLE itemTags (itemID INTEGER NOT NULL, tagID INTEGER NOT NULL);
+
+                 INSERT INTO libraries VALUES (1, 'user');
+                 INSERT INTO itemTypes VALUES (1, 'journalArticle'), (2, 'attachment');
+                 INSERT INTO collections VALUES
+                   (10, 'Radiology', NULL, 'COLRAD01', 1),
+                   (30, '神经外科', NULL, 'COLNEUR1', 1);
+                 INSERT INTO items VALUES
+                   (200, 1, 'MOVE01', 1),
+                   (300, 1, 'DEL01', 1);
+                 INSERT INTO collectionItems VALUES
+                   (10, 200),
+                   (10, 300);
+                 INSERT INTO fields VALUES (1, 'title');
+                 INSERT INTO itemDataValues VALUES
+                   (1, 'Inbox Auto Paper'),
+                   (2, 'Paper Moving Out Of Scope'),
+                   (3, 'Paper To Be Trashed');
+                 INSERT INTO itemData VALUES
+                   (200, 1, 2),
+                   (300, 1, 3);",
+            )
+            .unwrap();
+        }
+
+        // Selective sync ONLY selects "Radiology" (NOT "pf-inbox" and NOT "神经外科").
+        fs::write(
+            vault.join("paperforge.json"),
+            serde_json::to_string_pretty(&json!({
+                "schema_version": 2,
+                "vault_config": {
+                    "system_dir": ".paperforge",
+                    "resources_dir": "Resources",
+                    "literature_dir": "Literature",
+                    "base_dir": "Bases"
+                },
+                "zotero_source_mode": "sqlite",
+                "zotero_data_dir": zdir.to_string_lossy(),
+                "zotero_selected_collections": "[\"Radiology\"]"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Sync 0: reserves `pf-inbox` in unified org_engine_state and creates Bases/pf-inbox.base.
+        let (rc0, out0, err0) =
+            try_handle_sync_cli(&vault, &["sync".into(), "--json".into()], false).unwrap();
+        assert_eq!(rc0, 0, "stderr={err0} stdout={out0}");
+
+        // Now `pf-inbox/2026` is created in Zotero (e.g. via fetch) with INBOX01.
+        {
+            let conn = Connection::open(&zdb).unwrap();
+            conn.execute_batch(
+                "INSERT INTO collections VALUES
+                   (20, 'pf-inbox', NULL, 'COLPF001', 1),
+                   (21, '2026', 20, 'COLPF002', 1);
+                 INSERT INTO items VALUES (100, 1, 'INBOX01', 1);
+                 INSERT INTO collectionItems VALUES (21, 100);
+                 INSERT INTO itemData VALUES (100, 1, 1);",
+            )
+            .unwrap();
+        }
+
+        // Sync 1: INBOX01 (in pf-inbox/2026) auto-included via bound key COLPF001! MOVE01 gets local fetched PDF!
+        let (rc1, out1, err1) =
+            try_handle_sync_cli(&vault, &["sync".into(), "--json".into()], false).unwrap();
+        assert_eq!(rc1, 0, "stderr={err1} stdout={out1}");
+        let idx1: Value = serde_json::from_str(
+            &fs::read_to_string(vault.join(".paperforge/indexes/formal-library.json")).unwrap(),
+        )
+        .unwrap();
+        let items1 = idx1["items"].as_array().unwrap();
+        assert_eq!(items1.len(), 3, "{idx1}");
+        let inbox1 = items1.iter().find(|i| i["zotero_key"] == "INBOX01").unwrap();
+        assert_eq!(inbox1["zotero_out_of_scope"], false);
+        assert_eq!(inbox1["collections"], json!(["pf-inbox/2026"]));
+
+        let move1 = items1.iter().find(|i| i["zotero_key"] == "MOVE01").unwrap();
+        assert_eq!(move1["has_pdf"], true, "{move1}");
+        assert_eq!(move1["pdf_path"], ".paperforge/fetched-pdfs/MOVE01.pdf");
+        assert_eq!(move1["zotero_out_of_scope"], false);
+
+        // Bases/pf-inbox.base created automatically with managed marker and never clobbered on custom edit.
+        let inbox_base_path = vault.join("Bases").join("pf-inbox.base");
+        assert!(inbox_base_path.is_file(), "Bases/pf-inbox.base must be created on sync");
+        let inbox_yaml = fs::read_to_string(&inbox_base_path).unwrap();
+        assert!(inbox_yaml.contains("# paperforge-base-schema: 2"));
+        assert!(inbox_yaml.contains(crate::org_ops::PF_INBOX_MANAGED_MARKER));
+        assert!(inbox_yaml.contains("# paperforge-base-view: inbox"));
+        assert!(inbox_yaml.contains("name: \"pf-inbox\""));
+        fs::write(&inbox_base_path, "# custom inbox\n").unwrap();
+
+        // Now move MOVE01 out of Radiology into unselected "神经外科", and trash DEL01!
+        {
+            let conn = Connection::open(&zdb).unwrap();
+            conn.execute_batch(
+                "DELETE FROM collectionItems WHERE itemID = 200;
+                 INSERT INTO collectionItems VALUES (30, 200);
+                 INSERT INTO deletedItems VALUES (300);",
+            )
+            .unwrap();
+        }
+
+        // Sync 2: MOVE01 is KEPT with updated collections=["神经外科"] and zotero_out_of_scope=true;
+        // DEL01 is PRUNED from both formal-library.json and paperforge.db!
+        let (rc2, out2, err2) =
+            try_handle_sync_cli(&vault, &["sync".into(), "--json".into()], false).unwrap();
+        assert_eq!(rc2, 0, "stderr={err2} stdout={out2}");
+        assert_eq!(fs::read_to_string(&inbox_base_path).unwrap(), "# custom inbox\n");
+
+        let idx2: Value = serde_json::from_str(
+            &fs::read_to_string(vault.join(".paperforge/indexes/formal-library.json")).unwrap(),
+        )
+        .unwrap();
+        let items2 = idx2["items"].as_array().unwrap();
+        assert_eq!(items2.len(), 2, "DEL01 must be pruned, MOVE01 & INBOX01 kept: {idx2}");
+        assert!(items2.iter().all(|i| i["zotero_key"] != "DEL01"));
+
+        let move2 = items2.iter().find(|i| i["zotero_key"] == "MOVE01").unwrap();
+        assert_eq!(move2["collections"], json!(["神经外科"]), "{move2}");
+        assert_eq!(move2["zotero_out_of_scope"], true, "{move2}");
+        assert_eq!(move2["has_pdf"], true);
+        assert_eq!(move2["pdf_path"], ".paperforge/fetched-pdfs/MOVE01.pdf");
+
+        // Verify SQLite paperforge.db also pruned DEL01 while retaining MOVE01 with updated collections_json.
+        {
+            let conn = Connection::open(vault.join(".paperforge/indexes/paperforge.db")).unwrap();
+            let del_cnt: i64 = conn
+                .query_row("SELECT COUNT(*) FROM papers WHERE zotero_key = 'DEL01'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(del_cnt, 0);
+            let move_cols: String = conn
+                .query_row(
+                    "SELECT COALESCE(collections_json, '') FROM papers WHERE zotero_key = 'MOVE01'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(move_cols.contains("神经外科"), "move_cols={move_cols}");
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

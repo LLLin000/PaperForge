@@ -112,7 +112,7 @@ export const COMPANION_BINARY_SPECS: Readonly<
   "paperforge-ocr-rs": {
     name: "paperforge-ocr-rs",
     repo: "LLLin000/PaperForge-ocr",
-    defaultTag: "v0.2.1",
+    defaultTag: "v0.2.2",
     assetPrefix: "paperforge-ocr-rs",
     stableFilenameBase: "paperforge-ocr-rs",
     metaFilename: ".ocr-rs-meta.json",
@@ -141,7 +141,7 @@ export const COMPANION_BINARY_SPECS: Readonly<
   "paperforge-trans": {
     name: "paperforge-trans",
     repo: "LLLin000/PaperForge-trans",
-    defaultTag: "v0.4.3",
+    defaultTag: "v0.4.4",
     assetPrefix: "PaperForge-trans",
     stableFilenameBase: "paperforge-trans",
     metaFilename: ".trans-meta.json",

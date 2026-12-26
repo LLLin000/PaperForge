@@ -855,7 +855,8 @@ fn dispatch_request_inner(
             return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
         }
         "native.zotero.collections" => {
-            let payload = native_engines::handle_native_zotero_collections(req);
+            let payload =
+                native_engines::handle_native_zotero_collections(req, vault_path.as_deref());
             return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
         }
         "native.embed.status" => {

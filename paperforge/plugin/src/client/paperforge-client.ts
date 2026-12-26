@@ -719,6 +719,10 @@ export interface NativeFetchStatusDto {
 export interface NativeFetchRunOptions {
   zoteroCollection?: string;
   autoSync?: boolean;
+  orgFolderId?: string;
+  targetZoteroKey?: string;
+  browser?: boolean;
+  ensurePdf?: boolean;
   vault?: string;
   timeoutMs?: number;
 }
@@ -728,6 +732,11 @@ export interface NativeFetchRunDto {
   zotero_collection?: string | null;
   auto_sync: boolean;
   synced: boolean;
+  resolved_zotero_key?: string | null;
+  assigned_folder_id?: string | null;
+  local_pdf_archived?: boolean;
+  local_pdf_path?: string | null;
+  zotero_status?: string | null;
   fetch: Record<string, unknown>;
   sync?: Record<string, unknown>;
   [key: string]: unknown;
@@ -781,6 +790,7 @@ export interface NativeFetchConfigureOpts {
   school_id?: string;
   school_name?: string;
   institution_mode?: string;
+  institution_enabled?: boolean;
   webvpn_base?: string;
   webvpn_kind?: string;
   network_proxy?: string;
@@ -1029,12 +1039,39 @@ export interface BasePaperRowDto {
   memory_facet_count: number;
   memory_updated_at: string;
   needs_diagnostic: boolean;
+  zotero_out_of_scope?: boolean;
+  out_of_scope_collections?: string[];
+  inbox_collection?: string;
+}
+
+export interface InboxEngineStateDto {
+  slot: string;
+  state:
+    | "uninitialized"
+    | "bound_default"
+    | "bound_escalated"
+    | "bound_custom"
+    | "rebound_by_key"
+    | "missing_in_zotero"
+    | string;
+  managed_marker: string;
+  zotero_key: string;
+  zotero_name: string;
+  base_rel_path: string;
+  collision_from: string;
+  user_override: boolean;
+  updated_at: string;
 }
 
 export interface BaseTableSnapshotDto {
   seq: number;
   updated_at: string;
   state_authority?: "sqlite" | "legacy_json_fallback" | string;
+  inbox_collection?: string;
+  inbox_collection_key?: string;
+  inbox_base_path?: string;
+  inbox_state?: InboxEngineStateDto | null;
+  selected_zotero_collections?: string[];
   rows: Record<string, BasePaperRowDto>;
 }
 
@@ -2255,6 +2292,7 @@ export interface SetupArgs {
   literatureDir?: string;
   baseDir?: string;
   zoteroData?: string;
+  zoteroSelectedCollections?: string[];
   agent?: string;
   skipChecks?: boolean;
   modular?: boolean;
@@ -4424,6 +4462,15 @@ export class PaperForgeClient {
     if (args.literatureDir) argv.push("--literature-dir", args.literatureDir);
     if (args.baseDir) argv.push("--base-dir", args.baseDir);
     if (args.zoteroData) argv.push("--zotero-data", args.zoteroData);
+    if (
+      Array.isArray(args.zoteroSelectedCollections) &&
+      args.zoteroSelectedCollections.length > 0
+    ) {
+      argv.push(
+        "--zotero-selected-collections",
+        JSON.stringify(args.zoteroSelectedCollections)
+      );
+    }
     if (args.agent) argv.push("--agent", args.agent);
     if (args.skipChecks) argv.push("--skip-checks");
 
@@ -6614,6 +6661,18 @@ export class PaperForgeClient {
     if (typeof opts.autoSync === "boolean") {
       payload.auto_sync = opts.autoSync;
     }
+    if (opts.orgFolderId && opts.orgFolderId.trim()) {
+      payload.org_folder_id = opts.orgFolderId.trim();
+    }
+    if (opts.targetZoteroKey && opts.targetZoteroKey.trim()) {
+      payload.target_zotero_key = opts.targetZoteroKey.trim();
+    }
+    if (typeof opts.browser === "boolean") {
+      payload.browser = opts.browser;
+    }
+    if (typeof opts.ensurePdf === "boolean") {
+      payload.ensure_pdf = opts.ensurePdf;
+    }
     try {
       const raw = await this._transport.rpc(payload, opts.timeoutMs ?? 180000);
       const data = unwrapNativeRpcObject(raw);
@@ -6644,6 +6703,29 @@ export class PaperForgeClient {
             ? data.auto_sync
             : (opts.autoSync ?? true),
         synced: data.synced === true,
+        resolved_zotero_key:
+          typeof data.resolved_zotero_key === "string" ||
+          data.resolved_zotero_key === null
+            ? data.resolved_zotero_key
+            : undefined,
+        assigned_folder_id:
+          typeof data.assigned_folder_id === "string" ||
+          data.assigned_folder_id === null
+            ? data.assigned_folder_id
+            : undefined,
+        local_pdf_archived:
+          typeof data.local_pdf_archived === "boolean"
+            ? data.local_pdf_archived
+            : undefined,
+        local_pdf_path:
+          typeof data.local_pdf_path === "string" ||
+          data.local_pdf_path === null
+            ? data.local_pdf_path
+            : undefined,
+        zotero_status:
+          typeof data.zotero_status === "string" || data.zotero_status === null
+            ? data.zotero_status
+            : undefined,
         fetch: fetchObj,
         ...(syncObj ? { sync: syncObj } : {}),
       };

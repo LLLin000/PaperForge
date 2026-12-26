@@ -143,6 +143,81 @@ pub fn handle_base_snapshot(vault: &Path) -> (i32, String, String) {
     (rc, out, err)
 }
 
+fn collection_matches_scope_prefix(collection: &str, scope_entry: &str) -> bool {
+    let col = collection.trim().replace('\\', "/");
+    let col = col.trim_matches('/');
+    let scope = scope_entry.trim().replace('\\', "/");
+    let scope = scope.trim_matches('/');
+    if col.is_empty() || scope.is_empty() {
+        return false;
+    }
+    let c_low = col.to_ascii_lowercase();
+    let s_low = scope.to_ascii_lowercase();
+    c_low == s_low
+        || c_low
+            .strip_prefix(&s_low)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn resolve_selected_collection_names(
+    cfg_doc: &Map<String, Value>,
+    raw_selected: &[String],
+) -> Vec<String> {
+    if raw_selected.is_empty() {
+        return Vec::new();
+    }
+    let zotero_dir = cfg_doc
+        .get("zotero_data_dir")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let cols = zotero_dir
+        .and_then(|dir| crate::native_engines::list_collections_lock_free(&dir, None).ok())
+        .filter(|l| l.found)
+        .map(|l| l.collections)
+        .unwrap_or_default();
+    if cols.is_empty() {
+        return raw_selected.to_vec();
+    }
+    let mut resolved: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut push_unique = |val: String| {
+        let trimmed = val.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let low = trimmed.to_ascii_lowercase();
+        if seen.insert(low) {
+            resolved.push(trimmed.to_string());
+        }
+    };
+    for raw in raw_selected {
+        let low = raw.trim().to_ascii_lowercase();
+        if low.is_empty() {
+            continue;
+        }
+        let mut matched_any = false;
+        for c in &cols {
+            let key_match = c.key.trim().to_ascii_lowercase() == low;
+            let path_match = c.path.trim().to_ascii_lowercase() == low;
+            let name_match = c.name.trim().to_ascii_lowercase() == low;
+            if key_match || path_match || name_match {
+                matched_any = true;
+                if !c.path.trim().is_empty() {
+                    push_unique(c.path.clone());
+                } else if !c.name.trim().is_empty() {
+                    push_unique(c.name.clone());
+                }
+            }
+        }
+        if !matched_any {
+            push_unique(raw.clone());
+        }
+    }
+    resolved
+}
+
 pub fn handle_base_snapshot_with_bg(
     vault: &Path,
     allow_defer: bool,
@@ -153,6 +228,14 @@ pub fn handle_base_snapshot_with_bg(
         .as_ref()
         .map(|c| c.doc.clone())
         .unwrap_or_default();
+    let raw_selected_zotero_collections =
+        crate::sync_ops::parse_selected_collections_from_doc(&cfg_doc);
+    let selected_zotero_collections =
+        resolve_selected_collection_names(&cfg_doc, &raw_selected_zotero_collections);
+    let live_zotero_cols = crate::org_ops::live_zotero_cols_from_cfg(&cfg_doc);
+    let inbox_state =
+        crate::org_ops::reconcile_inbox_state(vault, &cfg_doc, live_zotero_cols.as_deref());
+    let inbox_collection = inbox_state.zotero_name.clone();
     let ocr_root = loaded_cfg
         .as_ref()
         .and_then(|c| {
@@ -1039,6 +1122,36 @@ pub fn handle_base_snapshot_with_bg(
                 || (ocr_asset_state == "missing"
                     && crate::board_ops::is_ocr_claimed_complete(&ocr_status)));
 
+        let collection_strings: Vec<String> = collections
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+        let out_of_scope_collections: Vec<String> = if selected_zotero_collections.is_empty() {
+            Vec::new()
+        } else {
+            collection_strings
+                .iter()
+                .filter(|c| {
+                    !crate::org_ops::matches_managed_inbox(c, None, &inbox_state)
+                        && !selected_zotero_collections
+                            .iter()
+                            .any(|sc| collection_matches_scope_prefix(c, sc))
+                })
+                .cloned()
+                .collect()
+        };
+        let json_out_of_scope = obj
+            .and_then(|m| m.get("zotero_out_of_scope"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let zotero_out_of_scope = json_out_of_scope
+            || (!selected_zotero_collections.is_empty()
+                && !collection_strings.is_empty()
+                && out_of_scope_collections.len() == collection_strings.len());
+
         let mut row_val = json!({
             "zotero_key": key,
             "citation_key": pick_db_first(db_p.map(|p| p.citation_key.as_str()), "citation_key", ""),
@@ -1082,6 +1195,12 @@ pub fn handle_base_snapshot_with_bg(
             "needs_diagnostic": needs_diag || ocr_asset_broken,
         });
         if let Some(m) = row_val.as_object_mut() {
+            m.insert("zotero_out_of_scope".into(), json!(zotero_out_of_scope));
+            m.insert(
+                "out_of_scope_collections".into(),
+                json!(out_of_scope_collections),
+            );
+            m.insert("inbox_collection".into(), json!(inbox_collection));
             m.insert(
                 "doi".into(),
                 json!(pick_db_first(db_p.map(|p| p.doi.as_str()), "doi", "")),
@@ -1112,6 +1231,11 @@ pub fn handle_base_snapshot_with_bg(
             "seq": seq,
             "updated_at": updated_at,
             "state_authority": if sqlite_authoritative { "sqlite" } else { "legacy_json_fallback" },
+            "inbox_collection": inbox_collection,
+            "inbox_collection_key": inbox_state.zotero_key,
+            "inbox_base_path": inbox_state.base_rel_path,
+            "inbox_state": inbox_state,
+            "selected_zotero_collections": selected_zotero_collections,
             "pdf_verification": {
                 "status": verify_status,
                 "verified_count": verified_count,
@@ -3920,5 +4044,82 @@ mod table_columns_tests {
             assert_eq!(lparsed["data"]["provenance"]["needs_upgrade"], true);
             let _ = fs::remove_dir_all(&leg);
         }
+    }
+
+    #[test]
+    fn base_snapshot_exposes_inbox_collection_and_out_of_scope_collections() {
+        let dir = uniq_dir("base-snapshot-scope");
+        let indexes = dir.join(".paperforge").join("indexes");
+        fs::create_dir_all(&indexes).unwrap();
+        fs::write(
+            dir.join("paperforge.json"),
+            serde_json::to_string_pretty(&json!({
+                "schema_version": 2,
+                "vault_config": { "system_dir": ".paperforge", "resources_dir": "Resources", "literature_dir": "Literature" },
+                "zotero_selected_collections": "[\"Radiology\"]"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let db_path = indexes.join("paperforge.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            crate::index_ops::ensure_schema(&conn).unwrap();
+            conn.execute_batch(
+                "INSERT INTO papers (zotero_key, title, collections_json, has_pdf, ocr_status) VALUES
+                   ('IN_SCOPE', 'Radiology Sub Paper', '[\"Radiology/MRI\"]', 1, 'pending'),
+                   ('IN_INBOX', 'Inbox Paper', '[\"pf-inbox/2026\"]', 1, 'pending'),
+                   ('OUT_ONLY', 'Moved Paper', '[\"神经外科\"]', 1, 'pending'),
+                   ('MIXED_SC', 'Dual Folder Paper', '[\"Radiology\", \"神经外科\"]', 1, 'pending');",
+            )
+            .unwrap();
+        }
+
+        let (rc, out, err) = handle_base_snapshot(&dir);
+        assert_eq!(rc, 0, "stderr={err} stdout={out}");
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["data"]["inbox_collection"], "pf-inbox");
+        assert_eq!(parsed["data"]["inbox_base_path"], "Bases/pf-inbox.base");
+        assert_eq!(
+            parsed["data"]["inbox_state"]["managed_marker"],
+            crate::org_ops::PF_INBOX_MANAGED_MARKER
+        );
+        assert_eq!(parsed["data"]["selected_zotero_collections"], json!(["Radiology"]));
+
+        let rows = &parsed["data"]["rows"];
+        assert_eq!(rows["IN_SCOPE"]["zotero_out_of_scope"], false);
+        assert_eq!(rows["IN_SCOPE"]["out_of_scope_collections"], json!([]));
+        assert_eq!(rows["IN_SCOPE"]["inbox_collection"], "pf-inbox");
+
+        assert_eq!(rows["IN_INBOX"]["zotero_out_of_scope"], false);
+        assert_eq!(rows["IN_INBOX"]["out_of_scope_collections"], json!([]));
+
+        assert_eq!(rows["OUT_ONLY"]["zotero_out_of_scope"], true);
+        assert_eq!(rows["OUT_ONLY"]["out_of_scope_collections"], json!(["神经外科"]));
+
+        assert_eq!(rows["MIXED_SC"]["zotero_out_of_scope"], false);
+        assert_eq!(rows["MIXED_SC"]["out_of_scope_collections"], json!(["神经外科"]));
+
+        // AllowAll (`"[\"*\"]"`) -> out_of_scope_collections is [] and zotero_out_of_scope is false.
+        fs::write(
+            dir.join("paperforge.json"),
+            serde_json::to_string_pretty(&json!({
+                "schema_version": 2,
+                "vault_config": { "system_dir": ".paperforge", "resources_dir": "Resources", "literature_dir": "Literature" },
+                "zotero_selected_collections": "[\"*\"]"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let (rc2, out2, _) = handle_base_snapshot(&dir);
+        assert_eq!(rc2, 0);
+        let parsed2: Value = serde_json::from_str(&out2).unwrap();
+        assert_eq!(parsed2["data"]["selected_zotero_collections"], json!([]));
+        assert_eq!(parsed2["data"]["rows"]["OUT_ONLY"]["zotero_out_of_scope"], false);
+        assert_eq!(parsed2["data"]["rows"]["OUT_ONLY"]["out_of_scope_collections"], json!([]));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
