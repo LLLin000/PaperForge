@@ -63,7 +63,10 @@ export type PfIconName =
   | "database"
   | "keyboard"
   | "eye"
-  | "pin";
+  | "pin"
+  | "inbox"
+  | "chevrons-up-down"
+  | "chevrons-down-up";
 
 interface IconNodeSpec {
   tag: "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon";
@@ -515,6 +518,26 @@ const ICON_PATHS: Record<PfIconName, IconNodeSpec[]> = {
         d: "M5 17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24Z",
       },
     },
+  ],
+  inbox: [
+    {
+      tag: "polyline",
+      attrs: { points: "22 12 16 12 14 15 10 15 8 12 2 12" },
+    },
+    {
+      tag: "path",
+      attrs: {
+        d: "M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z",
+      },
+    },
+  ],
+  "chevrons-up-down": [
+    { tag: "path", attrs: { d: "m7 15 5 5 5-5" } },
+    { tag: "path", attrs: { d: "m7 9 5-5 5 5" } },
+  ],
+  "chevrons-down-up": [
+    { tag: "path", attrs: { d: "m7 20 5-5 5 5" } },
+    { tag: "path", attrs: { d: "m7 4 5 5 5-5" } },
   ],
 };
 

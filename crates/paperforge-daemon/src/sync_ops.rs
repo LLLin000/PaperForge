@@ -540,7 +540,7 @@ pub(crate) fn resolve_lit_dir_rel(vault: &Path) -> String {
         .unwrap_or_else(|| "Resources/Literature".to_string())
 }
 
-/// Create `<vault>/<base_dir>/Literature Hub.base` (default `<vault>/Bases/Literature Hub.base`)
+/// Create `<vault>/<base_dir>/PaperForge Hub.base` (default `<vault>/Bases/PaperForge Hub.base`)
 /// with the canonical Obsidian Bases YAML schema ONLY if it does not already exist.
 /// Atomic write; never overwrites user customizations.
 pub(crate) fn ensure_literature_hub_base(vault: &Path, lit_dir_rel: &str) -> Result<bool, String> {
@@ -553,7 +553,7 @@ pub(crate) fn ensure_literature_hub_base(vault: &Path, lit_dir_rel: &str) -> Res
                 .map(PathBuf::from)
         })
         .unwrap_or_else(|| vault.join("Bases"));
-    let hub_path = base_dir.join("Literature Hub.base");
+    let hub_path = base_dir.join("PaperForge Hub.base");
     if hub_path.exists() {
         return Ok(false);
     }
@@ -579,6 +579,7 @@ properties:\n\
   first_author:\n    displayName: \"第一作者\"\n\
   journal:\n    displayName: \"期刊\"\n\
   impact_factor:\n    displayName: \"IF\"\n\
+  projects:\n    displayName: \"项目归属\"\n\
   domain:\n    displayName: \"领域\"\n\
   has_pdf:\n    displayName: \"附件\"\n\
   do_ocr:\n    displayName: \"OCR\"\n\
@@ -597,11 +598,12 @@ views:\n\
       - year\n\
       - journal\n\
       - impact_factor\n\
+      - projects\n\
       - domain\n\
       - ocr_status\n"
     );
     atomic_write_bytes(&hub_path, content.as_bytes())
-        .map_err(|e| format!("Failed to write Literature Hub.base: {e}"))?;
+        .map_err(|e| format!("Failed to write PaperForge Hub.base: {e}"))?;
     Ok(true)
 }
 
@@ -1609,7 +1611,6 @@ pub fn try_handle_sync_cli(
 
     let lit_dir_rel = resolve_lit_dir_rel(vault);
     let _ = ensure_literature_hub_base(vault, &lit_dir_rel);
-    let _ = crate::org_ops::ensure_managed_inbox_base(vault, &lit_dir_rel, &inbox_state);
     let _ = ensure_canonical_v2_manifest_if_fresh(vault);
 
     let key_refs: Vec<&str> = changed_keys.iter().map(String::as_str).collect();
@@ -2581,9 +2582,9 @@ mod tests {
             try_handle_sync_cli(&vault, &["sync".into(), "--json".into()], false).unwrap();
         assert_eq!(rc, 0, "stderr={err} stdout={out}");
 
-        // G-P0-1: Bases/Literature Hub.base created with canonical schema.
-        let hub_path = vault.join("Bases").join("Literature Hub.base");
-        assert!(hub_path.is_file(), "Literature Hub.base must be created on sync");
+        // G-P0-1: Bases/PaperForge Hub.base created with canonical schema.
+        let hub_path = vault.join("Bases").join("PaperForge Hub.base");
+        assert!(hub_path.is_file(), "PaperForge Hub.base must be created on sync");
         let base_yaml = fs::read_to_string(&hub_path).unwrap();
         assert!(base_yaml.starts_with("# paperforge-base-schema: 2\n"));
         assert!(base_yaml.contains("file.inFolder(\"Resources/Literature\")"));
@@ -2595,6 +2596,7 @@ mod tests {
             "- year",
             "- journal",
             "- impact_factor",
+            "- projects",
             "- domain",
             "- ocr_status",
         ] {
@@ -2754,15 +2756,14 @@ mod tests {
         assert_eq!(move1["pdf_path"], ".paperforge/fetched-pdfs/MOVE01.pdf");
         assert_eq!(move1["zotero_out_of_scope"], false);
 
-        // Bases/pf-inbox.base created automatically with managed marker and never clobbered on custom edit.
+        // Unified single-Base design: PaperForge Hub.base serves all views including Inbox without redundant pf-inbox.base.
+        let hub_base_path = vault.join("Bases").join("PaperForge Hub.base");
+        assert!(hub_base_path.is_file(), "Bases/PaperForge Hub.base must be created on sync");
         let inbox_base_path = vault.join("Bases").join("pf-inbox.base");
-        assert!(inbox_base_path.is_file(), "Bases/pf-inbox.base must be created on sync");
-        let inbox_yaml = fs::read_to_string(&inbox_base_path).unwrap();
-        assert!(inbox_yaml.contains("# paperforge-base-schema: 2"));
-        assert!(inbox_yaml.contains(crate::org_ops::PF_INBOX_MANAGED_MARKER));
-        assert!(inbox_yaml.contains("# paperforge-base-view: inbox"));
-        assert!(inbox_yaml.contains("name: \"pf-inbox\""));
-        fs::write(&inbox_base_path, "# custom inbox\n").unwrap();
+        assert!(
+            !inbox_base_path.exists(),
+            "single unified Base design must not create redundant Bases/pf-inbox.base"
+        );
 
         // Now move MOVE01 out of Radiology into unselected "神经外科", and trash DEL01!
         {
@@ -2780,7 +2781,7 @@ mod tests {
         let (rc2, out2, err2) =
             try_handle_sync_cli(&vault, &["sync".into(), "--json".into()], false).unwrap();
         assert_eq!(rc2, 0, "stderr={err2} stdout={out2}");
-        assert_eq!(fs::read_to_string(&inbox_base_path).unwrap(), "# custom inbox\n");
+        assert!(!inbox_base_path.exists());
 
         let idx2: Value = serde_json::from_str(
             &fs::read_to_string(vault.join(".paperforge/indexes/formal-library.json")).unwrap(),

@@ -943,7 +943,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       brand.createSpan({ cls: "pf-set-brand-name", text: "PaperForge" });
       brand.createSpan({
         cls: "pf-set-brand-ver",
-        text: `v${this.plugin?.manifest?.version ?? "2.1.12"}`,
+        text: `v${this.plugin?.manifest?.version ?? "2.1.13"}`,
       });
       containerEl.createEl("p", {
         cls: "pf-set-note",
@@ -1024,7 +1024,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     );
     const v21Host: V21SettingsHost = {
       isZh,
-      version: this.plugin.manifest?.version ?? "2.1.12",
+      version: this.plugin.manifest?.version ?? "2.1.13",
       settings: this.plugin.settings,
       getClient: () => {
         try {
@@ -8744,7 +8744,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     if (!caps?.daemon?.available) return false;
     const isZh = getActiveLang(this.app) === "zh";
     const ver =
-      caps.daemon.version || this.plugin.manifest?.version || "2.1.12";
+      caps.daemon.version || this.plugin.manifest?.version || "2.1.13";
     const now = new Date().toISOString();
     const zoteroDir = (this.plugin.settings.zotero_data_dir || "").trim();
     const snapRows = (
@@ -9414,10 +9414,69 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       nativeEngineReady: nativeReady,
     });
 
-    if (manifestStateForDecision?.legacy_conflicts_preserved) {
-      cc.createEl("p", {
-        cls: "pf-setup-warn",
-        text: t("legacy_conflict_notice"),
+    const dismissedLegacyNotice = Boolean(
+      (this.plugin.settings as unknown as Record<string, unknown>)
+        ?.dismissed_legacy_conflicts_notice
+    );
+    if (
+      manifestStateForDecision?.legacy_conflicts_preserved &&
+      !dismissedLegacyNotice
+    ) {
+      const isZhNotice = getActiveLang(this.app) === "zh";
+      const banner = cc.createDiv({
+        cls: "pf-legacy-conflict-banner",
+        attr: { "data-pf-testid": "legacy-conflict-banner" },
+      });
+      banner.createEl("span", {
+        cls: "pf-legacy-conflict-text",
+        text: isZhNotice
+          ? "历史版本迁移留下的旧版 OCR 目录备份已安全保留在 .paperforge/backups/legacy-conflicts/，不影响当前使用。"
+          : "Legacy OCR backup from an earlier migration is safely kept in .paperforge/backups/legacy-conflicts/ (no impact on current usage).",
+      });
+      const actions = banner.createDiv({ cls: "pf-legacy-conflict-actions" });
+      const openDirBtn = actions.createEl("button", {
+        cls: "pf-set-btn is-ghost",
+        text: isZhNotice ? "打开目录" : "Open Folder",
+        attr: { type: "button" },
+      });
+      openDirBtn.addEventListener("click", () => {
+        const vb =
+          (
+            this.app.vault.adapter as unknown as {
+              basePath?: string;
+            }
+          )?.basePath || "";
+        if (vb) {
+          const target = path.join(
+            vb,
+            ".paperforge",
+            "backups",
+            "legacy-conflicts"
+          );
+          try {
+            const electron = require("electron") as {
+              shell?: { openPath?: (p: string) => Promise<string> };
+            };
+            void electron?.shell?.openPath?.(target);
+          } catch {
+            // Non-Electron test environment
+          }
+        }
+      });
+      const dismissBtn = actions.createEl("button", {
+        cls: "pf-set-btn is-ghost",
+        text: isZhNotice ? "已核对，不再提示" : "Dismiss",
+        attr: {
+          type: "button",
+          "data-pf-testid": "dismiss-legacy-conflict-btn",
+        },
+      });
+      dismissBtn.addEventListener("click", () => {
+        (this.plugin.settings as unknown as Record<string, unknown>)[
+          "dismissed_legacy_conflicts_notice"
+        ] = true;
+        void this.plugin.saveSettings();
+        banner.remove();
       });
     }
     const summaryEl = cc.createEl("div", {

@@ -123,7 +123,7 @@ export const COMPANION_BINARY_SPECS: Readonly<
   "paperforge-fetch": {
     name: "paperforge-fetch",
     repo: "LLLin000/paperforge-fetch",
-    defaultTag: "v0.1.5",
+    defaultTag: "v0.1.6",
     assetPrefix: "paperforge-fetch",
     stableFilenameBase: "paperforge-fetch",
     metaFilename: ".fetch-meta.json",

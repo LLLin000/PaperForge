@@ -6915,7 +6915,8 @@ export default class PaperForgePlugin extends Plugin {
       /[\\/]+$/,
       ""
     );
-    const preferredPath = baseDir ? `${baseDir}/Literature Hub.base` : "";
+    const preferredPath = baseDir ? `${baseDir}/PaperForge Hub.base` : "";
+    const legacyPath = baseDir ? `${baseDir}/Literature Hub.base` : "";
     const openResolvedFile = async (file: TFile): Promise<boolean> => {
       if (typeof this.app.workspace?.getLeaf === "function") {
         const leaf = this.app.workspace.getLeaf(false);
@@ -6930,12 +6931,13 @@ export default class PaperForgePlugin extends Plugin {
       emitFocusFilter();
       return true;
     };
+    const vaultFiles = this.app.vault.getFiles?.();
     const targetFile =
       (preferredPath &&
         this.app.vault.getAbstractFileByPath?.(preferredPath)) ||
-      this.app.vault
-        .getFiles?.()
-        ?.find((f) => f.name === "Literature Hub.base") ||
+      vaultFiles?.find((f) => f.name === "PaperForge Hub.base") ||
+      (legacyPath && this.app.vault.getAbstractFileByPath?.(legacyPath)) ||
+      vaultFiles?.find((f) => f.name === "Literature Hub.base") ||
       null;
     if (targetFile) {
       if ("extension" in targetFile) {
@@ -6953,13 +6955,18 @@ export default class PaperForgePlugin extends Plugin {
           emitFocusFilter();
           return;
         }
+        if (legacyPath && (await this.app.vault.adapter.exists(legacyPath))) {
+          await this.app.workspace.openLinkText(legacyPath, "");
+          emitFocusFilter();
+          return;
+        }
       } catch {
         // Fall through to fallback creation / dashboard
       }
     }
 
-    // G-P0-1: Fallback creation of Bases/Literature Hub.base when synced notes
-    // or paperforge.json exist, so users are never locked out of Literature Base.
+    // G-P0-1: Fallback creation of Bases/PaperForge Hub.base when synced notes
+    // or paperforge.json exist, so users are never locked out of PaperForge Hub.
     if (preferredPath) {
       const cleanSeg = (v?: string) =>
         (v || "")
@@ -7050,6 +7057,10 @@ export default class PaperForgePlugin extends Plugin {
           "    displayName: 第一作者",
           "  journal:",
           "    displayName: 期刊",
+          "  impact_factor:",
+          "    displayName: IF",
+          "  projects:",
+          "    displayName: 项目归属",
           "  has_pdf:",
           "    displayName: PDF",
           "  ocr_status:",
@@ -7062,6 +7073,8 @@ export default class PaperForgePlugin extends Plugin {
           "      - first_author",
           "      - year",
           "      - journal",
+          "      - impact_factor",
+          "      - projects",
           "      - ocr_status",
           "",
         ].join("\n");
@@ -7108,168 +7121,9 @@ export default class PaperForgePlugin extends Plugin {
     PaperForgeStatusView.open(this as any);
   }
 
-  /** Open managed Inbox Base (`Bases/pf-inbox.base` or escalated `Bases/PF-INBOX.base`), auto-creating with `__pf_managed_inbox_v1__` marker if absent. */
+  /** Open the unified Literature Hub Base focused directly on the managed Inbox (`pf-inbox`) view. */
   async openInboxBase(): Promise<void> {
-    const vaultBase =
-      (this.app.vault.adapter as unknown as { basePath?: string })?.basePath ??
-      "";
-    const pathCfg = vaultBase ? readPathConfig(vaultBase) : null;
-    const cfgBase = pathCfg?.base_dir || "";
-    const baseDir = (cfgBase || this.settings.base_dir || "Bases").replace(
-      /[\\/]+$/,
-      ""
-    );
-    const inboxState = this._baseSnapshotCache?.inbox_state;
-    const managedRel =
-      inboxState?.base_rel_path?.trim() ||
-      this._baseSnapshotCache?.inbox_base_path?.trim() ||
-      "";
-    const preferredPath =
-      managedRel || (baseDir ? `${baseDir}/pf-inbox.base` : "");
-    const inboxViewName =
-      inboxState?.zotero_name?.trim() ||
-      this._baseSnapshotCache?.inbox_collection?.trim() ||
-      "pf-inbox";
-    const openResolvedFile = async (file: TFile): Promise<boolean> => {
-      if (typeof this.app.workspace?.getLeaf === "function") {
-        const leaf = this.app.workspace.getLeaf(false);
-        if (typeof leaf?.openFile === "function") {
-          await leaf.openFile(file);
-          this._syncFloatingOrb(undefined, undefined, leaf);
-          return true;
-        }
-      }
-      await this.app.workspace.openLinkText(file.path, "");
-      return true;
-    };
-    const targetFile =
-      (preferredPath &&
-        this.app.vault.getAbstractFileByPath?.(preferredPath)) ||
-      this.app.vault
-        .getFiles?.()
-        ?.find((f) => /^(?:pf-inbox(?:-\d+)?|inbox)\.base$/i.test(f.name)) ||
-      null;
-    if (targetFile) {
-      if ("extension" in targetFile) {
-        await openResolvedFile(targetFile as TFile);
-        return;
-      }
-      await this.app.workspace.openLinkText(targetFile.path, "");
-      return;
-    }
-    if (preferredPath && typeof this.app.vault.adapter?.exists === "function") {
-      try {
-        if (await this.app.vault.adapter.exists(preferredPath)) {
-          await this.app.workspace.openLinkText(preferredPath, "");
-          return;
-        }
-      } catch {
-        // Fall through to canonical creation
-      }
-    }
-    if (preferredPath) {
-      const cleanSeg = (v?: string) =>
-        (v || "")
-          .trim()
-          .replace(/\\/g, "/")
-          .replace(/^\/+|\/+$/g, "");
-      const resDir = cleanSeg(
-        pathCfg?.resources_dir || this.settings.resources_dir || "Resources"
-      );
-      const litDir = cleanSeg(
-        pathCfg?.literature_dir || this.settings.literature_dir || "Literature"
-      );
-      let litFolder =
-        !resDir || litDir.includes("/")
-          ? litDir || "Resources/Literature"
-          : `${resDir}/${litDir || "Literature"}`;
-      if (
-        vaultBase &&
-        litDir &&
-        !fs.existsSync(path.join(vaultBase, litFolder)) &&
-        fs.existsSync(path.join(vaultBase, litDir))
-      ) {
-        litFolder = litDir;
-      }
-      const escapedFolder = litFolder.replace(/\\/g, "/").replace(/"/g, '\\"');
-      const escapedViewName = inboxViewName.replace(/"/g, '\\"');
-      const canonicalInboxYaml = [
-        "# paperforge-base-schema: 2",
-        "# paperforge-managed: __pf_managed_inbox_v1__",
-        "# paperforge-base-view: inbox",
-        "# paperforge-inbox-slot: pf_inbox",
-        "filters:",
-        "  and:",
-        `    - file.inFolder("${escapedFolder}")`,
-        '    - file.ext == "md"',
-        '    - "!zotero_key.isEmpty()"',
-        "properties:",
-        "  zotero_key:",
-        "    displayName: Zotero Key",
-        "  title:",
-        "    displayName: 标题",
-        "  projects:",
-        "    displayName: 项目归属",
-        "  year:",
-        "    displayName: 年份",
-        "  first_author:",
-        "    displayName: 第一作者",
-        "  journal:",
-        "    displayName: 期刊",
-        "  has_pdf:",
-        "    displayName: PDF",
-        "  ocr_status:",
-        "    displayName: 状态",
-        "views:",
-        "  - type: paperforge-table",
-        `    name: "${escapedViewName}"`,
-        "    order:",
-        "      - title",
-        "      - projects",
-        "      - first_author",
-        "      - year",
-        "      - journal",
-        "      - ocr_status",
-        "",
-      ].join("\n");
-
-      try {
-        if (typeof this.app.vault.createFolder === "function") {
-          await this.app.vault.createFolder(baseDir).catch(() => undefined);
-        }
-        if (typeof this.app.vault.create === "function") {
-          const created = await this.app.vault.create(
-            preferredPath,
-            canonicalInboxYaml
-          );
-          if (created && "extension" in created) {
-            await openResolvedFile(created as TFile);
-            return;
-          }
-        } else if (typeof this.app.vault.adapter?.write === "function") {
-          const adapterAny = this.app.vault.adapter as unknown as {
-            mkdir?: (p: string) => Promise<void>;
-            write: (p: string, data: string) => Promise<void>;
-          };
-          await adapterAny.mkdir?.(baseDir).catch(() => undefined);
-          await adapterAny.write(preferredPath, canonicalInboxYaml);
-        } else if (vaultBase) {
-          const absBaseFile = path.join(vaultBase, preferredPath);
-          fs.mkdirSync(path.dirname(absBaseFile), { recursive: true });
-          fs.writeFileSync(absBaseFile, canonicalInboxYaml, "utf8");
-        }
-        await this.app.workspace.openLinkText(preferredPath, "");
-        return;
-      } catch {
-        const existing =
-          this.app.vault.getAbstractFileByPath?.(preferredPath) ?? null;
-        if (existing && "extension" in existing) {
-          await openResolvedFile(existing as TFile);
-          return;
-        }
-      }
-    }
-    await this.openLiteratureBase();
+    await this.openLiteratureBase({ filter: "inbox" });
   }
 
   private _startStateSeqWatcher(vaultBase: string): void {

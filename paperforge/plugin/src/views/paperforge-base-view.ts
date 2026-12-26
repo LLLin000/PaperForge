@@ -38,7 +38,7 @@ export interface BaseFilterState {
   hasPdfOnly?: boolean;
   hasAnnotations?: boolean;
   orgFolderId?: string;
-  smartView?: "all" | "uncategorized" | "missing_pdf";
+  smartView?: "all" | "inbox" | "uncategorized" | "missing_pdf";
 }
 
 export interface PaperForgeBasesHost {
@@ -709,7 +709,7 @@ const FIXED_COL_WIDTHS: Record<string, string> = {
   first_author: "108px",
   year: "58px",
   impact_factor: "136px",
-  projects: "128px",
+  projects: "144px",
   annotations: "112px",
   ocr_status: "110px",
   has_pdf: "52px",
@@ -891,6 +891,11 @@ export class PaperForgeBasesView extends RuntimeBasesView {
   private _orgLoading = false;
   private _collapsedOrgFolders = new Set<string>();
   private _collapsedZoteroNodes = new Set<string>();
+  private _zoteroAutoCollapsedInit = false;
+  private _projectsCardCollapsed = false;
+  private _zoteroCardCollapsed = false;
+  private _projectsScrollTop = 0;
+  private _zoteroScrollTop = 0;
   private _inlineFolderAction:
     | { kind: "create"; parentId: string | null }
     | { kind: "rename"; folderId: string; currentName: string }
@@ -1108,6 +1113,31 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     return false;
   }
 
+  private _getManagedInboxPoolName(row?: BasePaperRowDto): string {
+    const snapshot = this.plugin.getBaseSnapshotCache?.();
+    return String(
+      snapshot?.inbox_state?.zotero_name ||
+        row?.inbox_collection ||
+        snapshot?.inbox_collection ||
+        "pf-inbox"
+    ).trim();
+  }
+
+  private _isPaperInManagedInbox(row: BasePaperRowDto): boolean {
+    const inboxPool = this._getManagedInboxPoolName(row);
+    const cols = Array.isArray(row.collections) ? row.collections : [];
+    if (
+      inboxPool &&
+      cols.some((c) => {
+        const clean = String(c || "").trim();
+        return clean === inboxPool || clean.startsWith(`${inboxPool}/`);
+      })
+    ) {
+      return true;
+    }
+    return row.zotero_out_of_scope === true;
+  }
+
   private _isPaperUncategorized(row: BasePaperRowDto): boolean {
     if (this._folderIdsForPaper(row).length > 0) return false;
     if (Array.isArray(row.projects) && row.projects.length > 0) return false;
@@ -1189,7 +1219,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
         if (!isInbox) return;
         const cur = this._getFilters();
         if (!cur.orgFolderId && !cur.collection && !cur.smartView) {
-          this._localFilters = { ...cur, smartView: "uncategorized" };
+          this._localFilters = { ...cur, smartView: "inbox" };
           this.plugin.setBaseFilters?.(this._filterKey(), this._localFilters);
           this._sidebarSig = "";
           this._scheduleRender();
@@ -1210,7 +1240,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       !next.smartView &&
       this._isInboxBaseFileSync()
     ) {
-      next.smartView = "uncategorized";
+      next.smartView = "inbox";
     }
     this._localFilters = next;
     return this._localFilters;
@@ -1278,6 +1308,9 @@ export class PaperForgeBasesView extends RuntimeBasesView {
 
   private _matchesFilters(row: BasePaperRowDto, f: BaseFilterState): boolean {
     if (f.orgFolderId && !this._isPaperInFolder(row, f.orgFolderId)) {
+      return false;
+    }
+    if (f.smartView === "inbox" && !this._isPaperInManagedInbox(row)) {
       return false;
     }
     if (f.smartView === "uncategorized" && !this._isPaperUncategorized(row)) {
@@ -1436,7 +1469,13 @@ export class PaperForgeBasesView extends RuntimeBasesView {
               orgFolderId: "",
               collection: "",
             });
-          } else if (p.filter === "inbox" || p.filter === "uncategorized") {
+          } else if (p.filter === "inbox") {
+            this._updateFilters({
+              smartView: "inbox",
+              orgFolderId: "",
+              collection: "",
+            });
+          } else if (p.filter === "uncategorized") {
             this._updateFilters({
               smartView: "uncategorized",
               orgFolderId: "",
@@ -1860,6 +1899,26 @@ export class PaperForgeBasesView extends RuntimeBasesView {
         });
 
     if (
+      !filtered.some(
+        (id) => String(id).replace(/^(note|file|formula)\./, "") === "projects"
+      )
+    ) {
+      const insertIdx = filtered.findIndex((id) => {
+        const clean = String(id).replace(/^(note|file|formula)\./, "");
+        return clean === "annotations" || clean === "ocr_status";
+      });
+      if (insertIdx >= 0) {
+        filtered.splice(
+          insertIdx,
+          0,
+          "note.projects" as obsidian.BasesPropertyId
+        );
+      } else {
+        filtered.push("note.projects" as obsidian.BasesPropertyId);
+      }
+    }
+
+    if (
       showAnnotations &&
       !filtered.some(
         (id) =>
@@ -1893,7 +1952,10 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       seenKey.add(clean);
       const cfgName = this.config?.getDisplayName?.(propId)?.trim() ?? "";
       const hasExplicitAlias =
-        cfgName.length > 0 && cfgName !== clean && cfgName !== str;
+        cfgName.length > 0 &&
+        cfgName !== clean &&
+        cfgName !== str &&
+        !(str === "file.name" && cfgName.toLowerCase() === "name");
       const display = hasExplicitAlias
         ? cfgName
         : defaultColumnLabel(str, isZh) ||
@@ -2231,8 +2293,11 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       const parts = filters.collection.split("/").filter(Boolean);
       parentText = parts.length > 1 ? parts.slice(0, -1).join(" / ") : "Zotero";
       currentText = parts[parts.length - 1] || filters.collection;
+    } else if (filters.smartView === "inbox") {
+      const inboxPool = this._getManagedInboxPoolName();
+      currentText = isZh ? `收件箱 (${inboxPool})` : `Inbox (${inboxPool})`;
     } else if (filters.smartView === "uncategorized") {
-      currentText = isZh ? "收件箱 (Inbox)" : "Inbox";
+      currentText = isZh ? "未归入项目" : "Unassigned";
     } else if (filters.smartView === "missing_pdf") {
       currentText = isZh ? "缺少 PDF" : "Missing PDF";
     }
@@ -2923,9 +2988,23 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     if (!host) return;
     host.classList.toggle("is-collapsed", this._sidebarCollapsed);
 
+    // Always snapshot independent scroll positions BEFORE any DOM rebuild!
+    const prevProjScroll = host.querySelector(
+      ".pf-org-projects-scroll"
+    ) as HTMLElement | null;
+    if (prevProjScroll) this._projectsScrollTop = prevProjScroll.scrollTop;
+    const prevZotScroll = host.querySelector(
+      ".pf-org-zotero-scroll"
+    ) as HTMLElement | null;
+    if (prevZotScroll) this._zoteroScrollTop = prevZotScroll.scrollTop;
+
     const isZh = getActiveLang(this.app ?? this.plugin.app) === "zh";
     const folders = this._orgTree?.folders ?? [];
     const totalCount = rawItems.length;
+    const inboxPool = this._getManagedInboxPoolName();
+    const inboxCount = rawItems.filter((it) =>
+      this._isPaperInManagedInbox(it.row)
+    ).length;
     const missingPdfCount = rawItems.filter((it) => !it.row.has_pdf).length;
     const uncategorizedCount = rawItems.filter((it) =>
       this._isPaperUncategorized(it.row)
@@ -2947,14 +3026,42 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       }
     }
 
+    // Build parent-child lookup for Zotero tree so we know expandable parents
+    const allZotPaths = Array.from(zoteroSet.keys()).sort();
+    const zotKids = new Map<string, string[]>();
+    for (const p of allZotPaths) {
+      const idx = p.lastIndexOf("/");
+      const parent = idx >= 0 ? p.slice(0, idx) : "";
+      if (!zotKids.has(parent)) zotKids.set(parent, []);
+      zotKids.get(parent)!.push(p);
+    }
+    const zotExpandableParents = allZotPaths.filter(
+      (p) => (zotKids.get(p)?.length ?? 0) > 0
+    );
+    // On first load with large Zotero trees, collapse nested parents so top-level roots stay crisp.
+    if (!this._zoteroAutoCollapsedInit && zotExpandableParents.length > 0) {
+      this._zoteroAutoCollapsedInit = true;
+      if (allZotPaths.length > 8) {
+        for (const p of zotExpandableParents) {
+          if (p.includes("/")) {
+            this._collapsedZoteroNodes.add(p);
+          }
+        }
+      }
+    }
+
     const sig = [
       isZh ? "zh" : "en",
       totalCount,
+      inboxPool,
+      inboxCount,
       missingPdfCount,
       uncategorizedCount,
       filters.orgFolderId || "",
       filters.collection || "",
       filters.smartView || "all",
+      this._projectsCardCollapsed ? "p0" : "p1",
+      this._zoteroCardCollapsed ? "z0" : "z1",
       folders.map((f) => `${f.id}:${f.name}:${f.count}`).join(","),
       Array.from(zoteroSet.entries())
         .map(([k, s]) => `${k}:${s.size}`)
@@ -2968,271 +3075,35 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     this._sidebarSig = sig;
     host.textContent = "";
 
-    // Header
+    // Top minimal header
     const head = mkEl(host, "div", { cls: "pf-org-sidebar-header" });
     const titleWrap = mkEl(head, "div", { cls: "pf-org-sidebar-title" });
     const titleIco = mkEl(titleWrap, "span");
-    setPfIcon(titleIco, "book-open", 15);
+    setPfIcon(titleIco, "book-open", 14);
     mkEl(titleWrap, "span", { text: isZh ? "文献整理" : "Organizer" });
     const collapseBtn = createPfIconBtn(head, {
       icon: "panel-left",
       label: isZh ? "收起侧栏" : "Collapse Sidebar",
-      size: 15,
+      size: 14,
+      cls: "pf-org-card-action",
       testid: "org-sidebar-collapse",
     });
     collapseBtn.addEventListener("click", () =>
       this._setSidebarCollapsed(true)
     );
 
-    const scroll = mkEl(host, "div", { cls: "pf-org-sidebar-scroll" });
+    const cardsStack = mkEl(host, "div", { cls: "pf-org-cards-stack" });
 
-    // Section 1: 项目文件树
-    const projSec = mkEl(scroll, "section", { cls: "pf-org-section" });
-    const projHead = mkEl(projSec, "div", { cls: "pf-org-section-head" });
-    mkEl(projHead, "span", {
-      cls: "pf-org-section-label",
-      text: isZh ? "项目文件树" : "Project Tree",
+    // Card 0: Quick Smart Views (pinned top floating card: All / Inbox (pf-inbox) / Unassigned / Missing PDF)
+    const viewsCard = mkEl(cardsStack, "section", {
+      cls: "pf-org-card pf-org-card--views",
+      attr: { "data-pf-testid": "org-card-views" },
     });
-    const addFolderBtn = createPfIconBtn(projHead, {
-      icon: "plus",
-      label: isZh ? "新建项目文件夹" : "New Project Folder",
-      size: 13,
-      testid: "org-create-folder-btn",
-    });
-    addFolderBtn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      this._inlineFolderAction = { kind: "create", parentId: null };
-      this._sidebarSig = "";
-      this._renderSidebar(this._lastRawItems, this._getFilters());
-    });
-
-    const childrenByParent = new Map<string | null, OrgFolderDto[]>();
-    for (const f of folders) {
-      const pid = f.parent_id || null;
-      if (!childrenByParent.has(pid)) childrenByParent.set(pid, []);
-      childrenByParent.get(pid)!.push(f);
-    }
-    for (const list of childrenByParent.values()) {
-      list.sort(
-        (a, b) => a.sort_order - b.sort_order || a.name.localeCompare(b.name)
-      );
-    }
-
-    const folderCount = (f: OrgFolderDto): number => {
-      if (rawItems.length > 0 && this._orgTree) {
-        const ids = this._descendantFolderIds(f.id);
-        let cnt = 0;
-        for (const it of rawItems) {
-          const assigned = this._folderIdsForPaper(it.row);
-          if (assigned.some((x) => ids.has(x))) cnt += 1;
-        }
-        return cnt;
-      }
-      return f.count ?? 0;
-    };
-
-    const renderOrgNodes = (parentId: string | null, depth: number) => {
-      const list = childrenByParent.get(parentId) ?? [];
-      for (const f of list) {
-        if (
-          this._inlineFolderAction?.kind === "rename" &&
-          this._inlineFolderAction.folderId === f.id
-        ) {
-          this._renderInlineFolderInput(
-            projSec,
-            isZh ? "输入新名称…" : "Folder name…",
-            this._inlineFolderAction.currentName,
-            (val) => void this._renameOrgFolder(f.id, val)
-          );
-          continue;
-        }
-        const kids = childrenByParent.get(f.id) ?? [];
-        const hasKids = kids.length > 0;
-        const collapsed = this._collapsedOrgFolders.has(f.id);
-        const cnt = folderCount(f);
-        const active = filters.orgFolderId === f.id;
-        const rowEl = mkEl(projSec, "div", {
-          cls: `pf-org-tree-row${active ? " is-active" : ""}${cnt === 0 ? " is-empty" : ""}`,
-          attr: {
-            "data-pf-org-folder": f.id,
-            "data-pf-testid": `org-folder-${f.id}`,
-          },
-        });
-        rowEl.style.paddingLeft = `${6 + depth * 14}px`;
-
-        if (hasKids) {
-          const chev = mkEl(rowEl, "button", {
-            cls: "pf-org-tree-chev",
-            attr: { type: "button", "aria-label": "toggle" },
-          });
-          setPfIcon(chev, collapsed ? "chevron-right" : "chevron-down", 12);
-          chev.addEventListener("click", (e) => {
-            e.stopPropagation();
-            if (collapsed) this._collapsedOrgFolders.delete(f.id);
-            else this._collapsedOrgFolders.add(f.id);
-            this._sidebarSig = "";
-            this._renderSidebar(this._lastRawItems, this._getFilters());
-          });
-        } else {
-          mkEl(rowEl, "span", { cls: "pf-org-tree-dot" });
-        }
-
-        mkEl(rowEl, "span", {
-          cls: "pf-org-tree-label",
-          text: f.name,
-          attr: { title: f.path || f.name },
-        });
-        mkEl(rowEl, "span", {
-          cls: "pf-org-tree-count pf-tnum",
-          text: String(cnt),
-        });
-
-        const moreBtn = createPfIconBtn(rowEl, {
-          icon: "more-horizontal",
-          label: isZh ? "文件夹操作" : "Folder Actions",
-          size: 12,
-          cls: "pf-org-tree-more",
-          testid: `org-folder-more-${f.id}`,
-        });
-        moreBtn.addEventListener("click", (e) => {
-          e.stopPropagation();
-          this._openFolderMenu(e, f);
-        });
-
-        rowEl.addEventListener("click", () => {
-          const isCur = this._getFilters().orgFolderId === f.id;
-          this._updateFilters({
-            orgFolderId: isCur ? "" : f.id,
-            collection: "",
-            smartView: "all",
-          });
-        });
-        rowEl.addEventListener("contextmenu", (e) =>
-          this._openFolderMenu(e, f)
-        );
-
-        if (!collapsed) {
-          renderOrgNodes(f.id, depth + 1);
-          if (
-            this._inlineFolderAction?.kind === "create" &&
-            this._inlineFolderAction.parentId === f.id
-          ) {
-            this._renderInlineFolderInput(
-              projSec,
-              isZh ? "子文件夹名称…" : "Subfolder name…",
-              "",
-              (val) => void this._createOrgFolder(val, f.id)
-            );
-          }
-        }
-      }
-    };
-
-    renderOrgNodes(null, 0);
-    if (
-      this._inlineFolderAction?.kind === "create" &&
-      this._inlineFolderAction.parentId === null
-    ) {
-      this._renderInlineFolderInput(
-        projSec,
-        isZh ? "新建项目文件夹…" : "New project folder…",
-        "",
-        (val) => void this._createOrgFolder(val, null)
-      );
-    }
-
-    const fmNote = mkEl(projSec, "div", { cls: "pf-org-frontmatter-note" });
-    const fmIco = mkEl(fmNote, "span");
-    setPfIcon(fmIco, "file-text", 12);
-    mkEl(fmNote, "span", {
-      text: isZh ? "同步至笔记属性，即时生效" : "Synced to note properties",
-    });
-
-    // Section 2: Zotero 集合 [只读]
-    if (zoteroSet.size > 0) {
-      mkEl(scroll, "div", { cls: "pf-org-divider" });
-      const zotSec = mkEl(scroll, "section", { cls: "pf-org-section" });
-      const zotHead = mkEl(zotSec, "div", { cls: "pf-org-section-head" });
-      const labelWrap = mkEl(zotHead, "div", {
-        cls: "pf-org-section-label-wrap",
-      });
-      mkEl(labelWrap, "span", {
-        cls: "pf-org-section-label",
-        text: isZh ? "Zotero 集合" : "Zotero Collections",
-      });
-      mkEl(labelWrap, "span", {
-        cls: "pf-org-readonly-badge",
-        text: isZh ? "只读" : "Read-only",
-      });
-
-      const allPaths = Array.from(zoteroSet.keys()).sort();
-      const zotKids = new Map<string, string[]>();
-      for (const p of allPaths) {
-        const idx = p.lastIndexOf("/");
-        const parent = idx >= 0 ? p.slice(0, idx) : "";
-        if (!zotKids.has(parent)) zotKids.set(parent, []);
-        zotKids.get(parent)!.push(p);
-      }
-
-      const renderZotNodes = (parent: string, depth: number) => {
-        for (const fullPath of zotKids.get(parent) ?? []) {
-          const kids = zotKids.get(fullPath) ?? [];
-          const collapsed = this._collapsedZoteroNodes.has(fullPath);
-          const name = fullPath.split("/").pop() || fullPath;
-          const cnt = zoteroSet.get(fullPath)?.size ?? 0;
-          const active = filters.collection === fullPath;
-          const rowEl = mkEl(zotSec, "div", {
-            cls: `pf-org-tree-row${active ? " is-active" : ""}`,
-            attr: { "data-pf-zotero-col": fullPath },
-          });
-          rowEl.style.paddingLeft = `${6 + depth * 14}px`;
-          if (kids.length > 0) {
-            const chev = mkEl(rowEl, "button", {
-              cls: "pf-org-tree-chev",
-              attr: { type: "button", "aria-label": "toggle" },
-            });
-            setPfIcon(chev, collapsed ? "chevron-right" : "chevron-down", 12);
-            chev.addEventListener("click", (e) => {
-              e.stopPropagation();
-              if (collapsed) this._collapsedZoteroNodes.delete(fullPath);
-              else this._collapsedZoteroNodes.add(fullPath);
-              this._sidebarSig = "";
-              this._renderSidebar(this._lastRawItems, this._getFilters());
-            });
-          } else {
-            const fIco = mkEl(rowEl, "span", { cls: "pf-org-tree-chev" });
-            setPfIcon(fIco, "folder", 12);
-          }
-          mkEl(rowEl, "span", {
-            cls: "pf-org-tree-label",
-            text: name,
-            attr: { title: fullPath },
-          });
-          mkEl(rowEl, "span", {
-            cls: "pf-org-tree-count pf-tnum",
-            text: String(cnt),
-          });
-          rowEl.addEventListener("click", () => {
-            const isCur = this._getFilters().collection === fullPath;
-            this._updateFilters({
-              collection: isCur ? "" : fullPath,
-              orgFolderId: "",
-              smartView: "all",
-            });
-          });
-          if (!collapsed) renderZotNodes(fullPath, depth + 1);
-        }
-      };
-      renderZotNodes("", 0);
-    }
-
-    // Bottom Smart Views: 全部文献 · 收件箱 (Inbox) · 缺少 PDF
-    const footer = mkEl(host, "div", { cls: "pf-org-sidebar-footer" });
     const addSmart = (
-      id: "all" | "uncategorized" | "missing_pdf",
+      id: "all" | "inbox" | "uncategorized" | "missing_pdf",
       label: string,
       count: number,
-      amber: boolean,
+      iconName: "layers" | "inbox" | "folder" | "dot-amber",
       tooltip?: string
     ) => {
       const isAllActive =
@@ -3241,21 +3112,24 @@ export class PaperForgeBasesView extends RuntimeBasesView {
         !filters.collection &&
         (!filters.smartView || filters.smartView === "all");
       const active = isAllActive || (id !== "all" && filters.smartView === id);
+      const amber = iconName === "dot-amber" && count > 0;
       const btnAttr: Record<string, string> = {
         type: "button",
         "data-pf-smart": id,
         "data-pf-testid": `org-smart-${id}`,
       };
       if (tooltip) btnAttr.title = tooltip;
-      const btn = mkEl(footer, "button", {
+      const btn = mkEl(viewsCard, "button", {
         cls: `pf-org-smart-row${active ? " is-active" : ""}`,
         attr: btnAttr,
       });
-      if (amber) {
-        mkEl(btn, "span", { cls: "pf-org-tree-dot is-amber" });
+      if (iconName === "dot-amber") {
+        mkEl(btn, "span", {
+          cls: `pf-org-tree-dot${amber ? " is-amber" : ""}`,
+        });
       } else {
-        const ico = mkEl(btn, "span", { cls: "pf-org-tree-chev" });
-        setPfIcon(ico, id === "all" ? "layers" : "folder", 13);
+        const ico = mkEl(btn, "span", { cls: "pf-org-tree-ico" });
+        setPfIcon(ico, iconName, 13);
       }
       mkEl(btn, "span", { cls: "pf-org-tree-label", text: label });
       mkEl(btn, "span", {
@@ -3270,22 +3144,451 @@ export class PaperForgeBasesView extends RuntimeBasesView {
         });
       });
     };
-    addSmart("all", isZh ? "全部文献" : "All Papers", totalCount, false);
+    addSmart("all", isZh ? "全部文献" : "All Papers", totalCount, "layers");
+    addSmart(
+      "inbox",
+      isZh ? `收件箱 (${inboxPool})` : `Inbox (${inboxPool})`,
+      inboxCount,
+      "inbox",
+      isZh
+        ? `仅显示 Zotero「${inboxPool}」中的待分拣文献`
+        : `Papers in Zotero "${inboxPool}" awaiting triage`
+    );
     addSmart(
       "uncategorized",
-      isZh ? "收件箱 (Inbox)" : "Inbox",
+      isZh ? "未归入项目" : "Unassigned",
       uncategorizedCount,
-      false,
+      "folder",
       isZh
-        ? "尚未归入任何项目文件夹的文献"
+        ? "全库中尚未归入任何项目文件夹的文献"
         : "Papers not yet assigned to any project folder"
     );
     addSmart(
       "missing_pdf",
       isZh ? "缺少 PDF" : "Missing PDF",
       missingPdfCount,
-      missingPdfCount > 0
+      "dot-amber"
     );
+
+    // Card 1: Floating Project Tree Card (independent scroll + click title to collapse + expand/collapse all)
+    const childrenByParent = new Map<string | null, OrgFolderDto[]>();
+    for (const f of folders) {
+      const pid = f.parent_id || null;
+      if (!childrenByParent.has(pid)) childrenByParent.set(pid, []);
+      childrenByParent.get(pid)!.push(f);
+    }
+    for (const list of childrenByParent.values()) {
+      list.sort(
+        (a, b) => a.sort_order - b.sort_order || a.name.localeCompare(b.name)
+      );
+    }
+    const orgExpandableIds = folders
+      .filter((f) => (childrenByParent.get(f.id)?.length ?? 0) > 0)
+      .map((f) => f.id);
+    const orgAllExpanded =
+      orgExpandableIds.length > 0 &&
+      orgExpandableIds.every((id) => !this._collapsedOrgFolders.has(id));
+
+    let projScrollEl: HTMLElement | null = null;
+    let zotScrollEl: HTMLElement | null = null;
+
+    const projCard = mkEl(cardsStack, "section", {
+      cls: `pf-org-card pf-org-card--projects${this._projectsCardCollapsed ? " is-panel-collapsed" : ""}`,
+      attr: { "data-pf-testid": "org-card-projects" },
+    });
+    const projHead = mkEl(projCard, "div", { cls: "pf-org-card-head" });
+    const projTitleBtn = mkEl(projHead, "button", {
+      cls: "pf-org-card-toggle",
+      attr: {
+        type: "button",
+        "aria-expanded": String(!this._projectsCardCollapsed),
+        "data-pf-testid": "org-projects-panel-toggle",
+        title: isZh
+          ? "点击收缩/展开项目文件树（项目归属自动同步至笔记属性）"
+          : "Click to collapse/expand Project Tree (synced to note properties)",
+      },
+    });
+    const projPanelChev = mkEl(projTitleBtn, "span", {
+      cls: "pf-org-panel-chev",
+    });
+    setPfIcon(
+      projPanelChev,
+      this._projectsCardCollapsed ? "chevron-right" : "chevron-down",
+      12
+    );
+    mkEl(projTitleBtn, "span", {
+      cls: "pf-org-section-label",
+      text: isZh ? "项目文件树" : "Project Tree",
+    });
+    if (folders.length > 0) {
+      mkEl(projTitleBtn, "span", {
+        cls: "pf-org-card-count pf-tnum",
+        text: String(folders.length),
+      });
+    }
+    projTitleBtn.addEventListener("click", () => {
+      this._projectsCardCollapsed = !this._projectsCardCollapsed;
+      this._sidebarSig = "";
+      this._renderSidebar(this._lastRawItems, this._getFilters());
+    });
+
+    const projActions = mkEl(projHead, "div", { cls: "pf-org-card-actions" });
+    if (orgExpandableIds.length > 0 && !this._projectsCardCollapsed) {
+      const toggleAllOrgBtn = createPfIconBtn(projActions, {
+        icon: orgAllExpanded ? "chevrons-down-up" : "chevrons-up-down",
+        label: orgAllExpanded
+          ? isZh
+            ? "一键收起全部子项目"
+            : "Collapse all project folders"
+          : isZh
+            ? "一键展开全部子项目"
+            : "Expand all project folders",
+        size: 13,
+        cls: "pf-org-card-action",
+        testid: "org-projects-toggle-all",
+      });
+      toggleAllOrgBtn.setAttribute("aria-expanded", String(orgAllExpanded));
+      toggleAllOrgBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (orgAllExpanded) {
+          for (const id of orgExpandableIds) this._collapsedOrgFolders.add(id);
+        } else {
+          this._collapsedOrgFolders.clear();
+        }
+        this._sidebarSig = "";
+        this._renderSidebar(this._lastRawItems, this._getFilters());
+      });
+    }
+    const addFolderBtn = createPfIconBtn(projActions, {
+      icon: "plus",
+      label: isZh ? "新建项目文件夹" : "New Project Folder",
+      size: 13,
+      cls: "pf-org-card-action",
+      testid: "org-create-folder-btn",
+    });
+    addFolderBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      this._projectsCardCollapsed = false;
+      this._inlineFolderAction = { kind: "create", parentId: null };
+      this._sidebarSig = "";
+      this._renderSidebar(this._lastRawItems, this._getFilters());
+    });
+
+    const folderCount = (f: OrgFolderDto): number => {
+      if (rawItems.length > 0 && this._orgTree) {
+        const ids = this._descendantFolderIds(f.id);
+        let cnt = 0;
+        for (const it of rawItems) {
+          const assigned = this._folderIdsForPaper(it.row);
+          if (assigned.some((x) => ids.has(x))) cnt += 1;
+        }
+        return cnt;
+      }
+      return f.count ?? 0;
+    };
+
+    if (!this._projectsCardCollapsed) {
+      const projScroll = mkEl(projCard, "div", {
+        cls: "pf-org-card-scroll pf-org-projects-scroll",
+        attr: { "data-pf-testid": "org-projects-scroll" },
+      });
+
+      const renderOrgNodes = (parentId: string | null, depth: number) => {
+        const list = childrenByParent.get(parentId) ?? [];
+        for (const f of list) {
+          if (
+            this._inlineFolderAction?.kind === "rename" &&
+            this._inlineFolderAction.folderId === f.id
+          ) {
+            this._renderInlineFolderInput(
+              projScroll,
+              isZh ? "输入新名称…" : "Folder name…",
+              this._inlineFolderAction.currentName,
+              (val) => void this._renameOrgFolder(f.id, val)
+            );
+            continue;
+          }
+          const kids = childrenByParent.get(f.id) ?? [];
+          const hasKids = kids.length > 0;
+          const collapsed = this._collapsedOrgFolders.has(f.id);
+          const cnt = folderCount(f);
+          const active = filters.orgFolderId === f.id;
+          const rowEl = mkEl(projScroll, "div", {
+            cls: `pf-org-tree-row${active ? " is-active" : ""}${cnt === 0 ? " is-empty" : ""}${depth > 0 ? " is-nested" : ""}`,
+            attr: {
+              "data-pf-org-folder": f.id,
+              "data-pf-testid": `org-folder-${f.id}`,
+            },
+          });
+          rowEl.style.paddingLeft = `${8 + depth * 14}px`;
+
+          if (hasKids) {
+            const chev = mkEl(rowEl, "button", {
+              cls: "pf-org-tree-chev",
+              attr: {
+                type: "button",
+                "aria-label": collapsed ? "expand" : "collapse",
+                "aria-expanded": String(!collapsed),
+              },
+            });
+            setPfIcon(chev, collapsed ? "chevron-right" : "chevron-down", 12);
+            chev.addEventListener("click", (e) => {
+              e.stopPropagation();
+              if (collapsed) this._collapsedOrgFolders.delete(f.id);
+              else this._collapsedOrgFolders.add(f.id);
+              this._sidebarSig = "";
+              this._renderSidebar(this._lastRawItems, this._getFilters());
+            });
+          } else {
+            mkEl(rowEl, "span", { cls: "pf-org-tree-dot" });
+          }
+
+          mkEl(rowEl, "span", {
+            cls: "pf-org-tree-label",
+            text: f.name,
+            attr: { title: f.path || f.name },
+          });
+          mkEl(rowEl, "span", {
+            cls: "pf-org-tree-count pf-tnum",
+            text: String(cnt),
+          });
+
+          const moreBtn = createPfIconBtn(rowEl, {
+            icon: "more-horizontal",
+            label: isZh ? "文件夹操作" : "Folder Actions",
+            size: 12,
+            cls: "pf-org-tree-more",
+            testid: `org-folder-more-${f.id}`,
+          });
+          moreBtn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            this._openFolderMenu(e, f);
+          });
+
+          rowEl.addEventListener("click", () => {
+            const isCur = this._getFilters().orgFolderId === f.id;
+            this._updateFilters({
+              orgFolderId: isCur ? "" : f.id,
+              collection: "",
+              smartView: "all",
+            });
+          });
+          rowEl.addEventListener("contextmenu", (e) =>
+            this._openFolderMenu(e, f)
+          );
+
+          if (!collapsed) {
+            renderOrgNodes(f.id, depth + 1);
+            if (
+              this._inlineFolderAction?.kind === "create" &&
+              this._inlineFolderAction.parentId === f.id
+            ) {
+              this._renderInlineFolderInput(
+                projScroll,
+                isZh ? "子文件夹名称…" : "Subfolder name…",
+                "",
+                (val) => void this._createOrgFolder(val, f.id)
+              );
+            }
+          }
+        }
+      };
+
+      renderOrgNodes(null, 0);
+      if (
+        this._inlineFolderAction?.kind === "create" &&
+        this._inlineFolderAction.parentId === null
+      ) {
+        this._renderInlineFolderInput(
+          projScroll,
+          isZh ? "新建项目文件夹…" : "New project folder…",
+          "",
+          (val) => void this._createOrgFolder(val, null)
+        );
+      }
+      if (folders.length === 0 && !this._inlineFolderAction) {
+        mkEl(projScroll, "div", {
+          cls: "pf-org-empty-hint",
+          text: isZh
+            ? "点右上角 + 新建项目文件夹"
+            : "Click + to create a project folder",
+        });
+      }
+
+      projScrollEl = projScroll;
+    }
+
+    // Card 2: Disconnected Floating Zotero Collections Card (independent scroll + click title to collapse + expand/collapse all)
+    if (zoteroSet.size > 0) {
+      const zotAllExpanded =
+        zotExpandableParents.length > 0 &&
+        zotExpandableParents.every((p) => !this._collapsedZoteroNodes.has(p));
+
+      const zotCard = mkEl(cardsStack, "section", {
+        cls: `pf-org-card pf-org-card--zotero${this._zoteroCardCollapsed ? " is-panel-collapsed" : ""}`,
+        attr: { "data-pf-testid": "org-card-zotero" },
+      });
+      const zotHead = mkEl(zotCard, "div", { cls: "pf-org-card-head" });
+      const zotTitleBtn = mkEl(zotHead, "button", {
+        cls: "pf-org-card-toggle",
+        attr: {
+          type: "button",
+          "aria-expanded": String(!this._zoteroCardCollapsed),
+          "data-pf-testid": "org-zotero-panel-toggle",
+          title: isZh
+            ? "点击收缩/展开 Zotero 集合面板"
+            : "Click to collapse/expand Zotero Collections panel",
+        },
+      });
+      const zotPanelChev = mkEl(zotTitleBtn, "span", {
+        cls: "pf-org-panel-chev",
+      });
+      setPfIcon(
+        zotPanelChev,
+        this._zoteroCardCollapsed ? "chevron-right" : "chevron-down",
+        12
+      );
+      mkEl(zotTitleBtn, "span", {
+        cls: "pf-org-section-label",
+        text: isZh ? "Zotero 集合" : "Zotero Collections",
+      });
+      mkEl(zotTitleBtn, "span", {
+        cls: "pf-org-readonly-badge",
+        text: isZh ? "只读" : "Read-only",
+      });
+      zotTitleBtn.addEventListener("click", () => {
+        this._zoteroCardCollapsed = !this._zoteroCardCollapsed;
+        this._sidebarSig = "";
+        this._renderSidebar(this._lastRawItems, this._getFilters());
+      });
+
+      const zotActions = mkEl(zotHead, "div", { cls: "pf-org-card-actions" });
+      if (zotExpandableParents.length > 0 && !this._zoteroCardCollapsed) {
+        const toggleAllZotBtn = createPfIconBtn(zotActions, {
+          icon: zotAllExpanded ? "chevrons-down-up" : "chevrons-up-down",
+          label: zotAllExpanded
+            ? isZh
+              ? "一键收起全部 Zotero 子集合"
+              : "Collapse all Zotero subcollections"
+            : isZh
+              ? "一键展开全部 Zotero 子集合"
+              : "Expand all Zotero subcollections",
+          size: 13,
+          cls: "pf-org-card-action",
+          testid: "org-zotero-toggle-all",
+        });
+        toggleAllZotBtn.setAttribute("aria-expanded", String(zotAllExpanded));
+        toggleAllZotBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          if (zotAllExpanded) {
+            for (const p of zotExpandableParents) {
+              this._collapsedZoteroNodes.add(p);
+            }
+          } else {
+            this._collapsedZoteroNodes.clear();
+          }
+          this._sidebarSig = "";
+          this._renderSidebar(this._lastRawItems, this._getFilters());
+        });
+      }
+
+      if (!this._zoteroCardCollapsed) {
+        const zotScroll = mkEl(zotCard, "div", {
+          cls: "pf-org-card-scroll pf-org-zotero-scroll",
+          attr: { "data-pf-testid": "org-zotero-scroll" },
+        });
+
+        const renderZotNodes = (parent: string, depth: number) => {
+          for (const fullPath of zotKids.get(parent) ?? []) {
+            const kids = zotKids.get(fullPath) ?? [];
+            const collapsed = this._collapsedZoteroNodes.has(fullPath);
+            const name = fullPath.split("/").pop() || fullPath;
+            const cnt = zoteroSet.get(fullPath)?.size ?? 0;
+            const active = filters.collection === fullPath;
+            const rowEl = mkEl(zotScroll, "div", {
+              cls: `pf-org-tree-row${active ? " is-active" : ""}${depth > 0 ? " is-nested" : ""}`,
+              attr: { "data-pf-zotero-col": fullPath },
+            });
+            rowEl.style.paddingLeft = `${8 + depth * 14}px`;
+            if (kids.length > 0) {
+              const chev = mkEl(rowEl, "button", {
+                cls: "pf-org-tree-chev",
+                attr: {
+                  type: "button",
+                  "aria-label": collapsed ? "expand" : "collapse",
+                  "aria-expanded": String(!collapsed),
+                },
+              });
+              setPfIcon(chev, collapsed ? "chevron-right" : "chevron-down", 12);
+              chev.addEventListener("click", (e) => {
+                e.stopPropagation();
+                if (collapsed) this._collapsedZoteroNodes.delete(fullPath);
+                else this._collapsedZoteroNodes.add(fullPath);
+                this._sidebarSig = "";
+                this._renderSidebar(this._lastRawItems, this._getFilters());
+              });
+            } else {
+              const fIco = mkEl(rowEl, "span", { cls: "pf-org-tree-ico" });
+              setPfIcon(fIco, "folder", 12);
+            }
+            mkEl(rowEl, "span", {
+              cls: "pf-org-tree-label",
+              text: name,
+              attr: { title: fullPath },
+            });
+            mkEl(rowEl, "span", {
+              cls: "pf-org-tree-count pf-tnum",
+              text: String(cnt),
+            });
+            rowEl.addEventListener("click", () => {
+              const isCur = this._getFilters().collection === fullPath;
+              this._updateFilters({
+                collection: isCur ? "" : fullPath,
+                orgFolderId: "",
+                smartView: "all",
+              });
+            });
+            if (!collapsed) renderZotNodes(fullPath, depth + 1);
+          }
+        };
+        renderZotNodes("", 0);
+
+        zotScrollEl = zotScroll;
+      }
+    }
+
+    // Restore independent card scroll positions AFTER all flex cards are appended
+    // so flex heights are final and Chromium never clamps scrollTop down to 0.
+    const targetProjScroll = this._projectsScrollTop;
+    const targetZotScroll = this._zoteroScrollTop;
+    const restoreCardScrolls = () => {
+      if (projScrollEl) projScrollEl.scrollTop = targetProjScroll;
+      if (zotScrollEl) zotScrollEl.scrollTop = targetZotScroll;
+    };
+    restoreCardScrolls();
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(restoreCardScrolls);
+    }
+    if (projScrollEl) {
+      const el = projScrollEl;
+      el.addEventListener(
+        "scroll",
+        () => {
+          this._projectsScrollTop = el.scrollTop;
+        },
+        { passive: true }
+      );
+    }
+    if (zotScrollEl) {
+      const el = zotScrollEl;
+      el.addEventListener(
+        "scroll",
+        () => {
+          this._zoteroScrollTop = el.scrollTop;
+        },
+        { passive: true }
+      );
+    }
   }
 
   private _closeDockPopover(): void {
@@ -3972,7 +4275,8 @@ export class PaperForgeBasesView extends RuntimeBasesView {
   }
 
   private _isViewingInbox(): boolean {
-    return this._getFilters().smartView === "uncategorized";
+    const sv = this._getFilters().smartView;
+    return sv === "inbox" || (this._isInboxBaseFileSync() && !sv);
   }
 
   private _classifyZoteroCollectionPills(row: BasePaperRowDto): Array<{
@@ -4354,20 +4658,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
           e.stopPropagation();
           this._openRowContextMenu(e, row);
         });
-        // Show Zotero source pills inline under title in Inbox (or out-of-scope) unless the projects column is in the initial visible viewport (first 3 columns)
-        const projectsColIdx = this._currentColumns.findIndex(
-          (c) => c.key === "projects"
-        );
-        const showZcolInVisibleProjectsCol =
-          projectsColIdx >= 0 &&
-          projectsColIdx <= 2 &&
-          this._folderNamesForPaper(row).length === 0;
-        if (
-          (this._isViewingInbox() || row.zotero_out_of_scope === true) &&
-          !showZcolInVisibleProjectsCol
-        ) {
-          this._renderZoteroSourcePills(td, row, true);
-        }
+        // Project folder tags & Zotero source pills live in the dedicated `projects` column so title rows stay strictly single-line.
         // Compact 2-line metadata subline revealed strictly at <540px narrow split-pane
         const compactMeta = [
           row.first_author,
@@ -4452,12 +4743,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       case "projects": {
         const names = this._folderNamesForPaper(row);
         if (names.length === 0) {
-          const projectsColIdx = this._currentColumns.findIndex(
-            (c) => c.key === "projects"
-          );
-          const showZcolInThisCol = projectsColIdx >= 0 && projectsColIdx <= 2;
           const renderedPills =
-            showZcolInThisCol &&
             (this._isViewingInbox() || row.zotero_out_of_scope === true) &&
             this._renderZoteroSourcePills(td, row, false);
           if (!renderedPills) {
@@ -4465,17 +4751,17 @@ export class PaperForgeBasesView extends RuntimeBasesView {
           }
         } else {
           const wrap = mkEl(td, "div", { cls: "pf-proj-pills" });
-          for (const n of names.slice(0, 2)) {
+          const primary = names[0];
+          mkEl(wrap, "span", {
+            cls: "pf-proj-tag",
+            text: primary,
+            attr: { title: names.join(" · ") },
+          });
+          if (names.length > 1) {
             mkEl(wrap, "span", {
-              cls: "pf-proj-tag",
-              text: n,
-              attr: { title: n },
-            });
-          }
-          if (names.length > 2) {
-            mkEl(wrap, "span", {
-              cls: "pf-proj-tag pf-tnum",
-              text: `+${names.length - 2}`,
+              cls: "pf-proj-tag pf-proj-tag--more pf-tnum",
+              text: `+${names.length - 1}`,
+              attr: { title: names.join(" · ") },
             });
           }
         }
