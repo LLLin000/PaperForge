@@ -625,6 +625,13 @@ export interface NativeTransPaperStatusDto {
   cache_bytes?: number;
   has_trans_bin: boolean;
   has_api_key: boolean;
+  has_ocr_bundle?: boolean;
+  ocr_bundle_missing?: boolean;
+  keyless?: boolean;
+  cache_incomplete?: boolean;
+  missing_units?: number;
+  tasks_hit?: number;
+  tasks_total?: number;
   page_count?: number;
   job_id?: string;
   progress_pct?: number;
@@ -737,6 +744,7 @@ export interface NativeFetchRunDto {
   local_pdf_archived?: boolean;
   local_pdf_path?: string | null;
   zotero_status?: string | null;
+  zotero_offline?: boolean;
   fetch: Record<string, unknown>;
   sync?: Record<string, unknown>;
   [key: string]: unknown;
@@ -1016,6 +1024,7 @@ export interface BasePaperRowDto {
   org_folder_ids?: string[];
   abstract?: string;
   doi?: string;
+  pmid?: string;
   has_pdf: boolean;
   do_ocr: boolean;
   analyze: boolean;
@@ -2071,10 +2080,6 @@ export class OperationQueue {
     return null;
   }
 
-  getActiveOperations(): ActiveOperation[] {
-    return [...this._activeByLane.values()];
-  }
-
   acquireStreamSlot(lane: OperationLane, op: ActiveOperation): void {
     const existing = this._activeByLane.get(lane);
     if (existing) {
@@ -2808,15 +2813,6 @@ export class PaperForgeClient {
   /** Operation ID of the most recently started active long task, or null if idle. */
   get activeOperationId(): string | null {
     return this.operationQueue.getActiveOperation()?.operationId ?? null;
-  }
-
-  /** Map of active lane -> operationId for all currently executing lanes. */
-  getActiveOperationIds(): Partial<Record<OperationLane, string>> {
-    const out: Partial<Record<OperationLane, string>> = {};
-    for (const op of this.operationQueue.getActiveOperations()) {
-      out[op.lane] = op.operationId;
-    }
-    return out;
   }
 
   /** Send cooperative cancellation signal to a specific lane or all active operations. */
@@ -3627,68 +3623,6 @@ export class PaperForgeClient {
     return JSON.parse(raw) as Record<string, unknown>;
   }
 
-  async vaultSnapshot(refresh = false): Promise<Record<string, unknown>> {
-    if (typeof this._transport.rpc === "function") {
-      try {
-        const raw = await this._transport.rpc({
-          op: "vault.snapshot",
-          refresh,
-        });
-        const parsed = JSON.parse(raw) as Record<string, unknown>;
-        if (parsed && typeof parsed === "object" && "total_bytes" in parsed) {
-          return parsed;
-        }
-      } catch {
-        // Fallback to storageReport below
-      }
-    }
-    return this.storageReport(refresh);
-  }
-
-  async vaultPapers(
-    params: {
-      offset?: number;
-      limit?: number;
-      state?: string;
-      query?: string;
-      sortBy?: string;
-      sortDir?: "asc" | "desc";
-    } = {}
-  ): Promise<Record<string, unknown>> {
-    if (typeof this._transport.rpc !== "function") {
-      return { total: 0, offset: 0, limit: 100, items: [] };
-    }
-    const raw = await this._transport.rpc({
-      op: "vault.papers",
-      offset: params.offset ?? 0,
-      limit: params.limit ?? 100,
-      state: params.state ?? "all",
-      query: params.query ?? "",
-      sort_by: params.sortBy ?? "size",
-      sort_dir: params.sortDir ?? "desc",
-    });
-    return JSON.parse(raw) as Record<string, unknown>;
-  }
-
-  async activityList(): Promise<Record<string, unknown>> {
-    if (typeof this._transport.rpc !== "function") {
-      return { active: [], recent_settled: [] };
-    }
-    const raw = await this._transport.rpc({ op: "activity.list" });
-    return JSON.parse(raw) as Record<string, unknown>;
-  }
-
-  async activityCancel(activityId = ""): Promise<Record<string, unknown>> {
-    if (typeof this._transport.rpc !== "function") {
-      return { ok: true, cancelled: false };
-    }
-    const raw = await this._transport.rpc({
-      op: "activity.cancel",
-      activity_id: activityId,
-    });
-    return JSON.parse(raw) as Record<string, unknown>;
-  }
-
   async storageOpCancel(jobId = ""): Promise<Record<string, unknown>> {
     if (typeof this._transport.rpc !== "function") {
       return { cancelled: false };
@@ -4140,18 +4074,6 @@ export class PaperForgeClient {
       },
       ["action", `action:${actionId}`]
     );
-  }
-
-  async preflightAction(
-    actionId: string,
-    scope: ActionScope = { kind: "all" }
-  ): Promise<ActionPreflightDTO> {
-    const argv = ["action", "preflight", actionId, "--scope", scope.kind];
-    for (const k of scope.keys ?? []) {
-      argv.push("--key", k);
-    }
-    argv.push("--json");
-    return this._executePfResult(argv);
   }
 
   /**
@@ -5653,19 +5575,6 @@ export class PaperForgeClient {
     return null;
   }
 
-  async daemonListNotices(
-    includeAcked = false
-  ): Promise<{ notices: DaemonNoticeDto[] }> {
-    if (typeof this._transport.rpc !== "function") {
-      return { notices: [] };
-    }
-    const raw = await this._transport.rpc({
-      op: "notice.list",
-      include_acked: includeAcked,
-    });
-    return JSON.parse(raw);
-  }
-
   async daemonAckNotice(noticeId: string): Promise<boolean> {
     if (typeof this._transport.rpc !== "function") return false;
     const raw = await this._transport.rpc({
@@ -6375,6 +6284,17 @@ export class PaperForgeClient {
     }
   }
 
+  private _lastTransError: {
+    op: string;
+    code?: string;
+    message: string;
+  } | null = null;
+
+  /** Return the last daemon/transport error captured by any `native.trans.*` RPC. */
+  getLastTransError(): { op: string; code?: string; message: string } | null {
+    return this._lastTransError;
+  }
+
   private async _transRpc(
     op: string,
     opts: NativeTransBaseOptions,
@@ -6383,8 +6303,11 @@ export class PaperForgeClient {
   ): Promise<{
     key: string;
     lang: string;
-    data: Record<string, unknown>;
+    data: Record<string, unknown> | null;
+    error?: string;
+    errorCode?: string;
   } | null> {
+    this._lastTransError = null;
     if (typeof this._transport.rpc !== "function") return null;
     const key = String(opts?.paperKey ?? "").trim();
     if (!key) return null;
@@ -6398,13 +6321,113 @@ export class PaperForgeClient {
     if (opts.pdfPath?.trim()) payload.pdf_path = opts.pdfPath.trim();
     if (opts.targetLang?.trim()) payload.target_lang = lang;
     if (opts.sourceLang?.trim()) payload.source_lang = opts.sourceLang.trim();
+    const extractErr = (
+      obj: Record<string, unknown>
+    ): { code?: string; message?: string } => {
+      const errField = obj.error;
+      let code: string | undefined;
+      let message: string | undefined;
+      if (
+        errField &&
+        typeof errField === "object" &&
+        !Array.isArray(errField)
+      ) {
+        const rec = errField as Record<string, unknown>;
+        if (typeof rec.code === "string" && rec.code.trim()) {
+          code = rec.code.trim();
+        }
+        if (typeof rec.message === "string" && rec.message.trim()) {
+          message = rec.message.trim();
+        }
+      } else if (typeof errField === "string" && errField.trim()) {
+        message = errField.trim();
+      }
+      if (!code && typeof obj.code === "string" && obj.code.trim()) {
+        code = obj.code.trim();
+      }
+      if (!message && typeof obj.message === "string" && obj.message.trim()) {
+        message = obj.message.trim();
+      }
+      return { code, message };
+    };
+    const fail = (message?: string, code?: string) => {
+      const msg = (message || "").trim();
+      if (msg || code) {
+        this._lastTransError = {
+          op,
+          ...(code ? { code } : {}),
+          message: msg || code || "Daemon RPC failed",
+        };
+      }
+      return {
+        key,
+        lang,
+        data: null,
+        ...(msg ? { error: msg } : {}),
+        ...(code ? { errorCode: code } : {}),
+      };
+    };
     try {
-      const data = unwrapNativeRpcObject(
-        await this._transport.rpc(payload, opts.timeoutMs ?? timeoutMs)
+      const raw = await this._transport.rpc(
+        payload,
+        opts.timeoutMs ?? timeoutMs
       );
-      return data ? { key, lang, data } : null;
-    } catch {
-      return null;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        return fail("Invalid JSON response from daemon");
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return fail("Unexpected response envelope from daemon");
+      }
+      const top = parsed as Record<string, unknown>;
+      if (top.ok === false) {
+        const { code, message } = extractErr(top);
+        return fail(message, code);
+      }
+      const isPaperStatus = op === "native.trans.paper_status";
+      if (
+        top.ok === true &&
+        top.data &&
+        typeof top.data === "object" &&
+        !Array.isArray(top.data)
+      ) {
+        const data = top.data as Record<string, unknown>;
+        if (data.ok === false) {
+          const dErr = extractErr(data);
+          const tErr = extractErr(top);
+          return fail(dErr.message || tErr.message, dErr.code || tErr.code);
+        }
+        if (data.status === "failed" && !isPaperStatus) {
+          const dErr = extractErr(data);
+          return fail(dErr.message, dErr.code);
+        }
+        if (
+          data.status === "failed" &&
+          typeof data.error === "string" &&
+          data.error.trim()
+        ) {
+          this._lastTransError = { op, message: data.error.trim() };
+        }
+        return { key, lang, data };
+      }
+      if (top.status === "failed" && !isPaperStatus) {
+        const { code, message } = extractErr(top);
+        return fail(message, code);
+      }
+      return { key, lang, data: top };
+    } catch (err) {
+      const code =
+        typeof (err as { code?: unknown })?.code === "string"
+          ? (err as { code: string }).code.trim() || undefined
+          : undefined;
+      const message = (
+        err instanceof Error
+          ? err.message
+          : String((err as { message?: unknown })?.message ?? err ?? "")
+      ).trim();
+      return fail(message || "RPC transport error", code);
     }
   }
 
@@ -6413,14 +6436,15 @@ export class PaperForgeClient {
     opts: NativeTransBaseOptions
   ): Promise<NativeTransPaperStatusDto | null> {
     const r = await this._transRpc("native.trans.paper_status", opts, 5000);
-    const s = r?.data.status as string;
+    const d = r?.data;
+    const s = d?.status as string;
     if (
       !r ||
+      !d ||
       !["none", "queued", "translating", "done", "failed", "stale"].includes(s)
     ) {
       return null;
     }
-    const d = r.data;
     return {
       status: s as NativeTransPaperStatusState,
       paper_key: (d.paper_key as string) || r.key,
@@ -6429,11 +6453,28 @@ export class PaperForgeClient {
       cache_bytes: d.cache_bytes as number | undefined,
       has_trans_bin: d.has_trans_bin === true,
       has_api_key: d.has_api_key === true,
+      ...(typeof d.has_ocr_bundle === "boolean"
+        ? { has_ocr_bundle: d.has_ocr_bundle }
+        : {}),
+      ...(typeof d.ocr_bundle_missing === "boolean"
+        ? { ocr_bundle_missing: d.ocr_bundle_missing }
+        : {}),
+      ...(typeof d.keyless === "boolean" ? { keyless: d.keyless } : {}),
+      ...(typeof d.cache_incomplete === "boolean"
+        ? { cache_incomplete: d.cache_incomplete }
+        : {}),
+      ...(typeof d.missing_units === "number"
+        ? { missing_units: d.missing_units }
+        : {}),
+      ...(typeof d.tasks_hit === "number" ? { tasks_hit: d.tasks_hit } : {}),
+      ...(typeof d.tasks_total === "number"
+        ? { tasks_total: d.tasks_total }
+        : {}),
       page_count: d.page_count as number | undefined,
       job_id: d.job_id as string | undefined,
       progress_pct: d.progress_pct as number | undefined,
       stage: d.stage as string | undefined,
-      error: d.error as string | undefined,
+      error: typeof d.error === "string" ? d.error : undefined,
     };
   }
 
@@ -6447,16 +6488,15 @@ export class PaperForgeClient {
       15000,
       typeof opts.force === "boolean" ? { force: opts.force } : undefined
     );
-    const job_id = r?.data.job_id;
-    if (!r || typeof job_id !== "string" || !job_id) return null;
+    const d = r?.data;
+    const job_id = d?.job_id;
+    if (!r || !d || typeof job_id !== "string" || !job_id) return null;
     return {
       job_id,
-      status: r.data.status === "translating" ? "translating" : "queued",
-      ...(typeof r.data.coalesced === "boolean"
-        ? { coalesced: r.data.coalesced }
-        : {}),
-      paper_key: (r.data.paper_key as string) || r.key,
-      target_lang: (r.data.target_lang as string) || r.lang,
+      status: d.status === "translating" ? "translating" : "queued",
+      ...(typeof d.coalesced === "boolean" ? { coalesced: d.coalesced } : {}),
+      paper_key: (d.paper_key as string) || r.key,
+      target_lang: (d.target_lang as string) || r.lang,
     };
   }
 
@@ -6468,11 +6508,10 @@ export class PaperForgeClient {
       ? { font_preset: opts.fontPreset.trim() }
       : undefined;
     const r = await this._transRpc("native.trans.render", opts, 120000, extra);
+    const d = r?.data;
     const clean =
-      typeof r?.data.pdf_base64 === "string"
-        ? r.data.pdf_base64.replace(/\s+/g, "")
-        : "";
-    if (!r || !clean) return null;
+      typeof d?.pdf_base64 === "string" ? d.pdf_base64.replace(/\s+/g, "") : "";
+    if (!r || !d || !clean) return null;
     let pdf_bytes: Uint8Array | null = null;
     if (typeof Buffer !== "undefined" && Buffer.from) {
       const b = Buffer.from(clean, "base64");
@@ -6482,7 +6521,6 @@ export class PaperForgeClient {
       pdf_bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
     }
     if (!pdf_bytes?.byteLength) return null;
-    const d = r.data;
     return {
       paper_key: (d.paper_key as string) || r.key,
       target_lang: (d.target_lang as string) || r.lang,
@@ -6511,10 +6549,9 @@ export class PaperForgeClient {
     if (opts.baseUrl?.trim()) extra.base_url = opts.baseUrl.trim();
     if (opts.model?.trim()) extra.model = opts.model.trim();
     const r = await this._transRpc("native.trans.pdf", opts, 600000, extra);
-    const pdfPath =
-      typeof r?.data.pdf_path === "string" ? r.data.pdf_path.trim() : "";
-    if (!r || !pdfPath) return null;
-    const d = r.data;
+    const d = r?.data;
+    const pdfPath = typeof d?.pdf_path === "string" ? d.pdf_path.trim() : "";
+    if (!r || !d || !pdfPath) return null;
     return {
       ...d,
       cached: d.cached === true,
@@ -6529,7 +6566,12 @@ export class PaperForgeClient {
   /** Probe reconstructible XML/HTML/Bundle sources (`native.reconstruct.status`). */
   async reconstructStatus(
     paperKey: string,
-    opts?: { vault?: string; timeoutMs?: number }
+    opts?: {
+      vault?: string;
+      targetLang?: string;
+      target_lang?: string;
+      timeoutMs?: number;
+    }
   ): Promise<NativeReconstructStatusDto | null> {
     if (typeof this._transport.rpc !== "function") return null;
     const key = String(paperKey ?? "").trim();
@@ -6543,6 +6585,8 @@ export class PaperForgeClient {
       paper_key: key,
     };
     if (vault) payload.vault = vault;
+    const targetLang = (opts?.targetLang ?? opts?.target_lang ?? "").trim();
+    if (targetLang) payload.target_lang = targetLang;
     try {
       const data = unwrapNativeRpcObject(
         await this._transport.rpc(payload, opts?.timeoutMs ?? 5000)
@@ -6726,6 +6770,10 @@ export class PaperForgeClient {
           typeof data.zotero_status === "string" || data.zotero_status === null
             ? data.zotero_status
             : undefined,
+        zotero_offline:
+          typeof data.zotero_offline === "boolean"
+            ? data.zotero_offline
+            : undefined,
         fetch: fetchObj,
         ...(syncObj ? { sync: syncObj } : {}),
       };
@@ -6838,12 +6886,15 @@ export class PaperForgeClient {
   /** Launch detached Chrome for WebVPN / publisher SSO cookie capture (`native.fetch.login`). */
   async nativeFetchLogin(
     kind: "webvpn" | "publisher" = "webvpn"
-  ): Promise<{ launched: boolean; kind: string } | null> {
+  ): Promise<{ launched: boolean; kind: string; error?: string } | null> {
     const d = await this._rpcData("native.fetch.login", { kind }, 10000);
     if (!d || typeof d.launched !== "boolean") return null;
     return {
       launched: d.launched,
       kind: typeof d.kind === "string" ? d.kind : kind,
+      ...(typeof d.error === "string" && d.error.trim()
+        ? { error: d.error.trim() }
+        : {}),
     };
   }
 

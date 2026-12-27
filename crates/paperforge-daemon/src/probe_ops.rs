@@ -543,20 +543,55 @@ fn collect_ocr_rows(vault: &Path, filter_keys: Option<&HashSet<String>>) -> Vec<
         let in_library = pinfo.is_some();
         let pdir = ocr_root.join(&key);
         let meta = read_json_file(&pdir.join("meta.json"));
-        let manifest = read_json_file(&pdir.join("bundle.manifest.json"));
+        let manifest = read_json_file(&pdir.join("bundle.manifest.json"))
+            .or_else(|| read_json_file(&pdir.join(".pfocr-bundle").join("bundle.manifest.json")));
         let has_meta = meta.is_some();
         let meta_obj = meta.as_ref().and_then(|v| v.as_object());
 
-        let has_raw = pdir.join("raw").join("blocks_raw.json").is_file()
-            || pdir.join("blocks_raw.json").is_file();
+        let has_raw = crate::ocr_artifact::resolve_raw_truth(&pdir).is_some()
+            || pdir.join("raw").join("blocks_raw.json").is_file()
+            || pdir.join("blocks_raw.json").is_file()
+            || pdir
+                .join(".pfocr-bundle")
+                .join("raw")
+                .join("blocks_raw.json")
+                .is_file();
         let has_result_json = pdir.join("raw").join("result.json").is_file()
             || pdir.join("json").join("result.json").is_file()
-            || pdir.join("result.json").is_file();
-        let has_structured = pdir.join("structure").join("blocks_structured.json").is_file()
+            || pdir.join("result.json").is_file()
+            || pdir.join("raw").join("raw_document.json").is_file()
+            || pdir
+                .join(".pfocr-bundle")
+                .join("raw")
+                .join("raw_document.json")
+                .is_file()
+            || pdir
+                .join(".pfocr-bundle")
+                .join("raw")
+                .join("result.json")
+                .is_file()
+            || pdir
+                .join(".pfocr-bundle")
+                .join("json")
+                .join("result.json")
+                .is_file()
+            || pdir.join(".pfocr-bundle").join("result.json").is_file();
+        let has_structured = crate::ocr_artifact::resolve_structured_blocks(&pdir).is_some()
+            || pdir.join("derived").join("resolved_document.json").is_file()
+            || pdir
+                .join(".pfocr-bundle")
+                .join("derived")
+                .join("resolved_document.json")
+                .is_file()
+            || pdir.join("structure").join("blocks_structured.json").is_file()
             || pdir.join("derived").join("blocks_structured.json").is_file()
             || pdir.join("blocks_structured.json").is_file();
-        let fulltext_rel = if pdir.join("fulltext.md").is_file() {
-            format!(".paperforge/ocr/{key}/fulltext.md")
+        let fulltext_rel = if let Some(ft_path) = crate::ocr_artifact::resolve_fulltext_md(&pdir) {
+            let rel = ft_path
+                .strip_prefix(&pdir)
+                .map(|r| r.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| "fulltext.md".into());
+            format!(".paperforge/ocr/{key}/{rel}")
         } else if pdir.join("derived").join("fulltext.md").is_file() {
             format!(".paperforge/ocr/{key}/derived/fulltext.md")
         } else {
@@ -624,6 +659,13 @@ fn collect_ocr_rows(vault: &Path, filter_keys: Option<&HashSet<String>>) -> Vec<
         let pages = meta_obj
             .and_then(|m| m.get("pages").or_else(|| m.get("page_count")))
             .and_then(|v| v.as_i64())
+            .or_else(|| {
+                manifest.as_ref().and_then(|m| {
+                    m.get("page_count")
+                        .or_else(|| m.get("pages"))
+                        .and_then(|v| v.as_i64())
+                })
+            })
             .unwrap_or(0);
         let blocks = meta_obj
             .and_then(|m| m.get("blocks").or_else(|| m.get("block_count")))
@@ -772,30 +814,284 @@ fn collect_ocr_rows(vault: &Path, filter_keys: Option<&HashSet<String>>) -> Vec<
     out
 }
 
+fn resolve_mineru_probe_endpoint(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return "https://mineru.net/api/v4/extract/task".into();
+    }
+    if trimmed.ends_with("/extract/task") || trimmed.ends_with("/file-urls/batch") {
+        trimmed.to_string()
+    } else if trimmed.ends_with("/v4") {
+        format!("{trimmed}/extract/task")
+    } else {
+        format!("{trimmed}/v4/extract/task")
+    }
+}
+
 fn handle_ocr_test_connection(vault: &Path) -> (i32, String, String) {
-    let (ocr_profile, job_url, ocr_model) = match load_canonical_config(vault) {
-        Ok(cfg) => (
-            cfg_str(&cfg.doc, "ocr_profile"),
-            cfg_str(&cfg.doc, "paddleocr_job_url"),
-            cfg_str(&cfg.doc, "paddleocr_model"),
-        ),
-        Err(_) => (
-            "default".to_string(),
-            env::var("PADDLEOCR_JOB_URL")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "https://paddleocr.aistudio-app.com/api/v2/ocr/jobs".into()),
-            env::var("PADDLEOCR_MODEL")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "PaddleOCR-VL-1.6".into()),
-        ),
+    let (ocr_provider_raw, ocr_profile, job_url, ocr_model, mineru_url_cfg) =
+        match load_canonical_config(vault) {
+            Ok(cfg) => (
+                cfg_str(&cfg.doc, "ocr_provider"),
+                cfg_str(&cfg.doc, "ocr_profile"),
+                cfg_str(&cfg.doc, "paddleocr_job_url"),
+                cfg_str(&cfg.doc, "paddleocr_model"),
+                cfg_str(&cfg.doc, "mineru_api_url"),
+            ),
+            Err(_) => (
+                env::var("PAPERFORGE_OCR_PROVIDER")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "paddleocr".into()),
+                "default".to_string(),
+                env::var("PADDLEOCR_JOB_URL")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        "https://paddleocr.aistudio-app.com/api/v2/ocr/jobs".into()
+                    }),
+                env::var("PADDLEOCR_MODEL")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "PaddleOCR-VL-1.6".into()),
+                String::new(),
+            ),
+        };
+
+    let ocr_provider = {
+        let p = ocr_provider_raw.trim().to_ascii_lowercase();
+        if p.is_empty() {
+            "paddleocr".to_string()
+        } else {
+            p
+        }
     };
+
+    if ocr_provider == "native_pdf" {
+        let out = pf_ok(
+            "ocr test-connection",
+            json!({
+                "level": 3,
+                "passed": true,
+                "provider": "native_pdf",
+                "message": "Local native PDF extraction active — no cloud API key needed",
+            }),
+        );
+        return (0, format!("{out}\n"), String::new());
+    }
+
+    let offline = env::var("PAPERFORGE_OFFLINE")
+        .ok()
+        .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false);
+
+    if ocr_provider == "mineru" {
+        let token = ["MINERU_API_KEY", "MINERU_TOKEN", "PAPERFORGE_OCR_API_KEY"]
+            .iter()
+            .find_map(|k| {
+                env::var(k)
+                    .ok()
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty())
+            })
+            .or_else(|| auth_ops::read_secret("ocr", Some(&ocr_profile)));
+        let Some(token) = token else {
+            let diag = json!({
+                "level": 1,
+                "passed": false,
+                "provider": "mineru",
+                "error": "MinerU OCR credential not found",
+                "fix": "Set MinerU API Key in PaperForge Settings or run `paperforge auth set ocr --stdin`",
+            });
+            let out = json!({
+                "ok": false,
+                "command": "ocr test-connection",
+                "version": PF_VERSION,
+                "data": diag,
+                "error": {
+                    "code": "VALIDATION_ERROR",
+                    "message": "MinerU OCR credential not found",
+                    "details": {},
+                },
+            });
+            return (1, format!("{out}\n"), String::new());
+        };
+
+        let raw_mineru_url = if !mineru_url_cfg.trim().is_empty() {
+            mineru_url_cfg
+        } else {
+            env::var("MINERU_API_URL")
+                .or_else(|_| env::var("MINERU_API_BASE_URL"))
+                .unwrap_or_default()
+        };
+        let mineru_endpoint = resolve_mineru_probe_endpoint(&raw_mineru_url);
+
+        if offline {
+            let out = pf_ok(
+                "ocr test-connection",
+                json!({
+                    "level": 3,
+                    "passed": true,
+                    "provider": "mineru",
+                    "endpoint": mineru_endpoint,
+                    "message": "Offline mode: remote MinerU reachability check skipped.",
+                }),
+            );
+            return (0, format!("{out}\n"), String::new());
+        }
+
+        let agent = ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(10))
+            .build();
+        let resp = agent
+            .post(&mineru_endpoint)
+            .set("Authorization", &format!("Bearer {token}"))
+            .set("Content-Type", "application/json")
+            .send_string("{}");
+
+        let (status, body_text) = match resp {
+            Ok(r) => (r.status(), r.into_string().unwrap_or_default()),
+            Err(ureq::Error::Status(code, r)) => (code, r.into_string().unwrap_or_default()),
+            Err(ureq::Error::Transport(t)) => {
+                let msg = format!("Failed to reach MinerU OCR URL: {t}");
+                let diag = json!({
+                    "level": 2,
+                    "passed": false,
+                    "provider": "mineru",
+                    "endpoint": mineru_endpoint,
+                    "error": msg,
+                    "fix": "Check network connection and MinerU API URL in PaperForge Settings",
+                });
+                let out = json!({
+                    "ok": false,
+                    "command": "ocr test-connection",
+                    "version": PF_VERSION,
+                    "data": diag,
+                    "error": {
+                        "code": "VALIDATION_ERROR",
+                        "message": msg,
+                        "details": {},
+                    },
+                });
+                return (1, format!("{out}\n"), String::new());
+            }
+        };
+
+        let (passed, diag) = match status {
+            401 | 403 => (
+                false,
+                json!({
+                    "level": 2,
+                    "passed": false,
+                    "provider": "mineru",
+                    "endpoint": mineru_endpoint,
+                    "error": format!("MinerU API returned {status} Unauthorized"),
+                    "fix": "MinerU API token is invalid. Update OCR API Key in PaperForge Settings or run `paperforge auth set ocr --stdin --replace`",
+                }),
+            ),
+            s if s >= 500 => (
+                false,
+                json!({
+                    "level": 2,
+                    "passed": false,
+                    "provider": "mineru",
+                    "endpoint": mineru_endpoint,
+                    "error": format!("MinerU API returned {s}"),
+                    "fix": "MinerU OCR provider is experiencing issues. Retry later.",
+                }),
+            ),
+            400 | 422 => (
+                true,
+                json!({
+                    "level": 3,
+                    "passed": true,
+                    "provider": "mineru",
+                    "endpoint": mineru_endpoint,
+                    "message": "MinerU endpoint reachable and token accepted.",
+                }),
+            ),
+            200 => {
+                let parsed = serde_json::from_str::<Value>(&body_text).ok();
+                let api_code = parsed
+                    .as_ref()
+                    .and_then(|v| v.get("code"))
+                    .and_then(Value::as_i64);
+                let api_msg = parsed
+                    .as_ref()
+                    .and_then(|v| v.get("msg").or_else(|| v.get("message")))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let msg_low = api_msg.to_ascii_lowercase();
+                let auth_rejected = matches!(api_code, Some(401 | 403 | -60001 | -60005))
+                    || msg_low.contains("unauth")
+                    || msg_low.contains("invalid token")
+                    || msg_low.contains("token expired");
+                if auth_rejected {
+                    (
+                        false,
+                        json!({
+                            "level": 2,
+                            "passed": false,
+                            "provider": "mineru",
+                            "endpoint": mineru_endpoint,
+                            "error": format!("MinerU API rejected token: {api_msg}"),
+                            "fix": "MinerU API token is invalid or expired. Update OCR API Key in PaperForge Settings.",
+                        }),
+                    )
+                } else {
+                    (
+                        true,
+                        json!({
+                            "level": 3,
+                            "passed": true,
+                            "provider": "mineru",
+                            "endpoint": mineru_endpoint,
+                            "message": "All diagnostics passed. MinerU OCR is ready.",
+                        }),
+                    )
+                }
+            }
+            other => (
+                false,
+                json!({
+                    "level": 2,
+                    "passed": false,
+                    "provider": "mineru",
+                    "endpoint": mineru_endpoint,
+                    "error": format!("MinerU API returned {other}"),
+                    "fix": "Check MinerU API URL and token in PaperForge Settings.",
+                }),
+            ),
+        };
+
+        return if passed {
+            let out = pf_ok("ocr test-connection", diag);
+            (0, format!("{out}\n"), String::new())
+        } else {
+            let msg = diag["error"]
+                .as_str()
+                .unwrap_or("MinerU OCR check failed")
+                .to_string();
+            let out = json!({
+                "ok": false,
+                "command": "ocr test-connection",
+                "version": PF_VERSION,
+                "data": diag,
+                "error": {
+                    "code": "VALIDATION_ERROR",
+                    "message": msg,
+                    "details": {},
+                },
+            });
+            (1, format!("{out}\n"), String::new())
+        };
+    }
 
     let Some(token) = auth_ops::read_secret("ocr", Some(&ocr_profile)) else {
         let diag = json!({
             "level": 1,
             "passed": false,
+            "provider": ocr_provider,
             "error": "OCR credential not found",
             "fix": "Run `paperforge auth set ocr --stdin` or supply PAPERFORGE_CREDENTIAL_OCR__DEFAULT, then re-run `paperforge ocr --diagnose`",
         });
@@ -813,16 +1109,13 @@ fn handle_ocr_test_connection(vault: &Path) -> (i32, String, String) {
         return (1, format!("{out}\n"), String::new());
     };
 
-    let offline = env::var("PAPERFORGE_OFFLINE")
-        .ok()
-        .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-        .unwrap_or(false);
     if offline {
         let out = pf_ok(
             "ocr test-connection",
             json!({
                 "level": 3,
                 "passed": true,
+                "provider": ocr_provider,
                 "message": "Offline mode: remote reachability check skipped.",
             }),
         );
@@ -847,6 +1140,7 @@ fn handle_ocr_test_connection(vault: &Path) -> (i32, String, String) {
             let diag = json!({
                 "level": 2,
                 "passed": false,
+                "provider": ocr_provider,
                 "error": msg,
                 "fix": "Check network connection and PaddleOCR Job URL in PaperForge Settings",
             });
@@ -871,6 +1165,7 @@ fn handle_ocr_test_connection(vault: &Path) -> (i32, String, String) {
             json!({
                 "level": 2,
                 "passed": false,
+                "provider": ocr_provider,
                 "error": "URL returned 401 Unauthorized",
                 "fix": "PaddleOCR API token is invalid. Update OCR API Key in PaperForge Settings or run `paperforge auth set ocr --stdin --replace`",
             }),
@@ -880,6 +1175,7 @@ fn handle_ocr_test_connection(vault: &Path) -> (i32, String, String) {
             json!({
                 "level": 2,
                 "passed": false,
+                "provider": ocr_provider,
                 "error": format!("URL returned {s}"),
                 "fix": "OCR provider is experiencing issues. Retry later with `paperforge ocr --diagnose`",
             }),
@@ -889,6 +1185,7 @@ fn handle_ocr_test_connection(vault: &Path) -> (i32, String, String) {
             json!({
                 "level": 3,
                 "passed": true,
+                "provider": ocr_provider,
                 "message": "Skipped (requires file upload). Use `paperforge ocr --diagnose --live` for full validation.",
             }),
         ),
@@ -897,6 +1194,7 @@ fn handle_ocr_test_connection(vault: &Path) -> (i32, String, String) {
             json!({
                 "level": 3,
                 "passed": true,
+                "provider": ocr_provider,
                 "message": "All diagnostics passed. OCR is ready.",
             }),
         ),
@@ -905,6 +1203,7 @@ fn handle_ocr_test_connection(vault: &Path) -> (i32, String, String) {
             json!({
                 "level": 2,
                 "passed": false,
+                "provider": ocr_provider,
                 "error": format!("URL returned {other}"),
                 "fix": "Check PaddleOCR Job URL in PaperForge Settings (or run `paperforge config set paddleocr_job_url <URL>`)",
             }),
@@ -2963,6 +3262,170 @@ mod tests {
         if let Some(v) = old_ocr_prov {
             env::set_var("PAPERFORGE_OCR_PROVIDER", v);
         }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ocr_test_connection_dispatches_by_provider() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let old_pf_home = env::var_os("PAPERFORGE_HOME");
+        let old_ocr_cred = env::var_os("PAPERFORGE_CREDENTIAL_OCR__DEFAULT");
+        let old_mineru_key = env::var_os("MINERU_API_KEY");
+        let old_mineru_tok = env::var_os("MINERU_TOKEN");
+        let old_ocr_api = env::var_os("PAPERFORGE_OCR_API_KEY");
+        let old_offline = env::var_os("PAPERFORGE_OFFLINE");
+        let old_provider = env::var_os("PAPERFORGE_OCR_PROVIDER");
+
+        let root = env::temp_dir().join(format!(
+            "pf-ocr-test-conn-provider-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let fake_home = root.join("pf_home");
+        let vault = root.join("vault");
+        fs::create_dir_all(&fake_home).unwrap();
+        fs::create_dir_all(&vault).unwrap();
+
+        env::set_var("PAPERFORGE_HOME", &fake_home);
+        env::remove_var("PAPERFORGE_CREDENTIAL_OCR__DEFAULT");
+        env::remove_var("MINERU_API_KEY");
+        env::remove_var("MINERU_TOKEN");
+        env::remove_var("PAPERFORGE_OCR_API_KEY");
+        env::remove_var("PAPERFORGE_OCR_PROVIDER");
+        env::remove_var("PAPERFORGE_OFFLINE");
+
+        // 1. native_pdf -> ok: true even with ZERO cloud API keys
+        fs::write(
+            vault.join("paperforge.json"),
+            json!({
+                "schema_version": 2,
+                "vault_config": { "system_dir": ".paperforge" },
+                "ocr_provider": "native_pdf"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let (rc_native, out_native, _) = handle_ocr_test_connection(&vault);
+        assert_eq!(rc_native, 0, "native_pdf should succeed: {out_native}");
+        let v_native: Value = serde_json::from_str(&out_native).unwrap();
+        assert_eq!(v_native["ok"], true);
+        assert_eq!(v_native["data"]["passed"], true);
+        assert_eq!(v_native["data"]["provider"], "native_pdf");
+
+        // 2. mineru without token -> reports MinerU credential missing (not PaddleOCR)
+        fs::write(
+            vault.join("paperforge.json"),
+            json!({
+                "schema_version": 2,
+                "vault_config": { "system_dir": ".paperforge" },
+                "ocr_provider": "mineru"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let (rc_mineru_nokey, out_mineru_nokey, _) = handle_ocr_test_connection(&vault);
+        assert_eq!(rc_mineru_nokey, 1, "mineru without token must fail: {out_mineru_nokey}");
+        let v_mineru_nokey: Value = serde_json::from_str(&out_mineru_nokey).unwrap();
+        assert_eq!(v_mineru_nokey["ok"], false);
+        assert_eq!(v_mineru_nokey["data"]["provider"], "mineru");
+        assert!(v_mineru_nokey["data"]["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("MinerU"));
+
+        // 3. mineru with token in offline mode -> dispatches to MinerU endpoint (not PaddleOCR)
+        env::set_var("MINERU_API_KEY", "test-mineru-token");
+        env::set_var("PAPERFORGE_OFFLINE", "1");
+        let (rc_mineru_ok, out_mineru_ok, _) = handle_ocr_test_connection(&vault);
+        assert_eq!(rc_mineru_ok, 0, "mineru offline should pass: {out_mineru_ok}");
+        let v_mineru_ok: Value = serde_json::from_str(&out_mineru_ok).unwrap();
+        assert_eq!(v_mineru_ok["ok"], true);
+        assert_eq!(v_mineru_ok["data"]["provider"], "mineru");
+        assert!(v_mineru_ok["data"]["endpoint"]
+            .as_str()
+            .unwrap_or("")
+            .contains("mineru.net"));
+
+        // Restore env
+        for (k, old) in [
+            ("PAPERFORGE_HOME", old_pf_home),
+            ("PAPERFORGE_CREDENTIAL_OCR__DEFAULT", old_ocr_cred),
+            ("MINERU_API_KEY", old_mineru_key),
+            ("MINERU_TOKEN", old_mineru_tok),
+            ("PAPERFORGE_OCR_API_KEY", old_ocr_api),
+            ("PAPERFORGE_OFFLINE", old_offline),
+            ("PAPERFORGE_OCR_PROVIDER", old_provider),
+        ] {
+            if let Some(v) = old {
+                env::set_var(k, v);
+            } else {
+                env::remove_var(k);
+            }
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ocr_list_recognizes_v2_ocr_rs_bundle_paths() {
+        let root = env::temp_dir().join(format!(
+            "pf-ocr-list-v2-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        let ocr_root = vault.join(".paperforge").join("ocr");
+        fs::create_dir_all(vault.join(".paperforge").join("indexes")).unwrap();
+        fs::write(
+            vault.join("paperforge.json"),
+            json!({
+                "schema_version": 2,
+                "vault_config": { "system_dir": ".paperforge" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Direct v2 bundle layout: raw/raw_document.json, derived/blocks.structured.jsonl, exports/fulltext.md
+        let k1 = ocr_root.join("V2DIRECT");
+        fs::create_dir_all(k1.join("raw")).unwrap();
+        fs::create_dir_all(k1.join("derived")).unwrap();
+        fs::create_dir_all(k1.join("exports")).unwrap();
+        fs::write(k1.join("bundle.manifest.json"), r#"{"version":"2.0","page_count":8}"#).unwrap();
+        fs::write(k1.join("raw").join("raw_document.json"), "{}").unwrap();
+        fs::write(k1.join("derived").join("blocks.structured.jsonl"), "{}\n").unwrap();
+        fs::write(k1.join("exports").join("fulltext.md"), "# Paper\n").unwrap();
+
+        // Nested .pfocr-bundle layout
+        let k2 = ocr_root.join("V2NESTED");
+        let nested = k2.join(".pfocr-bundle");
+        fs::create_dir_all(nested.join("raw")).unwrap();
+        fs::create_dir_all(nested.join("derived")).unwrap();
+        fs::create_dir_all(nested.join("exports")).unwrap();
+        fs::write(nested.join("bundle.manifest.json"), r#"{"version":"2.0","page_count":5}"#).unwrap();
+        fs::write(nested.join("raw").join("raw_document.json"), "{}").unwrap();
+        fs::write(nested.join("derived").join("blocks.structured.jsonl"), "{}\n").unwrap();
+        fs::write(nested.join("exports").join("fulltext.md"), "# Nested\n").unwrap();
+
+        let items = collect_ocr_rows(&vault, None);
+        let m1 = items.iter().find(|v| v["key"] == "V2DIRECT").expect("V2DIRECT in ocr list");
+        assert_eq!(m1["has_raw"], true);
+        assert_eq!(m1["has_result_json"], true);
+        assert_eq!(m1["can_rebuild"], true);
+        assert_eq!(m1["status"], "done");
+        assert_eq!(m1["pages"], 8);
+        assert_eq!(m1["fulltext_path"], ".paperforge/ocr/V2DIRECT/exports/fulltext.md");
+
+        let m2 = items.iter().find(|v| v["key"] == "V2NESTED").expect("V2NESTED in ocr list");
+        assert_eq!(m2["has_raw"], true);
+        assert_eq!(m2["has_result_json"], true);
+        assert_eq!(m2["can_rebuild"], true);
+        assert_eq!(m2["status"], "done");
+        assert_eq!(m2["pages"], 5);
+        assert_eq!(
+            m2["fulltext_path"],
+            ".paperforge/ocr/V2NESTED/.pfocr-bundle/exports/fulltext.md"
+        );
+
         let _ = fs::remove_dir_all(&root);
     }
 }

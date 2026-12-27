@@ -2039,6 +2039,7 @@ export class PaperForgePdfView extends ItemView {
   }
 
   async onClose(): Promise<void> {
+    this._getLayerStack()?.unregister(`${this._layerPrefix}:trans-bar`);
     this._clearEvidenceFocus();
     this._clearTocJumpFlash();
     this._zoomBurstAnchor = null;
@@ -3229,6 +3230,8 @@ export class PaperForgePdfView extends ItemView {
         this._tx.bar &&
         !this._tx.bar.classList.contains("pf-is-hidden")
       ) {
+        if (this._getLayerStack()?.hasOpen()) return;
+        ev.stopPropagation();
         this._txHide();
       }
     });
@@ -3932,6 +3935,8 @@ export class PaperForgePdfView extends ItemView {
       missingUnits: st?.missing_units,
       tasksHit: st?.tasks_hit,
       tasksTotal: st?.tasks_total,
+      ocrBundleMissing:
+        st?.ocr_bundle_missing === true || st?.has_ocr_bundle === false,
       hasApiKey: st?.has_api_key ?? true,
       hasTransBin: st?.has_trans_bin ?? true,
       targetLang: this._resolveTransTargetLang(),
@@ -3974,12 +3979,22 @@ export class PaperForgePdfView extends ItemView {
     }
     if (force) this._liveTrans.invalidatePaperCache(key, lang);
     tx.re = false;
-    const r = await c.nativeTransStart({
-      paperKey: key,
-      pdfPath: this._ctx?.pdf_abs_path || undefined,
-      targetLang: lang,
-      force,
-    });
+    let r: Awaited<
+      ReturnType<NonNullable<TransPdfClient["nativeTransStart"]>>
+    > = null;
+    let startErr = "";
+    try {
+      r = await c.nativeTransStart({
+        paperKey: key,
+        pdfPath: this._ctx?.pdf_abs_path || undefined,
+        targetLang: lang,
+        force,
+      });
+    } catch (e) {
+      startErr = e instanceof Error ? e.message : String(e || "");
+    }
+    const rErr = (r as { error?: string } | null)?.error;
+    const ok = Boolean(r?.job_id && !rErr);
     const b: TransPaperStatusLike = tx.st ?? {
       status: "none",
       paper_key: key,
@@ -3987,18 +4002,27 @@ export class PaperForgePdfView extends ItemView {
       has_trans_bin: true,
       has_api_key: true,
     };
-    tx.st = r
-      ? {
-          ...b,
-          status: r.status,
-          job_id: r.job_id,
-          progress_pct: 0,
-          error: undefined,
-        }
-      : { ...b, status: "failed", error: "无法启动翻译任务" };
+    tx.st =
+      ok && r
+        ? {
+            ...b,
+            status: r.status,
+            job_id: r.job_id,
+            progress_pct: 0,
+            error: undefined,
+          }
+        : {
+            ...b,
+            status: "failed",
+            error:
+              (rErr || startErr || "").trim() ||
+              (t("nav_close") === "关闭"
+                ? "无法启动翻译任务"
+                : "Unable to start translation"),
+          };
     this._emitTransState();
     if (tx.p) this._txBar();
-    if (r) this._txPoll();
+    if (ok) this._txPoll();
   }
 
   public async cancelTranslation(): Promise<void> {
@@ -4016,9 +4040,17 @@ export class PaperForgePdfView extends ItemView {
     const p = this.plugin as unknown as {
       settings?: { trans_target_lang?: string };
       saveSettings?: () => Promise<void>;
+      getClient?: () => {
+        configSet?: (k: string, v: string) => Promise<unknown>;
+      };
     };
     if (p?.settings) p.settings.trans_target_lang = next;
     void p?.saveSettings?.();
+    try {
+      await p?.getClient?.()?.configSet?.("trans_target_lang", next);
+    } catch {
+      // Non-fatal: daemon will still receive explicit target_lang per call
+    }
     this._stopTxPoll();
     this._tx.st = null;
     this._tx.p = null;
@@ -4203,6 +4235,7 @@ export class PaperForgePdfView extends ItemView {
   }
 
   private _txHide(): void {
+    this._getLayerStack()?.unregister(`${this._layerPrefix}:trans-bar`);
     this._tx.p = null;
     this._tx.re = false;
     renderTransConfirmBar(this._tx.bar, null, {}, () => {});
@@ -4234,6 +4267,13 @@ export class PaperForgePdfView extends ItemView {
         void this.startTranslation({ force: k === "force" });
       }
     );
+    if (tx.bar && !tx.bar.classList.contains("pf-is-hidden")) {
+      this._getLayerStack()?.register(`${this._layerPrefix}:trans-bar`, () => {
+        this._txHide();
+      });
+    } else {
+      this._getLayerStack()?.unregister(`${this._layerPrefix}:trans-bar`);
+    }
   }
 
   private _handleLiveTransModeChanged(

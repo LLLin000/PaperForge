@@ -401,6 +401,279 @@ fn update_db_after_conflict_resolution(vault: &Path, key: &str, mark_pending: bo
     }
 }
 
+fn resolve_zotero_dir_for_vault(vault: &Path) -> Option<PathBuf> {
+    if let Ok(cfg) = load_canonical_config(vault) {
+        if let Some(raw) = cfg.doc.get("zotero_data_dir").and_then(Value::as_str) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let expanded = crate::config_ops::expand_tilde(trimmed);
+                if expanded.is_dir() {
+                    return Some(expanded);
+                }
+            }
+        }
+    }
+    crate::native_engines::env_or_auto_detect_zotero_data_dir().filter(|p| p.is_dir())
+}
+
+fn normalize_candidate_locator(vault: &Path, path: &Path) -> String {
+    let clean = |p: &Path| {
+        let c = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let s = c.to_string_lossy().replace('\\', "/");
+        s.strip_prefix("//?/").map(ToOwned::to_owned).unwrap_or(s)
+    };
+    let v_s = clean(vault);
+    let p_s = clean(path);
+    let v_prefix = format!("{}/", v_s.trim_end_matches('/'));
+    if let Some(rest) = p_s.strip_prefix(&v_prefix) {
+        return rest.to_string();
+    }
+    p_s
+}
+
+fn collect_zotero_pdf_attachments(zotero_dir: &Path, key: &str) -> Vec<PathBuf> {
+    let db_path = zotero_dir.join("zotero.sqlite");
+    if !db_path.is_file() {
+        return Vec::new();
+    }
+    let base_att_dir =
+        paperforge_zotero::discover::read_zotero_base_attachment_path(Some(zotero_dir));
+    let rows_res = crate::native_engines::with_zotero_sqlite_readonly(zotero_dir, |conn| {
+        let has_deleted = conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='deletedItems'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .is_ok();
+        let sql = if has_deleted {
+            "SELECT i.key, ia.path, ia.contentType \
+             FROM items parent \
+             JOIN itemAttachments ia ON ia.parentItemID = parent.itemID \
+             JOIN items i ON ia.itemID = i.itemID \
+             WHERE parent.key = ?1 \
+               AND i.itemID NOT IN (SELECT itemID FROM deletedItems)"
+        } else {
+            "SELECT i.key, ia.path, ia.contentType \
+             FROM items parent \
+             JOIN itemAttachments ia ON ia.parentItemID = parent.itemID \
+             JOIN items i ON ia.itemID = i.itemID \
+             WHERE parent.key = ?1"
+        };
+        let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        let mapped = stmt
+            .query_map(params![key], |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                    r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                    r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in mapped.flatten() {
+            out.push(row);
+        }
+        Ok(out)
+    });
+    let Ok(rows) = rows_res else {
+        return Vec::new();
+    };
+    let mut paths = Vec::new();
+    for (att_key, raw_path, content_type) in rows {
+        let trimmed = raw_path.trim();
+        let is_pdf = content_type.eq_ignore_ascii_case("application/pdf")
+            || trimmed.to_ascii_lowercase().ends_with(".pdf");
+        if !is_pdf && !trimmed.is_empty() {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("storage:") {
+            let clean_rest = rest.trim_start_matches(['/', '\\']);
+            let cand = if !att_key.is_empty()
+                && !clean_rest.starts_with(&format!("{att_key}/"))
+            {
+                zotero_dir.join("storage").join(&att_key).join(clean_rest)
+            } else {
+                zotero_dir.join("storage").join(clean_rest)
+            };
+            if cand.is_file() {
+                paths.push(cand);
+            }
+        } else if let Some(rel) = trimmed.strip_prefix("attachments:") {
+            let clean_rel = rel.trim_start_matches(['/', '\\']);
+            let cand = base_att_dir
+                .as_deref()
+                .unwrap_or(zotero_dir)
+                .join(clean_rel);
+            if cand.is_file() {
+                paths.push(cand);
+            }
+        } else if trimmed.is_empty() {
+            if !att_key.is_empty() {
+                let sdir = zotero_dir.join("storage").join(&att_key);
+                if let Ok(rd) = fs::read_dir(&sdir) {
+                    for ent in rd.flatten() {
+                        let p = ent.path();
+                        if p.is_file()
+                            && p.extension()
+                                .and_then(|e| e.to_str())
+                                .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+                        {
+                            paths.push(p);
+                        }
+                    }
+                }
+            }
+        } else {
+            let p = PathBuf::from(trimmed);
+            if p.is_file() {
+                paths.push(p);
+            }
+        }
+    }
+    paths
+}
+
+fn collect_pdf_candidates_for_paper(vault: &Path, key: &str, entry: &Value) -> Vec<Value> {
+    let mut raw_paths: Vec<PathBuf> = Vec::new();
+
+    // 1. Zotero SQLite attachments for this paper key
+    if let Some(zdir) = resolve_zotero_dir_for_vault(vault) {
+        raw_paths.extend(collect_zotero_pdf_attachments(&zdir, key));
+    }
+
+    // Resolve paper workspace dir if recorded on entry
+    let ws_dir = entry
+        .get("paper_root")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|rel| {
+            let p = Path::new(rel);
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                vault.join(rel.trim_end_matches(['/', '\\']))
+            }
+        })
+        .or_else(|| {
+            entry
+                .get("main_note_path")
+                .or_else(|| entry.get("note_path"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|rel| {
+                    let p = Path::new(rel);
+                    let full = if p.is_absolute() {
+                        p.to_path_buf()
+                    } else {
+                        vault.join(rel)
+                    };
+                    full.parent().map(Path::to_path_buf)
+                })
+        })
+        .filter(|d| d.is_dir() && fs::canonicalize(d).ok() != fs::canonicalize(vault).ok());
+
+    // 2. Entry-declared candidate lists (`pdf_candidates`, `pdf_paths`, `supplementary_pdfs`, `attachments`)
+    for field in [
+        "pdf_candidates",
+        "pdf_paths",
+        "supplementary_pdfs",
+        "attachments",
+    ] {
+        if let Some(arr) = entry.get(field).and_then(Value::as_array) {
+            for item in arr {
+                let raw_loc = item.as_str().or_else(|| {
+                    item.get("locator")
+                        .or_else(|| item.get("path"))
+                        .or_else(|| item.get("pdf_path"))
+                        .and_then(Value::as_str)
+                });
+                if let Some(loc) = raw_loc.map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Some(resolved) =
+                        resolve_pdf_path_for_paper(vault, loc, ws_dir.as_deref(), key)
+                    {
+                        raw_paths.push(resolved);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Current `pdf_path` on the entry
+    if let Some(cur_loc) = entry
+        .get("pdf_path")
+        .or_else(|| entry.get("pdf_relpath"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(resolved) = resolve_pdf_path_for_paper(vault, cur_loc, ws_dir.as_deref(), key)
+        {
+            raw_paths.push(resolved);
+        }
+    }
+
+    // 4. PDFs stored directly in this paper's dedicated workspace directory
+    if let Some(ref ws) = ws_dir {
+        if let Ok(rd) = fs::read_dir(ws) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+                {
+                    raw_paths.push(p);
+                }
+            }
+        }
+    }
+
+    // 5. Locally fetched PDF fallback (`<engine>/fetched-pdfs/<key>.pdf`)
+    let fetched = resolve_engine_dir(vault)
+        .join("fetched-pdfs")
+        .join(format!("{key}.pdf"));
+    if fetched.is_file() {
+        raw_paths.push(fetched);
+    }
+
+    // Deduplicate by canonical path and build structured candidate records
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut records: Vec<(i64, u64, String, Value)> = Vec::new();
+    for path in raw_paths {
+        if !path.is_file() {
+            continue;
+        }
+        let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if !seen.insert(canon) {
+            continue;
+        }
+        let filename = path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let pages = pdf_pages_fast(&path);
+        let size_bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let locator = normalize_candidate_locator(vault, &path);
+        let path_str = path.to_string_lossy().into_owned();
+        let obj = json!({
+            "locator": locator,
+            "filename": filename,
+            "name": filename,
+            "path": path_str,
+            "pages": pages,
+            "size_bytes": size_bytes,
+        });
+        records.push((pages, size_bytes, filename.to_ascii_lowercase(), obj));
+    }
+
+    // Sort: highest page count first, then largest byte size, then filename ascending
+    records.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)).then_with(|| a.2.cmp(&b.2)));
+    records.into_iter().map(|(_, _, _, v)| v).collect()
+}
+
 pub fn list_ocr_conflicts(vault: &Path, keys: Option<&[String]>) -> Value {
     let ocr_root = ocr_root_for_vault(vault);
     let locks = read_main_pdf_locks(vault);
@@ -499,6 +772,12 @@ pub fn list_ocr_conflicts(vault: &Path, keys: Option<&[String]>) -> Value {
                 ("content_mismatch", "re_ocr")
             };
 
+        let candidates = if kind == "pdf_selection_conflict" {
+            collect_pdf_candidates_for_paper(vault, k, e)
+        } else {
+            Vec::new()
+        };
+
         conflicts.push(json!({
             "zotero_key": k,
             "title": e.get("title").and_then(Value::as_str).unwrap_or(k),
@@ -510,7 +789,7 @@ pub fn list_ocr_conflicts(vault: &Path, keys: Option<&[String]>) -> Value {
             "recorded_pages": rec_pages,
             "note_path": e.get("main_note_path").or_else(|| e.get("note_path")).and_then(Value::as_str).unwrap_or(""),
             "recommended_action": rec_action,
-            "candidates": [],
+            "candidates": candidates,
         }));
     }
 
@@ -986,5 +1265,136 @@ mod tests {
             .unwrap();
         assert_eq!(status, "pending");
         let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn pdf_selection_conflict_populates_candidates_and_resolves_via_lock_pdf() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("pf_conflicts_multi_{nanos}"));
+        let _ = fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        let zotero_dir = root.join("zotero");
+        fs::create_dir_all(vault.join(".paperforge").join("indexes")).unwrap();
+        fs::create_dir_all(zotero_dir.join("storage").join("ATTMAIN1")).unwrap();
+        fs::create_dir_all(zotero_dir.join("storage").join("ATTSUPP2")).unwrap();
+
+        let main_pdf = zotero_dir
+            .join("storage")
+            .join("ATTMAIN1")
+            .join("manuscript.pdf");
+        let supp_pdf = zotero_dir
+            .join("storage")
+            .join("ATTSUPP2")
+            .join("supplement.pdf");
+        fs::write(
+            &main_pdf,
+            b"%PDF-1.4\n1 0 obj << /Type /Page >> endobj\n2 0 obj << /Type /Page >> endobj\n3 0 obj << /Type /Page >> endobj\n",
+        )
+        .unwrap();
+        fs::write(
+            &supp_pdf,
+            b"%PDF-1.4\n1 0 obj << /Type /Page >> endobj\n",
+        )
+        .unwrap();
+
+        // Populate minimal Zotero SQLite with 2 PDF attachments for MULTI001
+        let zdb = Connection::open(zotero_dir.join("zotero.sqlite")).unwrap();
+        zdb.execute_batch(
+            "CREATE TABLE items (itemID INTEGER PRIMARY KEY, key TEXT NOT NULL);
+             CREATE TABLE itemAttachments (itemID INTEGER PRIMARY KEY, parentItemID INTEGER, contentType TEXT, path TEXT);
+             CREATE TABLE deletedItems (itemID INTEGER PRIMARY KEY);
+             INSERT INTO items VALUES (1, 'MULTI001'), (2, 'ATTMAIN1'), (3, 'ATTSUPP2');
+             INSERT INTO itemAttachments VALUES
+               (2, 1, 'application/pdf', 'storage:manuscript.pdf'),
+               (3, 1, 'application/pdf', 'storage:supplement.pdf');",
+        )
+        .unwrap();
+        drop(zdb);
+
+        fs::write(
+            vault.join("paperforge.json"),
+            serde_json::to_string_pretty(&json!({
+                "schema_version": 2,
+                "vault_config": { "system_dir": ".paperforge" },
+                "zotero_data_dir": zotero_dir.to_string_lossy()
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            vault
+                .join(".paperforge")
+                .join("indexes")
+                .join("formal-library.json"),
+            serde_json::to_string_pretty(&json!({
+                "items": [{
+                    "zotero_key": "MULTI001",
+                    "title": "Ambiguous Multi-PDF Paper",
+                    "pdf_path": main_pdf.to_string_lossy(),
+                    "ocr_status": "pending",
+                    "pdf_selection_conflict": true
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let (rc, out, _) = try_handle_ocr_conflicts_cli(
+            &vault,
+            &[
+                "ocr".into(),
+                "conflicts".into(),
+                "MULTI001".into(),
+                "--json".into(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(rc, 0, "out={out}");
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["data"]["total"], 1);
+        let conflict = &parsed["data"]["conflicts"][0];
+        assert_eq!(conflict["conflict_kind"], "pdf_selection_conflict");
+        assert_eq!(conflict["recommended_action"], "lock_pdf");
+
+        let cands = conflict["candidates"]
+            .as_array()
+            .expect("candidates must be array");
+        assert_eq!(cands.len(), 2, "expected 2 PDF candidates: {cands:?}");
+        // Sorted by pages desc: manuscript.pdf (3p) first, supplement.pdf (1p) second
+        assert_eq!(cands[0]["filename"], "manuscript.pdf");
+        assert_eq!(cands[0]["pages"], 3);
+        assert!(cands[0]["size_bytes"].as_u64().unwrap_or(0) > 0);
+        let chosen_locator = cands[0]["locator"].as_str().unwrap().to_string();
+        assert!(!chosen_locator.is_empty());
+        assert_eq!(cands[1]["filename"], "supplement.pdf");
+        assert_eq!(cands[1]["pages"], 1);
+
+        // Lock the selected candidate and verify conflict is resolved
+        let (rc2, out2, _) = try_handle_ocr_conflicts_cli(
+            &vault,
+            &[
+                "ocr".into(),
+                "resolve-conflict".into(),
+                "MULTI001".into(),
+                "--action".into(),
+                "lock_pdf".into(),
+                "--locator".into(),
+                chosen_locator,
+                "--json".into(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(rc2, 0, "out2={out2}");
+        let res2: Value = serde_json::from_str(&out2).unwrap();
+        assert_eq!(res2["data"]["resolved"], true);
+
+        let after = list_ocr_conflicts(&vault, Some(&["MULTI001".into()]));
+        assert_eq!(after["total"], 0);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

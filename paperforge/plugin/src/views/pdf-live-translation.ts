@@ -125,6 +125,8 @@ export interface TransPaperStatusLike {
   missing_units?: number;
   tasks_hit?: number;
   tasks_total?: number;
+  has_ocr_bundle?: boolean;
+  ocr_bundle_missing?: boolean;
 }
 
 export interface TransPdfClient {
@@ -324,17 +326,28 @@ export function buildTransConfirmModel(
           : "API key missing",
       actions: [t, s],
     };
+  const ocrMissing =
+    st.ocr_bundle_missing === true || st.has_ocr_bundle === false;
   if (st.status === "stale") {
-    const msg = isIncomplete
+    const msg = ocrMissing
       ? z
-        ? `${incompleteZh}，请重新翻译补全`
-        : `${incompleteEn} — re-translate`
-      : z
-        ? "原 PDF 已更新，译文缓存已过期"
-        : "Cache stale";
+        ? "缺少 OCR 文本包，需重新生成"
+        : "OCR bundle missing — regenerate needed"
+      : isIncomplete
+        ? z
+          ? `${incompleteZh}，请继续补全`
+          : `${incompleteEn} — resume`
+        : z
+          ? "原 PDF 已更新，译文缓存已过期"
+          : "Cache stale";
     return {
       msg,
-      actions: [a("force", "重新翻译", "Re-translate", true), s],
+      actions: [
+        isIncomplete && !ocrMissing
+          ? a("start", "继续补全", "Resume", true)
+          : a("force", "重新翻译", "Re-translate", true),
+        s,
+      ],
     };
   }
   if (st.status === "failed")

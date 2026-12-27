@@ -53,7 +53,13 @@ pub const DOMAIN_MODES: &[&str] = &["per_collection", "unified"];
 pub const JOURNAL_METRICS_MODES: &[&str] = &["auto", "easyscholar", "local_only"];
 pub const OCR_PROVIDERS: &[&str] = &["paddleocr", "mineru", "native_pdf"];
 pub const MINERU_OCR_MODES: &[&str] = &["auto", "txt", "ocr"];
-pub const TRANS_DEFAULT_VIEWS: &[&str] = &["original", "overlay", "bilingual", "side_by_side"];
+pub const TRANS_DEFAULT_VIEWS: &[&str] = &[
+    "original",
+    "translated",
+    "overlay",
+    "bilingual",
+    "side_by_side",
+];
 pub const TRANS_PROVIDERS: &[&str] = &[
     "deepseek",
     "siliconflow",
@@ -61,6 +67,7 @@ pub const TRANS_PROVIDERS: &[&str] = &[
     "zhipu",
     "openai",
     "openrouter",
+    "ollama",
     "custom",
 ];
 pub const TRANS_FONT_PRESETS: &[&str] = &[
@@ -2339,6 +2346,62 @@ mod tests {
         let set_json: Value = serde_json::from_str(&out_s).unwrap();
         assert_eq!(set_json["ok"], true);
         assert_eq!(set_json["data"]["field"]["value"], "native_pdf");
+
+        let (rc_v, out_v, _) = try_handle_config_cli(
+            &dir,
+            &["config".into(), "validate".into(), "--json".into()],
+        )
+        .unwrap();
+        assert_eq!(rc_v, 0, "out={out_v}");
+        let val_json: Value = serde_json::from_str(&out_v).unwrap();
+        assert_eq!(val_json["ok"], true);
+        assert_eq!(val_json["data"]["state"], "valid");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_set_accepts_ollama_provider_and_translated_default_view() {
+        let dir = env::temp_dir().join(format!(
+            "pf_config_ollama_translated_{}_{}",
+            std::process::id(),
+            unix_timestamp_secs()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let (rc_i, out_i, _) = try_handle_config_cli(
+            &dir,
+            &["config".into(), "init".into(), "--json".into()],
+        )
+        .unwrap();
+        assert_eq!(rc_i, 0, "out={out_i}");
+
+        for (key, val) in [
+            ("trans_provider", "ollama"),
+            ("trans_default_view", "translated"),
+        ] {
+            let (rc, out, _) = try_handle_config_cli(
+                &dir,
+                &[
+                    "config".into(),
+                    "set".into(),
+                    key.into(),
+                    val.into(),
+                    "--json".into(),
+                ],
+            )
+            .unwrap();
+            assert_eq!(rc, 0, "{key}={val} should be accepted: {out}");
+            let parsed: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(parsed["ok"], true);
+            assert_eq!(parsed["data"]["field"]["value"], val);
+        }
+
+        // Reload canonical config and verify neither silently fell back to deepseek / original
+        let loaded = load_canonical_config(&dir).unwrap();
+        assert_eq!(loaded.doc["trans_provider"], "ollama");
+        assert_eq!(loaded.doc["trans_default_view"], "translated");
 
         let (rc_v, out_v, _) = try_handle_config_cli(
             &dir,

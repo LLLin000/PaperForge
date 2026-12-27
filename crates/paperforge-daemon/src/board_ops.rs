@@ -3439,9 +3439,7 @@ pub fn try_read_indexed_paper_native(
     source: &str,
     with_anchors: bool,
 ) -> Option<Result<Value, String>> {
-    if source.eq_ignore_ascii_case("pdf") {
-        return None;
-    }
+    let requested_pdf = source.eq_ignore_ascii_case("pdf");
     let resolved = match resolve_paper_native(vault, key) {
         Ok(r) => r,
         Err(e) => return Some(Err(e)),
@@ -3513,7 +3511,7 @@ pub fn try_read_indexed_paper_native(
             content = truncate_chars(&content, max_chars);
             truncated = true;
         }
-        return Some(Ok(json!({
+        let mut payload = json!({
             "paper_key": resolved.zotero_key,
             "source": "ocr_fulltext",
             "page_count": page_count,
@@ -3521,7 +3519,13 @@ pub fn try_read_indexed_paper_native(
             "content": content,
             "truncated": truncated,
             "native_rust": true,
-        })));
+        });
+        if requested_pdf {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("requested_source".into(), json!("pdf"));
+            }
+        }
+        return Some(Ok(payload));
     }
 
     let Some(sb_path) = crate::ocr_artifact::resolve_structured_blocks(&resolved.ocr_dir) else {
@@ -3647,6 +3651,9 @@ pub fn try_read_indexed_paper_native(
             ),
         );
         obj.insert("objects".into(), json!(objects));
+        if requested_pdf {
+            obj.insert("requested_source".into(), json!("pdf"));
+        }
     }
     Some(Ok(payload))
 }
@@ -4390,20 +4397,14 @@ pub fn try_handle_read_cli(vault: &Path, argv: &[String]) -> Option<(i32, String
         i += 1;
     }
 
-    if key.is_empty()
-        || key.contains('\0')
-        || key.contains('/')
-        || key.contains('\\')
-        || key == "."
-        || key == ".."
-        || key.contains("..")
-    {
+    let raw_key = key.trim().to_string();
+    if raw_key.is_empty() || raw_key.contains('\0') {
         let err = pf_err(
             "read",
             "VALIDATION_ERROR",
             "Missing or invalid paper key.",
-            json!({ "paper_key": key }),
-            &["Pass a valid Zotero paper key, e.g. `read <KEY> --json`."],
+            json!({ "paper_key": raw_key }),
+            &["Pass a valid Zotero paper key, DOI, or citation_key, e.g. `read <KEY> --json`."],
         );
         return Some((1, format!("{err}\n"), String::new()));
     }
@@ -4418,23 +4419,51 @@ pub fn try_handle_read_cli(vault: &Path, argv: &[String]) -> Option<(i32, String
         return Some((1, format!("{err}\n"), String::new()));
     }
 
-    let resolved = match resolve_paper_native(vault, &key) {
+    let resolved = match resolve_paper_native(vault, &raw_key) {
         Ok(r) => r,
         Err(msg) => {
+            if raw_key.contains('\\') || raw_key == "." || raw_key == ".." || raw_key.contains("..") {
+                let err = pf_err(
+                    "read",
+                    "VALIDATION_ERROR",
+                    "Missing or invalid paper key.",
+                    json!({ "paper_key": raw_key }),
+                    &["Pass a valid Zotero paper key, DOI, or citation_key."],
+                );
+                return Some((1, format!("{err}\n"), String::new()));
+            }
             let err = pf_err(
                 "read",
                 "PAPER_NOT_FOUND",
                 &msg,
-                json!({ "paper_key": key }),
+                json!({ "paper_key": raw_key }),
                 &["Verify the paper key via `search` or `library-query`."],
             );
             return Some((1, format!("{err}\n"), String::new()));
         }
     };
+    let canonical_key = resolved.zotero_key.trim();
+    if canonical_key.is_empty()
+        || canonical_key.contains('\0')
+        || canonical_key.contains('/')
+        || canonical_key.contains('\\')
+        || canonical_key == "."
+        || canonical_key == ".."
+        || canonical_key.contains("..")
+    {
+        let err = pf_err(
+            "read",
+            "VALIDATION_ERROR",
+            "Resolved paper key is invalid.",
+            json!({ "paper_key": raw_key, "resolved_key": canonical_key }),
+            &[],
+        );
+        return Some((1, format!("{err}\n"), String::new()));
+    }
 
     let attempt = try_read_indexed_paper_native(
         vault,
-        &key,
+        canonical_key,
         &pages_spec,
         &section,
         max_chars,
@@ -4447,7 +4476,7 @@ pub fn try_handle_read_cli(vault: &Path, argv: &[String]) -> Option<(i32, String
             // serve plain fulltext instead of returning UNSUPPORTED_COMMAND.
             try_read_indexed_paper_native(
                 vault,
-                &key,
+                canonical_key,
                 &pages_spec,
                 &section,
                 max_chars,
@@ -4488,7 +4517,7 @@ pub fn try_handle_read_cli(vault: &Path, argv: &[String]) -> Option<(i32, String
                 "read",
                 "VALIDATION_ERROR",
                 &msg,
-                json!({ "paper_key": key, "pages": pages_spec }),
+                json!({ "paper_key": canonical_key, "pages": pages_spec }),
                 &[],
             );
             Some((1, format!("{err}\n"), String::new()))
@@ -4506,6 +4535,26 @@ pub fn try_handle_read_cli(vault: &Path, argv: &[String]) -> Option<(i32, String
                     &format!("Paper '{}' has no bound PDF file.", resolved.zotero_key),
                     json!({ "paper_key": resolved.zotero_key, "has_pdf": false }),
                     &["Attach a PDF in Zotero and run `paperforge sync`."],
+                );
+                Some((1, format!("{err}\n"), String::new()))
+            } else if source == "pdf" {
+                let err = pf_err(
+                    "read",
+                    "PDF_SOURCE_REQUIRES_OCR",
+                    &format!(
+                        "Direct PDF text extraction is unavailable without OCR for paper '{}' (ocr_status='{}'). Run OCR first or inspect pages visually via `view-pdf`.",
+                        resolved.zotero_key, resolved.ocr_status
+                    ),
+                    json!({
+                        "paper_key": resolved.zotero_key,
+                        "ocr_status": resolved.ocr_status,
+                        "source": "pdf",
+                        "has_pdf": true,
+                    }),
+                    &[
+                        "Run `paperforge_job(action=\"ocr\", paper_keys=[\"<KEY>\"])` to generate searchable OCR text.",
+                        "Use `paperforge_view_pdf` to visually inspect raw PDF pages.",
+                    ],
                 );
                 Some((1, format!("{err}\n"), String::new()))
             } else {
@@ -5235,6 +5284,106 @@ mod tests {
             objs[2]
         );
         assert!(objs[2].get("crop_path").is_none());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_cli_resolves_doi_citation_key_and_handles_pdf_source() {
+        let root = std::env::temp_dir().join(format!(
+            "pf_read_doi_pdf_src_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let vault = root.join("vault");
+        let idx_dir = vault.join(".paperforge").join("indexes");
+        let ocr_done_dir = vault.join(".paperforge").join("ocr").join("OCRKEY01");
+        fs::create_dir_all(&idx_dir).unwrap();
+        fs::create_dir_all(&ocr_done_dir).unwrap();
+        fs::write(
+            vault.join("paperforge.json"),
+            r#"{"schema_version":2,"vault_config":{"system_dir":".paperforge"}}"#,
+        )
+        .unwrap();
+        fs::write(ocr_done_dir.join("fulltext.md"), "# Intro\nHello from OCR.\n").unwrap();
+        fs::write(
+            vault.join("sample.pdf"),
+            b"%PDF-1.4\n%%EOF\n",
+        )
+        .unwrap();
+
+        let db_path = idx_dir.join("paperforge.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE papers (
+                zotero_key TEXT PRIMARY KEY,
+                citation_key TEXT,
+                title TEXT,
+                year TEXT,
+                doi TEXT,
+                journal TEXT,
+                first_author TEXT,
+                domain TEXT,
+                ocr_status TEXT,
+                deep_reading_status TEXT,
+                has_pdf INTEGER,
+                main_note_path TEXT,
+                paper_root TEXT,
+                pdf_path TEXT
+            );
+            INSERT INTO papers VALUES (
+                'OCRKEY01', 'smith2024deep', 'Deep Paper', '2024', '10.1038/s41586-024-00001-x',
+                'Nature', 'Smith', 'AI', 'done', 'pending', 1, '', '', 'sample.pdf'
+            );
+            INSERT INTO papers VALUES (
+                'UNOCR001', 'jones2025raw', 'Raw Paper', '2025', '10.1126/science.abc1234',
+                'Science', 'Jones', 'AI', 'pending', 'pending', 1, '', '', 'sample.pdf'
+            );",
+        )
+        .unwrap();
+        drop(conn);
+
+        // 1. Read by DOI (contains '/') with source=pdf on OCR'd paper -> must succeed!
+        let argv_doi = vec![
+            "read".into(),
+            "--source".into(),
+            "pdf".into(),
+            "--json".into(),
+            "--".into(),
+            "10.1038/s41586-024-00001-x".into(),
+        ];
+        let (rc, out, err) = try_handle_read_cli(&vault, &argv_doi).expect("handled");
+        assert_eq!(rc, 0, "stderr={err} stdout={out}");
+        let parsed: Value = serde_json::from_str(out.trim()).unwrap();
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["data"]["paper_key"], "OCRKEY01");
+        assert_eq!(parsed["data"]["requested_source"], "pdf");
+        assert!(parsed["data"]["content"].as_str().unwrap().contains("Hello from OCR."));
+
+        // 2. Read by citation_key -> must succeed!
+        let argv_ck = vec!["read".into(), "--json".into(), "smith2024deep".into()];
+        let (rc2, out2, err2) = try_handle_read_cli(&vault, &argv_ck).expect("handled");
+        assert_eq!(rc2, 0, "stderr={err2} stdout={out2}");
+        let parsed2: Value = serde_json::from_str(out2.trim()).unwrap();
+        assert_eq!(parsed2["data"]["paper_key"], "OCRKEY01");
+
+        // 3. Read by DOI with source=pdf on un-OCR'd paper -> honest PDF_SOURCE_REQUIRES_OCR error!
+        let argv_unocr = vec![
+            "read".into(),
+            "--source".into(),
+            "pdf".into(),
+            "--json".into(),
+            "--".into(),
+            "10.1126/science.abc1234".into(),
+        ];
+        let (rc3, out3, _) = try_handle_read_cli(&vault, &argv_unocr).expect("handled");
+        assert_eq!(rc3, 1);
+        let parsed3: Value = serde_json::from_str(out3.trim()).unwrap();
+        assert_eq!(parsed3["ok"], false);
+        assert_eq!(parsed3["error"]["code"], "PDF_SOURCE_REQUIRES_OCR");
 
         let _ = fs::remove_dir_all(&root);
     }

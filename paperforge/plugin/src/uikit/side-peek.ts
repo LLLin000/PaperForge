@@ -122,11 +122,10 @@ export class SidePeekController {
     root.setAttribute("aria-modal", "true");
     root.setAttribute("aria-label", this._opts.title);
 
-    const scrim = doc.createElement("button");
-    scrim.type = "button";
+    const scrim = doc.createElement("div");
     scrim.className = "pf-kit-sidepeek-scrim";
-    scrim.tabIndex = -1;
-    scrim.setAttribute("aria-label", t("uikit_sidepeek_close_scrim"));
+    scrim.setAttribute("role", "presentation");
+    scrim.setAttribute("aria-hidden", "true");
     scrim.addEventListener("click", () => this.close());
     root.appendChild(scrim);
 

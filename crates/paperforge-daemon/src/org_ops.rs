@@ -154,27 +154,60 @@ fn snapshot_path(vault: &Path) -> PathBuf {
 }
 
 fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write as _;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("Failed to create parent dir {}: {e}", parent.display()))?;
     }
     let seq = ID_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
-    fs::write(&tmp, bytes).map_err(|e| format!("Failed to write temp file: {e}"))?;
+    {
+        let mut f = fs::File::create(&tmp)
+            .map_err(|e| format!("Failed to create temp file {}: {e}", tmp.display()))?;
+        if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("Failed to write/sync temp file: {e}"));
+        }
+    }
     if let Err(e) = fs::rename(&tmp, path) {
-        // Windows rename onto existing file fallback
-        if path.exists() {
+        let windows_or_exists = cfg!(windows) || e.kind() == std::io::ErrorKind::AlreadyExists;
+        if windows_or_exists && path.exists() {
             let _ = fs::remove_file(path);
             if let Err(e2) = fs::rename(&tmp, path) {
                 let _ = fs::remove_file(&tmp);
-                return Err(format!("Failed to rename {} -> {}: {e2}", tmp.display(), path.display()));
+                return Err(format!(
+                    "Failed to rename {} -> {}: {e2}",
+                    tmp.display(),
+                    path.display()
+                ));
             }
         } else {
             let _ = fs::remove_file(&tmp);
-            return Err(format!("Failed to rename {} -> {}: {e}", tmp.display(), path.display()));
+            return Err(format!(
+                "Failed to rename {} -> {}: {e}",
+                tmp.display(),
+                path.display()
+            ));
         }
     }
     Ok(())
+}
+
+fn quarantine_corrupt_snapshot(snap_file: &Path) {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO)
+        .as_secs();
+    let Some(parent) = snap_file.parent() else {
+        return;
+    };
+    let mut quarantine = parent.join(format!("org-snapshot.corrupt.{ts}.json"));
+    let mut suffix = 1u32;
+    while quarantine.exists() {
+        quarantine = parent.join(format!("org-snapshot.corrupt.{ts}.{suffix}.json"));
+        suffix += 1;
+    }
+    let _ = fs::rename(snap_file, &quarantine);
 }
 
 /// Ensure `org_folders` and `org_memberships` tables exist on an open connection.
@@ -236,7 +269,10 @@ pub fn maybe_restore_org_snapshot(conn: &mut Connection, vault: &Path) -> Result
     };
     let snap: OrgSnapshotFile = match serde_json::from_str(&raw) {
         Ok(v) => v,
-        Err(_) => return Ok(false),
+        Err(_) => {
+            quarantine_corrupt_snapshot(&snap_file);
+            return Ok(false);
+        }
     };
     let restore_folders = existing_folders == 0 && !snap.folders.is_empty();
     let restore_inbox = existing_engine == 0 && snap.inbox_state.is_some();
@@ -244,82 +280,86 @@ pub fn maybe_restore_org_snapshot(conn: &mut Connection, vault: &Path) -> Result
         return Ok(false);
     }
 
-    let tx = conn
-        .transaction()
-        .map_err(|e| format!("Failed to begin org snapshot restore tx: {e}"))?;
-    tx.execute_batch("PRAGMA foreign_keys=OFF;")
+    // Pause FK checks BEFORE starting the transaction (SQLite ignores PRAGMA foreign_keys
+    // inside an active transaction) and unconditionally restore ON after commit/rollback.
+    conn.execute_batch("PRAGMA foreign_keys=OFF;")
         .map_err(|e| format!("Failed to pause FK during snapshot restore: {e}"))?;
-    if restore_folders {
-        let mut valid_folder_ids = HashSet::with_capacity(snap.folders.len());
-        for f in &snap.folders {
-            if f.id.trim().is_empty() || f.name.trim().is_empty() {
-                continue;
+    let res = (|| -> Result<bool, String> {
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("Failed to begin org snapshot restore tx: {e}"))?;
+        if restore_folders {
+            let mut valid_folder_ids = HashSet::with_capacity(snap.folders.len());
+            for f in &snap.folders {
+                if f.id.trim().is_empty() || f.name.trim().is_empty() {
+                    continue;
+                }
+                tx.execute(
+                    "INSERT OR IGNORE INTO org_folders (id, parent_id, name, color, sort_order, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        f.id,
+                        f.parent_id,
+                        f.name,
+                        f.color,
+                        f.sort_order,
+                        f.created_at,
+                        f.updated_at,
+                    ],
+                )
+                .map_err(|e| format!("Failed to restore org_folder {}: {e}", f.id))?;
+                valid_folder_ids.insert(f.id.as_str());
             }
-            tx.execute(
-                "INSERT OR IGNORE INTO org_folders (id, parent_id, name, color, sort_order, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    f.id,
-                    f.parent_id,
-                    f.name,
-                    f.color,
-                    f.sort_order,
-                    f.created_at,
-                    f.updated_at,
-                ],
-            )
-            .map_err(|e| format!("Failed to restore org_folder {}: {e}", f.id))?;
-            valid_folder_ids.insert(f.id.as_str());
-        }
-        for m in &snap.memberships {
-            if m.folder_id.trim().is_empty()
-                || m.paper_key.trim().is_empty()
-                || !valid_folder_ids.contains(m.folder_id.as_str())
-            {
-                continue;
+            for m in &snap.memberships {
+                if m.folder_id.trim().is_empty()
+                    || m.paper_key.trim().is_empty()
+                    || !valid_folder_ids.contains(m.folder_id.as_str())
+                {
+                    continue;
+                }
+                tx.execute(
+                    "INSERT OR IGNORE INTO org_memberships (folder_id, paper_key, added_at)
+                     VALUES (?1, ?2, ?3)",
+                    params![m.folder_id, m.paper_key, m.added_at],
+                )
+                .map_err(|e| format!("Failed to restore org_membership: {e}"))?;
             }
-            tx.execute(
-                "INSERT OR IGNORE INTO org_memberships (folder_id, paper_key, added_at)
-                 VALUES (?1, ?2, ?3)",
-                params![m.folder_id, m.paper_key, m.added_at],
-            )
-            .map_err(|e| format!("Failed to restore org_membership: {e}"))?;
         }
-    }
-    if restore_inbox {
-        if let Some(ref st) = snap.inbox_state {
-            tx.execute(
-                "INSERT OR IGNORE INTO org_engine_state
-                 (slot, state, managed_marker, zotero_key, zotero_name, base_rel_path, collision_from, user_override, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![
-                    if st.slot.trim().is_empty() {
-                        PF_INBOX_SLOT_KEY
-                    } else {
-                        st.slot.as_str()
-                    },
-                    st.state,
-                    if st.managed_marker.trim().is_empty() {
-                        PF_INBOX_MANAGED_MARKER
-                    } else {
-                        st.managed_marker.as_str()
-                    },
-                    st.zotero_key,
-                    st.zotero_name,
-                    st.base_rel_path,
-                    st.collision_from,
-                    if st.user_override { 1i64 } else { 0i64 },
-                    st.updated_at,
-                ],
-            )
-            .map_err(|e| format!("Failed to restore org_engine_state: {e}"))?;
+        if restore_inbox {
+            if let Some(ref st) = snap.inbox_state {
+                tx.execute(
+                    "INSERT OR IGNORE INTO org_engine_state
+                     (slot, state, managed_marker, zotero_key, zotero_name, base_rel_path, collision_from, user_override, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![
+                        if st.slot.trim().is_empty() {
+                            PF_INBOX_SLOT_KEY
+                        } else {
+                            st.slot.as_str()
+                        },
+                        st.state,
+                        if st.managed_marker.trim().is_empty() {
+                            PF_INBOX_MANAGED_MARKER
+                        } else {
+                            st.managed_marker.as_str()
+                        },
+                        st.zotero_key,
+                        st.zotero_name,
+                        st.base_rel_path,
+                        st.collision_from,
+                        if st.user_override { 1i64 } else { 0i64 },
+                        st.updated_at,
+                    ],
+                )
+                .map_err(|e| format!("Failed to restore org_engine_state: {e}"))?;
+            }
         }
-    }
-    tx.execute_batch("PRAGMA foreign_keys=ON;")
-        .map_err(|e| format!("Failed to re-enable FK after snapshot restore: {e}"))?;
-    tx.commit()
-        .map_err(|e| format!("Failed to commit org snapshot restore: {e}"))?;
-    Ok(true)
+        tx.commit()
+            .map_err(|e| format!("Failed to commit org snapshot restore: {e}"))?;
+        Ok(true)
+    })();
+    let _ = conn.execute_batch("PRAGMA foreign_keys=ON;");
+    res
 }
 
 fn load_all_folders(conn: &Connection) -> Result<Vec<OrgFolderRow>, String> {
@@ -506,10 +546,20 @@ fn find_exact_col<'a>(cols: &'a [LiveZoteroCol], candidate: &str) -> Option<&'a 
 
 fn resolve_base_dir_rel(cfg_doc: &Map<String, Value>) -> String {
     let raw = cfg_doc
-        .get("base_dir")
-        .or_else(|| cfg_doc.get("bases_dir"))
+        .get("vault_config")
+        .and_then(Value::as_object)
+        .and_then(|vc| vc.get("base_dir").or_else(|| vc.get("bases_dir")))
         .and_then(Value::as_str)
         .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            cfg_doc
+                .get("base_dir")
+                .or_else(|| cfg_doc.get("bases_dir"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or("Bases");
     let cleaned = raw.replace('\\', "/").trim_matches('/').to_string();
     if cleaned.is_empty() {
@@ -588,16 +638,10 @@ fn resolve_managed_base_rel_path(
     format!("{base_dir_rel}/{PF_INBOX_ESCALATED_NAME}.base")
 }
 
-/// Read live Zotero collections from `cfg_doc.zotero_data_dir` (lock-free).
-/// Returns `None` when Zotero directory is unconfigured or offline.
-pub fn live_zotero_cols_from_cfg(cfg_doc: &Map<String, Value>) -> Option<Vec<LiveZoteroCol>> {
-    let zdir = cfg_doc
-        .get("zotero_data_dir")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)?;
-    let listing = crate::native_engines::list_collections_lock_free(&zdir, None).ok()?;
+/// Read live Zotero collections directly from an already-resolved Zotero data directory (lock-free).
+/// Returns `None` when `zotero.sqlite` cannot be read.
+pub fn live_zotero_cols_from_dir(zdir: &Path) -> Option<Vec<LiveZoteroCol>> {
+    let listing = crate::native_engines::list_collections_lock_free(zdir, None).ok()?;
     if !listing.found {
         return None;
     }
@@ -612,6 +656,18 @@ pub fn live_zotero_cols_from_cfg(cfg_doc: &Map<String, Value>) -> Option<Vec<Liv
             })
             .collect(),
     )
+}
+
+/// Read live Zotero collections from `cfg_doc.zotero_data_dir` (lock-free).
+/// Returns `None` when Zotero directory is unconfigured or offline.
+pub fn live_zotero_cols_from_cfg(cfg_doc: &Map<String, Value>) -> Option<Vec<LiveZoteroCol>> {
+    let zdir = cfg_doc
+        .get("zotero_data_dir")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)?;
+    live_zotero_cols_from_dir(&zdir)
 }
 
 /// Unified state-machine reconciliation for PaperForge's managed inbox (`pf-inbox`).
@@ -769,6 +825,44 @@ pub fn reconcile_inbox_state(
                 }
             } else {
                 // Zotero offline: keep bound state intact.
+                p.clone()
+            }
+        } else if let Some(p) = reusable_prev.filter(|p| p.state == "missing_in_zotero") {
+            // Previously deleted in Zotero: preserve `zotero_name` and keep `state = "missing_in_zotero"`
+            // across subsequent reconciles until the collection is explicitly recreated/rebound.
+            if let Some(cols) = live_cols {
+                if let Some(live) = find_exact_col(cols, &p.zotero_name) {
+                    let escalated = !p.collision_from.is_empty()
+                        || p.zotero_name.starts_with(PF_INBOX_ESCALATED_NAME);
+                    let base_rel = resolve_managed_base_rel_path(
+                        vault,
+                        cfg_doc,
+                        escalated,
+                        Some(&p.base_rel_path),
+                    );
+                    InboxEngineState {
+                        slot: PF_INBOX_SLOT_KEY.to_string(),
+                        state: if p.collision_from.is_empty() {
+                            "bound_default".to_string()
+                        } else {
+                            "bound_escalated".to_string()
+                        },
+                        managed_marker: PF_INBOX_MANAGED_MARKER.to_string(),
+                        zotero_key: live.key.clone(),
+                        zotero_name: if !live.path.trim().is_empty() {
+                            live.path.clone()
+                        } else {
+                            live.name.clone()
+                        },
+                        base_rel_path: base_rel,
+                        collision_from: p.collision_from.clone(),
+                        user_override: false,
+                        updated_at: now,
+                    }
+                } else {
+                    p.clone()
+                }
+            } else {
                 p.clone()
             }
         } else if let Some(p) = reusable_prev
@@ -2460,5 +2554,108 @@ mod tests {
         let _ = fs::remove_dir_all(&vault);
         let _ = fs::remove_dir_all(&vault_col);
         let _ = fs::remove_dir_all(&vault_col2);
+    }
+
+    #[test]
+    fn missing_in_zotero_preserves_custom_name_across_reconciles() {
+        let vault = make_test_vault("pf-inbox-missing");
+        let cfg = Map::new();
+
+        // Bind to a managed collection with a user-renamed name.
+        let cols_v1 = vec![LiveZoteroCol {
+            key: "MGDKEY99".into(),
+            name: "pf-inbox".into(),
+            path: "pf-inbox".into(),
+        }];
+        let st1 = reconcile_inbox_state(&vault, &cfg, Some(&[]));
+        assert_eq!(st1.state, "bound_default");
+        let st2 = reconcile_inbox_state(&vault, &cfg, Some(&cols_v1));
+        assert_eq!(st2.zotero_key, "MGDKEY99");
+        let cols_renamed = vec![LiveZoteroCol {
+            key: "MGDKEY99".into(),
+            name: "MyCustomDrop".into(),
+            path: "MyCustomDrop".into(),
+        }];
+        let st3 = reconcile_inbox_state(&vault, &cfg, Some(&cols_renamed));
+        assert_eq!(st3.state, "rebound_by_key");
+        assert_eq!(st3.zotero_name, "MyCustomDrop");
+
+        // Collection deleted in Zotero -> missing_in_zotero with MyCustomDrop preserved.
+        let st4 = reconcile_inbox_state(&vault, &cfg, Some(&[]));
+        assert_eq!(st4.state, "missing_in_zotero");
+        assert_eq!(st4.zotero_name, "MyCustomDrop");
+        assert!(st4.zotero_key.is_empty());
+
+        // Subsequent reconcile while still deleted -> MUST keep state="missing_in_zotero" and MyCustomDrop!
+        let st5 = reconcile_inbox_state(&vault, &cfg, Some(&[]));
+        assert_eq!(st5.state, "missing_in_zotero");
+        assert_eq!(st5.zotero_name, "MyCustomDrop");
+
+        let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn resolve_base_dir_rel_supports_v2_vault_config_and_corrupt_snapshot_is_quarantined() {
+        let v2_cfg: Map<String, Value> = serde_json::from_value(json!({
+            "schema_version": 2,
+            "vault_config": { "base_dir": "05_Bases/Custom" }
+        }))
+        .unwrap();
+        assert_eq!(resolve_base_dir_rel(&v2_cfg), "05_Bases/Custom");
+
+        let vault = make_test_vault("org-corrupt-snap");
+        let snap = snapshot_path(&vault);
+        fs::create_dir_all(snap.parent().unwrap()).unwrap();
+        fs::write(&snap, b"{broken json!!!").unwrap();
+
+        let (mut conn, _lock) = open_org_rw_db(&vault).unwrap();
+        let restored = maybe_restore_org_snapshot(&mut conn, &vault).unwrap();
+        assert!(!restored);
+        assert!(!snap.exists(), "corrupt snapshot should have been quarantined");
+        let quarantined_exists = fs::read_dir(snap.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .any(|e| {
+                let name = e.file_name().to_string_lossy().to_string();
+                name.starts_with("org-snapshot.corrupt.") && name.ends_with(".json")
+            });
+        assert!(quarantined_exists, "expected org-snapshot.corrupt.<ts>.json");
+
+        // Verify out-of-order child-before-parent snapshot restores cleanly with FK=ON and leaves FK=ON!
+        let out_of_order = json!({
+            "version": 1,
+            "updated_at": "2026-01-01T00:00:00Z",
+            "folders": [
+                {
+                    "id": "fld_child",
+                    "parent_id": "fld_parent",
+                    "name": "Child",
+                    "color": "",
+                    "sort_order": 0,
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "updated_at": "2026-01-01T00:00:00Z"
+                },
+                {
+                    "id": "fld_parent",
+                    "parent_id": null,
+                    "name": "Parent",
+                    "color": "",
+                    "sort_order": 0,
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "updated_at": "2026-01-01T00:00:00Z"
+                }
+            ],
+            "memberships": []
+        });
+        fs::write(&snap, serde_json::to_vec_pretty(&out_of_order).unwrap()).unwrap();
+        let restored2 = maybe_restore_org_snapshot(&mut conn, &vault)
+            .expect("child-before-parent restore must not fail FK check");
+        assert!(restored2);
+        let fk_after: i64 = conn
+            .query_row("PRAGMA foreign_keys;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(fk_after, 1, "PRAGMA foreign_keys must be restored to ON");
+
+        let _ = fs::remove_dir_all(&vault);
     }
 }

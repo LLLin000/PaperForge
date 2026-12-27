@@ -23,6 +23,16 @@ import {
   managedCompanionBinaryPath,
   readCompanionBinaryMeta,
 } from "../src/services/companion-bins";
+import {
+  PaperForgeFloatingOrb,
+  classifyFetchOutcome,
+  isFetchSuccessStatus,
+  parseFetchInputEntries,
+} from "../src/views/floating-orb";
+import {
+  renderV21FetchTab,
+  type V21SettingsHost,
+} from "../src/settings-v21-layout";
 
 function buildTestZip(
   entries: Array<{
@@ -209,7 +219,7 @@ describe("companion-bins asset naming & install paths", () => {
     });
     expect(COMPANION_BINARY_SPECS["paperforge-fetch"]).toMatchObject({
       repo: "LLLin000/paperforge-fetch",
-      defaultTag: "v0.1.6",
+      defaultTag: "v0.1.7",
       checksumFilename: "checksums.txt",
       stableFilenameBase: "paperforge-fetch",
     });
@@ -1161,5 +1171,269 @@ describe("PaperForgeClient native.embed.* RPCs and retrieve() warm-bridge cutove
       folder_id: "fld_abc123",
     });
     expect(sent[1]).not.toHaveProperty("id");
+  });
+});
+
+describe("Fetch & WebVPN deep QA fixes (status allowlist, BibTeX, Orb, Settings Tab 5)", () => {
+  it("recognizes FOUND_LOCAL, FETCHED_*, and legacy success statuses in isFetchSuccessStatus & classifyFetchOutcome", () => {
+    for (const st of [
+      "FOUND_LOCAL",
+      "FETCHED_OA",
+      "FETCHED_TDM",
+      "FETCHED_INSTITUTION",
+      "FETCHED_BROWSER",
+      "OK",
+      "SUCCESS",
+      "DOWNLOADED",
+      "SAVED",
+      "CACHED",
+      "COMPLETED",
+      "WRITTEN",
+    ]) {
+      expect(isFetchSuccessStatus(st), st).toBe(true);
+      const out = classifyFetchOutcome({
+        query: "10.1000/test",
+        auto_sync: true,
+        synced: true,
+        fetch: { status: st, source: "OA" },
+      });
+      expect(out.stage, st).toBe("done");
+    }
+    expect(isFetchSuccessStatus("NOT_FOUND")).toBe(false);
+    expect(isFetchSuccessStatus("MANUAL_REQUIRED")).toBe(false);
+    expect(isFetchSuccessStatus("")).toBe(false);
+
+    // Raw English failure message gets clean Chinese fallback in statusTextZh
+    const failOut = classifyFetchOutcome({
+      query: "10.1000/fail",
+      auto_sync: false,
+      synced: false,
+      fetch: {
+        status: "TIMEOUT",
+        error: "request timed out after 30s",
+      },
+    });
+    expect(failOut.stage).toBe("failed");
+    expect(failOut.statusTextZh).toContain("超时");
+    expect(failOut.statusTextEn).toContain("timed out");
+
+    // Brand-new paper fetched while Zotero desktop is offline shows honest offline import message and preserves localPdfPath
+    const offlineNew = classifyFetchOutcome({
+      query: "10.1000/offline",
+      auto_sync: false,
+      synced: false,
+      zotero_status: "staged_locally",
+      zotero_offline: true,
+      local_pdf_archived: false,
+      local_pdf_path: "/tmp/fetch-out/paper.pdf",
+      fetch: { status: "FETCHED_OA", source: "PMC OA" },
+    });
+    expect(offlineNew.stage).toBe("done");
+    expect(offlineNew.statusTextZh).toBe(
+      "PDF 已下载（Zotero 未运行，打开 Zotero 后重试导入）"
+    );
+    expect(offlineNew.statusTextEn).toBe("PDF saved (open Zotero to import)");
+    expect(offlineNew.localPdfPath).toBe("/tmp/fetch-out/paper.pdf");
+
+    // Manual download URL is extracted on needs_login and paywalled failed rows
+    const manual = classifyFetchOutcome({
+      query: "10.1000/pay",
+      auto_sync: false,
+      synced: false,
+      fetch: {
+        status: "NOT_ENTITLED",
+        manual_download: { open_url: "https://publisher.example/article/42" },
+      },
+    });
+    expect(manual.stage).toBe("failed");
+    expect(manual.manualUrl).toBe("https://publisher.example/article/42");
+  });
+
+  it("extracts doi -> eprint (arXiv) -> pmid -> pmcid -> title from BibTeX entries", () => {
+    const bib = `
+      @article{a1, doi = {10.1038/s41586-024-00001-x}, eprint = {2401.11111}, title = {Has DOI}}
+      @misc{a2, eprint = {2405.12345}, archivePrefix = {arXiv}, title = {Has Eprint}}
+      @misc{a3, eprint = {arXiv:2310.09999v2}, title = {Already Prefixed}}
+      @article{a4, pmid = {38765432}, title = {Has PMID}}
+      @article{a5, pmcid = {pmc10456789}, title = {Has PMCID}}
+      @article{a6, title = {Fallback Title Only}}
+    `;
+    expect(parseFetchInputEntries(bib)).toEqual([
+      "10.1038/s41586-024-00001-x",
+      "arXiv:2405.12345",
+      "arXiv:2310.09999v2",
+      "PMID:38765432",
+      "PMC10456789",
+      "Fallback Title Only",
+    ]);
+  });
+
+  it("Floating Orb shows 一键登录 on missing WebVPN, parses diag independently, rejects false network_mode=webvpn, and wires manualUrl button", async () => {
+    const mount = document.createElement("div");
+    document.body.appendChild(mount);
+    const onOpenChrome = vi.fn();
+    const loginMock = vi.fn(async () => ({ launched: true, kind: "webvpn" }));
+    const fetchRunMock = vi.fn(async () => ({
+      query: "10.1000/paywall",
+      auto_sync: false,
+      synced: false,
+      fetch: {
+        status: "MANUAL_REQUIRED",
+        title: "Paywalled Study",
+        manual_download: { open_url: "https://journal.example/pdf/99" },
+      },
+    }));
+    const fakeClient = {
+      nativeFetchStatus: vi.fn(async () => null),
+      nativeFetchDiagnostics: vi.fn(async () => ({
+        available: true,
+        network_mode: "webvpn",
+        webvpn_base: "https://webvpn.zju.edu.cn",
+        webvpn_valid: false,
+        chrome_ready: true,
+        details: { webvpn_state: "missing" },
+      })),
+      nativeFetchLogin: loginMock,
+      nativeFetchRun: fetchRunMock,
+    } as unknown as PaperForgeClient;
+
+    const orb = new PaperForgeFloatingOrb({
+      container: mount,
+      isZh: true,
+      getClient: () => fakeClient,
+      onOpenChrome,
+    });
+    orb.openPopover("fetch");
+
+    await vi.waitFor(() => {
+      const btn = mount.querySelector<HTMLButtonElement>(
+        '[data-pf-testid="floating-orb-webvpn-login"]'
+      );
+      expect(btn).not.toBeNull();
+      expect(btn?.textContent).toContain("一键登录");
+    });
+
+    mount
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="floating-orb-webvpn-login"]'
+      )!
+      .click();
+    expect(loginMock).toHaveBeenCalledWith("webvpn");
+
+    // Submit a paywalled DOI and verify the clickable "打开原文" button passes manualUrl to onOpenChrome
+    const input = mount.querySelector<HTMLTextAreaElement>(
+      '[data-pf-testid="floating-orb-fetch-input"]'
+    )!;
+    input.value = "10.1000/paywall";
+    mount
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="floating-orb-fetch-submit"]'
+      )!
+      .click();
+
+    await vi.waitFor(() => {
+      const openBtn = mount.querySelector<HTMLButtonElement>(
+        '[data-pf-testid="floating-orb-fetch-queue"] .pf-orb-inline-link'
+      );
+      expect(openBtn).not.toBeNull();
+      expect(openBtn?.textContent).toBe("打开原文");
+      openBtn!.click();
+    });
+    expect(onOpenChrome).toHaveBeenCalledWith("https://journal.example/pdf/99");
+
+    orb.destroy();
+    mount.remove();
+  });
+
+  it("Settings Tab 5 distinguishes unconfigured vs missing WebVPN, fails closed on null login, and syncs bidirectionally", async () => {
+    const mount = document.createElement("div");
+    document.body.appendChild(mount);
+
+    let diagResponse: Record<string, unknown> = {
+      available: true,
+      network_mode: "direct",
+      webvpn_valid: false,
+      chrome_ready: true,
+      details: { webvpn_state: "unconfigured", institution_enabled: false },
+    };
+    const nativeFetchDiagnostics = vi.fn(async () => diagResponse);
+    const nativeFetchLogin = vi.fn(async () => null);
+    const nativeFetchConfigure = vi.fn(async () => ({ ok: true }));
+    const cli = {
+      nativeFetchDiagnostics,
+      nativeFetchSchools: vi.fn(async () => ({ schools: [] })),
+      nativeFetchLogin,
+      nativeFetchConfigure,
+    } as unknown as PaperForgeClient;
+
+    const host: V21SettingsHost = {
+      isZh: true,
+      settings: {} as V21SettingsHost["settings"],
+      getClient: () => cli,
+      getCachedCollections: () => [],
+      persistSetting: vi.fn(async () => undefined),
+      renderAppearanceBody: () => {},
+      renderSetupGuideBody: () => {},
+    } as unknown as V21SettingsHost;
+
+    renderV21FetchTab(mount, host);
+
+    // 1. unconfigured -> falls through to "直连 / 开放获取", NOT "未登录 WebVPN"
+    await vi.waitFor(() => {
+      expect(
+        mount.querySelector('[data-pf-testid="v21-fetch-companion-status"]')
+          ?.textContent
+      ).toBe("直连 / 开放获取");
+    });
+
+    // 2. nativeFetchLogin returning null must NEVER be treated as launched
+    mount
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="v21-fetch-chrome-login-btn"]'
+      )!
+      .click();
+    await vi.waitFor(() => {
+      expect(
+        mount.querySelector('[data-pf-testid="v21-fetch-login-status"]')
+          ?.textContent
+      ).toContain("未能启动 Chrome");
+    });
+
+    // 3. External paperforge:fetch-status-changed (e.g. from Floating Orb) live-updates Tab 5!
+    diagResponse = {
+      available: true,
+      network_mode: "direct",
+      school_id: "zju",
+      webvpn_base: "https://webvpn.zju.edu.cn",
+      webvpn_valid: false,
+      chrome_ready: true,
+      details: { webvpn_state: "missing", institution_enabled: true },
+    };
+    window.dispatchEvent(new CustomEvent("paperforge:fetch-status-changed"));
+    await vi.waitFor(() => {
+      expect(
+        mount.querySelector('[data-pf-testid="v21-fetch-companion-status"]')
+          ?.textContent
+      ).toBe("未登录 WebVPN");
+    });
+
+    // 4. Changing institution_mode calls nativeFetchConfigure and refreshes diagnostics + broadcasts event
+    const eventSpy = vi.fn();
+    window.addEventListener("paperforge:fetch-status-changed", eventSpy);
+    const webvpnModeBtn = mount.querySelector<HTMLButtonElement>(
+      '[data-pf-testid="v21-fetch-inst-mode-seg-webvpn"]'
+    );
+    if (webvpnModeBtn) {
+      webvpnModeBtn.click();
+      await vi.waitFor(() => {
+        expect(nativeFetchConfigure).toHaveBeenCalledWith({
+          institution_mode: "webvpn",
+        });
+        expect(eventSpy).toHaveBeenCalled();
+      });
+    }
+    window.removeEventListener("paperforge:fetch-status-changed", eventSpy);
+
+    mount.remove();
   });
 });

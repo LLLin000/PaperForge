@@ -2154,7 +2154,7 @@ describe("Context-Aware Adaptive Floating Toolbox & Round-5 QA polishes", () => 
         '[data-pf-testid="orb-trans-start-btn"]'
       )!;
       btn.click();
-      expect(startTranslate).toHaveBeenCalledWith({ force: true });
+      expect(startTranslate).toHaveBeenCalledWith({ force: false });
     } finally {
       orb.destroy();
     }

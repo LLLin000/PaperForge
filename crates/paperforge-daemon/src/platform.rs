@@ -930,6 +930,7 @@ pub fn kill_process_tree(child: &mut Child) {
     let pid = child.id();
     kill_pid_tree(pid);
     let _ = child.kill();
+    let _ = child.wait();
 }
 
 #[cfg(windows)]

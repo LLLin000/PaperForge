@@ -1803,6 +1803,21 @@ pub fn refresh_papers_in_db(vault: &Path, items: &[Value]) -> Result<usize, Stri
     Ok(updated)
 }
 
+fn with_foreign_keys_disabled<T, E, F>(
+    conn: &mut Connection,
+    map_pragma_err: impl FnOnce(rusqlite::Error) -> E,
+    f: F,
+) -> Result<T, E>
+where
+    F: FnOnce(&mut Connection) -> Result<T, E>,
+{
+    conn.execute_batch("PRAGMA foreign_keys=OFF;")
+        .map_err(map_pragma_err)?;
+    let res = f(conn);
+    let _ = conn.execute_batch("PRAGMA foreign_keys=ON;");
+    res
+}
+
 /// Full-library projection called by native `sync`:
 /// - Always initializes `paperforge.db` schema even when `items` is empty (0 papers).
 /// - When `prune_missing` is true (full/unscoped sync), prunes papers deleted from Zotero
@@ -1842,74 +1857,82 @@ pub fn refresh_papers_in_db_full(
 
     let now_iso = now_utc_iso();
     let canonical_hash = compute_index_hash(items);
-    let tx = conn
-        .transaction()
-        .map_err(|e| format!("Failed to begin transaction: {e}"))?;
 
-    let mut pruned_keys: Vec<String> = Vec::new();
-    let mut updated = 0usize;
+    with_foreign_keys_disabled(
+        &mut conn,
+        |e| format!("Failed to pause foreign_keys pragma: {e}"),
+        |conn| {
+            let tx = conn
+                .transaction()
+                .map_err(|e| format!("Failed to begin transaction: {e}"))?;
 
-    (|| -> rusqlite::Result<()> {
-        tx.execute_batch("PRAGMA foreign_keys=OFF;")?;
+            let mut pruned_keys: Vec<String> = Vec::new();
+            let mut updated = 0usize;
 
-        if prune_missing {
-            let live_keys: HashSet<String> = items
-                .iter()
-                .filter_map(|e| e.get("zotero_key").and_then(Value::as_str).map(ToOwned::to_owned))
-                .filter(|k| !k.is_empty())
-                .collect();
-            let existing_keys: Vec<String> = {
-                let mut stmt = tx.prepare("SELECT zotero_key FROM papers")?;
-                let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-                rows.filter_map(Result::ok).collect()
-            };
-            for old_key in existing_keys {
-                if !live_keys.contains(&old_key) {
-                    tx.execute("DELETE FROM paper_assets WHERE paper_id = ?1", [&old_key])?;
-                    tx.execute("DELETE FROM paper_aliases WHERE paper_id = ?1", [&old_key])?;
-                    tx.execute("DELETE FROM papers WHERE zotero_key = ?1", [&old_key])?;
-                    pruned_keys.push(old_key);
+            (|| -> rusqlite::Result<()> {
+                if prune_missing {
+                    let live_keys: HashSet<String> = items
+                        .iter()
+                        .filter_map(|e| {
+                            e.get("zotero_key")
+                                .and_then(Value::as_str)
+                                .map(ToOwned::to_owned)
+                        })
+                        .filter(|k| !k.is_empty())
+                        .collect();
+                    let existing_keys: Vec<String> = {
+                        let mut stmt = tx.prepare("SELECT zotero_key FROM papers")?;
+                        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                        rows.filter_map(Result::ok).collect()
+                    };
+                    for old_key in existing_keys {
+                        if !live_keys.contains(&old_key) {
+                            tx.execute("DELETE FROM paper_assets WHERE paper_id = ?1", [&old_key])?;
+                            tx.execute("DELETE FROM paper_aliases WHERE paper_id = ?1", [&old_key])?;
+                            tx.execute("DELETE FROM papers WHERE zotero_key = ?1", [&old_key])?;
+                            pruned_keys.push(old_key);
+                        }
+                    }
                 }
-            }
-        }
 
-        for entry in items {
-            if str_field(entry, "zotero_key").is_empty() {
-                continue;
-            }
-            upsert_paper_metadata(&tx, vault, entry, &now_iso)?;
-            updated += 1;
-        }
+                for entry in items {
+                    if str_field(entry, "zotero_key").is_empty() {
+                        continue;
+                    }
+                    upsert_paper_metadata(&tx, vault, entry, &now_iso)?;
+                    updated += 1;
+                }
 
-        tx.execute("INSERT INTO paper_fts(paper_fts) VALUES('rebuild')", [])?;
-        tx.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?1)",
-            [CURRENT_SCHEMA_VERSION.to_string()],
-        )?;
-        tx.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES ('paperforge_version', ?1)",
-            [PF_VERSION],
-        )?;
-        tx.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES ('last_full_build_at', ?1)",
-            [&now_iso],
-        )?;
-        tx.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES ('canonical_index_hash', ?1)",
-            [&canonical_hash],
-        )?;
-        tx.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES ('canonical_index_generated_at', ?1)",
-            [generated_at],
-        )?;
-        tx.execute_batch("PRAGMA foreign_keys=ON;")?;
-        Ok(())
-    })()
-    .map_err(|e| format!("Failed to project synced library into paperforge.db: {e}"))?;
+                tx.execute("INSERT INTO paper_fts(paper_fts) VALUES('rebuild')", [])?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?1)",
+                    [CURRENT_SCHEMA_VERSION.to_string()],
+                )?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES ('paperforge_version', ?1)",
+                    [PF_VERSION],
+                )?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES ('last_full_build_at', ?1)",
+                    [&now_iso],
+                )?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES ('canonical_index_hash', ?1)",
+                    [&canonical_hash],
+                )?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES ('canonical_index_generated_at', ?1)",
+                    [generated_at],
+                )?;
+                Ok(())
+            })()
+            .map_err(|e| format!("Failed to project synced library into paperforge.db: {e}"))?;
 
-    tx.commit()
-        .map_err(|e| format!("Failed to commit paperforge.db transaction: {e}"))?;
-    Ok((updated, pruned_keys))
+            tx.commit()
+                .map_err(|e| format!("Failed to commit paperforge.db transaction: {e}"))?;
+            Ok((updated, pruned_keys))
+        },
+    )
 }
 
 /// Execute native `memory build` on `vault`.
@@ -2063,22 +2086,6 @@ pub fn build_memory_db(vault: &Path, keys: Option<&[String]>) -> (i32, Value) {
         }
     }
 
-    let tx = match conn.transaction() {
-        Ok(t) => t,
-        Err(e) => {
-            return (
-                1,
-                pf_err(
-                    "memory build",
-                    "INTERNAL_ERROR",
-                    &format!("Failed to begin transaction: {e}"),
-                    json!({}),
-                    &[],
-                ),
-            );
-        }
-    };
-
     let mut assets_indexed = 0usize;
     let mut aliases_indexed = 0usize;
     let mut body_units_indexed = 0usize;
@@ -2087,125 +2094,168 @@ pub fn build_memory_db(vault: &Path, keys: Option<&[String]>) -> (i32, Value) {
     let mut successful_keys = Vec::new();
     let mut deleted_keys = Vec::new();
 
-    if let Err(e) = (|| -> rusqlite::Result<()> {
-        // Temporarily pause FK checks while refreshing papers rows so existing
-        // Tier-0 rows referencing surviving zotero_keys are never cascaded/blocked.
-        tx.execute_batch("PRAGMA foreign_keys=OFF;")?;
-
-        if effective_full_build {
-            let live_keys: HashSet<String> = items
-                .iter()
-                .filter_map(|e| e.get("zotero_key").and_then(Value::as_str).map(ToOwned::to_owned))
-                .filter(|k| !k.is_empty())
-                .collect();
-            let existing_keys: Vec<String> = {
-                let mut stmt = tx.prepare("SELECT zotero_key FROM papers")?;
-                let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-                rows.filter_map(Result::ok).collect()
-            };
-            for old_key in existing_keys {
-                if !live_keys.contains(&old_key) {
-                    tx.execute("DELETE FROM paper_assets WHERE paper_id = ?1", [&old_key])?;
-                    tx.execute("DELETE FROM paper_aliases WHERE paper_id = ?1", [&old_key])?;
-                    tx.execute("DELETE FROM body_units WHERE paper_id = ?1", [&old_key])?;
-                    tx.execute("DELETE FROM object_units WHERE paper_id = ?1", [&old_key])?;
-                    tx.execute("DELETE FROM ocr_catalog WHERE zotero_key = ?1", [&old_key])?;
-                    tx.execute("DELETE FROM papers WHERE zotero_key = ?1", [&old_key])?;
-                    deleted_keys.push(old_key);
-                }
-            }
-        }
-
-        for entry in &target_items {
-            let k = str_field(entry, "zotero_key");
-            if k.is_empty() {
-                continue;
-            }
-            let (a, al, b, o, c) = upsert_paper_and_children(
-                &tx,
-                vault,
-                entry,
-                &ocr_root,
-                &now_iso,
-                &upgrade_manifest,
-            )?;
-            assets_indexed += a;
-            aliases_indexed += al;
-            body_units_indexed += b;
-            object_units_built += o;
-            ocr_catalog_indexed += c;
-            successful_keys.push(k);
-        }
-
-        rebuild_fts_indexes(&tx)?;
-
-        tx.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?1)",
-            [CURRENT_SCHEMA_VERSION.to_string()],
-        )?;
-        tx.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES ('paperforge_version', ?1)",
-            [PF_VERSION],
-        )?;
-        if effective_full_build {
-            tx.execute(
-                "INSERT OR REPLACE INTO meta (key, value) VALUES ('last_full_build_at', ?1)",
-                [&now_iso],
-            )?;
-            tx.execute(
-                "INSERT OR REPLACE INTO meta (key, value) VALUES ('canonical_index_hash', ?1)",
-                [&canonical_hash],
-            )?;
-            tx.execute(
-                "INSERT OR REPLACE INTO meta (key, value) VALUES ('canonical_index_generated_at', ?1)",
-                [&generated_at],
-            )?;
-        } else if !reconciled_updates.is_empty() {
-            // Keep canonical_index_hash fresh if DB was already aligned with pre-reconcile index.
-            let stored_hash: String = tx
-                .query_row(
-                    "SELECT value FROM meta WHERE key = 'canonical_index_hash'",
-                    [],
-                    |r| r.get(0),
+    // Pause FK checks BEFORE starting the transaction (SQLite treats PRAGMA foreign_keys
+    // inside an active transaction as a no-op) and unconditionally restore ON afterward so
+    // Tier-0 child rows referencing deleted/updated zotero_keys never abort rebuilds.
+    let papers_total = match with_foreign_keys_disabled(
+        &mut conn,
+        |e| {
+            (
+                1,
+                pf_err(
+                    "memory build",
+                    "INTERNAL_ERROR",
+                    &format!("Failed to pause foreign_keys pragma: {e}"),
+                    json!({}),
+                    &[],
+                ),
+            )
+        },
+        |conn| {
+            let tx = conn.transaction().map_err(|e| {
+                (
+                    1,
+                    pf_err(
+                        "memory build",
+                        "INTERNAL_ERROR",
+                        &format!("Failed to begin transaction: {e}"),
+                        json!({}),
+                        &[],
+                    ),
                 )
-                .unwrap_or_default();
-            if stored_hash == pre_reconcile_hash {
-                tx.execute(
-                    "INSERT OR REPLACE INTO meta (key, value) VALUES ('canonical_index_hash', ?1)",
-                    [&canonical_hash],
-                )?;
-            }
-        }
-        tx.execute_batch("PRAGMA foreign_keys=ON;")?;
-        Ok(())
-    })() {
-        return (
-            1,
-            pf_err(
-                "memory build",
-                "INTERNAL_ERROR",
-                &format!("Failed to populate paperforge.db: {e}"),
-                json!({ "db_path": db_path.to_string_lossy() }),
-                &[],
-            ),
-        );
-    }
+            })?;
 
-    let papers_total: i64 = tx
-        .query_row("SELECT COUNT(*) FROM papers", [], |r| r.get(0))
-        .unwrap_or(0);
-    if let Err(e) = tx.commit() {
-        return (
-            1,
-            pf_err(
-                "memory build",
-                "INTERNAL_ERROR",
-                &format!("Failed to commit paperforge.db transaction: {e}"),
-                json!({}),
-                &[],
-            ),
-        );
-    }
+            (|| -> rusqlite::Result<()> {
+                if effective_full_build {
+                    let live_keys: HashSet<String> = items
+                        .iter()
+                        .filter_map(|e| {
+                            e.get("zotero_key")
+                                .and_then(Value::as_str)
+                                .map(ToOwned::to_owned)
+                        })
+                        .filter(|k| !k.is_empty())
+                        .collect();
+                    let existing_keys: Vec<String> = {
+                        let mut stmt = tx.prepare("SELECT zotero_key FROM papers")?;
+                        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                        rows.filter_map(Result::ok).collect()
+                    };
+                    for old_key in existing_keys {
+                        if !live_keys.contains(&old_key) {
+                            tx.execute("DELETE FROM paper_assets WHERE paper_id = ?1", [&old_key])?;
+                            tx.execute(
+                                "DELETE FROM paper_aliases WHERE paper_id = ?1",
+                                [&old_key],
+                            )?;
+                            tx.execute("DELETE FROM body_units WHERE paper_id = ?1", [&old_key])?;
+                            tx.execute("DELETE FROM object_units WHERE paper_id = ?1", [&old_key])?;
+                            tx.execute(
+                                "DELETE FROM ocr_catalog WHERE zotero_key = ?1",
+                                [&old_key],
+                            )?;
+                            tx.execute("DELETE FROM papers WHERE zotero_key = ?1", [&old_key])?;
+                            deleted_keys.push(old_key);
+                        }
+                    }
+                }
+
+                for entry in &target_items {
+                    let k = str_field(entry, "zotero_key");
+                    if k.is_empty() {
+                        continue;
+                    }
+                    let (a, al, b, o, c) = upsert_paper_and_children(
+                        &tx,
+                        vault,
+                        entry,
+                        &ocr_root,
+                        &now_iso,
+                        &upgrade_manifest,
+                    )?;
+                    assets_indexed += a;
+                    aliases_indexed += al;
+                    body_units_indexed += b;
+                    object_units_built += o;
+                    ocr_catalog_indexed += c;
+                    successful_keys.push(k);
+                }
+
+                rebuild_fts_indexes(&tx)?;
+
+                tx.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?1)",
+                    [CURRENT_SCHEMA_VERSION.to_string()],
+                )?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES ('paperforge_version', ?1)",
+                    [PF_VERSION],
+                )?;
+                if effective_full_build {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO meta (key, value) VALUES ('last_full_build_at', ?1)",
+                        [&now_iso],
+                    )?;
+                    tx.execute(
+                        "INSERT OR REPLACE INTO meta (key, value) VALUES ('canonical_index_hash', ?1)",
+                        [&canonical_hash],
+                    )?;
+                    tx.execute(
+                        "INSERT OR REPLACE INTO meta (key, value) VALUES ('canonical_index_generated_at', ?1)",
+                        [&generated_at],
+                    )?;
+                } else if !reconciled_updates.is_empty() {
+                    // Keep canonical_index_hash fresh if DB was already aligned with pre-reconcile index.
+                    let stored_hash: String = tx
+                        .query_row(
+                            "SELECT value FROM meta WHERE key = 'canonical_index_hash'",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or_default();
+                    if stored_hash == pre_reconcile_hash {
+                        tx.execute(
+                            "INSERT OR REPLACE INTO meta (key, value) VALUES ('canonical_index_hash', ?1)",
+                            [&canonical_hash],
+                        )?;
+                    }
+                }
+                Ok(())
+            })()
+            .map_err(|e| {
+                (
+                    1,
+                    pf_err(
+                        "memory build",
+                        "INTERNAL_ERROR",
+                        &format!("Failed to populate paperforge.db: {e}"),
+                        json!({ "db_path": db_path.to_string_lossy() }),
+                        &[],
+                    ),
+                )
+            })?;
+
+            let total: i64 = tx
+                .query_row("SELECT COUNT(*) FROM papers", [], |r| r.get(0))
+                .unwrap_or(0);
+            tx.commit().map_err(|e| {
+                (
+                    1,
+                    pf_err(
+                        "memory build",
+                        "INTERNAL_ERROR",
+                        &format!("Failed to commit paperforge.db transaction: {e}"),
+                        json!({}),
+                        &[],
+                    ),
+                )
+            })?;
+            Ok(total)
+        },
+    ) {
+        Ok(total) => total,
+        Err(err_resp) => return err_resp,
+    };
 
     let key_refs: Vec<&str> = successful_keys.iter().map(String::as_str).collect();
     bump_vault_state_seq(vault, "memory.build", &key_refs);
@@ -3055,6 +3105,136 @@ mod tests {
         assert_eq!(rc_bad_sub, 2);
         let bad_sub_json: Value = serde_json::from_str(&out_bad_sub).unwrap();
         assert_eq!(bad_sub_json["error"]["code"], "VALIDATION_ERROR");
+
+        let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn refresh_papers_in_db_full_prunes_deleted_annotated_paper_without_fk_failure() {
+        let vault = std::env::temp_dir().join(format!(
+            "pf_fk_prune_test_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(vault.join(".paperforge").join("indexes")).unwrap();
+        fs::write(
+            vault.join("paperforge.json"),
+            r#"{"schema_version":2,"vault_config":{"system_dir":".paperforge"}}"#,
+        )
+        .unwrap();
+
+        let p_del = json!({
+            "zotero_key": "DELANN01",
+            "title": "Deleted Annotated Paper",
+            "year": "2024",
+            "domain": "AI"
+        });
+        let p_keep = json!({
+            "zotero_key": "KEEP0001",
+            "title": "Surviving Paper",
+            "year": "2025",
+            "domain": "AI"
+        });
+
+        let (n, pruned) = refresh_papers_in_db_full(
+            &vault,
+            &[p_del.clone(), p_keep.clone()],
+            true,
+            "2026-01-01T00:00:00Z",
+        )
+        .expect("initial full refresh must succeed");
+        assert_eq!(n, 2);
+        assert!(pruned.is_empty());
+
+        // Insert child rows in all FK-constrained Tier-0 tables referencing DELANN01.
+        let db_path = vault
+            .join(".paperforge")
+            .join("indexes")
+            .join("paperforge.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+            conn.execute(
+                "INSERT INTO paper_annotations (ann_id, paper_id, page, created_at, updated_at)
+                 VALUES ('ann1', 'DELANN01', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO paper_memory_cards (zotero_key, facet, content, revision, updated_at)
+                 VALUES ('DELANN01', 'methods', 'RCT', 1, '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO reading_log (id, paper_id, section, excerpt, usage, created_at)
+                 VALUES ('rl1', 'DELANN01', 'Results', 'p < 0.01', 'citation', '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO paper_events (paper_id, event_type, payload_json)
+                 VALUES ('DELANN01', 'annotated', '{}')",
+                [],
+            )
+            .unwrap();
+        }
+
+        // Now prune DELANN01 via refresh_papers_in_db_full -> must NOT fail with FOREIGN KEY constraint failed!
+        let (n2, pruned2) = refresh_papers_in_db_full(
+            &vault,
+            &[p_keep.clone()],
+            true,
+            "2026-01-02T00:00:00Z",
+        )
+        .expect("refresh_papers_in_db_full must prune deleted annotated paper without FK error");
+        assert_eq!(n2, 1);
+        assert_eq!(pruned2, vec!["DELANN01".to_string()]);
+
+        // Verify DELANN01 was removed from papers while Tier-0 child records remain preserved
+        let conn = Connection::open(&db_path).unwrap();
+        let papers_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM papers", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(papers_cnt, 1);
+        let ann_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM paper_annotations WHERE paper_id = 'DELANN01'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ann_cnt, 1);
+
+        // Also test build_memory_db pruning an annotated paper!
+        let p_del2 = json!({
+            "zotero_key": "DELANN02",
+            "title": "Second Deleted Annotated Paper",
+            "year": "2024",
+            "domain": "AI"
+        });
+        refresh_papers_in_db_full(&vault, &[p_keep.clone(), p_del2], true, "2026-01-03T00:00:00Z")
+            .unwrap();
+        conn.execute(
+            "INSERT INTO paper_annotations (ann_id, paper_id, page, created_at, updated_at)
+             VALUES ('ann2', 'DELANN02', 2, '2026-01-03T00:00:00Z', '2026-01-03T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let formal = json!({
+            "schema_version": "2",
+            "generated_at": "2026-01-04T00:00:00Z",
+            "items": [p_keep]
+        });
+        fs::write(
+            vault.join(".paperforge").join("indexes").join("formal-library.json"),
+            serde_json::to_vec_pretty(&formal).unwrap(),
+        )
+        .unwrap();
+        let (rc, resp) = build_memory_db(&vault, None);
+        assert_eq!(rc, 0, "build_memory_db failed: {resp}");
+        assert_eq!(resp["ok"], true);
 
         let _ = fs::remove_dir_all(&vault);
     }

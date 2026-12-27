@@ -88,6 +88,7 @@ struct DbPaperRow {
     citation_key: String,
     abstract_text: String,
     doi: String,
+    pmid: String,
 }
 
 
@@ -326,7 +327,7 @@ pub fn handle_base_snapshot_with_bg(
                 }
             };
             let sql = format!(
-                "SELECT zotero_key, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {} FROM papers",
+                "SELECT zotero_key, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {} FROM papers",
                 sel("title"),
                 sel("first_author"),
                 sel("year"),
@@ -346,6 +347,7 @@ pub fn handle_base_snapshot_with_bg(
                 sel("citation_key"),
                 sel("abstract"),
                 sel("doi"),
+                sel("pmid"),
             );
             if let Ok(mut st) = conn.prepare(&sql) {
                 if let Ok(rows) = st.query_map([], |r| {
@@ -384,6 +386,7 @@ pub fn handle_base_snapshot_with_bg(
                             citation_key: r.get::<_, String>(17).unwrap_or_default(),
                             abstract_text: r.get::<_, String>(18).unwrap_or_default(),
                             doi: r.get::<_, String>(19).unwrap_or_default(),
+                            pmid: r.get::<_, String>(20).unwrap_or_default(),
                         },
                     ))
                 }) {
@@ -1206,6 +1209,10 @@ pub fn handle_base_snapshot_with_bg(
                 json!(pick_db_first(db_p.map(|p| p.doi.as_str()), "doi", "")),
             );
             m.insert(
+                "pmid".into(),
+                json!(pick_db_first(db_p.map(|p| p.pmid.as_str()), "pmid", "")),
+            );
+            m.insert(
                 "abstract".into(),
                 json!(pick_db_first(
                     db_p.map(|p| p.abstract_text.as_str()),
@@ -1511,7 +1518,7 @@ pub fn try_handle_search_cli(
     let mut filter_vals: Vec<rusqlite::types::Value> = Vec::new();
     if let Some(ref d) = flags.domain {
         if !d.is_empty() {
-            conds.push("p.domain = ?".into());
+            conds.push("LOWER(COALESCE(p.domain, '')) = LOWER(?)".into());
             filter_vals.push(d.clone().into());
         }
     }
@@ -1543,13 +1550,15 @@ pub fn try_handle_search_cli(
     }
     if let Some(yf) = flags.year_from {
         if yf > 0 {
-            conds.push("CAST(p.year AS INTEGER) >= ?".into());
+            conds.push("p.year != '' AND CAST(p.year AS INTEGER) >= ?".into());
             filter_vals.push(yf.into());
         }
     }
     if let Some(yt) = flags.year_to {
         if yt > 0 {
-            conds.push("CAST(p.year AS INTEGER) <= ?".into());
+            conds.push(
+                "p.year != '' AND TRIM(COALESCE(p.year, '')) != '' AND CAST(p.year AS INTEGER) > 0 AND CAST(p.year AS INTEGER) <= ?".into(),
+            );
             filter_vals.push(yt.into());
         }
     }
@@ -1971,6 +1980,26 @@ pub fn try_handle_retrieve_cli(
     if !json_out {
         return None;
     }
+
+    // Resolve `paper` alias (DOI / citation_key / Zotero key) before passing as `doc_id`.
+    if let Some(raw_pk) = paper_key.as_deref().filter(|s| !s.is_empty()) {
+        match crate::board_ops::resolve_paper_native(vault, raw_pk) {
+            Ok(resolved) => {
+                paper_key = Some(resolved.zotero_key);
+            }
+            Err(msg) => {
+                let err = pf_err(
+                    "retrieve",
+                    "VALIDATION_ERROR",
+                    &msg,
+                    json!({ "paper": raw_pk }),
+                    &[],
+                );
+                return Some((1, format!("{err}\n"), String::new()));
+            }
+        }
+    }
+
     let fallback_bm25 = |vault: &Path,
                          query: &str,
                          limit: i64,
@@ -1992,8 +2021,8 @@ pub fn try_handle_retrieve_cli(
             true,
         ) {
             Some(Ok(mut data)) => {
-                if off > 0 {
-                    if let Some(arr) = data.get_mut("matches").and_then(Value::as_array_mut) {
+                if let Some(arr) = data.get_mut("matches").and_then(Value::as_array_mut) {
+                    if off > 0 || arr.len() > lim {
                         let sliced: Vec<Value> = arr.iter().skip(off).take(lim).cloned().collect();
                         let count = sliced.len();
                         *arr = sliced;
@@ -2012,6 +2041,21 @@ pub fn try_handle_retrieve_cli(
             None => None,
         }
     };
+
+    // When `deep=true`, route to FTS5 BM25 deep fulltext search as advertised.
+    if deep {
+        if let Some(bm25_res) = fallback_bm25(
+            vault,
+            &query,
+            limit,
+            offset,
+            paper_key.as_deref(),
+            domain.as_deref(),
+            org_folder.as_deref(),
+        ) {
+            return Some(bm25_res);
+        }
+    }
 
     // Check bridge availability without spawning any process.
     let status = daemon.embed_bridge().status(None);
@@ -2053,12 +2097,24 @@ pub fn try_handle_retrieve_cli(
         );
     }
 
+    let want_lim = limit.max(1) as usize;
+    let want_off = offset.max(0) as usize;
+    let has_domain_filter = domain.as_deref().is_some_and(|s| !s.is_empty());
+    let has_org_filter = org_folder.as_deref().is_some_and(|s| !s.is_empty());
+    let has_post_filter = has_domain_filter || has_org_filter;
+    let (req_limit, req_offset) = if has_post_filter {
+        let window = (want_lim.saturating_add(want_off).saturating_mul(5)).clamp(50, 500) as i64;
+        (window, 0i64)
+    } else {
+        (limit, offset)
+    };
+
     let mut req = json!({
         "db": db_path.to_string_lossy(),
         "query": query,
         "mode": "hybrid",
-        "limit": limit,
-        "offset": offset,
+        "limit": req_limit,
+        "offset": req_offset,
         "rewrite": deep,
     });
     if let Some(ref pk) = paper_key {
@@ -2095,44 +2151,67 @@ pub fn try_handle_retrieve_cli(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    if let Some(ref of) = org_folder {
-        if !of.is_empty() {
-            let pf_db = resolve_engine_dir(vault).join("indexes").join("paperforge.db");
-            let allowed: std::collections::HashSet<String> = open_readonly_db(&pf_db)
-                .map(|conn| {
-                    let fids = crate::org_ops::resolve_matching_folder_ids(&conn, of);
-                    if fids.is_empty() {
-                        return std::collections::HashSet::new();
-                    }
-                    let placeholders = vec!["?"; fids.len()].join(",");
-                    let sql = format!(
-                        "SELECT DISTINCT om.paper_key FROM org_memberships om \
-                         JOIN org_folders ofld ON ofld.id = om.folder_id \
-                         WHERE om.folder_id IN ({placeholders})"
-                    );
-                    let params: Vec<rusqlite::types::Value> =
-                        fids.into_iter().map(Into::into).collect();
-                    conn.prepare(&sql)
-                        .and_then(|mut st| {
-                            let rows = st.query_map(params_from_iter(params), |r| {
-                                r.get::<_, String>(0)
-                            })?;
-                            Ok(rows.flatten().collect())
-                        })
-                        .unwrap_or_default()
-                })
-                .unwrap_or_default();
-            hits.retain(|h| {
-                let k = h
-                    .get("paper_id")
-                    .or_else(|| h.get("doc_id"))
-                    .or_else(|| h.get("zotero_key"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                allowed.contains(k)
-            });
-        }
+
+    fn hit_paper_key(h: &Value) -> &str {
+        h.get("paper_id")
+            .or_else(|| h.get("doc_id"))
+            .or_else(|| h.get("zotero_key"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
     }
+
+    if has_domain_filter {
+        let dom = domain.as_deref().unwrap_or("");
+        let pf_db = resolve_engine_dir(vault).join("indexes").join("paperforge.db");
+        let allowed_domain: std::collections::HashSet<String> = open_readonly_db(&pf_db)
+            .map(|conn| {
+                conn.prepare(
+                    "SELECT zotero_key FROM papers WHERE LOWER(COALESCE(domain, '')) = LOWER(?1)",
+                )
+                .and_then(|mut st| {
+                    let rows = st.query_map([dom], |r| r.get::<_, String>(0))?;
+                    Ok(rows.flatten().collect())
+                })
+                .unwrap_or_default()
+            })
+            .unwrap_or_default();
+        hits.retain(|h| allowed_domain.contains(hit_paper_key(h)));
+    }
+
+    if has_org_filter {
+        let of = org_folder.as_deref().unwrap_or("");
+        let pf_db = resolve_engine_dir(vault).join("indexes").join("paperforge.db");
+        let allowed: std::collections::HashSet<String> = open_readonly_db(&pf_db)
+            .map(|conn| {
+                let fids = crate::org_ops::resolve_matching_folder_ids(&conn, of);
+                if fids.is_empty() {
+                    return std::collections::HashSet::new();
+                }
+                let placeholders = vec!["?"; fids.len()].join(",");
+                let sql = format!(
+                    "SELECT DISTINCT om.paper_key FROM org_memberships om \
+                     JOIN org_folders ofld ON ofld.id = om.folder_id \
+                     WHERE om.folder_id IN ({placeholders})"
+                );
+                let params: Vec<rusqlite::types::Value> =
+                    fids.into_iter().map(Into::into).collect();
+                conn.prepare(&sql)
+                    .and_then(|mut st| {
+                        let rows = st.query_map(params_from_iter(params), |r| {
+                            r.get::<_, String>(0)
+                        })?;
+                        Ok(rows.flatten().collect())
+                    })
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default();
+        hits.retain(|h| allowed.contains(hit_paper_key(h)));
+    }
+
+    if has_post_filter {
+        hits = hits.into_iter().skip(want_off).take(want_lim).collect();
+    }
+
     let mut data = json!({
         "query": query,
         "matches": hits,
@@ -4119,6 +4198,174 @@ mod table_columns_tests {
         assert_eq!(parsed2["data"]["selected_zotero_collections"], json!([]));
         assert_eq!(parsed2["data"]["rows"]["OUT_ONLY"]["zotero_out_of_scope"], false);
         assert_eq!(parsed2["data"]["rows"]["OUT_ONLY"]["out_of_scope_collections"], json!([]));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn base_snapshot_projects_pmid_from_db_and_formal_library() {
+        let dir = uniq_dir("base-snapshot-pmid");
+        let indexes = dir.join(".paperforge").join("indexes");
+        fs::create_dir_all(&indexes).unwrap();
+        fs::write(
+            dir.join("paperforge.json"),
+            serde_json::to_string_pretty(&json!({
+                "schema_version": 2,
+                "vault_config": { "system_dir": ".paperforge", "resources_dir": "Resources", "literature_dir": "Literature" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        fs::write(
+            indexes.join("formal-library.json"),
+            serde_json::to_string_pretty(&json!({
+                "items": [
+                    { "zotero_key": "PMIDDB01", "title": "DB PMID Paper", "pmid": "11111111" },
+                    { "zotero_key": "PMIDJS02", "title": "JSON Fallback PMID Paper", "pmid": "38912345" }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let db_path = indexes.join("paperforge.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            crate::index_ops::ensure_schema(&conn).unwrap();
+            conn.execute_batch(
+                "INSERT INTO papers (zotero_key, title, doi, pmid, has_pdf, ocr_status) VALUES
+                   ('PMIDDB01', 'DB PMID Paper', '10.1000/db.1', '39001122', 0, 'pending'),
+                   ('PMIDJS02', 'JSON Fallback PMID Paper', '', '', 0, 'pending');",
+            )
+            .unwrap();
+        }
+
+        let (rc, out, err) = handle_base_snapshot(&dir);
+        assert_eq!(rc, 0, "stderr={err} stdout={out}");
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["ok"], true);
+        let rows = &parsed["data"]["rows"];
+        assert_eq!(rows["PMIDDB01"]["pmid"], "39001122");
+        assert_eq!(rows["PMIDJS02"]["pmid"], "38912345");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_cli_case_insensitive_domain_and_excludes_blank_year_on_year_to() {
+        let dir = uniq_dir("search-domain-yearto");
+        let indexes = dir.join(".paperforge").join("indexes");
+        fs::create_dir_all(&indexes).unwrap();
+        fs::write(
+            dir.join("paperforge.json"),
+            r#"{"schema_version":2,"vault_config":{"system_dir":".paperforge"}}"#,
+        )
+        .unwrap();
+        let items = vec![
+            json!({
+                "zotero_key": "YR2023",
+                "title": "Transformer Cardiology Study",
+                "year": "2023",
+                "domain": "Cardiology"
+            }),
+            json!({
+                "zotero_key": "YRBLANK",
+                "title": "Transformer Cardiology No Year",
+                "year": "",
+                "domain": "Cardiology"
+            }),
+        ];
+        crate::index_ops::refresh_papers_in_db_full(&dir, &items, true, "2026-01-01T00:00:00Z")
+            .unwrap();
+
+        let argv: Vec<String> = [
+            "search",
+            "Transformer",
+            "--domain",
+            "cardiology",
+            "--year-to",
+            "2024",
+            "--json",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let (rc, out, err) = try_handle_search_cli(&dir, &argv, false).expect("handled");
+        assert_eq!(rc, 0, "stderr={err} stdout={out}");
+        let parsed: Value = serde_json::from_str(out.trim()).unwrap();
+        let matches = parsed["data"]["matches"].as_array().unwrap();
+        assert_eq!(matches.len(), 1, "blank year must not match year_to<=2024: {parsed}");
+        assert_eq!(matches[0]["zotero_key"], "YR2023");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retrieve_cli_resolves_paper_alias_and_deep_bm25_and_domain_filter() {
+        let dir = uniq_dir("retrieve-deep-alias");
+        let indexes = dir.join(".paperforge").join("indexes");
+        let ocr_dir = dir.join(".paperforge").join("ocr").join("RETKEY01");
+        fs::create_dir_all(&indexes).unwrap();
+        fs::create_dir_all(ocr_dir.join("derived")).unwrap();
+        fs::create_dir_all(ocr_dir.join("exports")).unwrap();
+        fs::write(
+            dir.join("paperforge.json"),
+            r#"{"schema_version":2,"vault_config":{"system_dir":".paperforge"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            ocr_dir.join("exports").join("fulltext.md"),
+            "# Results\nCardiac resynchronization therapy improved ejection fraction.\n",
+        )
+        .unwrap();
+        fs::write(
+            ocr_dir.join("exports").join("structure-tree.json"),
+            r#"{"nodes":[{"id":"sec1","title":"Results"}]}"#,
+        )
+        .unwrap();
+        fs::write(
+            ocr_dir.join("derived").join("blocks.structured.jsonl"),
+            r#"{"block_id":"b1","page":1,"role":"text","text":"Cardiac resynchronization therapy improved ejection fraction.","section_path":"Results"}"#,
+        )
+        .unwrap();
+        fs::write(
+            ocr_dir.join("meta.json"),
+            r#"{"zotero_key":"RETKEY01","ocr_status":"done","page_count":1}"#,
+        )
+        .unwrap();
+        let db_path = indexes.join("paperforge.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            crate::index_ops::ensure_schema(&conn).unwrap();
+            conn.execute_batch(
+                "INSERT INTO papers (zotero_key, citation_key, doi, title, domain, ocr_status) VALUES
+                   ('RETKEY01', 'chen2025cardio', '10.1000/cardio.1', 'Cardio Trial', 'Cardiology', 'done');
+                 INSERT INTO body_units (unit_id, paper_id, section_path, unit_text, page_span_json, block_span_json, token_estimate, indexable, veto_reason, quality_hints_json) VALUES
+                   ('RETKEY01:b0', 'RETKEY01', 'Results', 'Cardiac resynchronization therapy improved ejection fraction.', '[1]', '[0]', 10, 1, '', '[]');
+                 INSERT INTO body_units_fts(body_units_fts) VALUES('rebuild');",
+            )
+            .unwrap();
+        }
+        let daemon = crate::supervisor::NativeControlDaemon::new(None, None);
+        let argv: Vec<String> = [
+            "retrieve",
+            "--json",
+            "--deep",
+            "--paper=10.1000/cardio.1",
+            "--domain=cardiology",
+            "ejection fraction",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let (rc, out, err) = try_handle_retrieve_cli(&daemon, &dir, &argv).expect("handled");
+        assert_eq!(rc, 0, "stderr={err} stdout={out}");
+        let parsed: Value = serde_json::from_str(out.trim()).unwrap();
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["data"]["deep"], true);
+        assert_eq!(parsed["data"]["scoped_paper"], "RETKEY01");
+        assert_eq!(parsed["data"]["matches"].as_array().unwrap().len(), 1);
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -362,10 +362,10 @@ describe("Literature Organizer Workbench (Tree, Card View, Export, LayerStack, S
       query,
       auto_sync: true,
       synced: false,
+      zotero_offline: true,
       fetch: {
-        status: "succeeded",
-        zotero_offline: true,
-        local_fallback: true,
+        status: "FETCHED_OA",
+        zotero_status: "staged_locally",
       },
     }));
 
@@ -1091,6 +1091,346 @@ describe("Literature Organizer Workbench (Tree, Card View, Export, LayerStack, S
         ?.classList.contains("is-active")
     ).toBe(true);
     expect(container.querySelectorAll("tr.pf-base-row").length).toBe(1);
+
+    view.onunload();
+  });
+
+  it("sorts projects column with unassigned at bottom, renders div SidePeek scrim, keeps out-of-scope pill beside project tags, and handles clickable project tags + folder search + card Shift-select + inline LayerStack Escape", async () => {
+    const triggerSpy = vi.fn();
+    const setActiveOrgFolderId = vi.fn();
+    const manyFolders = Array.from({ length: 12 }, (_, idx) => ({
+      id: `f_${idx + 1}`,
+      parent_id: null,
+      name:
+        idx === 0
+          ? "Alpha Project"
+          : idx === 1
+            ? "Zeta Project"
+            : `Proj ${idx + 1}`,
+      color: "",
+      sort_order: idx,
+      path:
+        idx === 0
+          ? "Alpha Project"
+          : idx === 1
+            ? "Zeta Project"
+            : `Proj ${idx + 1}`,
+      count: idx === 0 ? 1 : idx === 1 ? 1 : 0,
+    }));
+    const qaTree: OrgTreeDto = {
+      folders: manyFolders,
+      memberships: { P_ZETA: ["f_2"], P_ALPHA: ["f_1"] },
+      counts: { total: 3, uncategorized: 1, missing_pdf: 0 },
+    };
+    const qaSnapshot: BaseTableSnapshotDto = {
+      seq: 20,
+      updated_at: "2026-12-27T00:00:00Z",
+      inbox_collection: "PF-INBOX",
+      rows: {
+        P_NONE: {
+          ...snapshot.rows.P_STM,
+          zotero_key: "P_NONE",
+          title: "Unassigned Paper",
+          projects: [],
+          org_folder_ids: [],
+        },
+        P_ZETA: {
+          ...snapshot.rows.P_NAT,
+          zotero_key: "P_ZETA",
+          title: "Zeta Assigned Paper",
+          projects: ["Zeta Project"],
+          org_folder_ids: ["f_2"],
+          zotero_out_of_scope: true,
+          out_of_scope_collections: ["神经外科"],
+        },
+        P_ALPHA: {
+          ...snapshot.rows.P_NAT,
+          zotero_key: "P_ALPHA",
+          title: "Alpha Assigned Paper",
+          projects: ["Alpha Project"],
+          org_folder_ids: ["f_1"],
+        },
+      },
+    };
+    const qaHost: PaperForgeBasesHost = {
+      ...host,
+      app: {
+        ...host.app,
+        workspace: {
+          ...(host.app.workspace as any),
+          trigger: triggerSpy,
+        },
+      } as any,
+      setActiveOrgFolderId,
+      getBaseSnapshotCache: () => qaSnapshot,
+      refreshBaseSnapshot: vi.fn().mockResolvedValue(qaSnapshot),
+      getClient: () =>
+        ({
+          orgTree: vi.fn().mockResolvedValue(qaTree),
+          getMemoryCard: getMemoryCardSpy,
+        }) as unknown as PaperForgeClient,
+    };
+
+    const container = dom.window.document.createElement("div");
+    dom.window.document.body.appendChild(container);
+    const view = new PaperForgeBasesView({} as any, container, qaHost);
+    view.onload();
+    await vi.waitFor(() => {
+      expect(
+        container.querySelector('[data-pf-testid="org-folder-f_1"]')
+      ).not.toBeNull();
+    });
+
+    // 1. P0-1: Clicking projects header sorts ASC (Alpha -> Zeta -> unassigned) then DESC (unassigned -> Zeta -> Alpha)
+    const projTh = container.querySelector<HTMLElement>(
+      'th[data-pf-col="projects"]'
+    )!;
+    expect(projTh).not.toBeNull();
+    projTh.click();
+    const ascKeys = Array.from(
+      container.querySelectorAll<HTMLElement>("tr.pf-base-row")
+    ).map((tr) => tr.getAttribute("data-paper-key"));
+    expect(ascKeys).toEqual(["P_ALPHA", "P_ZETA", "P_NONE"]);
+    container.querySelector<HTMLElement>('th[data-pf-col="projects"]')!.click();
+    const descKeys = Array.from(
+      container.querySelectorAll<HTMLElement>("tr.pf-base-row")
+    ).map((tr) => tr.getAttribute("data-paper-key"));
+    expect(descKeys).toEqual(["P_NONE", "P_ZETA", "P_ALPHA"]);
+
+    // 2. P0-3: Out-of-scope amber pill stays visible alongside project tag
+    const zetaRow = container.querySelector<HTMLElement>(
+      'tr.pf-base-row[data-paper-key="P_ZETA"]'
+    )!;
+    expect(
+      zetaRow.querySelector('[data-pf-testid="proj-tag-jump"]')?.textContent
+    ).toBe("Zeta Project");
+    expect(
+      zetaRow.querySelector('[data-pf-testid="zcol-out-of-scope-pill"]')
+    ).not.toBeNull();
+
+    // 3. P0-2: SidePeek scrim is a presentation div (not a button) + icon buttons have clickable-icon
+    const peekBtn = zetaRow.querySelector<HTMLButtonElement>(
+      '[data-pf-testid="base-row-peek"]'
+    )!;
+    expect(peekBtn.classList.contains("clickable-icon")).toBe(true);
+    peekBtn.click();
+    const scrim = container.querySelector<HTMLElement>(
+      ".pf-kit-sidepeek-scrim"
+    )!;
+    expect(scrim).not.toBeNull();
+    expect(scrim.tagName).toBe("DIV");
+    expect(scrim.getAttribute("role")).toBe("presentation");
+    expect(scrim.getAttribute("aria-hidden")).toBe("true");
+    scrim.click();
+    expect(container.querySelector(".pf-kit-sidepeek-overlay")).toBeNull();
+
+    // 4. P2-1 + P1-3: Quick row assign button opens Move-to-Project popover with live folder search (>10 folders)
+    zetaRow
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="base-row-assign-project"]'
+      )!
+      .click();
+    const folderSearch = container.querySelector<HTMLInputElement>(
+      '[data-pf-testid="dock-move-folder-search"]'
+    )!;
+    expect(folderSearch).not.toBeNull();
+    folderSearch.value = "alpha";
+    folderSearch.dispatchEvent(
+      new dom.window.Event("input", { bubbles: true })
+    );
+    expect(
+      container.querySelector<HTMLElement>(
+        '[data-pf-testid="dock-move-folder-f_1"]'
+      )?.hidden
+    ).toBe(false);
+    expect(
+      container.querySelector<HTMLElement>(
+        '[data-pf-testid="dock-move-folder-f_2"]'
+      )?.hidden
+    ).toBe(true);
+    layerStack.handleKeyDown(
+      new dom.window.KeyboardEvent("keydown", { key: "Escape" })
+    );
+
+    // 5. P1-4: Card view Shift+click range selection
+    container
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="base-view-mode-cards"]'
+      )!
+      .click();
+    const cardCbs = Array.from(
+      container.querySelectorAll<HTMLInputElement>(
+        '.pf-paper-card input[type="checkbox"]'
+      )
+    );
+    expect(cardCbs).toHaveLength(3);
+    // Clear existing selection first, then select card 0 and Shift+click card 2
+    container
+      .querySelector<HTMLButtonElement>('[data-pf-testid="dock-clear-btn"]')
+      ?.click();
+    const freshCbs = Array.from(
+      container.querySelectorAll<HTMLInputElement>(
+        '.pf-paper-card input[type="checkbox"]'
+      )
+    );
+    freshCbs[0].click();
+    freshCbs[2].dispatchEvent(
+      new dom.window.MouseEvent("click", { bubbles: true, shiftKey: true })
+    );
+    expect(
+      container.querySelectorAll(
+        '.pf-paper-card input[type="checkbox"]:checked'
+      ).length
+    ).toBe(3);
+    container
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="base-view-mode-table"]'
+      )!
+      .click();
+
+    // 6. P1-7: Inline folder input registers in LayerStack so Escape cancels inline input before FilterBar popover
+    container
+      .querySelector<HTMLButtonElement>('[data-pf-testid="base-filter-add"]')!
+      .click();
+    expect(layerStack.topId()).toBe("pf-base-filterbar-picker");
+    container
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="org-create-folder-btn"]'
+      )!
+      .click();
+    expect(layerStack.topId()).toBe("pf-org-inline-folder");
+    layerStack.handleKeyDown(
+      new dom.window.KeyboardEvent("keydown", { key: "Escape" })
+    );
+    expect(
+      container.querySelector('[data-pf-testid="org-inline-folder-input"]')
+    ).toBeNull();
+    expect(layerStack.topId()).toBe("pf-base-filterbar-picker");
+    layerStack.handleKeyDown(
+      new dom.window.KeyboardEvent("keydown", { key: "Escape" })
+    );
+
+    // 7. P2-1 + P1-6: Clickable project tag jumps to folder; empty project folder shows direct Fetch CTA; empty Inbox omits reset button
+    container
+      .querySelector<HTMLButtonElement>('[data-pf-testid="proj-tag-jump"]')!
+      .click();
+    expect(setActiveOrgFolderId).toHaveBeenCalled();
+
+    // Select an empty project folder (f_3 has 0 papers)
+    container
+      .querySelector<HTMLElement>('[data-pf-testid="org-folder-f_3"]')!
+      .click();
+    expect(container.querySelector(".pf-base-empty")?.textContent).toContain(
+      "当前项目文件夹暂无文献"
+    );
+    const emptyFetchBtn = container.querySelector<HTMLButtonElement>(
+      '[data-pf-testid="base-empty-fetch-into-project"]'
+    )!;
+    expect(emptyFetchBtn).not.toBeNull();
+    expect(
+      container.querySelector('[data-pf-testid="base-reset-filters-empty"]')
+    ).toBeNull();
+    emptyFetchBtn.click();
+    expect(triggerSpy).toHaveBeenCalledWith("paperforge:open-orb-tool", {
+      tool: "fetch",
+      orgFolderId: "f_3",
+    });
+
+    // Empty Inbox shows calm inbox-empty copy with NO reset-filters button
+    qaSnapshot.rows.P_ZETA.zotero_out_of_scope = false;
+    container
+      .querySelector<HTMLButtonElement>('[data-pf-testid="org-smart-inbox"]')!
+      .click();
+    expect(container.querySelector(".pf-base-empty")?.textContent).toContain(
+      "收件箱已清空"
+    );
+    expect(
+      container.querySelector('[data-pf-testid="base-reset-filters-empty"]')
+    ).toBeNull();
+
+    view.onunload();
+  });
+
+  it("enforces strict _fillMissingPdfs success allowlist, pmid query fallback, empty-query skip, and honest online/offline toast", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({
+        query: "pmid:38123456",
+        auto_sync: false,
+        synced: false,
+        local_pdf_archived: true,
+        zotero_offline: false,
+        fetch: { status: "FETCHED_OA", zotero_status: "attached" },
+      })
+      .mockResolvedValueOnce({
+        query: "Rate Limited Paper",
+        auto_sync: false,
+        synced: false,
+        fetch: { status: "RATE_LIMITED" },
+      })
+      .mockResolvedValueOnce({
+        query: "Needs Login Paper",
+        auto_sync: false,
+        synced: false,
+        fetch: { status: "NEEDS_LOGIN" },
+      });
+
+    const syncMock = vi.fn().mockResolvedValue({});
+    const fillHost: PaperForgeBasesHost = {
+      ...host,
+      getClient: () =>
+        ({
+          orgTree: vi.fn().mockResolvedValue(orgTree),
+          nativeFetchRun: fetchMock,
+          sync: syncMock,
+        }) as unknown as PaperForgeClient,
+    };
+    const container = dom.window.document.createElement("div");
+    const view = new PaperForgeBasesView({} as any, container, fillHost);
+    view.onload();
+
+    await (view as any)._fillMissingPdfs([
+      {
+        ...snapshot.rows.P_NOPDF,
+        zotero_key: "K_PMID",
+        doi: "",
+        pmid: "38123456",
+        title: "PMID Paper",
+        has_pdf: false,
+      },
+      {
+        ...snapshot.rows.P_NOPDF,
+        zotero_key: "K_RL",
+        doi: "",
+        title: "Rate Limited Paper",
+        has_pdf: false,
+      },
+      {
+        ...snapshot.rows.P_NOPDF,
+        zotero_key: "K_LOGIN",
+        doi: "",
+        title: "Needs Login Paper",
+        has_pdf: false,
+      },
+      {
+        ...snapshot.rows.P_NOPDF,
+        zotero_key: "K_EMPTY",
+        doi: "",
+        title: "",
+        has_pdf: false,
+      },
+    ]);
+
+    // Skipped K_EMPTY (no doi/pmid/title) and sent pmid:38123456 for K_PMID
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(fetchMock).toHaveBeenNthCalledWith(1, "pmid:38123456", {
+      autoSync: false,
+      targetZoteroKey: "K_PMID",
+    });
+    // Strict allowlist counted ONLY 1/4 succeeded (RATE_LIMITED & NEEDS_LOGIN not counted), and online attach did NOT trigger offline warning
+    const toasts = toastQueue.items().map((t) => t.message);
+    expect(toasts.some((m) => m.includes("已成功补抓 1/4"))).toBe(true);
+    expect(toasts.some((m) => m.includes("Zotero 离线"))).toBe(false);
 
     view.onunload();
   });

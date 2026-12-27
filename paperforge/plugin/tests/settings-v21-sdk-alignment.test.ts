@@ -23,6 +23,7 @@ import { DEFAULT_SETTINGS, createUnknownEnvelope } from "../src/constants";
 import { setLanguage } from "../src/i18n";
 import { PaperForgeSettingTab } from "../src/settings";
 import { V21_SETTINGS_TABS } from "../src/settings-v21-layout";
+import { PaperForgeClient } from "../src/client/paperforge-client";
 
 function ensureDomHelpers(): void {
   const proto = HTMLElement.prototype as unknown as Record<string, unknown>;
@@ -1364,5 +1365,247 @@ describe("PaperForge 2.1.0 Settings UI & SDK Canonical Alignment", () => {
     expect(css).toMatch(/\.pf-settings-scope\s+\.pf-set-topbar-row1\s*\{/);
     const cssNoComments = css.replace(/\/\*[\s\S]*?\*\//g, "");
     expect(cssNoComments).not.toMatch(/!important/i);
+  });
+
+  it("P0-3: getCachedCollections preserves nested path and item_count in Settings Tab 2 (Zotero)", () => {
+    const { tab, root } = makeHarness({
+      client: {
+        nativeZoteroCollections: vi.fn(async () => ({ collections: [] })),
+      },
+    });
+    (tab as unknown as { _zoteroDetectData: unknown })._zoteroDetectData = {
+      found: true,
+      zotero_dir: "/zotero",
+      total_papers: 18,
+      collections: [
+        {
+          key: "ROOT1",
+          name: "AI",
+          path: "AI",
+          item_count: 10,
+          top_level: true,
+        },
+        {
+          key: "SUB1",
+          name: "Vision",
+          path: "AI / Vision",
+          item_count: 8,
+          top_level: false,
+        },
+      ],
+    };
+    tab.activeTab = "zotero";
+    tab.display();
+
+    const items = Array.from(
+      root.querySelectorAll<HTMLElement>(".pf-set-col-item")
+    );
+    expect(items.length).toBe(2);
+    expect(items[1].classList.contains("is-nested")).toBe(true);
+    expect(items[1].getAttribute("title")).toBe("AI / Vision");
+    const counts = items.map((el) =>
+      el.querySelector(".pf-set-col-count")?.textContent?.trim()
+    );
+    expect(counts).toEqual(["10", "8"]);
+  });
+
+  it("P1-3: Ollama/custom embedding provider uses embedding-specific model placeholder instead of chat LLM examples", () => {
+    const { tab, root } = makeHarness({
+      settings: {
+        local_embedding_enabled: false,
+        vector_db_provider_type: "openai_sdk",
+        vector_db_api_base: "http://127.0.0.1:11434/v1",
+        vector_db_api_model: "",
+      },
+    });
+    tab.activeTab = "ocr_embed";
+    tab.display();
+
+    const modelInput = root.querySelector<HTMLInputElement>(
+      '[data-pf-testid="v21-embed-api-model-input"]'
+    );
+    expect(modelInput).not.toBeNull();
+    const ph = modelInput?.getAttribute("placeholder") ?? "";
+    expect(ph).toContain("nomic-embed-text");
+    expect(ph).not.toContain("llama3.2");
+  });
+
+  it("P1-4: Zotero collection picker rolls back settings, Set, and checkbox state when configSet fails", async () => {
+    const configSet = vi.fn(async () => {
+      throw Object.assign(new Error("disk read-only"), { code: "io.readonly" });
+    });
+    const { tab, root, plugin } = makeHarness({
+      settings: {
+        zotero_selected_collections: ["C1"],
+      },
+      client: {
+        configSet,
+        nativeZoteroCollections: vi.fn(async () => ({ collections: [] })),
+      },
+    });
+    (tab as unknown as { _zoteroDetectData: unknown })._zoteroDetectData = {
+      found: true,
+      zotero_dir: "/zotero",
+      total_papers: 12,
+      collections: [
+        {
+          key: "C1",
+          name: "Core",
+          path: "Core",
+          item_count: 7,
+          top_level: true,
+        },
+        {
+          key: "C2",
+          name: "Extra",
+          path: "Extra",
+          item_count: 5,
+          top_level: true,
+        },
+      ],
+    };
+    tab.activeTab = "zotero";
+    tab.display();
+
+    const cb2 = root.querySelector<HTMLInputElement>(
+      'input[data-pf-col-key="C2"]'
+    )!;
+    expect(cb2).not.toBeNull();
+    expect(cb2.checked).toBe(false);
+
+    cb2.checked = true;
+    cb2.dispatchEvent(new Event("change", { bubbles: true }));
+
+    await vi.waitFor(() => {
+      expect(configSet).toHaveBeenCalled();
+      expect(cb2.checked).toBe(false);
+      expect(plugin.settings.zotero_selected_collections).toEqual(["C1"]);
+    });
+  });
+
+  it("P1-2 / P2-1 / P2-2: PaperForgeClient preserves paper_status fields, _transRpc daemon errors, and forwards reconstructStatus targetLang", async () => {
+    const rpc = vi.fn(async (payload: Record<string, unknown>) => {
+      if (payload.op === "native.trans.paper_status") {
+        if (payload.paper_key === "FAILED_KEY") {
+          return JSON.stringify({
+            ok: true,
+            data: {
+              status: "failed",
+              paper_key: "FAILED_KEY",
+              target_lang: "zh",
+              has_trans_bin: true,
+              has_api_key: true,
+              has_ocr_bundle: true,
+              ocr_bundle_missing: false,
+              keyless: true,
+              error: "Upstream 429 rate limited",
+            },
+          });
+        }
+        return JSON.stringify({
+          ok: true,
+          data: {
+            status: "stale",
+            paper_key: "K_STALE",
+            target_lang: "ja",
+            has_trans_bin: true,
+            has_api_key: true,
+            has_ocr_bundle: false,
+            ocr_bundle_missing: true,
+            keyless: true,
+            cache_incomplete: true,
+            missing_units: 4,
+            tasks_hit: 6,
+            tasks_total: 10,
+            error: "OCR bundle missing for cached translation",
+          },
+        });
+      }
+      if (payload.op === "native.trans.start") {
+        return JSON.stringify({
+          ok: false,
+          error: {
+            code: "TRANS_NO_API_KEY",
+            message: "Translation API key is not configured",
+          },
+        });
+      }
+      if (payload.op === "native.reconstruct.status") {
+        return JSON.stringify({
+          ok: true,
+          data: {
+            available: true,
+            paper_key: payload.paper_key,
+            has_translation_cache: true,
+          },
+        });
+      }
+      return JSON.stringify({ ok: false });
+    });
+
+    const client = new PaperForgeClient({
+      transport: {
+        execute: vi.fn(),
+        stream: vi.fn(),
+        rpc,
+        getVaultPath: () => "/vault/demo",
+      } as never,
+      vaultPath: "/vault/demo",
+    });
+
+    // P1-2: preserves all diagnostic & keyless/cache/ocr_bundle flags
+    const stale = await client.nativeTransPaperStatus({
+      paperKey: "K_STALE",
+      targetLang: "ja",
+    });
+    expect(stale).toMatchObject({
+      status: "stale",
+      has_ocr_bundle: false,
+      ocr_bundle_missing: true,
+      keyless: true,
+      cache_incomplete: true,
+      missing_units: 4,
+      tasks_hit: 6,
+      tasks_total: 10,
+      error: "OCR bundle missing for cached translation",
+    });
+
+    // P1-2 + P2-1: status === "failed" from paper_status is NOT dropped to null
+    const failedSt = await client.nativeTransPaperStatus({
+      paperKey: "FAILED_KEY",
+      targetLang: "zh",
+    });
+    expect(failedSt).toMatchObject({
+      status: "failed",
+      keyless: true,
+      error: "Upstream 429 rate limited",
+    });
+
+    // P2-1: _transRpc preserves daemon error code & message on failure
+    const startRes = await client.nativeTransStart({
+      paperKey: "K_STALE",
+      targetLang: "zh",
+    });
+    expect(startRes).toBeNull();
+    expect(client.getLastTransError()).toEqual({
+      op: "native.trans.start",
+      code: "TRANS_NO_API_KEY",
+      message: "Translation API key is not configured",
+    });
+
+    // P2-2: reconstructStatus forwards optional targetLang as target_lang
+    const rec = await client.reconstructStatus("RSNA2026", {
+      targetLang: "ja",
+    });
+    expect(rec?.available).toBe(true);
+    expect(rpc).toHaveBeenCalledWith(
+      {
+        op: "native.reconstruct.status",
+        paper_key: "RSNA2026",
+        vault: "/vault/demo",
+        target_lang: "ja",
+      },
+      5000
+    );
   });
 });

@@ -1099,7 +1099,7 @@ pub fn query_library_filtered(vault: &Path, args: &Value) -> Value {
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_ascii_lowercase)
+            .map(str::to_lowercase)
     };
     let domain_f = opt_str("domain");
     let col_f = opt_str("collection");
@@ -1127,7 +1127,7 @@ pub fn query_library_filtered(vault: &Path, args: &Value) -> Value {
                 .get("domain")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
-                .to_ascii_lowercase();
+                .to_lowercase();
             if rv != *d {
                 continue;
             }
@@ -1140,7 +1140,7 @@ pub fn query_library_filtered(vault: &Path, args: &Value) -> Value {
                     arr.iter().any(|x| {
                         x.as_str()
                             .unwrap_or("")
-                            .to_ascii_lowercase()
+                            .to_lowercase()
                             .contains(c.as_str())
                     })
                 })
@@ -1358,6 +1358,45 @@ mod tests {
             !live_brief.to_string().contains("pointer.json"),
             "brief payload must not reference pointer.json: {live_brief}"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn library_query_matches_non_ascii_org_folder_case_insensitively() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = env::temp_dir().join(format!("pf-brief-unicode-{}-{nanos}", std::process::id()));
+        let idx = dir.join(".paperforge").join("indexes");
+        fs::create_dir_all(&idx).unwrap();
+        fs::write(
+            dir.join("paperforge.json"),
+            r#"{"schema_version":2,"vault_config":{"system_dir":".paperforge"}}"#,
+        )
+        .unwrap();
+        let items = vec![json!({
+            "zotero_key": "UNI001",
+            "title": "Unicode Folder Paper",
+            "domain": "Medizin"
+        })];
+        crate::index_ops::refresh_papers_in_db_full(&dir, &items, true, "2026-01-01T00:00:00Z")
+            .unwrap();
+        let created =
+            crate::org_ops::handle_org_folder_create(&dir, &json!({ "name": "Übersicht" }));
+        let fid = created["data"]["folder"]["id"].as_str().unwrap().to_string();
+        let assigned = crate::org_ops::handle_org_assign(
+            &dir,
+            &json!({ "folder_id": fid, "add_keys": ["UNI001"] }),
+        );
+        assert_eq!(assigned["ok"], true, "{assigned}");
+
+        // Query with uppercase non-ASCII `ÜBERSICHT` -> must match `Übersicht`!
+        let res = query_library_filtered(&dir, &json!({ "org_folder": "ÜBERSICHT" }));
+        assert_eq!(res["ok"], true, "{res}");
+        assert_eq!(res["data"]["total_matched"], 1, "{res}");
+        assert_eq!(res["data"]["items"][0]["zotero_key"], "UNI001");
 
         let _ = fs::remove_dir_all(&dir);
     }

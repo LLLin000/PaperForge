@@ -727,7 +727,7 @@ export function renderRelatedPapersPanel(
   summary.createSpan({
     cls: "pf-rel-mode-pill",
     text:
-      data.summary.mode === "hybrid_centroid"
+      data.summary?.mode === "hybrid_centroid"
         ? t("rel_mode_hybrid")
         : t("rel_mode_bm25"),
   });

@@ -879,19 +879,28 @@ pub fn handle_view_pdf_native(
     bbox: Option<[f64; 4]>,
     dpi: u32,
 ) -> Result<Value, String> {
-    let key = paper_key.trim();
+    let raw_key = paper_key.trim();
+    if raw_key.is_empty() || raw_key.contains('\0') {
+        return Err("Invalid paper_key".to_string());
+    }
+    let vault_root = strip_verbatim_prefix(
+        &fs::canonicalize(vault).map_err(|e| format!("Invalid vault path: {e}"))?,
+    );
+    let resolved_key = match crate::board_ops::resolve_paper_native(&vault_root, raw_key) {
+        Ok(r) => r.zotero_key,
+        Err(_) => raw_key.to_string(),
+    };
+    let key = resolved_key.trim();
     if key.is_empty()
         || key.contains('\0')
         || key.contains('/')
         || key.contains('\\')
         || key == "."
         || key == ".."
+        || key.contains("..")
     {
         return Err("Invalid paper_key".to_string());
     }
-    let vault_root = strip_verbatim_prefix(
-        &fs::canonicalize(vault).map_err(|e| format!("Invalid vault path: {e}"))?,
-    );
     let cfg = load_canonical_config(&vault_root)
         .map_err(|e| format!("Failed to load vault config: {}", e.code()))?;
     let paths = resolve_vault_paths(&vault_root, &cfg.doc);
@@ -1341,6 +1350,93 @@ mod tests {
         let err = handle_view_pdf_native(&tmp, "NOKEY123", None, Some(1), None, 150)
             .expect_err("should fail cleanly");
         assert!(err.contains("Canonical PDF not found"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_view_pdf_resolves_doi_and_citation_key() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pf_view_pdf_doi_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let ocr_dir = tmp.join(".paperforge").join("ocr").join("DOIKEY01");
+        let assets_dir = ocr_dir.join("assets");
+        let derived_dir = ocr_dir.join("derived");
+        let indexes_dir = tmp.join(".paperforge").join("indexes");
+        fs::create_dir_all(&assets_dir).unwrap();
+        fs::create_dir_all(&derived_dir).unwrap();
+        fs::create_dir_all(&indexes_dir).unwrap();
+        fs::write(
+            tmp.join("paperforge.json"),
+            r#"{"schema_version":2,"vault_config":{"system_dir":".paperforge"}}"#,
+        )
+        .unwrap();
+
+        let conn = rusqlite::Connection::open(indexes_dir.join("paperforge.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE papers (
+                zotero_key TEXT PRIMARY KEY,
+                citation_key TEXT,
+                title TEXT,
+                year TEXT,
+                doi TEXT,
+                journal TEXT,
+                first_author TEXT,
+                domain TEXT,
+                ocr_status TEXT,
+                deep_reading_status TEXT,
+                has_pdf INTEGER,
+                main_note_path TEXT,
+                paper_root TEXT,
+                pdf_path TEXT
+            );
+            INSERT INTO papers VALUES (
+                'DOIKEY01', 'doe2025vision', 'Vision Paper', '2025', '10.1038/s41586-025-99999-1',
+                'Nature', 'Doe', 'CV', 'done', 'pending', 1, '', '', ''
+            );",
+        )
+        .unwrap();
+        drop(conn);
+
+        let crop_png = encode_rgba_to_png(2, 2, &vec![180u8; 2 * 2 * 4]).unwrap();
+        fs::write(assets_dir.join("fig_1.png"), &crop_png).unwrap();
+        fs::write(
+            derived_dir.join("figure_inventory.json"),
+            serde_json::to_string_pretty(&json!({
+                "matched_figures": [{
+                    "figure_id": "figure_1",
+                    "page": 2,
+                    "label": "Fig. 1",
+                    "crop_path": "assets/fig_1.png",
+                    "norm_bbox": [0.1, 0.1, 0.8, 0.5],
+                    "caption_text": "DOI figure crop."
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let res_doi = handle_view_pdf_native(
+            &tmp,
+            "10.1038/s41586-025-99999-1",
+            Some("Fig. 1"),
+            None,
+            None,
+            150,
+        )
+        .expect("DOI must resolve in handle_view_pdf_native");
+        assert_eq!(res_doi["paper_key"], "DOIKEY01");
+        assert_eq!(res_doi["source"], "ocr_crop");
+
+        let res_ck = handle_view_pdf_native(&tmp, "doe2025vision", Some("Fig. 1"), None, None, 150)
+            .expect("citation_key must resolve in handle_view_pdf_native");
+        assert_eq!(res_ck["paper_key"], "DOIKEY01");
+        assert_eq!(res_ck["source"], "ocr_crop");
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

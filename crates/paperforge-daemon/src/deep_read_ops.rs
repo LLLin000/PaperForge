@@ -12,9 +12,11 @@ use crate::mcp::bump_vault_state_seq;
 use crate::ocr_artifact;
 use crate::platform::{acquire_advisory_lock, atomic_write_bytes};
 use crate::query_ops::{canonical_inside_root, is_symlink_or_reparse, open_readonly_db, table_columns, table_exists};
+use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Map, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const SKIP_NOTE_NAMES: &[&str] = &["fulltext.md", "deep-reading.md", "discussion.md"];
 const FORMAL_LIBRARY_LOCK_TIMEOUT_MS: u64 = 5000;
@@ -783,6 +785,89 @@ fn update_formal_library_status(
     Ok((false, None))
 }
 
+fn update_paper_deep_read_status_in_db(
+    engine: &Path,
+    key: &str,
+    deep_md_rel: &str,
+    note_rel: &str,
+) -> Result<usize, String> {
+    let db_path = engine.join("indexes").join("paperforge.db");
+    if !db_path.is_file() {
+        return Ok(0);
+    }
+    let lock_path = PathBuf::from(format!("{}.write.lock", db_path.to_string_lossy()));
+    let _lock = acquire_advisory_lock(&lock_path, FORMAL_LIBRARY_LOCK_TIMEOUT_MS)
+        .map_err(|e| format!("Failed to acquire paperforge.db write lock: {e}"))?;
+    let conn = Connection::open_with_flags(
+        &db_path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| format!("Failed to open paperforge.db: {e}"))?;
+    let _ = conn.busy_timeout(Duration::from_millis(5000));
+    if !table_exists(&conn, "papers") {
+        return Ok(0);
+    }
+    let exists: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM papers WHERE zotero_key = ?1",
+            [key],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if exists == 0 {
+        return Ok(0);
+    }
+
+    let cols = table_columns(&conn, "papers");
+    let has = |c: &str| cols.iter().any(|x| x == c);
+    let mut sets: Vec<String> = Vec::new();
+    let mut vals: Vec<rusqlite::types::Value> = Vec::new();
+    if has("deep_reading_status") {
+        sets.push("deep_reading_status = 'done'".to_string());
+    }
+    if has("deep_reading_md_path") && !deep_md_rel.is_empty() {
+        vals.push(deep_md_rel.to_string().into());
+        sets.push(format!("deep_reading_md_path = ?{}", vals.len()));
+    }
+    if has("main_note_path") && !note_rel.is_empty() {
+        vals.push(note_rel.to_string().into());
+        sets.push(format!(
+            "main_note_path = CASE WHEN COALESCE(main_note_path, '') = '' THEN ?{} ELSE main_note_path END",
+            vals.len()
+        ));
+    }
+    if has("note_path") && !note_rel.is_empty() {
+        vals.push(note_rel.to_string().into());
+        sets.push(format!(
+            "note_path = CASE WHEN COALESCE(note_path, '') = '' THEN ?{} ELSE note_path END",
+            vals.len()
+        ));
+    }
+    if has("updated_at") {
+        let now_iso = crate::mcp::format_unix_iso_utc(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or(Duration::ZERO)
+                .as_secs(),
+        );
+        vals.push(now_iso.into());
+        sets.push(format!("updated_at = ?{}", vals.len()));
+    }
+    if sets.is_empty() {
+        return Ok(0);
+    }
+    vals.push(key.to_string().into());
+    let sql = format!(
+        "UPDATE papers SET {} WHERE zotero_key = ?{}",
+        sets.join(", "),
+        vals.len()
+    );
+    let affected = conn
+        .execute(&sql, rusqlite::params_from_iter(vals))
+        .map_err(|e| format!("Failed to update paper deep_reading_status in paperforge.db: {e}"))?;
+    Ok(affected)
+}
+
 fn handle_finalize(vault: &Path, paper_key: &str) -> Result<Value, String> {
     let info = resolve_paper_deep_info(vault, paper_key)?;
     let key = validate_key(paper_key)?;
@@ -806,6 +891,20 @@ fn handle_finalize(vault: &Path, paper_key: &str) -> Result<Value, String> {
         ));
     }
 
+    // Honestly validate deep-reading content sections before claiming `content_validated: true`.
+    let validation = handle_validate(vault, paper_key, &json!({})).ok();
+    let content_validated = validation
+        .as_ref()
+        .and_then(|v| v.get("valid"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let validation_issues: Vec<Value> = validation
+        .as_ref()
+        .and_then(|v| v.get("issues"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
     let updated_text =
         update_frontmatter_field_preserving_body(&original, "deep_reading_status", "done");
     let note_updated = updated_text != original;
@@ -826,51 +925,78 @@ fn handle_finalize(vault: &Path, paper_key: &str) -> Result<Value, String> {
     let (index_updated, maybe_updated_item) =
         update_formal_library_status(&info.index_path, &key, &deep_md_rel, &note_rel)?;
 
-    let mut db_item_obj = maybe_updated_item
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_else(|| info.item.clone());
-    db_item_obj.insert("zotero_key".to_string(), json!(key));
-    db_item_obj.insert("deep_reading_status".to_string(), json!("done"));
-    db_item_obj.insert("deep_reading_md_path".to_string(), json!(deep_md_rel));
-    db_item_obj
-        .entry("main_note_path".to_string())
-        .or_insert_with(|| json!(note_rel));
-    db_item_obj
-        .entry("note_path".to_string())
-        .or_insert_with(|| json!(note_rel));
-    if !db_item_obj.contains_key("title")
-        || db_item_obj
-            .get("title")
-            .and_then(Value::as_str)
-            .is_none_or(|s| s.trim().is_empty())
-    {
-        let title_fallback = read_frontmatter_key(&updated_text, "title")
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| key.clone());
-        db_item_obj.insert("title".to_string(), json!(title_fallback));
-    }
-
-    let db_refreshed_count = if info.engine.join("indexes").join("paperforge.db").is_file()
-        || info.index_path.is_file()
-    {
-        refresh_papers_in_db(&info.vault_root, &[Value::Object(db_item_obj)])?
+    let db_path = info.engine.join("indexes").join("paperforge.db");
+    let db_refreshed_count = if let Some(full_item) = maybe_updated_item {
+        let mut db_item_obj = full_item.as_object().cloned().unwrap_or_default();
+        db_item_obj.insert("zotero_key".to_string(), json!(key));
+        db_item_obj.insert("deep_reading_status".to_string(), json!("done"));
+        db_item_obj.insert("deep_reading_md_path".to_string(), json!(deep_md_rel));
+        db_item_obj
+            .entry("main_note_path".to_string())
+            .or_insert_with(|| json!(note_rel));
+        db_item_obj
+            .entry("note_path".to_string())
+            .or_insert_with(|| json!(note_rel));
+        if db_path.is_file() || info.index_path.is_file() {
+            refresh_papers_in_db(&info.vault_root, &[Value::Object(db_item_obj)])?
+        } else {
+            0
+        }
     } else {
-        0
+        // Paper not present in formal-library.json: perform a surgical UPDATE on the existing
+        // `papers` row so we NEVER wipe `doi`, `pmid`, `year`, `journal`, `authors_json`,
+        // `abstract`, `has_pdf`, `impact_factor`, etc. with empty strings!
+        let surgically_updated =
+            update_paper_deep_read_status_in_db(&info.engine, &key, &deep_md_rel, &note_rel)?;
+        if surgically_updated > 0 {
+            surgically_updated
+        } else if db_path.is_file() || info.index_path.is_file() {
+            let mut db_item_obj = info.item.clone();
+            db_item_obj.insert("zotero_key".to_string(), json!(key));
+            db_item_obj.insert("deep_reading_status".to_string(), json!("done"));
+            db_item_obj.insert("deep_reading_md_path".to_string(), json!(deep_md_rel));
+            db_item_obj
+                .entry("main_note_path".to_string())
+                .or_insert_with(|| json!(note_rel));
+            db_item_obj
+                .entry("note_path".to_string())
+                .or_insert_with(|| json!(note_rel));
+            if !db_item_obj.contains_key("title")
+                || db_item_obj
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .is_none_or(|s| s.trim().is_empty())
+            {
+                let title_fallback = read_frontmatter_key(&updated_text, "title")
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| key.clone());
+                db_item_obj.insert("title".to_string(), json!(title_fallback));
+            }
+            refresh_papers_in_db(&info.vault_root, &[Value::Object(db_item_obj)])?
+        } else {
+            0
+        }
     };
 
     let seq = bump_vault_state_seq(&info.vault_root, "deep_read.finalize", &[&key]);
 
-    Ok(json!({
+    let mut resp = json!({
         "zotero_key": key,
         "note_path": note_rel,
         "deep_reading_md_path": deep_md_rel,
-        "content_validated": true,
+        "content_validated": content_validated,
         "note_updated": note_updated,
         "index_updated": index_updated,
         "index_refreshed": index_updated || db_refreshed_count > 0,
         "db_refreshed_count": db_refreshed_count,
         "state_seq": seq,
-    }))
+    });
+    if !validation_issues.is_empty() {
+        if let Some(obj) = resp.as_object_mut() {
+            obj.insert("validation_issues".to_string(), Value::Array(validation_issues));
+        }
+    }
+    Ok(resp)
 }
 
 /// Native `paperforge_deep_read` dispatcher (`prepare` | `validate` | `finalize`).
@@ -1092,5 +1218,115 @@ mod tests {
             out,
             "---\r\nzotero_key: \"K1\"\r\ndeep_reading_status: \"done\"\r\n---\r\n\r\nKeep me.\r\n"
         );
+    }
+
+    #[test]
+    fn test_finalize_preserves_db_metadata_and_validates_sections_honestly() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pf_deep_read_meta_keep_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let engine = tmp.join(".paperforge");
+        let indexes = engine.join("indexes");
+        let ws = tmp.join("Literature").join("AI").join("METAKEEP1");
+        fs::create_dir_all(&indexes).unwrap();
+        fs::create_dir_all(ws.join("ai")).unwrap();
+        fs::write(
+            tmp.join("paperforge.json"),
+            r#"{"schema_version":2,"vault_config":{"system_dir":".paperforge"}}"#,
+        )
+        .unwrap();
+
+        // Write formal note + incomplete deep-reading.md (missing required sections)
+        let note_path = ws.join("METAKEEP1.md");
+        fs::write(
+            &note_path,
+            "---\nzotero_key: \"METAKEEP1\"\ntitle: \"Rich Paper\"\ndeep_reading_status: \"pending\"\n---\n\n# Notes\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("ai").join("deep-reading.md"),
+            "# Draft\nJust a single short paragraph without methods/results/limitations.\n",
+        )
+        .unwrap();
+
+        // Populate paperforge.db with rich metadata, WITHOUT putting METAKEEP1 in formal-library.json!
+        let db_path = indexes.join("paperforge.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE papers (
+                zotero_key TEXT PRIMARY KEY,
+                title TEXT,
+                doi TEXT,
+                pmid TEXT,
+                year TEXT,
+                journal TEXT,
+                authors_json TEXT,
+                abstract TEXT,
+                has_pdf INTEGER,
+                impact_factor REAL,
+                domain TEXT,
+                ocr_status TEXT,
+                deep_reading_status TEXT,
+                deep_reading_md_path TEXT,
+                main_note_path TEXT,
+                note_path TEXT,
+                paper_root TEXT,
+                pdf_path TEXT,
+                updated_at TEXT
+            );
+            INSERT INTO papers VALUES (
+                'METAKEEP1', 'Rich Paper', '10.1038/keep-meta', '12345678', '2025', 'Nature Medicine',
+                '[\"Alice\", \"Bob\"]', 'Important clinical trial abstract.', 1, 82.9,
+                'AI', 'done', 'pending', '', 'Literature/AI/METAKEEP1/METAKEEP1.md',
+                'Literature/AI/METAKEEP1/METAKEEP1.md', 'Literature/AI/METAKEEP1', 'a.pdf', '2026-01-01T00:00:00Z'
+            );",
+        )
+        .unwrap();
+        drop(conn);
+
+        let res = handle_deep_read_native(&tmp, "finalize", "METAKEEP1", &json!({}))
+            .expect("finalize ok");
+        assert_eq!(res["content_validated"], false, "incomplete markdown must not report content_validated=true: {res}");
+        assert!(res["validation_issues"].as_array().is_some_and(|a| !a.is_empty()));
+        assert_eq!(res["db_refreshed_count"], 1);
+
+        // Verify ALL metadata columns survived untouched while deep_reading_status became 'done'!
+        let conn = Connection::open(&db_path).unwrap();
+        let row: (String, String, String, String, String, String, String, i64, f64) = conn
+            .query_row(
+                "SELECT deep_reading_status, doi, pmid, year, journal, authors_json, abstract, has_pdf, impact_factor
+                 FROM papers WHERE zotero_key = 'METAKEEP1'",
+                [],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(row.0, "done");
+        assert_eq!(row.1, "10.1038/keep-meta");
+        assert_eq!(row.2, "12345678");
+        assert_eq!(row.3, "2025");
+        assert_eq!(row.4, "Nature Medicine");
+        assert_eq!(row.5, "[\"Alice\", \"Bob\"]");
+        assert_eq!(row.6, "Important clinical trial abstract.");
+        assert_eq!(row.7, 1);
+        assert!((row.8 - 82.9).abs() < 1e-6);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

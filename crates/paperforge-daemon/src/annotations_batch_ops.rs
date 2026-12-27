@@ -939,8 +939,8 @@ pub fn apply_agent_annotations_batch_with_options(
                 }
             };
 
-        if requested_kind == "visual" {
-            g_kind = "visual".to_string();
+        if !requested_kind.is_empty() && VALID_KINDS.contains(&requested_kind.as_str()) {
+            g_kind = requested_kind;
         }
         if !VALID_KINDS.contains(&g_kind.as_str()) {
             g_kind = "margin".to_string();
@@ -1509,6 +1509,113 @@ mod tests {
         assert_eq!(parsed["ok"], true);
         assert_eq!(parsed["data"]["dry_run"], true);
         assert_eq!(parsed["data"]["verified_count"], 1);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_agent_batch_preserves_non_visual_item_kinds() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pf_ann_kinds_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let ocr_derived = tmp.join(".paperforge").join("ocr").join("KINDKEY1").join("derived");
+        let ws = tmp.join("Literature").join("AI").join("KINDKEY1");
+        let indexes = tmp.join(".paperforge").join("indexes");
+        fs::create_dir_all(&ocr_derived).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&indexes).unwrap();
+        fs::write(
+            tmp.join("paperforge.json"),
+            r#"{"schema_version":2,"vault_config":{"system_dir":".paperforge"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            indexes.join("formal-library.json"),
+            serde_json::to_string(&json!({
+                "items": [{
+                    "zotero_key": "KINDKEY1",
+                    "paper_root": "Literature/AI/KINDKEY1"
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let blocks = [
+            json!({
+                "block_id": "b1",
+                "page": 1,
+                "role": "paragraph",
+                "text": "First exact grounded claim about model calibration accuracy.",
+                "bbox": [0.10, 0.10, 0.85, 0.16]
+            }),
+            json!({
+                "block_id": "b2",
+                "page": 1,
+                "role": "paragraph",
+                "text": "Second exact grounded claim about subgroup sensitivity analysis.",
+                "bbox": [0.10, 0.25, 0.85, 0.31]
+            }),
+            json!({
+                "block_id": "b3",
+                "page": 1,
+                "role": "paragraph",
+                "text": "Third exact grounded claim about external cohort replication.",
+                "bbox": [0.10, 0.40, 0.85, 0.46]
+            }),
+            json!({
+                "block_id": "b4",
+                "page": 1,
+                "role": "paragraph",
+                "text": "Fourth exact grounded claim about baseline covariate balance.",
+                "bbox": [0.10, 0.55, 0.85, 0.61]
+            }),
+        ];
+        let jsonl = blocks
+            .iter()
+            .map(|b| b.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(ocr_derived.join("blocks.structured.jsonl"), jsonl).unwrap();
+
+        let batch = vec![
+            json!({
+                "quote": "First exact grounded claim about model calibration accuracy.",
+                "kind": "underline",
+                "comment": "Verify calibration slope and intercept on external validation set.",
+                "page_hint": 1
+            }),
+            json!({
+                "quote": "Second exact grounded claim about subgroup sensitivity analysis.",
+                "kind": "area",
+                "comment": "Check whether interaction p-values were adjusted for multiplicity.",
+                "page_hint": 1
+            }),
+            json!({
+                "quote": "Third exact grounded claim about external cohort replication.",
+                "kind": "margin",
+                "comment": "Assess temporal drift between derivation and replication cohorts.",
+                "page_hint": 1
+            }),
+            json!({
+                "quote": "Fourth exact grounded claim about baseline covariate balance.",
+                "kind": "highlight",
+                "comment": "Confirm standardized mean differences remain below 0.10 threshold.",
+                "page_hint": 1
+            }),
+        ];
+        let res = apply_agent_annotations_batch(&tmp, "KINDKEY1", "methods", &batch, false)
+            .expect("batch apply ok");
+        let anns = res["annotations"].as_array().unwrap();
+        assert_eq!(anns.len(), 4);
+        assert_eq!(anns[0]["kind"], "underline");
+        assert_eq!(anns[1]["kind"], "area");
+        assert_eq!(anns[2]["kind"], "margin");
+        assert_eq!(anns[3]["kind"], "highlight");
 
         let _ = fs::remove_dir_all(&tmp);
     }

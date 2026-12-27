@@ -860,6 +860,7 @@ pub fn emit_html_with_options(
 const HTML_CSS: &str = r#"<style>
 :root {
   color-scheme: light dark;
+  --pf-font-scale: 1;
   --bg: light-dark(#faf9f6, #141517);
   --surface: light-dark(#ffffff, #1b1d21);
   --surface-subtle: light-dark(#f3f3ef, #1e2025);
@@ -892,7 +893,7 @@ body {
   background: var(--bg);
   color: var(--ink);
   font-family: var(--serif-zh);
-  font-size: 16px;
+  font-size: calc(1rem * var(--pf-font-scale, 1));
   line-height: 1.84;
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
@@ -960,7 +961,7 @@ html[data-embed="obsidian"] .pf-float-bar { display: none; }
 .pf-header { margin-bottom: 28px; }
 .pf-meta-row {
   display: flex; flex-wrap: wrap; align-items: baseline; gap: 10px;
-  font-family: var(--sans); font-size: 12px; color: var(--ink-muted);
+  font-family: var(--sans); font-size: calc(0.75rem * var(--pf-font-scale, 1)); color: var(--ink-muted);
   margin-bottom: 14px;
 }
 .pf-journal { color: var(--accent); font-weight: 650; }
@@ -968,7 +969,7 @@ html[data-embed="obsidian"] .pf-float-bar { display: none; }
 .pf-meta-row a:hover { color: var(--accent); text-decoration: underline; }
 .pf-meta-stat { margin-left: auto; font-variant-numeric: tabular-nums; }
 .pf-title {
-  font-size: clamp(22px, 3.2cqi, 29px);
+  font-size: clamp(calc(1.375rem * var(--pf-font-scale, 1)), 3.2cqi, calc(1.8125rem * var(--pf-font-scale, 1)));
   line-height: 1.34;
   font-weight: 700;
   letter-spacing: -0.018em;
@@ -987,7 +988,7 @@ html[data-embed="obsidian"] .pf-float-bar { display: none; }
 }
 .pf-authors {
   font-family: var(--sans);
-  font-size: 12.5px;
+  font-size: calc(0.78125rem * var(--pf-font-scale, 1));
   line-height: 1.6;
   color: var(--ink-muted);
   padding-bottom: 18px;
@@ -1003,7 +1004,7 @@ html[data-embed="obsidian"] .pf-float-bar { display: none; }
 }
 .pf-abs-item { margin-bottom: 11px; }
 .pf-abs-item:last-child { margin-bottom: 0; }
-.pf-abs-item p { font-size: 14.8px; line-height: 1.76; }
+.pf-abs-item p { font-size: calc(0.925rem * var(--pf-font-scale, 1)); line-height: 1.76; }
 .pf-runin { font-family: var(--sans); font-weight: 700; font-size: 0.94em; color: var(--ink); }
 
 /* === Section Headings (Editorial Spacing Rhythm, No Clunky Underlines) === */
@@ -1011,7 +1012,7 @@ html[data-embed="obsidian"] .pf-float-bar { display: none; }
 .pf-refs { content-visibility: auto; contain-intrinsic-size: auto 420px; }
 .pf-sec-title {
   font-family: var(--sans);
-  font-size: 17.5px;
+  font-size: calc(1.09375rem * var(--pf-font-scale, 1));
   font-weight: 700;
   letter-spacing: -0.012em;
   color: var(--ink);
@@ -1019,9 +1020,9 @@ html[data-embed="obsidian"] .pf-float-bar { display: none; }
   text-wrap: balance;
 }
 .pf-sec-title .pf-en {
-  font-weight: 500; font-size: 13px; color: var(--ink-muted); margin-left: 8px;
+  font-weight: 500; font-size: calc(0.8125rem * var(--pf-font-scale, 1)); color: var(--ink-muted); margin-left: 8px;
 }
-h3.pf-sec-title { font-size: 15.5px; margin-top: 26px; }
+h3.pf-sec-title { font-size: calc(0.96875rem * var(--pf-font-scale, 1)); margin-top: 26px; }
 
 /* === Paragraphs & Coherent 3-Mode Bilingual Strategy === */
 .pf-bi-block { position: relative; margin: 0 0 18px; contain: layout style; }
@@ -1074,7 +1075,7 @@ html[data-mode="zh"].pf-alt-peek .pf-bi-block:hover .pf-en {
   padding: 8px 12px;
   border-radius: 6px;
   background: var(--surface-subtle);
-  font-size: 13.8px;
+  font-size: calc(0.8625rem * var(--pf-font-scale, 1));
   line-height: 1.62;
   color: var(--ink-secondary);
 }
@@ -1084,13 +1085,13 @@ html[data-mode="bilingual"] .pf-bi-block:not(.pf-mono) { margin-bottom: 22px; }
 html[data-mode="bilingual"] .pf-bi-block:not(.pf-mono) .pf-en {
   display: block;
   margin-top: 5px;
-  font-size: 13.8px;
+  font-size: calc(0.8625rem * var(--pf-font-scale, 1));
   line-height: 1.62;
   color: var(--ink-muted);
   transition: color 160ms ease;
 }
 html[data-mode="bilingual"] .pf-bi-block:not(.pf-mono):hover .pf-en { color: var(--ink-secondary); }
-html[data-mode="bilingual"] .pf-abs-item .pf-en { font-size: 13.2px; }
+html[data-mode="bilingual"] .pf-abs-item .pf-en { font-size: calc(0.825rem * var(--pf-font-scale, 1)); }
 
 /* Mode 3: Pure English (`en`) — classic scholarly serif */
 html[data-mode="en"] .pf-zh { display: none !important; }
@@ -1110,23 +1111,23 @@ html[data-mode="en"] .pf-sec-title .pf-en {
 }
 .pf-callout-title {
   font-family: var(--sans);
-  font-size: 13px;
+  font-size: calc(0.8125rem * var(--pf-font-scale, 1));
   font-weight: 700;
   color: var(--accent);
   margin: 0 0 8px;
 }
-.pf-callout-title .pf-en { font-weight: 500; color: var(--ink-muted); margin-left: 6px; font-size: 12px; }
+.pf-callout-title .pf-en { font-weight: 500; color: var(--ink-muted); margin-left: 6px; font-size: calc(0.75rem * var(--pf-font-scale, 1)); }
 .pf-callout-sub {
   font-family: var(--sans);
-  font-size: 12.5px;
+  font-size: calc(0.78125rem * var(--pf-font-scale, 1));
   font-weight: 700;
   color: var(--ink);
   margin: 12px 0 6px;
   padding-top: 10px;
   border-top: 1px solid var(--hairline);
 }
-.pf-callout-sub .pf-en { font-weight: 500; color: var(--ink-muted); margin-left: 6px; font-size: 11.5px; }
-.pf-callout-item { margin: 0 0 8px; font-size: 14.5px; line-height: 1.72; }
+.pf-callout-sub .pf-en { font-weight: 500; color: var(--ink-muted); margin-left: 6px; font-size: calc(0.71875rem * var(--pf-font-scale, 1)); }
+.pf-callout-item { margin: 0 0 8px; font-size: calc(0.90625rem * var(--pf-font-scale, 1)); line-height: 1.72; }
 .pf-callout-item:last-child { margin-bottom: 0; }
 .pf-callout-bullet { padding-left: 14px; position: relative; }
 .pf-callout-bullet::before {
@@ -1143,8 +1144,8 @@ html[data-mode="en"] .pf-sec-title .pf-en {
   margin-bottom: 8px;
   font-family: var(--sans);
 }
-.pf-table-title { font-size: 13.5px; font-weight: 650; color: var(--ink); line-height: 1.45; }
-.pf-table-title .pf-en { display: block; font-size: 11.5px; font-weight: 400; color: var(--ink-muted); margin-top: 2px; }
+.pf-table-title { font-size: calc(0.84375rem * var(--pf-font-scale, 1)); font-weight: 650; color: var(--ink); line-height: 1.45; }
+.pf-table-title .pf-en { display: block; font-size: calc(0.71875rem * var(--pf-font-scale, 1)); font-weight: 400; color: var(--ink-muted); margin-top: 2px; }
 .pf-table-tools {
   display: inline-flex; gap: 4px; flex-shrink: 0;
   opacity: 0.78; transition: opacity 150ms ease;
@@ -1166,14 +1167,14 @@ html[data-mode="en"] .pf-sec-title .pf-en {
 }
 .pf-table {
   width: 100%; border-collapse: separate; border-spacing: 0;
-  font-family: var(--sans); font-size: 12px; font-variant-numeric: tabular-nums;
+  font-family: var(--sans); font-size: calc(0.75rem * var(--pf-font-scale, 1)); font-variant-numeric: tabular-nums;
 }
 .pf-table thead th {
   background: var(--bg); color: var(--ink);
   border-bottom: 1px solid var(--rule-strong);
   padding: 6.5px 7px; text-align: left; font-weight: 650; line-height: 1.32;
 }
-.pf-table thead th .pf-en { display: block; font-size: 10.5px; font-weight: 400; color: var(--ink-muted); }
+.pf-table thead th .pf-en { display: block; font-size: calc(0.65625rem * var(--pf-font-scale, 1)); font-weight: 400; color: var(--ink-muted); }
 .pf-table tbody th, .pf-table tbody td {
   padding: 5.5px 7px; border-bottom: 1px solid color-mix(in srgb, var(--hairline) 75%, transparent);
   vertical-align: top; text-align: left; font-weight: 400;
@@ -1185,10 +1186,10 @@ html[data-mode="en"] .pf-sec-title .pf-en {
   background: var(--bg); color: var(--ink);
 }
 .pf-table tbody td.num {
-  text-align: right; white-space: nowrap; font-family: var(--mono); font-size: 11.8px;
+  text-align: right; white-space: nowrap; font-family: var(--mono); font-size: calc(0.7375rem * var(--pf-font-scale, 1));
 }
 .pf-table tbody th .pf-en, .pf-table tbody td.lbl .pf-en {
-  display: block; font-size: 10.5px; color: var(--ink-muted);
+  display: block; font-size: calc(0.65625rem * var(--pf-font-scale, 1)); color: var(--ink-muted);
 }
 .pf-table tbody .bold { font-weight: 650; }
 .pf-table tbody tr.pf-group-row td {
@@ -1196,7 +1197,7 @@ html[data-mode="en"] .pf-sec-title .pf-en {
   padding: 5.5px 9px;
 }
 .pf-table-foot {
-  margin-top: 8px; font-family: var(--sans); font-size: 12px;
+  margin-top: 8px; font-family: var(--sans); font-size: calc(0.75rem * var(--pf-font-scale, 1));
   color: var(--ink-muted); line-height: 1.58;
 }
 .pf-table-foot .pf-en { display: block; margin-top: 3px; }
@@ -1230,10 +1231,10 @@ html[data-theme="dark"] .pf-fig-wrap img:hover {
     opacity: 1;
   }
 }
-.pf-fig-wrap figcaption { font-family: var(--sans); font-size: 12.5px; color: var(--ink-secondary); line-height: 1.6; }
+.pf-fig-wrap figcaption { font-family: var(--sans); font-size: calc(0.78125rem * var(--pf-font-scale, 1)); color: var(--ink-secondary); line-height: 1.6; }
 .pf-refs { margin-top: 48px; padding-top: 20px; border-top: 1px solid var(--hairline); }
-.pf-refs h2 { font-family: var(--sans); font-size: 15.5px; font-weight: 700; margin: 0 0 12px; }
-.pf-refs ol { padding-left: 20px; font-family: var(--sans); font-size: 12px; color: var(--ink-muted); line-height: 1.62; }
+.pf-refs h2 { font-family: var(--sans); font-size: calc(0.96875rem * var(--pf-font-scale, 1)); font-weight: 700; margin: 0 0 12px; }
+.pf-refs ol { padding-left: 20px; font-family: var(--sans); font-size: calc(0.75rem * var(--pf-font-scale, 1)); color: var(--ink-muted); line-height: 1.62; }
 .pf-refs li { margin-bottom: 5px; }
 
 /* === Container-Query Responsive Journal Two-Column (`journal` >= 860px) === */
@@ -1248,7 +1249,7 @@ html[data-layout="journal"] .pf-article { max-width: 1060px; }
     padding-top: 14px;
   }
   html[data-layout="journal"] .pf-body-flow {
-    font-size: 14.8px;
+    font-size: calc(0.925rem * var(--pf-font-scale, 1));
     line-height: 1.72;
   }
   html[data-layout="journal"] .pf-sec {
@@ -1264,7 +1265,7 @@ html[data-layout="journal"] .pf-article { max-width: 1060px; }
     margin: 0 0 12px;
     padding-bottom: 5px;
     border-bottom: 1px solid var(--hairline);
-    font-size: 16.5px;
+    font-size: calc(1.03125rem * var(--pf-font-scale, 1));
   }
   html[data-layout="journal"] .pf-table-wrap,
   html[data-layout="journal"] .pf-fig-wrap,
@@ -1297,6 +1298,28 @@ html[data-layout="journal"] .pf-article { max-width: 1060px; }
 .pf-hl-mark[data-hl-color="blue"] { background: light-dark(rgba(147, 197, 253, 0.45), rgba(59, 130, 246, 0.32)); }
 .pf-hl-mark[data-hl-color="pink"] { background: light-dark(rgba(249, 168, 212, 0.45), rgba(236, 72, 153, 0.30)); }
 .pf-hl-mark[data-hl-color="purple"] { background: light-dark(rgba(216, 180, 254, 0.45), rgba(168, 85, 247, 0.32)); }
+.pf-hl-mark[data-hl-color="red"] { background: light-dark(rgba(252, 165, 165, 0.48), rgba(239, 68, 68, 0.32)); }
+.pf-hl-mark[data-hl-color="ink"] { background: light-dark(rgba(51, 65, 85, 0.22), rgba(148, 163, 184, 0.28)); }
+.pf-hl-mark[data-hl-color="gray"] { background: light-dark(rgba(156, 163, 175, 0.36), rgba(156, 163, 175, 0.26)); }
+.pf-hl-mark[data-hl-color="transparent"] { background: transparent; }
+.pf-hl-mark.pf-hl-underline {
+  background: transparent;
+  border-radius: 0;
+  padding: 0;
+  text-decoration-line: underline;
+  text-decoration-style: solid;
+  text-decoration-thickness: 2px;
+  text-underline-offset: 3px;
+  text-decoration-color: light-dark(#ca8a04, #facc15);
+}
+.pf-hl-mark.pf-hl-underline[data-hl-color="yellow"] { text-decoration-color: light-dark(#ca8a04, #facc15); }
+.pf-hl-mark.pf-hl-underline[data-hl-color="green"] { text-decoration-color: light-dark(#16a34a, #4ade80); }
+.pf-hl-mark.pf-hl-underline[data-hl-color="blue"] { text-decoration-color: light-dark(#2563eb, #60a5fa); }
+.pf-hl-mark.pf-hl-underline[data-hl-color="pink"] { text-decoration-color: light-dark(#db2777, #f472b6); }
+.pf-hl-mark.pf-hl-underline[data-hl-color="purple"] { text-decoration-color: light-dark(#9333ea, #c084fc); }
+.pf-hl-mark.pf-hl-underline[data-hl-color="red"] { text-decoration-color: light-dark(#dc2626, #f87171); }
+.pf-hl-mark.pf-hl-underline[data-hl-color="ink"] { text-decoration-color: light-dark(#1e293b, #cbd5e1); }
+.pf-hl-mark.pf-hl-underline[data-hl-color="gray"] { text-decoration-color: light-dark(#6b7280, #9ca3af); }
 .pf-scroll-flash {
   background: var(--accent-soft);
   box-shadow: inset 3px 0 0 var(--accent);
@@ -1352,6 +1375,14 @@ const HTML_JS: &str = r#"<script>
     });
   }
 
+  function applyFontScale(scale) {
+    const n = Number(scale);
+    if (!Number.isFinite(n)) return;
+    const s = Math.max(0.75, Math.min(1.6, Math.round(n * 100) / 100));
+    root.style.setProperty('--pf-font-scale', String(s));
+    if (root.style.fontSize) root.style.fontSize = '';
+  }
+
   function clearHighlights() {
     document.querySelectorAll('mark.pf-hl-mark').forEach(mark => {
       const parent = mark.parentNode;
@@ -1362,7 +1393,7 @@ const HTML_JS: &str = r#"<script>
     });
   }
 
-  function wrapQuoteInElement(container, quote, id, color) {
+  function wrapQuoteInElement(container, quote, id, color, kind) {
     if (!container || !quote) return false;
     const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT, {
       acceptNode(node) {
@@ -1377,11 +1408,13 @@ const HTML_JS: &str = r#"<script>
     const nodes = [];
     let n;
     while ((n = walker.nextNode())) nodes.push(n);
+    const normKind = String(kind || 'highlight').trim().toLowerCase();
     const makeMark = () => {
       const mark = document.createElement('mark');
-      mark.className = 'pf-hl-mark';
+      mark.className = normKind === 'underline' ? 'pf-hl-mark pf-hl-underline' : 'pf-hl-mark';
       if (id) mark.setAttribute('data-hl-id', String(id));
       if (color) mark.setAttribute('data-hl-color', String(color));
+      if (normKind) mark.setAttribute('data-hl-kind', normKind);
       return mark;
     };
     for (const textNode of nodes) {
@@ -1450,6 +1483,7 @@ const HTML_JS: &str = r#"<script>
       const blockId = String(h.block_id || h.blockId || '').trim();
       const lang = String(h.anchor_lang || h.lang || '').trim();
       const color = String(h.color || 'yellow').trim();
+      const kind = String(h.kind || 'highlight').trim().toLowerCase();
       const hlId = h.id || h.annotation_id || '';
       const target = blockId ? lookupBlockEl(blockId) : null;
       if (target) {
@@ -1458,11 +1492,11 @@ const HTML_JS: &str = r#"<script>
           : lang === 'en'
             ? (target.querySelector('.pf-en') || target.querySelector('.pf-only-en'))
             : null;
-        if (langRoot && wrapQuoteInElement(langRoot, quote, hlId, color)) continue;
-        if (wrapQuoteInElement(target, quote, hlId, color)) continue;
+        if (langRoot && wrapQuoteInElement(langRoot, quote, hlId, color, kind)) continue;
+        if (wrapQuoteInElement(target, quote, hlId, color, kind)) continue;
       }
       const article = document.querySelector('.pf-article');
-      if (article) wrapQuoteInElement(article, quote, hlId, color);
+      if (article) wrapQuoteInElement(article, quote, hlId, color, kind);
     }
   }
 
@@ -1524,6 +1558,9 @@ const HTML_JS: &str = r#"<script>
         break;
       case 'pf:set-theme':
         applyTheme(msg.theme);
+        break;
+      case 'pf:set-font-scale':
+        applyFontScale(msg.scale);
         break;
       case 'pf:scroll-to':
         scrollToId(msg.id);
@@ -1651,5 +1688,24 @@ mod tests {
             "table tools opacity must not be dim 0.35"
         );
         assert!(HTML_CSS.contains("--ink-muted: light-dark(#646b76, #a0a8b6);"));
+    }
+
+    #[test]
+    fn font_scale_and_underline_highlight_colors_emitted_in_html() {
+        let xml = r#"<?xml version="1.0"?>
+<article>
+  <front><article-meta><title-group><article-title>Font Scale Check</article-title></title-group></article-meta></front>
+  <body><sec id="s1"><title>Intro</title><p id="p1">Sample text.</p></sec></body>
+</article>"#;
+        let doc = crate::ingest_xml::parse_jats_xml(xml, Some("FONT_TEST"), &crate::LoadOptions::default()).unwrap();
+        let html = emit_html_with_options(&doc, HtmlLayout::Zen, true);
+        assert!(html.contains("--pf-font-scale: 1;"));
+        assert!(html.contains("var(--pf-font-scale, 1)"));
+        assert!(html.contains("case 'pf:set-font-scale':"));
+        assert!(html.contains("setProperty('--pf-font-scale'"));
+        assert!(html.contains("pf-hl-underline"));
+        assert!(html.contains(r#"[data-hl-color="red"]"#));
+        assert!(html.contains(r#"[data-hl-color="ink"]"#));
+        assert!(html.contains(r#"[data-hl-color="gray"]"#));
     }
 }

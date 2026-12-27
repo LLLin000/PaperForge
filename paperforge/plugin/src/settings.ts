@@ -207,7 +207,6 @@ import {
   classifyCapabilityAction,
   resolveMinEngineVersion,
 } from "./constants";
-import releaseNotesData from "./release-notes.json";
 import {
   renderStatusBadge,
   renderActivityRow,
@@ -369,11 +368,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   private _storageForceRefreshOnce = false;
   private _storageActiveOp: { label: string; startedAt: number } | null = null;
   private _storageExplorerHandle: StorageExplorerHandle | null = null;
-  private _vectorDepsOk: boolean | null = null;
   private _embedStatusText: string | null = null;
   private _skillsCollapsed: Record<string, boolean> = { user: true };
-  private _featurePanelsCollapsed: Record<string, unknown> = {};
-  private _advCollapsed = true;
   private _refreshPending = false;
   activeTab = "overview";
   private _zoteroDetectData: ZoteroDetectDto | null = null;
@@ -390,7 +386,6 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   private _setupExpressAiTab: "ocr" | "embed" | "easyscholar" = "ocr";
   private _expressCustomMode = false;
   private _expressFetchedModels: string[] = [];
-  private _exploreChecklistDismissed = false;
   private _detectedFolderCollisionMsg: string | null = null;
   private _nativeEngineDownloading = false;
   private _setupPhase:
@@ -400,12 +395,6 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     | "configuring"
     | "syncing" = "idle";
   private _setupProxyUrl = "";
-  private _buildState: string = "idle";
-  private _buildProgress: { current: number; total: number; key: string } = {
-    current: 0,
-    total: 0,
-    key: "",
-  };
   /** Cached capability probe envelopes, keyed by module name. */
   private _capabilityState: Record<string, ProbeEnvelope> | null = null;
   /** #85: Last Known State — preserved across probe runs, never cleared on stale/fail. */
@@ -429,8 +418,6 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   private _overviewAutoProbedThisSession = false;
   private _overviewAutoProbeAttempts = 0;
   private _silentRevalidating = false;
-  /** Expanded accordion row ids on the 1-screen Control Center. */
-  private _expandedInlineModules: Set<string> = new Set();
   /** Optional modules whose detail page re-probed once this session, so a
    *  persisted last-known envelope (e.g. "API Key: Entered" for a key since
    *  deleted) never stands in for the live state after a restart. */
@@ -499,7 +486,6 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   private _quickFilterQuery: string = "";
   private _lastRenderedTab: string = "overview";
   _detailReturn: { tab: string; selector: string } | null = null;
-  private _agentPlatformDraft: string | null = null;
   private _agentPresenceCache: AgentPresenceSnapshotDto | null = null;
   private _agentPresenceProbedThisSession = false;
   private _agentPresenceWsRef: unknown = null;
@@ -528,6 +514,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
 
   /** #86: Five operational modules in display order with user-facing names. */
   private _getOverviewModules(): { id: string; label: string }[] {
+    if (process.env.PF_INCLUDE_GALLERY === "0") return [];
     return [
       { id: "installation", label: t("cc_module_foundation") || "Foundation" },
       { id: "library", label: t("cc_module_library") || "Library" },
@@ -1053,16 +1040,27 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       },
       getCachedCollections: () => {
         const cols = this._zoteroDetectData?.collections ?? [];
-        return cols.map((c) => ({
-          key: String(
-            (c as { key?: string; name?: string }).key ?? c.name ?? ""
-          ),
-          name: String(c.name ?? ""),
-          count:
-            (c as { paper_count?: number; count?: number }).paper_count ??
-            (c as { count?: number }).count,
-          top_level: (c as { top_level?: boolean }).top_level,
-        }));
+        return cols.map((c) => {
+          const rec = c as {
+            key?: string;
+            name?: string;
+            path?: string;
+            item_count?: number;
+            paper_count?: number;
+            count?: number;
+            top_level?: boolean;
+          };
+          const name = String(c.name ?? "");
+          const count = rec.item_count ?? rec.paper_count ?? rec.count;
+          return {
+            key: String(rec.key ?? name),
+            name,
+            path: rec.path || name,
+            item_count: count,
+            count,
+            top_level: rec.top_level,
+          };
+        });
       },
       getInboxState: () =>
         (
@@ -1371,7 +1369,10 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         renderV21FetchTab(contentEl, v21Host);
       } else if (this.activeTab === "kernel_storage") {
         renderV21KernelStorageTab(contentEl, v21Host);
-      } else if (this.activeTab === "module-detail") {
+      } else if (
+        process.env.PF_INCLUDE_GALLERY !== "0" &&
+        this.activeTab === "module-detail"
+      ) {
         this._renderModuleDetailTab(contentEl);
       } else if (this.activeTab === "storage") {
         this._renderStorageTab(contentEl);
@@ -1774,15 +1775,6 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     const firstLine = raw.split(/\r?\n/).find((line) => line.trim()) ?? raw;
     const bounded = firstLine.trim();
     return bounded.length > 220 ? `${bounded.slice(0, 220)}…` : bounded;
-  }
-
-  /** #257: public location class; never return a raw or home-relative path. */
-  private _diagnosticPath(value: string | null | undefined): string | null {
-    const trimmed = value?.trim();
-    if (!trimmed) return null;
-    const home = os.homedir();
-    if (trimmed.startsWith(home)) return "(inside home)";
-    return "(outside home)";
   }
 
   /** Bounded one-line detail for per-key config failures (write/readback). */
@@ -2925,6 +2917,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     const reconcileClient =
       typeof this.plugin.getClient === "function" ? this.getClient() : null;
     if (
+      process.env.PF_INCLUDE_GALLERY !== "0" &&
       !embeddedInV21 &&
       reconcileClient &&
       typeof reconcileClient.reconcileVault === "function"
@@ -3170,6 +3163,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   /** Re-probe an optional module the first time its detail page renders in
    *  this session; later renders reuse the fresh envelope. */
   private _probeDetailOnce(mod: CapabilityModule): void {
+    if (process.env.PF_INCLUDE_GALLERY === "0") return;
     if (this._detailProbedThisSession.has(mod)) return;
     this._detailProbedThisSession.add(mod);
     const existing = this._capabilityState?.[mod];
@@ -3182,6 +3176,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
 
   /** Render the Module Detail tab (top-level destination). */
   _renderModuleDetailTab(containerEl: HTMLElement): void {
+    if (process.env.PF_INCLUDE_GALLERY === "0") return;
     // Default to Installation if no module selected
     if (!this._selectedDetailModule) {
       this._selectedDetailModule = CC_DEFAULT_DETAIL_MODULE;
@@ -4767,6 +4762,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   }
 
   private _resolvePreferredDaemonBin(vaultBase: string): string {
+    if (process.env.PF_INCLUDE_GALLERY === "0") return "";
     const stable = managedNativeDaemonPath();
     if (fs.existsSync(stable)) return stable;
     const found = resolveNativeDaemonBinary({ vaultPath: vaultBase });
@@ -4781,6 +4777,9 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     platform: string,
     binPath: string
   ): { targetRel: string; snippet: Record<string, unknown>; text: string } {
+    if (process.env.PF_INCLUDE_GALLERY === "0") {
+      return { targetRel: "", snippet: {}, text: "" };
+    }
     const p = (platform || "claude").toLowerCase();
     const targetRel = this._mcpTargetRelpath(p);
     if (p === "opencode") {
@@ -4816,6 +4815,9 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     hubDir: string;
     installCount: number;
   } {
+    if (process.env.PF_INCLUDE_GALLERY === "0") {
+      return { hubReady: false, hubDir: "", installCount: 0 };
+    }
     const home = os.homedir();
     const hubDir = path.join(home, ".paperforge", "skills", "paperforge");
     const hubReady = fs.existsSync(path.join(hubDir, "SKILL.md"));
@@ -4955,6 +4957,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   /** Current effective provider/model identity used to keep the last known
    *  local-embedding status separate per model through redraws. */
   private _vectorModelKey(): string {
+    if (process.env.PF_INCLUDE_GALLERY === "0") return "";
     const s = this.plugin.settings;
     return `${s.vector_db_provider_type || ""}|${s.vector_db_api_base || ""}|${s.vector_db_api_model || ""}`;
   }
@@ -5556,6 +5559,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     skillHubDir: string,
     isZh: boolean
   ): string {
+    if (process.env.PF_INCLUDE_GALLERY === "0") return "";
     const checkCmd = `"${binPath}" mcp-check --vault "${vaultBase}" --mcp-config "<MCP_CONFIG_PATH>" --probe-mcp --json`;
     if (isZh) {
       return (
@@ -6246,6 +6250,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
    * the card can never contradict it.
    */
   _memoryDbStatusText(env: ProbeEnvelope, bsStatus: string): string {
+    if (process.env.PF_INCLUDE_GALLERY === "0") return "";
     const rc = env.reason?.code ?? "";
     if (env.user_state === "ready") return t("sr_db_exists") || "Active";
     if (bsStatus === "running") return t("sr_db_building") || "Building";
@@ -7010,6 +7015,14 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   }
   /** Dispatch a backend action command through exact (verb, command) allowlist (Issue #78). */
   _dispatchModuleAction(mod: CapabilityModule, env: ProbeEnvelope): void {
+    if (process.env.PF_INCLUDE_GALLERY === "0") {
+      if (env.action?.primary?.action_id === "help.restore") {
+        this._downloadNativeEngine();
+      } else {
+        this._probeModule(mod);
+      }
+      return;
+    }
     const primary = env.action?.primary;
     if (!primary) {
       this._probeModule(mod);
@@ -7052,6 +7065,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     primary: ActionPrimary,
     env: ProbeEnvelope
   ): void {
+    if (process.env.PF_INCLUDE_GALLERY === "0") return;
     // T8 (#169): dispatch is TYPED by action_id/verb — the backend
     // `command` string is retired; no (verb, command) table exists.
     const verb = primary.verb;
@@ -7207,6 +7221,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
 
   /** #174 RC: ChromaDB -> sqlite-vec backend migration (embed migrate). */
   _runBackendMigration(): void {
+    if (process.env.PF_INCLUDE_GALLERY === "0") return;
     void this.getClient()
       .embedMigrate()
       .then(() => {
@@ -7229,6 +7244,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
    * perform_repair owns policy, while the client's OperationLock owns the
    * single active operation. */
   _runRepairAction(): void {
+    if (process.env.PF_INCLUDE_GALLERY === "0") return;
     void this.getClient()
       .runAction({
         action_id: "foundation.repair",
@@ -7396,6 +7412,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
    * gating, and cooperative Stop the OCR Workspace uses — no second
    * child-process owner. */
   _dispatchOcrAction(mode: "run" | "rebuild"): void {
+    if (process.env.PF_INCLUDE_GALLERY === "0") return;
     if (mode === "run" && typeof this.plugin.requestOcrRun === "function") {
       // The probe-owned confirmation already ran in _dispatchModuleAction.
       this.plugin.requestOcrRun(true);
@@ -7565,6 +7582,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     embedMode?: "force" | "resume",
     actionIdOverride?: string
   ): void {
+    if (process.env.PF_INCLUDE_GALLERY === "0") return;
     const client = this.getClient();
     if (!client) {
       new Notice(t("runtime_not_available") || "Environment unavailable");
@@ -7964,37 +7982,39 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     const docsHost = containerEl.createDiv({ cls: "pf-help-docs-host" });
 
     // Developer UI Gallery tucked into a subtle collapsed footer at the bottom of Help
-    const devDetails = containerEl.createEl("details", {
-      cls: "pf-help-section pf-help-dev-details pf-help-dev-footer",
-      attr: { "data-pf-testid": "help-developer-tools" },
-    });
-    devDetails.createEl("summary", {
-      cls: "pf-help-section-title",
-      text: isZhHelp
-        ? "开发者工具（UI 组件画廊）"
-        : "Developer Tools (UI Component Gallery)",
-    });
-    const devBody = devDetails.createDiv({ cls: "pf-help-section-body" });
-    const devRow = devBody.createDiv({ cls: "pf-cc-theme-bar" });
-    const devCopy = devRow.createDiv({ cls: "pf-cc-theme-copy" });
-    devCopy.createEl("div", {
-      cls: "pf-cc-theme-label",
-      text: t("settings_gallery_label"),
-    });
-    devCopy.createEl("div", {
-      cls: "pf-cc-theme-desc",
-      text: t("settings_gallery_desc"),
-    });
-    const galleryBtn = devRow.createEl("button", {
-      cls: "pf-btn pf-btn-secondary",
-      text: t("settings_gallery_btn"),
-      attr: { type: "button", "data-pf-testid": "settings-open-gallery" },
-    });
-    galleryBtn.addEventListener("click", () => {
-      void (
-        this.plugin as unknown as { openUiGallery?: () => Promise<void> }
-      ).openUiGallery?.();
-    });
+    if (process.env.PF_INCLUDE_GALLERY !== "0") {
+      const devDetails = containerEl.createEl("details", {
+        cls: "pf-help-section pf-help-dev-details pf-help-dev-footer",
+        attr: { "data-pf-testid": "help-developer-tools" },
+      });
+      devDetails.createEl("summary", {
+        cls: "pf-help-section-title",
+        text: isZhHelp
+          ? "开发者工具（UI 组件画廊）"
+          : "Developer Tools (UI Component Gallery)",
+      });
+      const devBody = devDetails.createDiv({ cls: "pf-help-section-body" });
+      const devRow = devBody.createDiv({ cls: "pf-cc-theme-bar" });
+      const devCopy = devRow.createDiv({ cls: "pf-cc-theme-copy" });
+      devCopy.createEl("div", {
+        cls: "pf-cc-theme-label",
+        text: t("settings_gallery_label"),
+      });
+      devCopy.createEl("div", {
+        cls: "pf-cc-theme-desc",
+        text: t("settings_gallery_desc"),
+      });
+      const galleryBtn = devRow.createEl("button", {
+        cls: "pf-btn pf-btn-secondary",
+        text: t("settings_gallery_btn"),
+        attr: { type: "button", "data-pf-testid": "settings-open-gallery" },
+      });
+      galleryBtn.addEventListener("click", () => {
+        void (
+          this.plugin as unknown as { openUiGallery?: () => Promise<void> }
+        ).openUiGallery?.();
+      });
+    }
 
     const fetchHelpDoc = async (url: string): Promise<{ content: string }> => {
       if (typeof requestUrl === "function") {
@@ -8996,6 +9016,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
 
   /** Derive badge i18n key from envelope severity + module. */
   private _ccBadgeKey(env: ProbeEnvelope, mod: CapabilityModule): string {
+    if (process.env.PF_INCLUDE_GALLERY === "0") return "";
     if (env.activity_state === "running") return "cc_badge_checking";
     if (env.severity === "ok") return "cc_badge_ok";
     if (env.severity === "error" && mod === "installation")
@@ -9007,6 +9028,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
 
   /** CSS severity class from backend severity string. Unknown maps to neutral. */
   _sevClass(severity: string, activity?: string): string {
+    if (process.env.PF_INCLUDE_GALLERY === "0") return "";
     if (activity === "running") return "checking";
     if (severity === "error") return "error";
     if (severity === "warning") return "warn";
@@ -9019,6 +9041,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
    *  then falls back to bare code (e.g. "ready" → "cc_reason_ready"). */
   /** Localized label for a backend action: the wire label is English. */
   private _actionLabel(primary: ActionPrimary): string {
+    if (process.env.PF_INCLUDE_GALLERY === "0") return "";
     const idKey =
       "action_" + (primary.action_id ?? primary.verb).replace(/[.-]/g, "_");
     const byId = t(idKey);
@@ -9453,14 +9476,23 @@ export class PaperForgeSettingTab extends PluginSettingTab {
             "backups",
             "legacy-conflicts"
           );
-          try {
-            const electron = require("electron") as {
-              shell?: { openPath?: (p: string) => Promise<string> };
-            };
-            void electron?.shell?.openPath?.(target);
-          } catch {
-            // Non-Electron test environment
-          }
+          void (async () => {
+            try {
+              const electron = require("electron") as {
+                shell?: { openPath?: (p: string) => Promise<string> };
+              };
+              const openErr = await electron?.shell?.openPath?.(target);
+              if (typeof openErr === "string" && openErr.trim()) {
+                new Notice(
+                  isZhNotice
+                    ? `无法打开备份目录（可能不存在或已被清理）：${openErr.trim()}`
+                    : `Could not open backup folder (directory missing or already cleaned up): ${openErr.trim()}`
+                );
+              }
+            } catch {
+              // Non-Electron test environment
+            }
+          })();
         }
       });
       const dismissBtn = actions.createEl("button", {
@@ -11011,9 +11043,10 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     const isZh = t("nav_close") === "关闭";
 
     if (
-      this._setupExpressMode &&
-      this._setupStage === 1 &&
-      !this._setupReinstallRequested
+      process.env.PF_INCLUDE_GALLERY === "0" ||
+      (this._setupExpressMode &&
+        this._setupStage === 1 &&
+        !this._setupReinstallRequested)
     ) {
       this._renderExpressSetup(wrapper, isZh);
       return;
@@ -11317,7 +11350,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     brandRow.createSpan({ cls: "pf-set-brand-name", text: "PaperForge" });
     brandRow.createSpan({
       cls: "pf-set-brand-ver",
-      text: `v${this.plugin?.manifest?.version ?? "2.1.4"}`,
+      text: `v${this.plugin?.manifest?.version ?? "2.1.13"}`,
     });
     headCopy.createDiv({
       cls: "pf-express-title",
@@ -12804,6 +12837,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
 
   /** Names of BBT JSON exports already present in the canonical folder. */
   private _listBbtExports(exportsDir: string): string[] {
+    if (process.env.PF_INCLUDE_GALLERY === "0") return [];
     try {
       if (!fs.existsSync(exportsDir))
         fs.mkdirSync(exportsDir, { recursive: true });
@@ -13474,6 +13508,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   private async _migrateLegacyCredentials(
     btn: HTMLButtonElement
   ): Promise<void> {
+    if (process.env.PF_INCLUDE_GALLERY === "0") return;
     // Host responsibility: where the legacy SecretStorage value lives and
     // how to clear it.  Backend responsibility: the credential write goes
     // through the shared client — `{replace: false}` so a stale host copy
@@ -13510,6 +13545,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     },
     results: string[]
   ): Promise<void> {
+    if (process.env.PF_INCLUDE_GALLERY === "0") return;
     for (const kind of ["ocr", "embedding"] as const) {
       const r = await migrateLegacySecret(
         kind,
@@ -14167,6 +14203,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   }
 
   private _refreshSetupReadiness(): void {
+    if (process.env.PF_INCLUDE_GALLERY === "0") return;
     this._setupStage = 4;
     for (const mod of ["installation", "library"] as const) {
       this._attemptedProbes.add(mod);
@@ -14305,6 +14342,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
 
   /** #87: Complete setup — persist and transition to normal operation. */
   _completeSetup(): void {
+    if (process.env.PF_INCLUDE_GALLERY === "0") return;
     this.plugin.settings._setup_complete = true;
     this.plugin.saveSettings().then(() => this.display());
   }

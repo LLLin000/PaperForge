@@ -1275,6 +1275,10 @@ impl TransBridge {
         let mut stage: Value = Value::Null;
         let mut error: Value = Value::Null;
         let mut ocr_bundle_missing = false;
+        let mut cache_incomplete = false;
+        let mut missing_units: u64 = 0;
+        let mut tasks_hit: u64 = 0;
+        let mut tasks_total: u64 = 0;
 
         let mut cache_mtime = 0.0f64;
         if let Some((ref hit_path, bytes, mtime)) = disk_cache {
@@ -1310,17 +1314,61 @@ impl TransBridge {
             stage = job.get("phase").cloned().unwrap_or(Value::Null);
             error = job.get("error").cloned().unwrap_or(Value::Null);
         } else if let Some((ref hit_path, _, _)) = disk_cache {
+            let cache_json = fs::read(hit_path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+            if let Some(ref cj) = cache_json {
+                let explicit_incomplete =
+                    cj.get("complete").and_then(Value::as_bool) == Some(false);
+                let cj_missing = cj
+                    .get("missing_units")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let cj_hit = cj
+                    .get("tasks_hit")
+                    .or_else(|| cj.get("units_done"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let cj_total = cj
+                    .get("tasks_total")
+                    .or_else(|| cj.get("units_total"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let entries_empty = cj
+                    .get("entries")
+                    .and_then(Value::as_object)
+                    .is_some_and(|m| m.is_empty());
+                tasks_hit = cj_hit;
+                tasks_total = cj_total;
+                missing_units = if cj_missing > 0 {
+                    cj_missing
+                } else if cj_total > cj_hit {
+                    cj_total - cj_hit
+                } else {
+                    0
+                };
+                if explicit_incomplete
+                    || (cj_total > 0 && cj_hit < cj_total)
+                    || cj_missing > 0
+                    || entries_empty
+                {
+                    cache_incomplete = true;
+                }
+            }
+
             if !has_ocr_bundle {
                 // Never report `status = "done"` when `native.trans.render` would fail
                 // with `OCR_BUNDLE_MISSING` (PF-P1-21).
                 status = "stale";
                 ocr_bundle_missing = true;
                 error = json!("OCR bundle missing for cached translation; re-run translation or OCR before rendering.");
+            } else if cache_incomplete {
+                status = "stale";
+                error = json!("Translation cache is incomplete; resume translation to finish remaining units.");
             } else {
                 status = "done";
-                let cached_sha = fs::read(hit_path)
-                    .ok()
-                    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                let cached_sha = cache_json
+                    .as_ref()
                     .and_then(|v| {
                         v.get("source_pdf_sha256")
                             .and_then(Value::as_str)
@@ -1354,6 +1402,10 @@ impl TransBridge {
                 "has_api_key": has_api_key,
                 "has_ocr_bundle": has_ocr_bundle,
                 "ocr_bundle_missing": ocr_bundle_missing,
+                "cache_incomplete": cache_incomplete,
+                "missing_units": missing_units,
+                "tasks_hit": tasks_hit,
+                "tasks_total": tasks_total,
                 "keyless": keyless,
                 "page_count": page_count,
                 "job_id": job_id,
@@ -1507,7 +1559,7 @@ impl TransBridge {
             target_lang: target_lang.to_string(),
             source_lang: source_lang.to_string(),
             source_pdf,
-            ocr_dir: ocr_dir.is_dir().then_some(ocr_dir),
+            ocr_dir: Some(ocr_dir),
             cache_path: canonical_cache,
             bin_path: bin,
             force,
@@ -1859,9 +1911,11 @@ fn resolve_fetch_data_dir() -> Option<PathBuf> {
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .or_else(|| {
-            env::var("HOME")
-                .or_else(|_| env::var("USERPROFILE"))
-                .ok()
+            #[cfg(windows)]
+            let home = env::var("USERPROFILE").or_else(|_| env::var("HOME"));
+            #[cfg(not(windows))]
+            let home = env::var("HOME").or_else(|_| env::var("USERPROFILE"));
+            home.ok()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .map(|h| PathBuf::from(h).join(".paperforge-fetch"))
@@ -2096,12 +2150,20 @@ fn resolve_fetch_output_dir(vault: Option<&Path>, params: &Value) -> PathBuf {
     env::temp_dir().join("paperforge-fetch-out")
 }
 
-fn spawn_detached_fetch_login(bin: &Path, args: &[String]) -> std::io::Result<u32> {
+enum DetachedLoginOutcome {
+    Launched(u32),
+    FailedEarly { exit_code: i32, stderr: String },
+}
+
+fn spawn_detached_fetch_login(
+    bin: &Path,
+    args: &[String],
+) -> std::io::Result<DetachedLoginOutcome> {
     let mut cmd = Command::new(bin);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -2114,8 +2176,65 @@ fn spawn_detached_fetch_login(bin: &Path, args: &[String]) -> std::io::Result<u3
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
-    let child = cmd.spawn()?;
-    Ok(child.id())
+    let mut child = cmd.spawn()?;
+    let pid = child.id();
+    let stderr_pipe = child.stderr.take();
+    let stderr_buf = std::sync::Arc::new(Mutex::new(Vec::<u8>::new()));
+    let stderr_buf_bg = std::sync::Arc::clone(&stderr_buf);
+    let reader = std::thread::spawn(move || {
+        if let Some(mut pipe) = stderr_pipe {
+            use std::io::Read;
+            let mut chunk = [0u8; 1024];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let mut guard =
+                            stderr_buf_bg.lock().unwrap_or_else(|e| e.into_inner());
+                        if guard.len() < 8192 {
+                            let take = n.min(8192 - guard.len());
+                            guard.extend_from_slice(&chunk[..take]);
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let deadline = std::time::Instant::now() + Duration::from_millis(300);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let _ = reader.join();
+                if status.success() {
+                    return Ok(DetachedLoginOutcome::Launched(pid));
+                }
+                let rc = status.code().unwrap_or(1);
+                let raw = stderr_buf
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let stderr = summarize_stderr(&raw, rc);
+                return Ok(DetachedLoginOutcome::FailedEarly {
+                    exit_code: rc,
+                    stderr,
+                });
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    std::thread::spawn(move || {
+                        let _ = child.wait();
+                        let _ = reader.join();
+                    });
+                    return Ok(DetachedLoginOutcome::Launched(pid));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                return Ok(DetachedLoginOutcome::Launched(pid));
+            }
+        }
+    }
 }
 
 fn detect_host_chrome_available() -> bool {
@@ -2302,6 +2421,51 @@ fn normalize_doi_for_lookup(raw: &str) -> Option<String> {
     }
 }
 
+fn is_real_zotero_key(k: &str) -> bool {
+    let t = k.trim();
+    t.len() == 8 && t.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+}
+
+fn normalize_pmid_for_lookup(raw: &str) -> Option<String> {
+    let mut s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    for prefix in [
+        "https://pubmed.ncbi.nlm.nih.gov/",
+        "http://pubmed.ncbi.nlm.nih.gov/",
+        "https://www.ncbi.nlm.nih.gov/pubmed/",
+        "http://www.ncbi.nlm.nih.gov/pubmed/",
+        "pmid:",
+        "PMID:",
+    ] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim();
+            break;
+        }
+    }
+    s = s.trim_end_matches('/');
+    if (4..=12).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit()) {
+        Some(s.to_string())
+    } else {
+        None
+    }
+}
+
+fn normalize_title_for_lookup(raw: &str) -> Option<String> {
+    let norm: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect();
+    if norm.len() >= 8 {
+        Some(norm)
+    } else {
+        None
+    }
+}
+
 fn lookup_zotero_key_by_doi(vault: &Path, doi_raw: &str) -> Option<String> {
     let target = normalize_doi_for_lookup(doi_raw)?;
     let db_path = resolve_engine_dir(vault)
@@ -2325,6 +2489,72 @@ fn lookup_zotero_key_by_doi(vault: &Path, doi_raw: &str) -> Option<String> {
         .ok()?;
     for (k, d) in rows.flatten() {
         if normalize_doi_for_lookup(&d).as_deref() == Some(target.as_str()) {
+            let trimmed = k.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn lookup_zotero_key_by_pmid(vault: &Path, pmid_raw: &str) -> Option<String> {
+    let target = normalize_pmid_for_lookup(pmid_raw)?;
+    let db_path = resolve_engine_dir(vault)
+        .join("indexes")
+        .join("paperforge.db");
+    let conn = crate::query_ops::open_readonly_db(&db_path)?;
+    if !crate::query_ops::table_exists(&conn, "papers") {
+        return None;
+    }
+    if !crate::query_ops::table_columns(&conn, "papers")
+        .iter()
+        .any(|c| c == "pmid")
+    {
+        return None;
+    }
+    let mut stmt = conn
+        .prepare(
+            "SELECT zotero_key, COALESCE(CAST(pmid AS TEXT), '') FROM papers WHERE pmid IS NOT NULL AND CAST(pmid AS TEXT) <> ''",
+        )
+        .ok()?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .ok()?;
+    for (k, p) in rows.flatten() {
+        if normalize_pmid_for_lookup(&p).as_deref() == Some(target.as_str()) {
+            let trimmed = k.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn lookup_zotero_key_by_title(vault: &Path, title_raw: &str) -> Option<String> {
+    let target = normalize_title_for_lookup(title_raw)?;
+    let db_path = resolve_engine_dir(vault)
+        .join("indexes")
+        .join("paperforge.db");
+    let conn = crate::query_ops::open_readonly_db(&db_path)?;
+    if !crate::query_ops::table_exists(&conn, "papers") {
+        return None;
+    }
+    if !crate::query_ops::table_columns(&conn, "papers")
+        .iter()
+        .any(|c| c == "title")
+    {
+        return None;
+    }
+    let mut stmt = conn
+        .prepare("SELECT zotero_key, COALESCE(title, '') FROM papers WHERE title IS NOT NULL AND title <> ''")
+        .ok()?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .ok()?;
+    for (k, t) in rows.flatten() {
+        if normalize_title_for_lookup(&t).as_deref() == Some(target.as_str()) {
             let trimmed = k.trim();
             if !trimmed.is_empty() {
                 return Some(trimmed.to_string());
@@ -2450,7 +2680,6 @@ impl FetchBridge {
 
         let mut cmd = Command::new(&bin);
         cmd.arg("fetch")
-            .arg(query)
             .arg("--output-dir")
             .arg(&output_dir)
             .arg("--zotero-attach")
@@ -2465,6 +2694,8 @@ impl FetchBridge {
             cmd.arg("--browser");
         }
         cmd.arg("--jsonl")
+            .arg("--")
+            .arg(query)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -2486,7 +2717,10 @@ impl FetchBridge {
             }
         };
 
-        if !output.status.success() {
+        let parsed_stdout = parse_last_jsonl_object(&output.stdout)
+            .or_else(|| parse_json_stdout(&output.stdout));
+        let proc_ok = output.status.success();
+        if !proc_ok && parsed_stdout.is_none() {
             let rc = output.status.code().unwrap_or(1);
             let reason = summarize_stderr(&output.stderr, rc);
             return pf_err(
@@ -2501,39 +2735,50 @@ impl FetchBridge {
             );
         }
 
-        let fetch_val = parse_last_jsonl_object(&output.stdout)
-            .or_else(|| parse_json_stdout(&output.stdout))
-            .unwrap_or_else(|| json!({}));
+        let fetch_val = parsed_stdout.unwrap_or_else(|| json!({}));
         let zotero_status = fetch_val
             .get("zotero_status")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
+        let zotero_attached = zotero_status
+            .as_deref()
+            .map(|s| {
+                s.eq_ignore_ascii_case("attached_api")
+                    || s.eq_ignore_ascii_case("attached_connector")
+            })
+            .unwrap_or(false);
+        let zotero_offline = proc_ok && !zotero_attached;
 
-        // Offline local PDF archive fallback for `target_zotero_key` BEFORE auto_sync,
-        // so sync immediately discovers `<engine_dir>/fetched-pdfs/<target_zotero_key>.pdf`.
+        // Offline local PDF archive fallback ONLY when Zotero did NOT attach (`zotero_offline`),
+        // BEFORE auto_sync so sync discovers `<engine_dir>/fetched-pdfs/<target_zotero_key>.pdf`.
         let mut local_pdf_archived = false;
         let mut local_pdf_path: Option<String> = None;
-        if let (Some(vp), Some(ref tk)) = (vault, &target_zotero_key) {
-            if is_safe_fetch_key(tk) {
-                if let Some(src_pdf) = extract_fetched_pdf_path(&fetch_val, &output_dir, run_started_at)
-                {
-                    let dest_dir = resolve_engine_dir(vp).join("fetched-pdfs");
-                    let dest_path = dest_dir.join(format!("{tk}.pdf"));
-                    if let Ok(bytes) = fs::read(&src_pdf) {
-                        if fs::create_dir_all(&dest_dir).is_ok()
-                            && atomic_write_bytes(&dest_path, &bytes).is_ok()
-                        {
-                            local_pdf_archived = true;
-                            local_pdf_path = Some(dest_path.to_string_lossy().into_owned());
+        if zotero_offline {
+            if let Some(src_pdf) = extract_fetched_pdf_path(&fetch_val, &output_dir, run_started_at)
+            {
+                if let (Some(vp), Some(ref tk)) = (vault, &target_zotero_key) {
+                    if is_safe_fetch_key(tk) {
+                        let dest_dir = resolve_engine_dir(vp).join("fetched-pdfs");
+                        let dest_path = dest_dir.join(format!("{tk}.pdf"));
+                        if let Ok(bytes) = fs::read(&src_pdf) {
+                            if fs::create_dir_all(&dest_dir).is_ok()
+                                && atomic_write_bytes(&dest_path, &bytes).is_ok()
+                            {
+                                local_pdf_archived = true;
+                                local_pdf_path = Some(dest_path.to_string_lossy().into_owned());
+                            }
                         }
                     }
+                }
+                if local_pdf_path.is_none() {
+                    local_pdf_path = Some(src_pdf.to_string_lossy().into_owned());
                 }
             }
         }
 
-        let (synced, sync_val) = if auto_sync {
+        let (synced, sync_val) = if proc_ok && auto_sync {
             if let Some(vp) = vault {
                 let sync_argv = vec!["sync".to_string(), "--json".to_string()];
                 match crate::sync_ops::try_handle_sync_cli(vp, &sync_argv, false) {
@@ -2559,18 +2804,24 @@ impl FetchBridge {
         } else {
             (
                 false,
-                json!({ "skipped": true, "reason": "auto_sync_disabled" }),
+                json!({ "skipped": true, "reason": if proc_ok { "auto_sync_disabled" } else { "fetch_nonzero" } }),
             )
         };
 
+        let is_connector_attach = zotero_status
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("attached_connector"));
         let resolved_zotero_key = target_zotero_key
             .clone()
             .or_else(|| {
+                if is_connector_attach {
+                    return None;
+                }
                 fetch_val
                     .get("zotero_key")
                     .and_then(Value::as_str)
                     .map(str::trim)
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| is_real_zotero_key(s))
                     .map(ToOwned::to_owned)
             })
             .or_else(|| {
@@ -2581,12 +2832,35 @@ impl FetchBridge {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .unwrap_or(query);
+                let pmid_cand = fetch_val
+                    .get("pmid")
+                    .and_then(|v| match v {
+                        Value::String(s) => Some(s.trim().to_string()),
+                        Value::Number(n) => Some(n.to_string()),
+                        _ => None,
+                    })
+                    .filter(|s| !s.is_empty());
+                let title_cand = fetch_val
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
                 lookup_zotero_key_by_doi(vp, doi_cand)
                     .or_else(|| lookup_zotero_key_by_doi(vp, query))
+                    .or_else(|| {
+                        pmid_cand
+                            .as_deref()
+                            .and_then(|p| lookup_zotero_key_by_pmid(vp, p))
+                    })
+                    .or_else(|| lookup_zotero_key_by_pmid(vp, query))
+                    .or_else(|| {
+                        title_cand.and_then(|t| lookup_zotero_key_by_title(vp, t))
+                    })
+                    .or_else(|| lookup_zotero_key_by_title(vp, query))
             });
 
         let mut assigned_folder_id: Option<String> = None;
-        if auto_sync {
+        if proc_ok && auto_sync {
             if let (Some(vp), Some(ref rkey), Some(ref fid)) =
                 (vault, &resolved_zotero_key, &org_folder_id)
             {
@@ -2603,7 +2877,7 @@ impl FetchBridge {
             }
         }
 
-        let bound_inbox_state = if explicit_collection.is_none() {
+        let bound_inbox_state = if proc_ok && explicit_collection.is_none() {
             if let (Some(vp), Some(ref col)) = (vault, &zotero_collection) {
                 let cfg_doc = crate::config_ops::load_canonical_config(vp)
                     .map(|c| c.doc)
@@ -2629,9 +2903,11 @@ impl FetchBridge {
                 "synced": synced,
                 "resolved_zotero_key": resolved_zotero_key,
                 "zotero_status": zotero_status,
+                "zotero_offline": zotero_offline,
                 "local_pdf_archived": local_pdf_archived,
                 "local_pdf_path": local_pdf_path,
                 "assigned_folder_id": assigned_folder_id,
+                "exit_code": output.status.code().unwrap_or(if proc_ok { 0 } else { 1 }),
                 "fetch": fetch_val,
                 "sync": sync_val,
             }),
@@ -3283,6 +3559,28 @@ impl FetchBridge {
                 args.push(pub_label.to_string());
             }
         } else {
+            let data_dir = resolve_fetch_data_dir();
+            let cfg_map = data_dir
+                .as_deref()
+                .map(|d| read_config_env_map(&fetch_config_env_path(d)))
+                .unwrap_or_default();
+            let webvpn_base = get_env_map_or_proc(
+                &cfg_map,
+                &[
+                    "PAPERFORGE_FETCH_WEBVPN_BASE",
+                    "PAPERFORGE_FETCH_WEBVPN_LOGIN_URL",
+                ],
+            );
+            if webvpn_base.is_none() {
+                return pf_ok(
+                    "native.fetch.login",
+                    json!({
+                        "launched": false,
+                        "kind": kind,
+                        "error": "No WebVPN URL configured — select an institution or save a custom WebVPN URL first.",
+                    }),
+                );
+            }
             args.push("webvpn-login".to_string());
         }
 
@@ -3297,12 +3595,21 @@ impl FetchBridge {
         };
 
         match spawn_detached_fetch_login(&bin, &args) {
-            Ok(pid) => pf_ok(
+            Ok(DetachedLoginOutcome::Launched(pid)) => pf_ok(
                 "native.fetch.login",
                 json!({
                     "launched": true,
                     "kind": kind,
                     "pid": pid,
+                }),
+            ),
+            Ok(DetachedLoginOutcome::FailedEarly { exit_code, stderr }) => pf_ok(
+                "native.fetch.login",
+                json!({
+                    "launched": false,
+                    "kind": kind,
+                    "exit_code": exit_code,
+                    "error": stderr,
                 }),
             ),
             Err(e) => pf_err(
@@ -4378,6 +4685,32 @@ mod tests {
         );
         assert_eq!(s_stale["ok"], true, "{s_stale}");
         assert_eq!(s_stale["data"]["status"], "stale");
+
+        // 4. Partial / incomplete cache (complete: false OR tasks_hit < tasks_total) -> status == "stale" + cache_incomplete
+        let cache_partial = json!({
+            "schema_version": 1,
+            "source_pdf_sha256": actual_sha,
+            "target_lang": "zh",
+            "model": "mock",
+            "complete": false,
+            "tasks_hit": 12,
+            "tasks_total": 40,
+            "missing_units": 28,
+            "entries": { "h1": "部分译文" }
+        });
+        fs::write(&cache_path, serde_json::to_vec(&cache_partial).unwrap()).unwrap();
+
+        let s_partial = TransBridge::handle_paper_status(
+            &daemon,
+            Some(&vault),
+            &json!({ "paper_key": "STAT01", "pdf_path": src_pdf.to_string_lossy() }),
+        );
+        assert_eq!(s_partial["ok"], true, "{s_partial}");
+        assert_eq!(s_partial["data"]["status"], "stale");
+        assert_eq!(s_partial["data"]["cache_incomplete"], true);
+        assert_eq!(s_partial["data"]["tasks_hit"], 12);
+        assert_eq!(s_partial["data"]["tasks_total"], 40);
+        assert_eq!(s_partial["data"]["missing_units"], 28);
 
         if let Some(v) = old_trans {
             env::set_var("PAPERFORGE_TRANS_BIN", v);
@@ -5818,5 +6151,272 @@ mod tests {
             env::remove_var("PAPERFORGE_FETCH_DATA_DIR");
         }
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn is_real_zotero_key_rejects_connector_synthetic_keys_and_accepts_8char_alnum() {
+        assert!(is_real_zotero_key("ABCD1234"));
+        assert!(is_real_zotero_key("7XK9PQ2M"));
+        assert!(!is_real_zotero_key("item-a1b2c3d4e5f60718293a4b5c6d7e8f90"));
+        assert!(!is_real_zotero_key("abcd1234"));
+        assert!(!is_real_zotero_key("SHORT77"));
+        assert!(!is_real_zotero_key("TOOLONG99"));
+        assert!(!is_real_zotero_key(""));
+    }
+
+    #[test]
+    fn fetch_run_ignores_connector_synthetic_key_resolves_pmid_sets_zotero_offline_and_handles_nonzero_jsonl() {
+        let _g = crate::platform::env_test_lock();
+        let old_fetch = env::var_os("PAPERFORGE_FETCH_BIN");
+        let old_data = env::var_os("PAPERFORGE_FETCH_DATA_DIR");
+        let root = make_temp_dir("fetch_connector_pmid_offline");
+        let data_dir = root.join("data");
+        let vault = root.join("vault");
+        let idx_dir = vault.join(".paperforge").join("indexes");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&idx_dir).unwrap();
+        env::set_var("PAPERFORGE_FETCH_DATA_DIR", &data_dir);
+
+        fs::write(
+            vault.join("paperforge.json"),
+            serde_json::to_string_pretty(&json!({
+                "schema_version": 2,
+                "vault_config": { "system_dir": ".paperforge", "resources_dir": "Resources", "literature_dir": "Literature" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let db_path = idx_dir.join("paperforge.db");
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            crate::index_ops::ensure_schema(&conn).unwrap();
+            conn.execute_batch(
+                "INSERT INTO papers (zotero_key, title, doi, pmid, has_pdf, ocr_status) VALUES
+                   ('PM8KEY01', 'Clinical Spine MRI Biomarkers', '', '38123456', 0, 'pending'),
+                   ('TT8KEY02', 'Deep Learning for Lumbar Disc Herniation', '', '', 0, 'pending');",
+            )
+            .unwrap();
+        }
+
+        assert_eq!(
+            lookup_zotero_key_by_pmid(&vault, "PMID:38123456").as_deref(),
+            Some("PM8KEY01")
+        );
+        assert_eq!(
+            lookup_zotero_key_by_title(&vault, "Deep Learning for Lumbar Disc Herniation!").as_deref(),
+            Some("TT8KEY02")
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let args_log = root.join("args.log");
+            let fake_fetch = root.join("fake_fetch_connector.sh");
+
+            // Case 1: attached_connector with synthetic `item-...` key ->
+            //   rejects synthetic key, resolves real key via PMID, zotero_offline=false, local_pdf_archived=false,
+            //   and passes `--` before positional query.
+            let script1 = format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$@\" > \"{}\"\n\
+                 printf '%%PDF-1.4\\n1 0 obj << >> endobj\\n' > attached.pdf\n\
+                 echo '{{\"status\":\"FETCHED_OA\",\"pmid\":\"38123456\",\"zotero_status\":\"attached_connector\",\"zotero_key\":\"item-0123456789abcdef0123456789abcdef\",\"pdf_path\":\"attached.pdf\"}}'\n\
+                 exit 0\n",
+                args_log.to_string_lossy()
+            );
+            fs::write(&fake_fetch, script1).unwrap();
+            let mut perms = fs::metadata(&fake_fetch).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&fake_fetch, perms).unwrap();
+            env::set_var("PAPERFORGE_FETCH_BIN", &fake_fetch);
+
+            let res_conn = FetchBridge::handle_run(
+                Some(&vault),
+                &json!({
+                    "query": "PMID:38123456",
+                    "auto_sync": false,
+                    "browser": false,
+                }),
+            );
+            assert_eq!(res_conn["ok"], true, "{res_conn}");
+            assert_eq!(res_conn["data"]["resolved_zotero_key"], "PM8KEY01", "{res_conn}");
+            assert_eq!(res_conn["data"]["zotero_offline"], false, "{res_conn}");
+            assert_eq!(res_conn["data"]["local_pdf_archived"], false, "{res_conn}");
+            let logged = fs::read_to_string(&args_log).unwrap();
+            assert!(logged.contains("--\nPMID:38123456"), "expected `--` separator before query: {logged}");
+
+            // Case 2: non-zero exit with structured JSONL payload -> preserves `fetch` JSON instead of throwing generic FETCH_FAILED.
+            let script2 = "#!/bin/sh\n\
+                 echo '{\"status\":\"MANUAL_REQUIRED\",\"manual_download\":{\"open_url\":\"https://publisher.example/pdf/1\"}}'\n\
+                 echo 'paywall hit' >&2\n\
+                 exit 2\n";
+            fs::write(&fake_fetch, script2).unwrap();
+            let res_nz = FetchBridge::handle_run(
+                Some(&vault),
+                &json!({
+                    "query": "-10dB Acoustic Study",
+                    "auto_sync": true,
+                    "browser": false,
+                }),
+            );
+            assert_eq!(res_nz["ok"], true, "{res_nz}");
+            assert_eq!(res_nz["data"]["exit_code"], 2, "{res_nz}");
+            assert_eq!(res_nz["data"]["fetch"]["status"], "MANUAL_REQUIRED", "{res_nz}");
+            assert_eq!(
+                res_nz["data"]["fetch"]["manual_download"]["open_url"],
+                "https://publisher.example/pdf/1"
+            );
+            assert_eq!(res_nz["data"]["synced"], false);
+        }
+
+        if let Some(v) = old_fetch {
+            env::set_var("PAPERFORGE_FETCH_BIN", v);
+        } else {
+            env::remove_var("PAPERFORGE_FETCH_BIN");
+        }
+        if let Some(v) = old_data {
+            env::set_var("PAPERFORGE_FETCH_DATA_DIR", v);
+        } else {
+            env::remove_var("PAPERFORGE_FETCH_DATA_DIR");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fetch_login_validates_webvpn_base_and_reports_immediate_child_exit_failure() {
+        let _g = crate::platform::env_test_lock();
+        let old_fetch = env::var_os("PAPERFORGE_FETCH_BIN");
+        let old_data = env::var_os("PAPERFORGE_FETCH_DATA_DIR");
+        let old_base = env::var_os("PAPERFORGE_FETCH_WEBVPN_BASE");
+        let old_login_url = env::var_os("PAPERFORGE_FETCH_WEBVPN_LOGIN_URL");
+        env::remove_var("PAPERFORGE_FETCH_WEBVPN_BASE");
+        env::remove_var("PAPERFORGE_FETCH_WEBVPN_LOGIN_URL");
+
+        let root = make_temp_dir("fetch_login_validation");
+        let data_dir = root.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        env::set_var("PAPERFORGE_FETCH_DATA_DIR", &data_dir);
+
+        // 1. Missing webvpn_base -> launched: false without spawning binary
+        let r_missing = FetchBridge::handle_login(&json!({ "kind": "webvpn" }));
+        assert_eq!(r_missing["ok"], true, "{r_missing}");
+        assert_eq!(r_missing["data"]["launched"], false, "{r_missing}");
+        assert!(
+            r_missing["data"]["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("WebVPN"),
+            "{r_missing}"
+        );
+
+        // 2. Configured webvpn_base + child exits non-zero immediately -> launched: false + captured stderr
+        write_config_env_updates(
+            &fetch_config_env_path(&data_dir),
+            &[(
+                "PAPERFORGE_FETCH_WEBVPN_BASE".into(),
+                Some("https://webvpn.example.edu".into()),
+            )],
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let fake_fetch = root.join("fake_fetch_login_fail.sh");
+            fs::write(
+                &fake_fetch,
+                "#!/bin/sh\necho 'Chrome executable not found' >&2\nexit 1\n",
+            )
+            .unwrap();
+            let mut perms = fs::metadata(&fake_fetch).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&fake_fetch, perms).unwrap();
+            env::set_var("PAPERFORGE_FETCH_BIN", &fake_fetch);
+
+            let r_fail = FetchBridge::handle_login(&json!({ "kind": "webvpn" }));
+            assert_eq!(r_fail["ok"], true, "{r_fail}");
+            assert_eq!(r_fail["data"]["launched"], false, "{r_fail}");
+            assert!(
+                r_fail["data"]["error"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("Chrome executable not found"),
+                "{r_fail}"
+            );
+
+            // 3. Long-running browser launcher stays alive >300ms -> launched: true
+            let fake_ok = root.join("fake_fetch_login_ok.sh");
+            fs::write(&fake_ok, "#!/bin/sh\nsleep 0.6\nexit 0\n").unwrap();
+            let mut perms2 = fs::metadata(&fake_ok).unwrap().permissions();
+            perms2.set_mode(0o755);
+            fs::set_permissions(&fake_ok, perms2).unwrap();
+            env::set_var("PAPERFORGE_FETCH_BIN", &fake_ok);
+
+            let r_ok = FetchBridge::handle_login(&json!({ "kind": "webvpn" }));
+            assert_eq!(r_ok["ok"], true, "{r_ok}");
+            assert_eq!(r_ok["data"]["launched"], true, "{r_ok}");
+        }
+
+        if let Some(v) = old_fetch {
+            env::set_var("PAPERFORGE_FETCH_BIN", v);
+        } else {
+            env::remove_var("PAPERFORGE_FETCH_BIN");
+        }
+        if let Some(v) = old_data {
+            env::set_var("PAPERFORGE_FETCH_DATA_DIR", v);
+        } else {
+            env::remove_var("PAPERFORGE_FETCH_DATA_DIR");
+        }
+        if let Some(v) = old_base {
+            env::set_var("PAPERFORGE_FETCH_WEBVPN_BASE", v);
+        }
+        if let Some(v) = old_login_url {
+            env::set_var("PAPERFORGE_FETCH_WEBVPN_LOGIN_URL", v);
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_fetch_data_dir_respects_override_and_home_env() {
+        let _g = crate::platform::env_test_lock();
+        let old_data = env::var_os("PAPERFORGE_FETCH_DATA_DIR");
+        let old_home = env::var_os("HOME");
+        let old_up = env::var_os("USERPROFILE");
+
+        env::set_var("PAPERFORGE_FETCH_DATA_DIR", "/tmp/custom-pf-fetch");
+        assert_eq!(
+            resolve_fetch_data_dir(),
+            Some(PathBuf::from("/tmp/custom-pf-fetch"))
+        );
+
+        env::remove_var("PAPERFORGE_FETCH_DATA_DIR");
+        env::set_var("HOME", "/tmp/unix-home");
+        env::set_var("USERPROFILE", "/tmp/win-home");
+        #[cfg(windows)]
+        assert_eq!(
+            resolve_fetch_data_dir(),
+            Some(PathBuf::from("/tmp/win-home").join(".paperforge-fetch"))
+        );
+        #[cfg(not(windows))]
+        assert_eq!(
+            resolve_fetch_data_dir(),
+            Some(PathBuf::from("/tmp/unix-home").join(".paperforge-fetch"))
+        );
+
+        if let Some(v) = old_data {
+            env::set_var("PAPERFORGE_FETCH_DATA_DIR", v);
+        } else {
+            env::remove_var("PAPERFORGE_FETCH_DATA_DIR");
+        }
+        if let Some(v) = old_home {
+            env::set_var("HOME", v);
+        } else {
+            env::remove_var("HOME");
+        }
+        if let Some(v) = old_up {
+            env::set_var("USERPROFILE", v);
+        } else {
+            env::remove_var("USERPROFILE");
+        }
     }
 }
