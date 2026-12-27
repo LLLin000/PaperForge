@@ -6041,22 +6041,59 @@ export default class PaperForgePlugin extends Plugin {
           this.openSettingsControlCenter();
         }
       },
+      onOpenChrome: (url?: string) => {
+        const clean = typeof url === "string" ? url.trim() : "";
+        if (/^https?:\/\//i.test(clean)) {
+          try {
+            const el = (
+              window as unknown as {
+                require?: (m: string) => {
+                  shell?: { openExternal?: (u: string) => void };
+                };
+              }
+            ).require?.("electron");
+            if (typeof el?.shell?.openExternal === "function") {
+              el.shell.openExternal(clean);
+              return;
+            }
+          } catch {
+            // fallback below
+          }
+          window.open(clean, "_blank", "noopener,noreferrer");
+          return;
+        }
+        const cli = this.getClient();
+        if (cli && typeof cli.nativeFetchLogin === "function") {
+          void cli.nativeFetchLogin("webvpn").then((res) => {
+            if (res?.launched !== true) {
+              new Notice(
+                this.settings.language === "en"
+                  ? res?.error ||
+                      "Could not launch Chrome — check Fetch settings"
+                  : "未能启动 Chrome，请前往「设置 → 抓取」检查配置"
+              );
+            }
+          });
+        } else {
+          this.openModuleSettings("fetch");
+        }
+      },
       onFetchComplete: () => {
         void this.refreshBaseSnapshot().catch(() => undefined);
       },
       onFetchBatchComplete: async (result) => {
         const client = this.getClient();
-        const resolvedKeys = Array.from(
-          new Set(
-            (result?.resolvedKeys ?? [])
-              .map((k) => String(k ?? "").trim())
-              .filter(Boolean)
-          )
-        );
         const targetFolderId =
           typeof result?.orgFolderId === "string" && result.orgFolderId.trim()
             ? result.orgFolderId.trim()
             : null;
+        if (!this._baseSnapshotCache) {
+          await this.refreshBaseSnapshot().catch(() => undefined);
+        }
+        const hadBeforeSnap = this._baseSnapshotCache !== null;
+        const beforeKeys = new Set(
+          Object.keys(this._baseSnapshotCache?.rows ?? {})
+        );
         if (client && result?.needsSync !== false) {
           try {
             if (typeof client.sync === "function") {
@@ -6066,22 +6103,100 @@ export default class PaperForgePlugin extends Plugin {
             // Continue so assignment & snapshot refresh still settle cleanly
           }
         }
+        await this.refreshBaseSnapshot().catch(() => undefined);
+        const afterRows = this._baseSnapshotCache?.rows ?? {};
+        const addKeySet = new Set<string>();
+        for (const raw of result?.resolvedKeys ?? []) {
+          const k = String(raw ?? "").trim();
+          if (
+            k &&
+            !/^item-[0-9a-f-]{8,}$/i.test(k) &&
+            (/^[A-Z0-9]{8}$/.test(k) || Boolean(afterRows[k]))
+          ) {
+            addKeySet.add(k);
+          }
+        }
+        if (hadBeforeSnap) {
+          for (const k of Object.keys(afterRows)) {
+            if (!beforeKeys.has(k)) addKeySet.add(k);
+          }
+        }
+        const normDoi = (v: string) =>
+          v
+            .trim()
+            .replace(/^https?:\/\/(?:dx\.)?doi\.org\/|^doi:\s*/i, "")
+            .toLowerCase();
+        const normPmid = (v: string) =>
+          v
+            .trim()
+            .replace(
+              /^https?:\/\/(?:www\.)?(?:pubmed\.)?ncbi\.nlm\.nih\.gov\/(?:pubmed\/)?|^pmid:\s*/i,
+              ""
+            )
+            .replace(/\/+$/, "");
+        const normTitle = (v: string) =>
+          v.toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, "");
+        const qDois = new Set<string>();
+        const qPmids = new Set<string>();
+        const qTitles = new Set<string>();
+        for (const q of result?.queries ?? []) {
+          const s = String(q ?? "").trim();
+          if (!s) continue;
+          const d = normDoi(s);
+          if (d.startsWith("10.") && d.includes("/")) qDois.add(d);
+          const p = normPmid(s);
+          if (/^\d{4,12}$/.test(p)) qPmids.add(p);
+          const nt = normTitle(s);
+          if (nt.length >= 8) qTitles.add(nt);
+        }
+        if (qDois.size || qPmids.size || qTitles.size) {
+          for (const [k, row] of Object.entries(afterRows)) {
+            const rd = row.doi ? normDoi(row.doi) : "";
+            const rp = row.pmid ? normPmid(row.pmid) : "";
+            const rt = row.title ? normTitle(row.title) : "";
+            if (
+              (rd && qDois.has(rd)) ||
+              (rp && qPmids.has(rp)) ||
+              (rt && qTitles.has(rt))
+            ) {
+              addKeySet.add(k);
+            }
+          }
+        }
+        const addKeys = Array.from(addKeySet);
         if (
           client &&
           targetFolderId &&
-          resolvedKeys.length > 0 &&
+          addKeys.length > 0 &&
           typeof client.orgAssign === "function"
         ) {
           try {
-            await client.orgAssign({
+            const assigned = await client.orgAssign({
               folder_id: targetFolderId,
-              add_keys: resolvedKeys,
+              add_keys: addKeys,
             });
-          } catch {
-            // Best-effort folder assignment
+            if (!assigned) {
+              console.warn("PaperForge fetch orgAssign returned null", {
+                targetFolderId,
+                addKeys,
+              });
+              new Notice(
+                this.settings.language === "en"
+                  ? "Papers synced, but project assignment failed"
+                  : "文献已同步，但归入项目失败"
+              );
+            } else {
+              await this.refreshBaseSnapshot().catch(() => undefined);
+            }
+          } catch (err) {
+            logBackgroundError(this, "fetch.orgAssign", err);
+            new Notice(
+              this.settings.language === "en"
+                ? "Papers synced, but project assignment failed"
+                : "文献已同步，但归入项目失败"
+            );
           }
         }
-        await this.refreshBaseSnapshot().catch(() => undefined);
         void this.refreshOrgFoldersCache().catch(() => undefined);
         this._emitStateChanged();
       },

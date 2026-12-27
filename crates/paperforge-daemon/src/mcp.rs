@@ -3726,9 +3726,23 @@ fn execute_mcp_tool_with_meta(
             ) {
                 Some(Ok(mut data)) => {
                     if offset > 0 {
-                        if let Some(arr) = data.get_mut("results").and_then(Value::as_array_mut) {
-                            let sliced: Vec<Value> = arr.iter().skip(offset).take(limit).cloned().collect();
-                            *arr = sliced;
+                        let key = if data.get("matches").and_then(Value::as_array).is_some() {
+                            Some("matches")
+                        } else if data.get("results").and_then(Value::as_array).is_some() {
+                            Some("results")
+                        } else {
+                            None
+                        };
+                        if let Some(field) = key {
+                            if let Some(arr) = data.get_mut(field).and_then(Value::as_array_mut) {
+                                let sliced: Vec<Value> =
+                                    arr.iter().skip(offset).take(limit).cloned().collect();
+                                let count = sliced.len();
+                                *arr = sliced;
+                                if let Some(obj) = data.as_object_mut() {
+                                    obj.insert("count".into(), json!(count));
+                                }
+                            }
                         }
                     }
                     Ok(tool_ok(pf_ok("retrieve", data)))
@@ -4482,6 +4496,13 @@ fn execute_mcp_tool_with_meta(
                     if jid.is_empty() {
                         return (Ok(tool_err("`job_id` is required for `cancel`.")), Some(vault), None);
                     }
+                    if daemon.job_belongs_to_vault(jid, &vault) == Some(false) {
+                        return (
+                            Ok(tool_err("Cannot cancel job belonging to a different vault.")),
+                            Some(vault),
+                            None,
+                        );
+                    }
                     let res = daemon.cancel_job(jid, 3000, false);
                     if res.get("ok").and_then(|v| v.as_bool()) == Some(true) {
                         Ok(tool_ok(pf_ok("job", res)))
@@ -4899,6 +4920,15 @@ pub fn read_next_mcp_message<R: BufRead>(reader: &mut R) -> io::Result<Option<(V
                     }
                 }
             }
+            const MAX_MCP_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+            if content_len > MAX_MCP_MESSAGE_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "Content-Length {content_len} exceeds maximum allowed size ({MAX_MCP_MESSAGE_BYTES} bytes)"
+                    ),
+                ));
+            }
             let mut body = vec![0u8; content_len];
             reader.read_exact(&mut body)?;
             let val: Value = serde_json::from_slice(&body)
@@ -5154,4 +5184,18 @@ pub fn serve_mcp(default_vault: Option<PathBuf>) {
     let mut reader = BufReader::new(stdin.lock());
     let mut writer = io::BufWriter::new(stdout.lock());
     serve_mcp_with_io(default_vault, &mut reader, &mut writer);
+}
+
+#[cfg(test)]
+mod mcp_safety_tests {
+    use super::*;
+
+    #[test]
+    fn read_next_mcp_message_rejects_oversized_content_length() {
+        let huge = "Content-Length: 999999999999\r\n\r\n{}";
+        let mut reader = io::Cursor::new(huge.as_bytes());
+        let err = read_next_mcp_message(&mut reader).expect_err("oversized frame must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("exceeds maximum allowed size"));
+    }
 }

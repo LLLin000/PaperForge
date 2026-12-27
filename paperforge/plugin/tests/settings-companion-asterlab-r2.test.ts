@@ -454,6 +454,7 @@ describe("Round-2 Settings V2.1, Feedback, Companion & AsterLab C1 CSS", () => {
     await vi.waitFor(() =>
       expect(nativeFetchRun).toHaveBeenCalledWith("10.1000/test", {
         autoSync: true,
+        targetZoteroKey: "P1",
       })
     );
 

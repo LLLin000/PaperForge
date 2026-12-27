@@ -26,6 +26,7 @@ export interface ReconstructHighlightItem {
   color?: string;
   page?: number;
   anchor_lang?: string;
+  kind?: "highlight" | "underline";
 }
 
 export interface ReconstructSelectionPayload {
@@ -181,6 +182,7 @@ export function annotationsToReconstructHighlights(
       color: a.color || "yellow",
       page: a.page,
       anchor_lang: a.style?.anchor_lang,
+      ...(a.kind === "underline" ? { kind: "underline" as const } : {}),
     });
   }
   return out;
@@ -1146,6 +1148,9 @@ export class ReconstructReaderController {
           color: payload.color,
           page: payload.page,
           anchor_lang: payload.anchor_lang,
+          ...(payload.kind === "underline"
+            ? { kind: "underline" as const }
+            : {}),
         },
       ]);
     }

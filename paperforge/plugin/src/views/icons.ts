@@ -20,6 +20,7 @@ export type PfIconName =
   | "sliders"
   | "external-link"
   | "folder"
+  | "folder-plus"
   | "book-open"
   | "file-text"
   | "sparkles"
@@ -162,6 +163,26 @@ const ICON_PATHS: Record<PfIconName, IconNodeSpec[]> = {
     },
   ],
   folder: [
+    {
+      tag: "path",
+      attrs: {
+        d: "M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z",
+      },
+    },
+  ],
+  "folder-plus": [
+    {
+      tag: "path",
+      attrs: {
+        d: "M12 10v6",
+      },
+    },
+    {
+      tag: "path",
+      attrs: {
+        d: "M9 13h6",
+      },
+    },
     {
       tag: "path",
       attrs: {
@@ -608,7 +629,9 @@ export function createPfIconBtn(
   const doc = parent.ownerDocument || document;
   const btn = doc.createElement("button");
   btn.type = "button";
-  btn.className = ["pf-icon-btn", opts.cls ?? ""].filter(Boolean).join(" ");
+  btn.className = ["clickable-icon", "pf-icon-btn", opts.cls ?? ""]
+    .filter(Boolean)
+    .join(" ");
   if (opts.active) btn.classList.add("is-active");
   btn.setAttribute("aria-label", opts.label);
   btn.title = opts.label;

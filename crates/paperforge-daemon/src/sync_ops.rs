@@ -560,6 +560,7 @@ pub(crate) fn ensure_literature_hub_base(vault: &Path, lit_dir_rel: &str) -> Res
     fs::create_dir_all(&base_dir)
         .map_err(|e| format!("Failed to create bases directory: {e}"))?;
     let clean_filter = lit_dir_rel
+        .replace(['\r', '\n'], "")
         .trim()
         .replace('\\', "/")
         .trim_matches('/')
@@ -656,7 +657,7 @@ pub(crate) fn ensure_canonical_v2_manifest_if_fresh(vault: &Path) -> Result<bool
     Ok(true)
 }
 
-fn resolve_zotero_dir_for_vault(
+pub(crate) fn resolve_zotero_dir_for_vault(
     vault: &Path,
     configured_raw: Option<&str>,
     explicitly_configured: bool,
@@ -1101,6 +1102,7 @@ struct SyncFlags {
     dry_run: bool,
     all_collections: bool,
     index_only: bool,
+    rebuild_index: bool,
     selection_only: bool,
     explicit_sqlite: bool,
 }
@@ -1117,7 +1119,8 @@ fn parse_sync_argv(argv: &[String]) -> Option<SyncFlags> {
             "--json" => flags.json_out = true,
             "--dry-run" => flags.dry_run = true,
             "--all-collections" => flags.all_collections = true,
-            "--index" | "--rebuild-index" => flags.index_only = true,
+            "--index" => flags.index_only = true,
+            "--rebuild-index" => flags.rebuild_index = true,
             "--selection" => flags.selection_only = true,
             "--source-mode" | "--zotero-source-mode" => {
                 let mode = argv.get(i + 1)?.trim().to_ascii_lowercase();
@@ -1234,7 +1237,7 @@ pub fn try_handle_sync_cli(
     } else {
         parse_selected_collections_from_doc(&cfg.doc)
     };
-    let live_zotero_cols = crate::org_ops::live_zotero_cols_from_cfg(&cfg.doc);
+    let live_zotero_cols = crate::org_ops::live_zotero_cols_from_dir(&zotero_dir);
     let inbox_state =
         crate::org_ops::reconcile_inbox_state(vault, &cfg.doc, live_zotero_cols.as_deref());
     let effective_selected_cols = if selected_cols.is_empty() {
@@ -1559,7 +1562,7 @@ pub fn try_handle_sync_cli(
         "reused": 0,
     });
     let prune_missing = effective_selected_cols.is_empty() || pruned_deleted_in_scoped;
-    if !flags.selection_only && !flags.index_only {
+    if !flags.selection_only && (!flags.index_only || flags.rebuild_index) {
         match finish_post_upgrade_sync(
             vault,
             &engine,
@@ -2813,6 +2816,98 @@ mod tests {
                 .unwrap();
             assert!(move_cols.contains("神经外科"), "move_cols={move_cols}");
         }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_rebuild_index_refreshes_paperforge_db_and_sanitizes_hub_base() {
+        let root = std::env::temp_dir().join(format!(
+            "pf_sync_rebuild_db_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let vault = root.join("vault");
+        let zdir = root.join("zotero");
+        fs::create_dir_all(&vault).unwrap();
+        fs::create_dir_all(&zdir).unwrap();
+        let zdb = zdir.join("zotero.sqlite");
+        {
+            let conn = Connection::open(&zdb).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE libraries (libraryID INTEGER PRIMARY KEY, type TEXT NOT NULL);
+                 CREATE TABLE itemTypes (itemTypeID INTEGER PRIMARY KEY, typeName TEXT NOT NULL);
+                 CREATE TABLE items (itemID INTEGER PRIMARY KEY, itemTypeID INTEGER NOT NULL, key TEXT NOT NULL, libraryID INTEGER NOT NULL);
+                 CREATE TABLE deletedItems (itemID INTEGER PRIMARY KEY);
+                 CREATE TABLE collections (collectionID INTEGER PRIMARY KEY, collectionName TEXT NOT NULL, parentCollectionID INTEGER, key TEXT NOT NULL, libraryID INTEGER NOT NULL);
+                 CREATE TABLE deletedCollections (collectionID INTEGER PRIMARY KEY);
+                 CREATE TABLE collectionItems (collectionID INTEGER NOT NULL, itemID INTEGER NOT NULL);
+                 CREATE TABLE fields (fieldID INTEGER PRIMARY KEY, fieldName TEXT NOT NULL);
+                 CREATE TABLE itemDataValues (valueID INTEGER PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE itemData (itemID INTEGER NOT NULL, fieldID INTEGER NOT NULL, valueID INTEGER NOT NULL);
+                 CREATE TABLE creatorTypes (creatorTypeID INTEGER PRIMARY KEY, creatorType TEXT NOT NULL);
+                 CREATE TABLE creators (creatorID INTEGER PRIMARY KEY, firstName TEXT, lastName TEXT, fieldMode INTEGER DEFAULT 0);
+                 CREATE TABLE itemCreators (itemID INTEGER NOT NULL, creatorID INTEGER NOT NULL, creatorTypeID INTEGER NOT NULL, orderIndex INTEGER NOT NULL);
+                 CREATE TABLE itemAttachments (itemID INTEGER PRIMARY KEY, parentItemID INTEGER, linkMode INTEGER, contentType TEXT, path TEXT);
+                 CREATE TABLE tags (tagID INTEGER PRIMARY KEY, name TEXT NOT NULL);
+                 CREATE TABLE itemTags (itemID INTEGER NOT NULL, tagID INTEGER NOT NULL);
+                 INSERT INTO libraries VALUES (1, 'user');
+                 INSERT INTO itemTypes VALUES (1, 'journalArticle');
+                 INSERT INTO items VALUES (10, 1, 'RBLD0001', 1);
+                 INSERT INTO fields VALUES (1, 'title');
+                 INSERT INTO itemDataValues VALUES (1, 'Rebuild Index Paper');
+                 INSERT INTO itemData VALUES (10, 1, 1);",
+            )
+            .unwrap();
+        }
+        fs::write(
+            vault.join("paperforge.json"),
+            serde_json::to_string_pretty(&json!({
+                "schema_version": 2,
+                "vault_config": { "system_dir": ".paperforge" },
+                "zotero_source_mode": "sqlite",
+                "zotero_data_dir": zdir.to_string_lossy()
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let (rc, out, err) = try_handle_sync_cli(
+            &vault,
+            &["sync".into(), "--rebuild-index".into(), "--json".into()],
+            false,
+        )
+        .expect("sync --rebuild-index handled");
+        assert_eq!(rc, 0, "stderr={err} stdout={out}");
+
+        let db_path = vault.join(".paperforge/indexes/paperforge.db");
+        assert!(db_path.is_file(), "paperforge.db must be created/updated on --rebuild-index");
+        let conn = Connection::open(&db_path).unwrap();
+        let title: String = conn
+            .query_row(
+                "SELECT title FROM papers WHERE zotero_key = 'RBLD0001'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("RBLD0001 must be projected into paperforge.db on --rebuild-index");
+        assert_eq!(title, "Rebuild Index Paper");
+
+        // Verify CR/LF injection sanitization in ensure_literature_hub_base
+        let vault2 = root.join("vault_hub_crlf");
+        fs::create_dir_all(&vault2).unwrap();
+        fs::write(
+            vault2.join("paperforge.json"),
+            r#"{"schema_version":2,"vault_config":{"system_dir":".paperforge","base_dir":"Bases"}}"#,
+        )
+        .unwrap();
+        let created = ensure_literature_hub_base(&vault2, "Resources/Lit\r\n  - injected").unwrap();
+        assert!(created);
+        let hub_txt = fs::read_to_string(vault2.join("Bases/PaperForge Hub.base")).unwrap();
+        assert!(!hub_txt.contains("\n  - injected"));
+        assert!(hub_txt.contains("file.inFolder(\"Resources/Lit  - injected\")"));
 
         let _ = fs::remove_dir_all(&root);
     }

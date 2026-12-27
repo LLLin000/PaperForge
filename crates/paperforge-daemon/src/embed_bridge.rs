@@ -716,41 +716,50 @@ pub fn sync_paperforge_embed_state_after_run(
             };
 
             let mut ins_cols = vec!["paper_id", "layer", "derived_from"];
-            let mut ins_vals = vec!["?1", "'vector'", "?2"];
+            let mut ins_vals = vec!["?1".to_string(), "'vector'".to_string(), "?2".to_string()];
             let mut upd_sets = vec!["derived_from = excluded.derived_from"];
+            let mut next_idx = 3usize;
             if has_identity {
                 ins_cols.push("identity");
-                ins_vals.push("?3");
+                ins_vals.push(format!("?{next_idx}"));
                 upd_sets.push("identity = excluded.identity");
+                next_idx += 1;
             }
             if has_emb_id {
                 ins_cols.push("embedding_identity");
-                ins_vals.push("?3");
+                ins_vals.push(format!("?{next_idx}"));
                 upd_sets.push("embedding_identity = excluded.embedding_identity");
+                next_idx += 1;
             }
             if has_updated {
                 ins_cols.push("updated_at");
-                ins_vals.push("?4");
+                ins_vals.push(format!("?{next_idx}"));
                 upd_sets.push("updated_at = excluded.updated_at");
             }
+            let ins_cols_sql = ins_cols.join(", ");
+            let ins_vals_sql = ins_vals.join(", ");
             let upsert_sql = format!(
-                "INSERT INTO lineage ({}) VALUES ({}) \
+                "INSERT INTO lineage ({ins_cols_sql}) VALUES ({ins_vals_sql}) \
                  ON CONFLICT(paper_id, layer) DO UPDATE SET {}",
-                ins_cols.join(", "),
-                ins_vals.join(", "),
                 upd_sets.join(", ")
             );
+            let ins_sql = format!("INSERT INTO lineage ({ins_cols_sql}) VALUES ({ins_vals_sql})");
             let fallback_del_ins = has_identity || has_emb_id || has_updated;
             for (pid, rid) in manifests {
-                let res = if !has_identity && !has_emb_id && !has_updated {
-                    tx.execute(
-                        "INSERT INTO lineage (paper_id, layer, derived_from) VALUES (?1, 'vector', ?2) \
-                         ON CONFLICT(paper_id, layer) DO UPDATE SET derived_from = excluded.derived_from",
-                        rusqlite::params![pid, rid],
-                    )
-                } else {
-                    tx.execute(&upsert_sql, rusqlite::params![pid, rid, emb_id, now_iso])
-                };
+                let mut bound: Vec<rusqlite::types::Value> = vec![
+                    rusqlite::types::Value::Text(pid.clone()),
+                    rusqlite::types::Value::Text(rid.clone()),
+                ];
+                if has_identity {
+                    bound.push(rusqlite::types::Value::Text(emb_id.to_string()));
+                }
+                if has_emb_id {
+                    bound.push(rusqlite::types::Value::Text(emb_id.to_string()));
+                }
+                if has_updated {
+                    bound.push(rusqlite::types::Value::Text(now_iso.clone()));
+                }
+                let res = tx.execute(&upsert_sql, rusqlite::params_from_iter(bound.iter()));
                 match res {
                     Ok(_) => updated_lineage += 1,
                     Err(_) if fallback_del_ins => {
@@ -759,13 +768,8 @@ pub fn sync_paperforge_embed_state_after_run(
                             "DELETE FROM lineage WHERE paper_id = ?1 AND layer = 'vector'",
                             rusqlite::params![pid],
                         );
-                        let ins_sql = format!(
-                            "INSERT INTO lineage ({}) VALUES ({})",
-                            ins_cols.join(", "),
-                            ins_vals.join(", ")
-                        );
                         if tx
-                            .execute(&ins_sql, rusqlite::params![pid, rid, emb_id, now_iso])
+                            .execute(&ins_sql, rusqlite::params_from_iter(bound.iter()))
                             .is_ok()
                         {
                             updated_lineage += 1;
@@ -2913,6 +2917,69 @@ for line in sys.stdin:
         } else {
             std::env::remove_var("PAPERFORGE_EMBED_MODEL_DIR");
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_paperforge_embed_state_handles_legacy_lineage_without_updated_at() {
+        let dir = std::env::temp_dir().join(format!(
+            "pf_legacy_lineage_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let idx = dir.join(".paperforge").join("indexes");
+        fs::create_dir_all(&idx).unwrap();
+        fs::write(
+            dir.join("paperforge.json"),
+            r#"{"schema_version":2,"vault_config":{"system_dir":".paperforge"}}"#,
+        )
+        .unwrap();
+        let pf_db = idx.join("paperforge.db");
+        {
+            let conn = rusqlite::Connection::open(&pf_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+                 CREATE TABLE lineage (
+                     paper_id TEXT NOT NULL,
+                     layer TEXT NOT NULL,
+                     identity TEXT NOT NULL,
+                     derived_from TEXT,
+                     PRIMARY KEY (paper_id, layer)
+                 );
+                 INSERT INTO meta VALUES ('manifest:LEG01', '{\"retrieval_identity\":\"rid_v1\"}');",
+            )
+            .unwrap();
+        }
+
+        let mut doc_ids = std::collections::HashSet::new();
+        doc_ids.insert("LEG01".to_string());
+        let snap = EmbedDbSnapshot {
+            present: true,
+            total_units: 3,
+            doc_ids,
+            provider: "onnx_local".into(),
+            model: "potion".into(),
+            embed_identity: "local-potion".into(),
+            ..EmbedDbSnapshot::default()
+        };
+        let updated = sync_paperforge_embed_state_after_run(&dir, &snap)
+            .expect("legacy 3-placeholder lineage table must succeed");
+        assert_eq!(updated, 1);
+
+        let conn = rusqlite::Connection::open(&pf_db).unwrap();
+        let (ident, derived): (String, String) = conn
+            .query_row(
+                "SELECT identity, derived_from FROM lineage WHERE paper_id = 'LEG01' AND layer = 'vector'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(ident, "local-potion");
+        assert_eq!(derived, "rid_v1");
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

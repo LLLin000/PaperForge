@@ -1380,7 +1380,14 @@ export function renderUnifiedProviderCard(
     attr: {
       type: "text",
       placeholder:
-        opts.preset.model || (isZh ? "如 llama3.2 / qwen2.5" : "e.g. llama3.2"),
+        opts.preset.model ||
+        (opts.service === "embed"
+          ? isZh
+            ? "如 nomic-embed-text / bge-m3"
+            : "e.g. nomic-embed-text / bge-m3"
+          : isZh
+            ? "如 llama3.2 / qwen2.5"
+            : "e.g. llama3.2"),
       "data-pf-testid": opts.modelTestId ?? `${opts.testIdPrefix}-model-input`,
     },
   }) as HTMLInputElement;
@@ -2068,7 +2075,11 @@ export function renderV21ZoteroTab(
           });
         }
         cb.addEventListener("change", () => {
-          if (cb.checked) {
+          const prevSelected = Array.isArray(s.zotero_selected_collections)
+            ? [...s.zotero_selected_collections]
+            : [];
+          const nextChecked = cb.checked;
+          if (nextChecked) {
             selected.delete("*");
             selected.add(col.key);
           } else {
@@ -2110,6 +2121,12 @@ export function renderV21ZoteroTab(
               await host.saveSettings();
               setInlineStatus(colStatus, "ok", host.isZh ? "已保存" : "Saved");
             } catch (err) {
+              s.zotero_selected_collections = prevSelected;
+              selected.clear();
+              for (const k of prevSelected) {
+                if (k !== "*") selected.add(k);
+              }
+              cb.checked = !nextChecked;
               const code = String((err as { code?: unknown })?.code ?? "");
               applyReactionToSlot(
                 colStatus,
@@ -3445,15 +3462,22 @@ export function renderV21FetchTab(
         typeof dDet.webvpn_expired === "boolean";
       const explicitExpired =
         dRec.webvpn_expired === true || dDet.webvpn_expired === true;
-      const webvpnMissingOrUnconfigured =
+      const webvpnConfigured = Boolean(
+        d.school_id || institutionEnabled || d.webvpn_base
+      );
+      const webvpnMissing =
         !explicitExpired &&
-        (webvpnState === "unconfigured" || webvpnState === "missing");
+        d.webvpn_valid !== true &&
+        webvpnState === "missing" &&
+        webvpnConfigured &&
+        !d.proxy_url;
       const webvpnUnconfigured =
-        webvpnMissingOrUnconfigured ||
-        (!d.school_id && !institutionEnabled && !d.webvpn_base);
+        !explicitExpired &&
+        (webvpnState === "unconfigured" || !webvpnConfigured);
       const webvpnExpired = hasExplicitExpired
         ? explicitExpired
         : !webvpnUnconfigured &&
+          !webvpnMissing &&
           (d.webvpn_valid === false || d.network_mode === "webvpn_expired");
       const safeMode =
         webvpnUnconfigured && d.network_mode === "webvpn_expired"
@@ -3464,7 +3488,7 @@ export function renderV21FetchTab(
           ? ["未安装", "Not installed", "idle"]
           : webvpnExpired
             ? ["WebVPN 已过期", "WebVPN expired", "warn"]
-            : webvpnMissingOrUnconfigured
+            : webvpnMissing
               ? ["未登录 WebVPN", "WebVPN not logged in", "idle"]
               : (modeMap[safeMode] ?? ["仅开放获取", "OA only", "idle"]);
       setInlineStatus(netPill, tone, isZh ? lz : le);
@@ -3473,7 +3497,7 @@ export function renderV21FetchTab(
           ? isZh
             ? "WebVPN 会话已过期，请点击登录刷新"
             : "WebVPN session expired — re-login required"
-          : webvpnMissingOrUnconfigured
+          : webvpnMissing
             ? isZh
               ? "校外访问时可点击登录 WebVPN"
               : "Log in to WebVPN below if off-campus"
@@ -3541,7 +3565,7 @@ export function renderV21FetchTab(
     }
   };
 
-  const runDiag = (force = false) => {
+  const runDiag = (force = false, broadcast = force) => {
     const cachedDiag = cli ? fetchTabCacheByClient.get(cli)?.diag : undefined;
     if (force || !cachedDiag) {
       setInlineStatus(netPill, "idle", isZh ? "检测中…" : "Checking…");
@@ -3550,16 +3574,16 @@ export function renderV21FetchTab(
       void fetchDiagCached(cli, force).then((d) => {
         if (d) {
           paintDiag(d);
-          if (force && typeof window !== "undefined") {
-            window.dispatchEvent(
-              new CustomEvent("paperforge:fetch-status-changed")
-            );
-          }
         } else {
           void safeRpcJson<CompanionStatusSnapshot>(
             cli,
             "native.fetch.status"
           ).then((st) => paintDiag(null, st));
+        }
+        if (broadcast && typeof window !== "undefined") {
+          window.dispatchEvent(
+            new CustomEvent("paperforge:fetch-status-changed")
+          );
         }
       });
     } else {
@@ -3567,6 +3591,11 @@ export function renderV21FetchTab(
         cli,
         "native.fetch.status"
       ).then((st) => paintDiag(null, st));
+      if (broadcast && typeof window !== "undefined") {
+        window.dispatchEvent(
+          new CustomEvent("paperforge:fetch-status-changed")
+        );
+      }
     }
   };
   probeBtn.addEventListener("click", () => runDiag(true));
@@ -3685,7 +3714,16 @@ export function renderV21FetchTab(
         }
         invalidateV21ClientCaches(cli, "fetch");
       }
-      void cli?.nativeFetchConfigure?.({ institution_mode: mode });
+      const cfgP = cli?.nativeFetchConfigure?.({ institution_mode: mode });
+      if (cfgP) {
+        void cfgP.then(() => {
+          if (netPill.isConnected) runDiag(true);
+        });
+      } else if (typeof window !== "undefined") {
+        window.dispatchEvent(
+          new CustomEvent("paperforge:fetch-status-changed")
+        );
+      }
     },
     isZh ? "机构访问模式" : "Institution mode",
     "v21-fetch-inst-mode-seg"
@@ -3764,8 +3802,7 @@ export function renderV21FetchTab(
             new CustomEvent("paperforge:fetch-status-changed")
           );
         }
-        const dRec = d as unknown as Record<string, unknown>;
-        if (d.webvpn_valid === true || dRec.network_mode === "webvpn") {
+        if (d.webvpn_valid === true) {
           stopLoginWatch();
           setInlineStatus(
             loginStatus,
@@ -3787,16 +3824,19 @@ export function renderV21FetchTab(
       .then((res) => {
         if (!netPill.isConnected) return;
         const launched =
-          res === undefined || res === null
-            ? true
-            : (res as { launched?: boolean }).launched !== false;
+          (res as { launched?: boolean } | null | undefined)?.launched === true;
         if (!launched) {
+          const errDetail = String(
+            (res as { error?: string } | null | undefined)?.error ?? ""
+          ).trim();
           setInlineStatus(
             loginStatus,
             "warn",
-            isZh
-              ? "未能启动 Chrome，请检查浏览器配置"
-              : "Failed to launch Chrome — check browser setup"
+            errDetail && (!isZh || /[\u4e00-\u9fff]/.test(errDetail))
+              ? errDetail
+              : isZh
+                ? "未能启动 Chrome，请检查浏览器或高校 WebVPN 配置"
+                : errDetail || "Failed to launch Chrome — check browser setup"
           );
           return;
         }
@@ -3809,23 +3849,28 @@ export function renderV21FetchTab(
         );
         stopLoginWatch();
         const deadline = Date.now() + 180_000;
-        loginPollTimer = setInterval(() => {
-          if (!netPill.isConnected || Date.now() > deadline) {
+        const onPollTick = () => {
+          if (!netPill.isConnected) {
             stopLoginWatch();
             return;
           }
+          if (Date.now() > deadline) {
+            stopLoginWatch();
+            setInlineStatus(
+              loginStatus,
+              "warn",
+              isZh
+                ? "等待超时，请确认浏览器已完成登录后点击「重新检测」"
+                : "Timed out — click Re-check after signing in"
+            );
+            return;
+          }
           checkAfterLogin();
-        }, 3000);
+        };
+        loginPollTimer = setInterval(onPollTick, 3000);
         if (typeof window !== "undefined") {
-          const onFocus = () => {
-            if (!netPill.isConnected || Date.now() > deadline) {
-              stopLoginWatch();
-              return;
-            }
-            checkAfterLogin();
-          };
-          focusRefreshHandler = onFocus;
-          window.addEventListener("focus", onFocus);
+          focusRefreshHandler = onPollTick;
+          window.addEventListener("focus", onPollTick);
         }
       })
       .finally(() => {
@@ -4170,6 +4215,24 @@ export function renderV21FetchTab(
   }
   runDiag(false);
   loadSchools(false);
+
+  if (typeof window !== "undefined") {
+    const onFetchStatusChanged = () => {
+      if (!netPill.isConnected) {
+        window.removeEventListener(
+          "paperforge:fetch-status-changed",
+          onFetchStatusChanged
+        );
+        return;
+      }
+      if (cli) invalidateV21ClientCaches(cli, "fetch");
+      runDiag(true, false);
+    };
+    window.addEventListener(
+      "paperforge:fetch-status-changed",
+      onFetchStatusChanged
+    );
+  }
 
   const cachedFetchCols = host.getCachedCollections();
   const curFetchDirTrimmed = (s.zotero_data_dir || "").trim();

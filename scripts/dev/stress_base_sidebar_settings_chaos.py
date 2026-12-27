@@ -244,6 +244,8 @@ if (!proto.createSpan) proto.createSpan = function (opts?: any) {{ return this.c
       impact_factor: (3.2 + (i % 15)).toFixed(1),
       domain: domains[i % domains.length],
       collections: [i % 2 === 0 ? "HCC MRI" : "Shoulder"],
+      projects: i % 3 === 1 ? ["骨科生物力学"] : i % 3 === 2 ? ["课题分组 #1"] : [],
+      org_folder_ids: i % 3 === 1 ? ["f_root"] : i % 3 === 2 ? ["f_1"] : [],
       has_pdf: true,
       do_ocr: false,
       analyze: i % 3 === 0,
@@ -287,7 +289,7 @@ if (!proto.createSpan) proto.createSpan = function (opts?: any) {{ return this.c
           count: 10 + idx,
         }})),
         memberships: {{}},
-        counts: {{ total: 2000, uncategorized: 1200, missing_pdf: 0 }},
+        counts: {{ total: 2000, uncategorized: 666, missing_pdf: 0 }},
       }}),
     }}),
     getBaseSnapshotCache: () => snapshot,
@@ -834,6 +836,95 @@ def main() -> int:
                 and org_res.get("cardCollapsed"),
                 f"Organizer floating cards keep physical gap, preserve scrollTop on folder click, and support collapse-all + title collapse ({org_res})",
             )
+
+            # 1e. Deep QA Chromium checks: projects sort, full-height DIV SidePeek scrim,
+            #     table bottom dock clearance, left-aligned card headers, single-line project pills, 1440px zero scroll
+            page.set_viewport_size({"width": 1440, "height": 800})
+            page.evaluate("() => window.__mountBase()")
+            page.wait_for_timeout(180)
+            qa_res = page.evaluate(
+                """async () => {
+                    // Sort by projects header
+                    const projTh = document.querySelector('th[data-pf-col="projects"]');
+                    if (!projTh) return { ok: false, reason: 'missing_projects_th' };
+                    projTh.click();
+                    await new Promise(r => setTimeout(r, 40));
+                    const ascFirstCell = (document.querySelector('tbody tr td.pf-base-cell-projects')?.textContent || '').trim();
+                    document.querySelector('th[data-pf-col="projects"]')?.click();
+                    await new Promise(r => setTimeout(r, 40));
+                    const descFirstCell = (document.querySelector('tbody tr td.pf-base-cell-projects')?.textContent || '').trim();
+                    // Sort back to ASC so top rows have project pills
+                    document.querySelector('th[data-pf-col="projects"]')?.click();
+                    await new Promise(r => setTimeout(r, 40));
+
+                    // Single-line project pills
+                    const pillHeights = Array.from(document.querySelectorAll('.pf-proj-tag')).slice(0, 10)
+                        .map(el => Math.round(el.getBoundingClientRect().height));
+                    const maxPillH = pillHeights.length ? Math.max(...pillHeights) : 0;
+
+                    // Left-aligned sidebar card headers (Chromium 159 serializes flex-start as flow-start)
+                    const toggles = Array.from(document.querySelectorAll('.pf-org-sidebar button.pf-org-card-toggle'));
+                    const toggleJustify = toggles.map(el => getComputedStyle(el).justifyContent);
+                    const allLeftAligned = toggles.length >= 2
+                        && toggleJustify.every(v => v === 'flex-start' || v === 'flow-start' || v === 'start')
+                        && toggles.every(el => {
+                            const br = el.getBoundingClientRect();
+                            const fc = el.firstElementChild?.getBoundingClientRect();
+                            return !!fc && (fc.left - br.left) <= 10;
+                        });
+
+                    // Table bottom padding clears floating dock + 1440px zero horizontal scroll
+                    const tableWrap = document.querySelector('.pf-base-table-wrap');
+                    const padBottom = tableWrap ? parseFloat(getComputedStyle(tableWrap).paddingBottom || '0') : 0;
+                    const tableOverflowX = tableWrap ? Math.max(0, tableWrap.scrollWidth - tableWrap.clientWidth) : 999;
+
+                    // Open SidePeek and verify DIV scrim spans full viewport height
+                    const peekBtn = document.querySelector('tbody tr [data-pf-testid="base-row-peek"]');
+                    peekBtn?.click();
+                    await new Promise(r => setTimeout(r, 40));
+                    const scrim = document.querySelector('.pf-kit-sidepeek-scrim');
+                    const scrimTag = scrim ? scrim.tagName : '';
+                    const scrimH = scrim ? Math.round(scrim.getBoundingClientRect().height) : 0;
+                    scrim?.click();
+                    await new Promise(r => setTimeout(r, 220));
+                    const scrimClosed = !document.querySelector('.pf-kit-sidepeek-overlay');
+
+                    return {
+                        ok: true,
+                        ascFirstCell,
+                        descFirstCell,
+                        maxPillH,
+                        toggleJustify,
+                        allLeftAligned,
+                        padBottom,
+                        tableOverflowX,
+                        scrimTag,
+                        scrimH,
+                        scrimClosed,
+                    };
+                }"""
+            )
+            print("  Base Deep QA Chromium checks:", json.dumps(qa_res, ensure_ascii=False))
+            check(
+                qa_res.get("ok")
+                and qa_res.get("ascFirstCell") not in ("", "—")
+                and qa_res.get("descFirstCell") == "—",
+                f"Projects column header sorts assigned first in ASC and unassigned first in DESC ({qa_res})",
+            )
+            check(
+                qa_res.get("scrimTag") == "DIV"
+                and qa_res.get("scrimH", 0) >= 700
+                and qa_res.get("scrimClosed"),
+                f"SidePeek renders full-height presentation DIV scrim and dismisses cleanly ({qa_res})",
+            )
+            check(
+                qa_res.get("padBottom", 0) >= 70
+                and qa_res.get("allLeftAligned")
+                and 16 <= qa_res.get("maxPillH", 0) <= 26
+                and qa_res.get("tableOverflowX", 999) <= 2,
+                f"Table bottom clears dock, sidebar card headers left-aligned, project pills single-line, 1440px zero horizontal scroll ({qa_res})",
+            )
+            page.set_viewport_size({"width": 1180, "height": 800})
 
             # =====================================================================
             # SUITE 2: Settings V2.1 6-Tab Torture (720px & 1180px, Ollama Keyless, Single-Box Model)

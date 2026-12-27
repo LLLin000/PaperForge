@@ -10860,7 +10860,7 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
 .pf-preview-pill.is-active {
   background: var(--pf-accent);
   border-color: transparent;
-  color: #ffffff;
+  color: var(--pf-accent-fg, #ffffff);
 }
 
 .pf-preview-mini-rows {
@@ -10996,7 +10996,7 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
   height: 20px;
   border-radius: 999px;
   background: var(--pf-accent);
-  color: #ffffff;
+  color: var(--pf-accent-fg, #ffffff);
   font-size: 11px;
   font-weight: 700;
   flex-shrink: 0;
@@ -11265,10 +11265,20 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
 
 .pf-base-table-wrap {
   overflow-x: auto;
+  padding-bottom: 76px;
   border: 1px solid var(--pf-border);
   border-radius: var(--pf-radius-panel, 10px);
   background: var(--pf-surface);
   contain: layout style;
+}
+
+.pf-base-view-root button.pf-badge-outline {
+  height: 22px;
+  min-height: 22px;
+  line-height: 1;
+  padding: 0 8px;
+  box-shadow: none;
+  background: transparent;
 }
 
 .pf-base-table {
@@ -11285,7 +11295,7 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
 .pf-base-table td.pf-base-cell-title,
 .pf-base-table th.pf-base-th-file-name,
 .pf-base-table td.pf-base-cell-file-name {
-  min-width: 220px;
+  min-width: 210px;
 }
 
 .pf-base-table td.pf-base-cell-title,
@@ -11301,7 +11311,7 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
 
 .pf-base-table th.pf-base-th-domain,
 .pf-base-table td.pf-base-cell-domain {
-  min-width: 84px;
+  min-width: 80px;
 }
 
 .pf-base-table th.pf-base-th-projects,
@@ -13721,11 +13731,17 @@ body.theme-dark.pf-theme-obsidian,
   justify-content: flex-end;
 }
 
+.pf-kit-sidepeek-overlay .pf-kit-sidepeek-scrim,
 .pf-kit-sidepeek-scrim {
   position: absolute;
   inset: 0;
-  border: none;
+  width: 100%;
+  height: 100%;
   background: rgba(0, 0, 0, 0.28);
+  border: none;
+  box-shadow: none;
+  padding: 0;
+  border-radius: 0;
   cursor: pointer;
 }
 
@@ -13762,9 +13778,19 @@ body.theme-dark.pf-theme-obsidian,
   min-width: 0;
 }
 
-.pf-kit-sidepeek-close {
+.pf-kit-sidepeek-close,
+.pf-kit-sidepeek button.pf-kit-sidepeek-close,
+.pf-kit-sidepeek-overlay button.pf-kit-sidepeek-close {
   flex-shrink: 0;
   order: 2;
+  background: transparent;
+  box-shadow: none;
+}
+
+.pf-base-view-root button.pf-kit-btn--secondary,
+.pf-filterbar-popover button,
+.pf-kit-filterbar-popover button {
+  box-shadow: none;
 }
 
 .pf-kit-sidepeek-header-actions {
@@ -21271,6 +21297,7 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   overflow: hidden;
   text-overflow: ellipsis;
   box-shadow: 0 4px 14px rgba(0, 0, 0, 0.16);
+  display: none;
   opacity: 0;
   visibility: hidden;
   pointer-events: none;
@@ -21283,6 +21310,7 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
 
 .pf-orb-capsule [data-tip]:hover::after,
 .pf-orb-capsule [data-tip]:focus-visible::after {
+  display: block;
   opacity: 1;
   visibility: visible;
   transform: translate(-50%, 0);
@@ -22262,7 +22290,7 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
 .pf-orb-root button.pf-orb-trans-action-btn.is-primary {
   background: var(--pf-accent, #7c5cff);
   background-color: var(--pf-accent, #7c5cff);
-  color: #ffffff;
+  color: var(--pf-accent-fg, #ffffff);
   border-radius: 9999px;
   padding: 0 9px;
 }
@@ -22270,6 +22298,7 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
 .pf-orb-root button.pf-orb-trans-action-btn.is-primary:hover {
   background: var(--pf-accent-hover, #6a48f5);
   background-color: var(--pf-accent-hover, #6a48f5);
+  color: var(--pf-accent-fg, #ffffff);
   box-shadow: none;
 }
 
@@ -24427,7 +24456,14 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   border-color: var(--pf-accent, var(--interactive-accent, #7c5cff));
   background: var(--pf-accent, var(--interactive-accent, #7c5cff));
   background-color: var(--pf-accent, var(--interactive-accent, #7c5cff));
-  color: #ffffff;
+  color: var(--pf-accent-fg, #ffffff);
+}
+
+.pf-trans-confirm-bar button.pf-trans-confirm-btn.is-primary:hover,
+.pf-trans-confirm-bar button.pf-trans-confirm-btn.is-primary:focus-visible {
+  background: var(--pf-accent-hover, var(--pf-accent, #6a48f5));
+  background-color: var(--pf-accent-hover, var(--pf-accent, #6a48f5));
+  color: var(--pf-accent-fg, #ffffff);
 }
 
 .pf-trans-confirm-bar button.pf-trans-confirm-btn.is-ghost {
@@ -25696,13 +25732,16 @@ body.theme-dark .pf-companion-fig-img:hover {
   appearance: none;
   border: 1px solid transparent;
   background: transparent;
+  background-color: transparent;
+  box-shadow: none;
   color: var(--pf-text-muted, var(--text-muted));
   font-size: 12px;
   font-weight: 500;
   line-height: 1;
   height: 24px;
+  min-height: 0;
   padding: 0 8px;
-  border-radius: calc(var(--button-radius, 7px) - 2px);
+  border-radius: calc(var(--button-radius, 6px) - 2px);
   cursor: pointer;
   white-space: nowrap;
   transition:
@@ -25714,10 +25753,13 @@ body.theme-dark .pf-companion-fig-img:hover {
 .pf-pdf-view button.pf-pdf-mode-pill-btn:hover {
   color: var(--pf-text, var(--text-normal));
   background: var(--pf-hover, var(--background-modifier-hover));
+  background-color: var(--pf-hover, var(--background-modifier-hover));
+  box-shadow: none;
 }
 
 .pf-pdf-view button.pf-pdf-mode-pill-btn.is-active {
   background: var(--pf-surface, var(--background-primary));
+  background-color: var(--pf-surface, var(--background-primary));
   color: var(--pf-text, var(--text-normal));
   border-color: var(--pf-border-strong, var(--background-modifier-border));
   font-weight: 600;
@@ -25737,7 +25779,7 @@ body.theme-dark .pf-companion-fig-img:hover {
   align-items: center;
   gap: 2px;
   padding: 2px;
-  border-radius: var(--button-radius, 7px);
+  border-radius: var(--button-radius, 6px);
   background: var(--pf-elevated, var(--background-secondary));
   border: 1px solid var(--pf-border, var(--background-modifier-border));
 }
@@ -25747,13 +25789,16 @@ body.theme-dark .pf-companion-fig-img:hover {
   appearance: none;
   border: 1px solid transparent;
   background: transparent;
+  background-color: transparent;
+  box-shadow: none;
   color: var(--pf-text-muted, var(--text-muted));
   font-size: 12px;
   font-weight: 500;
   line-height: 1;
   height: 24px;
+  min-height: 0;
   padding: 0 7px;
-  border-radius: calc(var(--button-radius, 7px) - 2px);
+  border-radius: calc(var(--button-radius, 6px) - 2px);
   cursor: pointer;
   white-space: nowrap;
   transition:
@@ -25765,13 +25810,17 @@ body.theme-dark .pf-companion-fig-img:hover {
 .pf-pdf-view button.pf-pdf-recon-font-btn:hover {
   color: var(--pf-text, var(--text-normal));
   background: var(--pf-hover, var(--background-modifier-hover));
+  background-color: var(--pf-hover, var(--background-modifier-hover));
+  box-shadow: none;
 }
 
 .pf-pdf-view button.pf-pdf-recon-seg-btn.is-active {
   background: var(--pf-surface, var(--background-primary));
+  background-color: var(--pf-surface, var(--background-primary));
   color: var(--pf-text, var(--text-normal));
   border-color: var(--pf-border-strong, var(--background-modifier-border));
   font-weight: 600;
+  box-shadow: none;
 }
 
 .pf-pdf-recon-font-val {
@@ -25900,15 +25949,19 @@ body.theme-dark .pf-companion-fig-img:hover {
 }
 
 .pf-reconstruct-bar button.pf-reconstruct-tool-btn {
+  appearance: none;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   width: 26px;
   height: 26px;
+  min-height: 0;
   padding: 0;
   border: 1px solid transparent;
   border-radius: var(--radius-s, 6px);
   background: transparent;
+  background-color: transparent;
+  box-shadow: none;
   color: var(--pf-text-muted, var(--text-muted));
   cursor: pointer;
   transition:
@@ -25918,6 +25971,8 @@ body.theme-dark .pf-companion-fig-img:hover {
 
 .pf-reconstruct-bar button.pf-reconstruct-tool-btn:hover {
   background: var(--pf-hover, var(--background-modifier-hover));
+  background-color: var(--pf-hover, var(--background-modifier-hover));
+  box-shadow: none;
   color: var(--pf-text, var(--text-normal));
 }
 
@@ -25941,15 +25996,20 @@ body.theme-dark .pf-companion-fig-img:hover {
   color: var(--pf-text, var(--text-normal));
 }
 
-.pf-reconstruct-note-save {
-  height: 28px;
-  padding: 0 10px;
+.pf-reconstruct-bar button.pf-reconstruct-note-save,
+.pf-reconstruct-note-row button.pf-reconstruct-note-save {
+  appearance: none;
+  height: auto;
+  min-height: 28px;
+  padding: 4px 10px;
   font-size: 12px;
   font-weight: 500;
   border-radius: var(--button-radius, 6px);
   border: 1px solid transparent;
   background: var(--pf-accent, #18181b);
+  background-color: var(--pf-accent, #18181b);
   color: var(--pf-accent-fg, #ffffff);
+  box-shadow: none;
   cursor: pointer;
   white-space: nowrap;
 }
@@ -26021,23 +26081,29 @@ body.theme-dark .pf-companion-fig-img:hover {
   text-align: center;
 }
 
-button.pf-reconstruct-lightbox-btn {
+.pf-reconstruct-lightbox button.pf-reconstruct-lightbox-btn {
+  appearance: none;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   width: 28px;
   height: 28px;
+  min-height: 0;
   padding: 0;
   border-radius: 6px;
   border: 1px solid rgba(255, 255, 255, 0.12);
   background: rgba(255, 255, 255, 0.06);
+  background-color: rgba(255, 255, 255, 0.06);
+  box-shadow: none;
   color: #f4f4f5;
   cursor: pointer;
   transition: background-color 110ms ease;
 }
 
-button.pf-reconstruct-lightbox-btn:hover {
+.pf-reconstruct-lightbox button.pf-reconstruct-lightbox-btn:hover {
   background: rgba(255, 255, 255, 0.14);
+  background-color: rgba(255, 255, 255, 0.14);
+  box-shadow: none;
 }
 
 .pf-reconstruct-lightbox-stage {
@@ -26183,6 +26249,7 @@ button.pf-reconstruct-lightbox-btn:hover {
   box-shadow: none;
   display: inline-flex;
   align-items: center;
+  justify-content: flex-start;
   gap: 5px;
   cursor: pointer;
   text-align: left;
@@ -26536,26 +26603,36 @@ button.pf-reconstruct-lightbox-btn:hover {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  min-width: 0;
+  min-width: 112px;
 }
 
 .pf-bc-parent {
   color: var(--pf-text-muted);
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .pf-bc-sep {
   color: var(--pf-text-subtle, var(--pf-text-muted));
   font-size: 12px;
+  flex-shrink: 0;
 }
 
 .pf-bc-current {
   color: var(--pf-text);
   font-weight: 600;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .pf-bc-count {
   font-size: 12px;
   color: var(--pf-text-muted);
+  flex-shrink: 0;
 }
 
 .pf-topbar-vsep {
@@ -26767,15 +26844,18 @@ button.pf-reconstruct-lightbox-btn:hover {
 
 .pf-proj-pills {
   display: inline-flex;
+  flex-wrap: nowrap;
   align-items: center;
   gap: 4px;
   max-width: 100%;
   overflow: hidden;
 }
 
+.pf-base-view-root button.pf-proj-tag,
 .pf-proj-tag {
   display: inline-block;
   height: 21px;
+  min-height: 21px;
   line-height: 19px;
   padding: 0 7px;
   border-radius: 6px;
@@ -26789,6 +26869,19 @@ button.pf-reconstruct-lightbox-btn:hover {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
+  text-align: left;
+  justify-content: flex-start;
+  box-shadow: none;
+}
+
+.pf-base-view-root button.pf-proj-tag.is-clickable {
+  cursor: pointer;
+}
+
+.pf-base-view-root button.pf-proj-tag.is-clickable:hover {
+  border-color: var(--pf-border-strong, var(--pf-accent));
+  color: var(--pf-text);
+  background: var(--pf-hover, var(--pf-elevated));
 }
 
 .pf-proj-tag--more {
@@ -26820,7 +26913,8 @@ button.pf-reconstruct-lightbox-btn:hover {
 }
 
 .pf-paper-card {
-  background: var(--pf-surface, var(--background-primary));
+  --pf-card-bg: var(--pf-surface, var(--background-primary));
+  background: var(--pf-card-bg);
   border: 1px solid var(--pf-border);
   border-radius: 10px;
   padding: 14px 16px 12px;
@@ -26839,8 +26933,9 @@ button.pf-reconstruct-lightbox-btn:hover {
 }
 
 .pf-paper-card.is-selected {
+  --pf-card-bg: color-mix(in srgb, var(--pf-accent) 4%, var(--pf-surface));
   border-color: var(--pf-accent);
-  background: color-mix(in srgb, var(--pf-accent) 4%, var(--pf-surface));
+  background: var(--pf-card-bg);
 }
 
 .pf-card-top {
@@ -26897,6 +26992,7 @@ button.pf-reconstruct-lightbox-btn:hover {
 }
 
 .pf-card-footer {
+  position: relative;
   margin-top: 2px;
   padding-top: 9px;
   border-top: 1px solid var(--pf-border);
@@ -26908,6 +27004,7 @@ button.pf-reconstruct-lightbox-btn:hover {
 }
 
 .pf-card-footer-left {
+  flex: 1 1 auto;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -26948,7 +27045,6 @@ button.pf-reconstruct-lightbox-btn:hover {
 .pf-card-end-slot {
   position: relative;
   height: 26px;
-  min-width: 176px;
   display: flex;
   align-items: center;
   justify-content: flex-end;
@@ -26970,6 +27066,13 @@ button.pf-reconstruct-lightbox-btn:hover {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  padding-left: 18px;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    var(--pf-card-bg, var(--pf-surface)) 18px,
+    var(--pf-card-bg, var(--pf-surface)) 100%
+  );
   opacity: 0;
   pointer-events: none;
   transition: opacity var(--pf-motion-micro, 110ms ease);
@@ -27000,6 +27103,7 @@ button.pf-reconstruct-lightbox-btn:hover {
   align-items: center;
   gap: 4px;
   white-space: nowrap;
+  box-shadow: none;
   cursor: pointer;
 }
 
@@ -27058,22 +27162,59 @@ button.pf-reconstruct-lightbox-btn:hover {
   color: var(--pf-text-muted);
 }
 
+.pf-dock-popover .pf-dock-pop-search {
+  width: calc(100% - 8px);
+  box-sizing: border-box;
+  height: 28px;
+  margin: 2px 4px 4px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--pf-border);
+  background: var(--pf-surface);
+  color: var(--pf-text);
+  font-size: 12px;
+}
+
 .pf-dock-pop-list {
+  --pf-sb-thumb: var(--pf-border-strong, rgba(128, 128, 128, 0.35));
+  --pf-sb-track: transparent;
   max-height: 210px;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 1px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--pf-sb-thumb) var(--pf-sb-track);
 }
 
+@supports not (scrollbar-color: auto) {
+  .pf-dock-pop-list {
+    scrollbar-width: auto;
+  }
+  .pf-dock-pop-list::-webkit-scrollbar {
+    width: 6px;
+  }
+  .pf-dock-pop-list::-webkit-scrollbar-thumb {
+    background: var(--pf-sb-thumb);
+    border-radius: 9999px;
+  }
+  .pf-dock-pop-list::-webkit-scrollbar-track {
+    background: var(--pf-sb-track);
+  }
+}
+
+.pf-dock-popover button.pf-dock-pop-item,
 .pf-dock-pop-item {
-  height: 30px;
-  padding: 0 8px;
+  height: auto;
+  min-height: 30px;
+  padding: 4px 8px;
   border-radius: 6px;
   border: none;
   background: transparent;
+  box-shadow: none;
   display: flex;
   align-items: center;
+  justify-content: flex-start;
   gap: 8px;
   font-size: 12.5px;
   color: var(--pf-text);
@@ -27082,16 +27223,29 @@ button.pf-reconstruct-lightbox-btn:hover {
   text-align: left;
 }
 
+.pf-dock-popover button.pf-dock-pop-item:hover,
 .pf-dock-pop-item:hover {
   background: var(--pf-hover, rgba(128, 128, 128, 0.1));
 }
 
+.pf-dock-popover button.pf-dock-pop-item.is-amber,
 .pf-dock-pop-item.is-amber {
   color: var(--pf-warning, #c87010);
   font-weight: 500;
 }
 
+.pf-dock-pop-label,
+.pf-dock-pop-item > span:first-of-type {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex: 1 1 auto;
+  min-width: 0;
+  text-align: left;
+}
+
 .pf-dock-pop-count {
+  flex-shrink: 0;
   margin-left: auto;
   font-size: 12px;
   color: var(--pf-text-muted);
@@ -27182,6 +27336,7 @@ button.pf-reconstruct-lightbox-btn:hover {
   border-radius: 10px;
   border: none;
   background: transparent;
+  box-shadow: none;
   color: var(--pf-text);
   font-size: 12.5px;
   font-weight: 500;
@@ -27255,10 +27410,31 @@ button.pf-reconstruct-lightbox-btn:hover {
   color: var(--pf-text);
 }
 
-@container pf-main (max-width: 680px) {
+@container pf-main (max-width: 860px) {
+  .pf-base-view-root.is-sidepeek-open .pf-base-selection-slot,
+  .is-sidepeek-open .pf-base-selection-slot {
+    left: 12px;
+    transform: none;
+    max-width: calc(100% - 460px);
+    align-items: flex-start;
+  }
+}
+
+@container pf-main (max-width: 780px) {
+  .pf-topbar-vsep,
+  .pf-topbar-quick-chips,
+  .pf-topbar-chips > button.pf-topbar-chip {
+    display: none;
+  }
+}
+
+@container pf-main (max-width: 760px) {
   .pf-card-grid {
     grid-template-columns: 1fr;
   }
+}
+
+@container pf-main (max-width: 680px) {
   .pf-search-well {
     width: 156px;
   }
@@ -27270,6 +27446,14 @@ button.pf-reconstruct-lightbox-btn:hover {
     padding: 0 7px;
     font-size: 12px;
     gap: 4px;
+  }
+}
+
+@container pf-main (max-width: 620px) {
+  .pf-base-view-root.is-sidepeek-open .pf-base-selection-slot,
+  .is-sidepeek-open .pf-base-selection-slot {
+    opacity: 0;
+    pointer-events: none;
   }
 }
 
@@ -27438,7 +27622,7 @@ body.pf-theme-switching.pf-theme-switching.pf-theme-switching
 }
 
 .pf-zcol-pills-inline {
-  margin-top: 3px;
+  margin-top: 0;
 }
 
 .pf-zcol-pill-wrap {
@@ -27446,22 +27630,25 @@ body.pf-theme-switching.pf-theme-switching.pf-theme-switching
   display: inline-flex;
   align-items: center;
   min-width: 0;
+  max-width: 100%;
 }
 
 .pf-zcol-pill {
-  display: inline-flex;
-  align-items: center;
+  display: inline-block;
   height: 21px;
-  max-width: 132px;
+  line-height: 19px;
+  text-align: left;
+  justify-content: flex-start;
+  max-width: 128px;
   padding: 0 7px;
   border-radius: 6px;
   font-size: 11.5px;
-  line-height: 1;
   font-weight: 500;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
   border: 1px solid transparent;
+  box-shadow: none;
 }
 
 .pf-zcol-pill.is-synced {
@@ -27471,6 +27658,7 @@ body.pf-theme-switching.pf-theme-switching.pf-theme-switching
 }
 
 .pf-zcol-pill.is-inbox {
+  flex-shrink: 0;
   background: rgba(59, 111, 216, 0.09);
   border-color: rgba(59, 111, 216, 0.22);
   color: #2f5fb8;
@@ -27482,26 +27670,38 @@ body.pf-theme-switching.pf-theme-switching.pf-theme-switching
   color: #93c5fd;
 }
 
+.pf-base-view-root button.pf-zcol-pill.is-out-of-scope,
 button.pf-zcol-pill.is-out-of-scope,
 .pf-zcol-pill.is-out-of-scope {
+  display: inline-block;
+  height: 21px;
+  min-height: 21px;
+  line-height: 19px;
+  text-align: left;
+  justify-content: flex-start;
+  padding: 0 7px;
+  max-width: 128px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   background: rgba(217, 119, 6, 0.1);
   border: 1px solid rgba(217, 119, 6, 0.34);
   color: #92400e;
   cursor: pointer;
-  height: auto;
-  min-height: 0;
   box-shadow: none;
   transition:
     background-color 140ms ease,
     border-color 140ms ease;
 }
 
+.pf-base-view-root button.pf-zcol-pill.is-out-of-scope:hover,
 button.pf-zcol-pill.is-out-of-scope:hover,
 .pf-zcol-pill.is-out-of-scope:hover {
   background: rgba(217, 119, 6, 0.17);
   border-color: rgba(217, 119, 6, 0.52);
 }
 
+.theme-dark .pf-base-view-root button.pf-zcol-pill.is-out-of-scope,
 .theme-dark button.pf-zcol-pill.is-out-of-scope,
 .theme-dark .pf-zcol-pill.is-out-of-scope {
   background: rgba(245, 158, 11, 0.12);
@@ -27509,6 +27709,7 @@ button.pf-zcol-pill.is-out-of-scope:hover,
   color: #fbbf24;
 }
 
+.theme-dark .pf-base-view-root button.pf-zcol-pill.is-out-of-scope:hover,
 .theme-dark button.pf-zcol-pill.is-out-of-scope:hover,
 .theme-dark .pf-zcol-pill.is-out-of-scope:hover {
   background: rgba(245, 158, 11, 0.2);
@@ -27656,4 +27857,454 @@ button.pf-zcol-pill.is-out-of-scope:hover,
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
+}
+
+/* ============================================================================
+   v2.1.13 Deep QA — Obsidian Button Chrome Isolation & Responsive Polish
+   ============================================================================ */
+
+/* PDF & Reconstruct Toolbars */
+.pf-pdf-view button.pf-pdf-zoom-label {
+  appearance: none;
+  height: 24px;
+  min-height: 0;
+  background: transparent;
+  background-color: transparent;
+  box-shadow: none;
+}
+
+.pf-pdf-view button.pf-pdf-zoom-label:hover {
+  background: var(--pf-hover, var(--background-modifier-hover));
+  background-color: var(--pf-hover, var(--background-modifier-hover));
+  box-shadow: none;
+}
+
+.pf-pdf-view button.pf-pdf-menu-item,
+.pf-pdf-highlight-dropdown button.pf-pdf-menu-item {
+  appearance: none;
+  height: auto;
+  min-height: 28px;
+  background: transparent;
+  background-color: transparent;
+  box-shadow: none;
+  justify-content: flex-start;
+  text-align: left;
+}
+
+.pf-pdf-view button.pf-pdf-menu-item:hover,
+.pf-pdf-highlight-dropdown button.pf-pdf-menu-item:hover {
+  background: var(--pf-elevated, var(--background-modifier-hover));
+  background-color: var(--pf-elevated, var(--background-modifier-hover));
+  box-shadow: none;
+}
+
+.pf-pdf-view button.pf-pdf-search-nav-btn {
+  appearance: none;
+  width: 20px;
+  height: 20px;
+  min-height: 0;
+  padding: 0;
+  background: transparent;
+  background-color: transparent;
+  box-shadow: none;
+}
+
+.pf-pdf-view button.pf-pdf-search-nav-btn:hover {
+  background: var(--pf-hover, var(--background-modifier-hover));
+  background-color: var(--pf-hover, var(--background-modifier-hover));
+  box-shadow: none;
+}
+
+.pf-pdf-selection-bar button.pf-pdf-sel-action-btn {
+  appearance: none;
+  width: 22px;
+  height: 22px;
+  min-height: 0;
+  padding: 0;
+  background: transparent;
+  background-color: transparent;
+  box-shadow: none;
+}
+
+.pf-pdf-selection-bar button.pf-pdf-sel-action-btn:hover {
+  background: var(--background-modifier-hover);
+  background-color: var(--background-modifier-hover);
+  box-shadow: none;
+}
+
+.pf-pdf-selection-bar button.pf-pdf-sel-dot {
+  appearance: none;
+  width: 15px;
+  height: 15px;
+  min-height: 0;
+  padding: 0;
+  box-shadow: none;
+  flex-shrink: 0;
+}
+
+.pf-pdf-selection-bar button.pf-pdf-sel-dot.pf-swatch-yellow {
+  background: #facc15;
+  background-color: #facc15;
+}
+
+.pf-pdf-selection-bar button.pf-pdf-sel-dot.pf-swatch-green {
+  background: #4ade80;
+  background-color: #4ade80;
+}
+
+.pf-pdf-selection-bar button.pf-pdf-sel-dot.pf-swatch-blue {
+  background: #60a5fa;
+  background-color: #60a5fa;
+}
+
+.pf-pdf-selection-bar button.pf-pdf-sel-dot.pf-swatch-purple {
+  background: #a78bfa;
+  background-color: #a78bfa;
+}
+
+.pf-pdf-view button.pf-pdf-split-main,
+.pf-pdf-view button.pf-pdf-split-caret {
+  appearance: none;
+  height: 26px;
+  min-height: 0;
+  background: transparent;
+  background-color: transparent;
+  box-shadow: none;
+}
+
+.pf-pdf-view button.pf-pdf-split-main:hover,
+.pf-pdf-view button.pf-pdf-split-caret:hover {
+  background: var(--pf-surface, var(--background-modifier-hover));
+  background-color: var(--pf-surface, var(--background-modifier-hover));
+  box-shadow: none;
+}
+
+.pf-pdf-view button.pf-pdf-split-main.is-active {
+  background: var(--pf-accent-tint, rgba(91, 69, 201, 0.14));
+  background-color: var(--pf-accent-tint, rgba(91, 69, 201, 0.14));
+  box-shadow: none;
+}
+
+.pf-pdf-view button.pf-pdf-theme-toggle-btn {
+  appearance: none;
+  height: 26px;
+  min-height: 0;
+  background: var(--pf-surface);
+  background-color: var(--pf-surface);
+  box-shadow: none;
+}
+
+.pf-pdf-view button.pf-pdf-theme-toggle-btn:hover {
+  background: var(--pf-hover);
+  background-color: var(--pf-hover);
+  box-shadow: none;
+}
+
+.pf-pdf-view button.pf-pdf-theme-toggle-btn.is-active {
+  background: var(--pf-accent-soft);
+  background-color: var(--pf-accent-soft);
+  box-shadow: none;
+}
+
+.pf-pdf-view button.pf-pdf-pill-ctrl {
+  appearance: none;
+  height: 24px;
+  min-height: 0;
+  background: transparent;
+  background-color: transparent;
+  box-shadow: none;
+}
+
+.pf-pdf-view button.pf-pdf-pill-ctrl.is-active {
+  background: var(--pf-surface, var(--background-primary));
+  background-color: var(--pf-surface, var(--background-primary));
+  box-shadow: none;
+}
+
+.pf-pdf-view button.pf-pdf-stroke-btn {
+  appearance: none;
+  width: 26px;
+  height: 22px;
+  min-height: 0;
+  padding: 0 4px;
+  background: transparent;
+  background-color: transparent;
+  box-shadow: none;
+}
+
+.pf-pdf-view button.pf-pdf-stroke-btn.is-active {
+  background: var(--pf-surface, var(--background-primary));
+  background-color: var(--pf-surface, var(--background-primary));
+}
+
+.pf-pdf-view button.pf-pdf-mini-swatch,
+.pf-pdf-highlight-dropdown button.pf-pdf-mini-swatch {
+  appearance: none;
+  width: 15px;
+  height: 15px;
+  min-height: 0;
+  padding: 0;
+  flex-shrink: 0;
+}
+
+.pf-pdf-view button.pf-pdf-swatch,
+.pf-pdf-highlight-dropdown button.pf-pdf-swatch {
+  appearance: none;
+  width: 18px;
+  height: 18px;
+  min-height: 0;
+  padding: 0;
+  flex-shrink: 0;
+}
+
+/* Companion Sidebar — 7 Button Families */
+.paperforge-status-panel button.pf-living-memory-chip,
+.pf-living-memory-add-row button.pf-living-memory-chip {
+  appearance: none;
+  height: auto;
+  min-height: 24px;
+  background: transparent;
+  background-color: transparent;
+  box-shadow: none;
+}
+
+.paperforge-status-panel button.pf-living-memory-chip:hover,
+.pf-living-memory-add-row button.pf-living-memory-chip:hover {
+  background: var(--pf-elevated, var(--background-modifier-hover));
+  background-color: var(--pf-elevated, var(--background-modifier-hover));
+  box-shadow: none;
+}
+
+.paperforge-status-panel button.paperforge-technical-details-toggle {
+  appearance: none;
+  height: auto;
+  min-height: 30px;
+  background: transparent;
+  background-color: transparent;
+  box-shadow: none;
+  justify-content: flex-start;
+  text-align: left;
+}
+
+.paperforge-status-panel button.paperforge-technical-details-toggle:hover {
+  background: transparent;
+  background-color: transparent;
+  box-shadow: none;
+}
+
+.paperforge-related-section button.pf-rel-header-btn {
+  appearance: none;
+  height: auto;
+  min-height: 0;
+  background: transparent;
+  background-color: transparent;
+  box-shadow: none;
+  justify-content: flex-start;
+  text-align: left;
+}
+
+.paperforge-related-section button.pf-rel-header-btn:hover {
+  background: var(--background-modifier-hover);
+  background-color: var(--background-modifier-hover);
+  box-shadow: none;
+}
+
+.paperforge-related-section button.pf-rel-btn,
+.paperforge-related-section button.pf-rel-more-bridges-btn {
+  appearance: none;
+  height: auto;
+  min-height: 0;
+  background: var(--pf-surface-subtle, var(--background-secondary));
+  background-color: var(--pf-surface-subtle, var(--background-secondary));
+  box-shadow: none;
+}
+
+.paperforge-related-section button.pf-rel-btn:hover,
+.paperforge-related-section button.pf-rel-more-bridges-btn:hover {
+  background: var(--background-modifier-hover);
+  background-color: var(--background-modifier-hover);
+  box-shadow: none;
+}
+
+.paperforge-status-panel button.pf-memory-deeplink {
+  appearance: none;
+  height: auto;
+  min-height: 20px;
+  background: var(--pf-accent-tint);
+  background-color: var(--pf-accent-tint);
+  box-shadow: none;
+}
+
+.paperforge-status-panel button.pf-memory-deeplink:hover {
+  background: var(--pf-accent-soft);
+  background-color: var(--pf-accent-soft);
+  box-shadow: none;
+}
+
+.paperforge-status-panel button.pf-authors-expand-pill {
+  appearance: none;
+  height: auto;
+  min-height: 18px;
+  background: var(--pf-elevated, var(--background-secondary));
+  background-color: var(--pf-elevated, var(--background-secondary));
+  box-shadow: none;
+}
+
+.paperforge-status-panel button.pf-authors-expand-pill:hover {
+  background: var(--pf-accent-soft);
+  background-color: var(--pf-accent-soft);
+  box-shadow: none;
+}
+
+.paperforge-status-panel button.pf-living-memory-action-btn,
+.pf-memory-history-list button.pf-living-memory-action-btn {
+  appearance: none;
+  height: auto;
+  min-height: 0;
+  background: transparent;
+  background-color: transparent;
+  box-shadow: none;
+}
+
+.paperforge-status-panel button.pf-living-memory-action-btn.is-icon,
+.pf-memory-history-list button.pf-living-memory-action-btn.is-icon {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+}
+
+.paperforge-status-panel button.pf-living-memory-action-btn:hover,
+.pf-memory-history-list button.pf-living-memory-action-btn:hover {
+  background: var(--pf-hover, var(--background-modifier-hover));
+  background-color: var(--pf-hover, var(--background-modifier-hover));
+  box-shadow: none;
+}
+
+/* Settings Tab 6 Storage Explorer */
+.pf-storage-tabs button.pf-storage-tab-btn {
+  appearance: none;
+  height: auto;
+  min-height: 28px;
+  background: transparent;
+  background-color: transparent;
+  box-shadow: none;
+}
+
+.pf-storage-tabs button.pf-storage-tab-btn.is-active {
+  background: var(--pf-surface, var(--background-primary));
+  background-color: var(--pf-surface, var(--background-primary));
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+
+.pf-storage-explorer button.pf-storage-br-link {
+  appearance: none;
+  height: auto;
+  min-height: 0;
+  padding: 2px 4px;
+  background: transparent;
+  background-color: transparent;
+  box-shadow: none;
+  justify-content: flex-start;
+  text-align: left;
+}
+
+.pf-storage-explorer button.pf-storage-crumb {
+  appearance: none;
+  height: auto;
+  min-height: 0;
+  padding: 2px 6px;
+  background: transparent;
+  background-color: transparent;
+  box-shadow: none;
+}
+
+.pf-storage-explorer button.pf-storage-crumb:hover {
+  background: var(--background-modifier-hover);
+  background-color: var(--background-modifier-hover);
+  box-shadow: none;
+}
+
+.pf-storage-explorer button.pf-trash-filter-chip {
+  appearance: none;
+  height: auto;
+  min-height: 24px;
+  background: transparent;
+  background-color: transparent;
+  box-shadow: none;
+}
+
+.pf-storage-explorer button.pf-trash-filter-chip.is-active {
+  background: var(--pf-elevated, var(--background-secondary));
+  background-color: var(--pf-elevated, var(--background-secondary));
+  box-shadow: none;
+}
+
+.pf-storage-explorer button.pf-storage-row-name {
+  appearance: none;
+  height: auto;
+  min-height: 0;
+  padding: 0;
+  background: transparent;
+  background-color: transparent;
+  box-shadow: none;
+  justify-content: flex-start;
+  text-align: left;
+}
+
+/* Narrow 540px/760px PDF Toolbar & Markup Bar — Single-Row Horizontal Scroll */
+.pf-pdf-view .pf-pdf-toolbar.pf-pdf-toolbar.pf-pdf-toolbar,
+.pf-pdf-view.is-compact .pf-pdf-toolbar.pf-pdf-toolbar.pf-pdf-toolbar,
+.pf-pdf-view.is-narrow .pf-pdf-toolbar.pf-pdf-toolbar.pf-pdf-toolbar,
+.pf-pdf-view .pf-pdf-markup-bar.pf-pdf-markup-bar.pf-pdf-markup-bar,
+.pf-pdf-view.is-compact .pf-pdf-markup-bar.pf-pdf-markup-bar.pf-pdf-markup-bar,
+.pf-pdf-view.is-narrow .pf-pdf-markup-bar.pf-pdf-markup-bar.pf-pdf-markup-bar {
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+
+.pf-pdf-view .pf-pdf-toolbar::-webkit-scrollbar,
+.pf-pdf-view .pf-pdf-markup-bar::-webkit-scrollbar {
+  display: none;
+}
+
+.pf-pdf-view.is-compact .pf-pdf-toolbar-left,
+.pf-pdf-view.is-narrow .pf-pdf-toolbar-left,
+.pf-pdf-view.is-compact .pf-pdf-toolbar-center,
+.pf-pdf-view.is-narrow .pf-pdf-toolbar-center,
+.pf-pdf-view.is-compact .pf-pdf-toolbar-right,
+.pf-pdf-view.is-narrow .pf-pdf-toolbar-right,
+.pf-pdf-markup-bar .pf-pdf-markup-tools,
+.pf-pdf-markup-bar .pf-pdf-markup-styles,
+.pf-pdf-markup-bar .pf-pdf-width-group {
+  flex: 0 0 auto;
+  flex-wrap: nowrap;
+}
+
+/* Settings Tab 4 — Narrow Segmented Provider Bar Fit */
+@media (max-width: 780px) {
+  .pf-settings-scope .pf-set-seg,
+  .pf-v21-seg-bar {
+    gap: 2px;
+  }
+
+  .pf-settings-scope button.pf-set-seg-btn,
+  .pf-v21-seg-bar button {
+    padding: 0 7px;
+    font-size: 11.5px;
+  }
+}
+
+/* Floating Orb WebVPN inline error & Activity warn dot */
+.pf-orb-webvpn-error {
+  color: var(--pf-danger, #c4383b);
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pf-act-feed-row.is-warn .pf-act-feed-dot {
+  background: var(--pf-warn, #d97706);
 }

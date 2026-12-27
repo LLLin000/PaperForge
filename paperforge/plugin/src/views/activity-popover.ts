@@ -268,7 +268,7 @@ export function renderActivityPopover(
   );
 
   const alertItems = feed.filter(
-    (n) => n.level === "error" || n.level === "warning"
+    (n) => n.level === "error" || n.level === "warning" || n.level === "warn"
   );
   const hasAlerts = alertItems.length > 0 || Boolean(props.syncErrorMessage);
   // A local-stream OCR task (no daemon jobId) is pausable too; the host
@@ -646,9 +646,13 @@ export function renderActivityPopover(
       4
     );
     for (const item of visibleItems) {
-      const isAlertRow = item.level === "error" || item.level === "warning";
+      const isAlertRow =
+        item.level === "error" ||
+        item.level === "warning" ||
+        item.level === "warn";
       const row = doc.createElement("div");
-      row.className = `pf-act-feed-row is-${item.level}${isAlertRow ? " is-clickable" : ""}`;
+      const clsLvl = item.level === "warn" ? "warning" : item.level;
+      row.className = `pf-act-feed-row is-${clsLvl}${isAlertRow ? " is-clickable" : ""}`;
       if (isAlertRow) {
         row.setAttribute("role", "button");
         row.setAttribute("tabindex", "0");

@@ -6,10 +6,7 @@ import type {
 import { t } from "../i18n";
 
 export type OcrDiagnosticPrimaryAction =
-  | "local_upgrade"
-  | "local_repair"
-  | "rerun_ocr"
-  | "healthy";
+  "local_upgrade" | "local_repair" | "rerun_ocr" | "healthy";
 
 export function resolveOcrDiagnosticAction(
   row: OcrPaperRow | null
@@ -31,6 +28,7 @@ export function resolveOcrDiagnosticAction(
       (health === "healthy" ||
         health === "ok" ||
         health === "ready" ||
+        health === "green" ||
         (!health && !row.can_rebuild)))
   ) {
     return "healthy";
@@ -56,6 +54,76 @@ function isZhDiag(): boolean {
   return t("nav_close") === "关闭";
 }
 
+const OCR_STATUS_LABELS: Record<string, [string, string]> = {
+  done: ["解析完成", "Parsed"],
+  completed: ["解析完成", "Parsed"],
+  ready: ["解析完成", "Parsed"],
+  running: ["解析中", "Parsing"],
+  processing: ["解析中", "Parsing"],
+  pending: ["待解析", "Pending"],
+  queued: ["待解析", "Pending"],
+  failed: ["解析失败", "Failed"],
+  error: ["解析失败", "Failed"],
+  no_pdf: ["无 PDF", "No PDF"],
+  nopdf: ["无 PDF", "No PDF"],
+};
+
+const OCR_HEALTH_LABELS: Record<string, [string, string]> = {
+  green: ["正常", "Healthy"],
+  yellow: ["需关注", "Attention"],
+  red: ["异常", "Error"],
+  healthy: ["状态健康", "Healthy"],
+  ok: ["状态健康", "Healthy"],
+  ready: ["状态健康", "Healthy"],
+  current: ["状态健康", "Healthy"],
+  outdated: ["可本地免费升级", "Local upgrade available"],
+  stale: ["可本地免费升级", "Local upgrade available"],
+  upgrade: ["可本地免费升级", "Local upgrade available"],
+  incomplete: ["需本地修复", "Needs local repair"],
+  repair: ["需本地修复", "Needs local repair"],
+  degraded: ["需本地修复", "Needs local repair"],
+  conflict: ["源文件待核对", "Source conflict"],
+  source_conflict: ["源文件待核对", "Source conflict"],
+  quarantined: ["已异常隔离", "Quarantined"],
+  missing: ["缺少 PDF 文件", "PDF missing"],
+  pdf_missing: ["缺少 PDF 文件", "PDF missing"],
+};
+
+const OCR_REC_COPY: Record<string, [string, string]> = {
+  none: [
+    "当前解析产物状态正常，无需额外处理。",
+    "OCR artifacts are healthy — no action needed.",
+  ],
+  add_pdf: [
+    "当前条目缺少 PDF 文件，请先在 Zotero 中补充附件。",
+    "No PDF attached — add the PDF in Zotero first.",
+  ],
+  review_source: [
+    "检测到 PDF 源文件变动或冲突，请先核对来源文件。",
+    "Source PDF changed or conflicts — review the source file first.",
+  ],
+  upgrade: [
+    "检测到新版排版规则，可直接零费用在本地升级全文与图表结构。",
+    "A newer layout version is available. Upgrade locally at zero OCR cost.",
+  ],
+  rebuild: [
+    "部分本地产物缺失，可直接零费用本地修复，无需重新调用云端 OCR。",
+    "Some derived local artifacts are missing. Repair locally without re-running cloud OCR.",
+  ],
+  re_ocr: [
+    "建议重新运行 PDF 解析以生成完整的正文与图表结构。",
+    "Re-run PDF parsing to regenerate structured full text and figures.",
+  ],
+  accept_existing: [
+    "PDF 页数未变，可直接保留现有 OCR 结果（零费用）。",
+    "Page count is unchanged — keep the existing OCR output at no cost.",
+  ],
+  lock_pdf: [
+    "该条目包含多个 PDF 附件，请指定主 PDF 后继续。",
+    "Multiple PDF attachments found — select the primary PDF to continue.",
+  ],
+};
+
 function formatOcrStatusLabel(
   status: string | undefined,
   isZh: boolean
@@ -63,27 +131,7 @@ function formatOcrStatusLabel(
   const s = String(status ?? "")
     .trim()
     .toLowerCase();
-  if (!s) return "";
-  switch (s) {
-    case "done":
-    case "completed":
-    case "ready":
-      return isZh ? "解析完成" : "Parsed";
-    case "running":
-    case "processing":
-      return isZh ? "解析中" : "Parsing";
-    case "pending":
-    case "queued":
-      return isZh ? "待解析" : "Pending";
-    case "failed":
-    case "error":
-      return isZh ? "解析失败" : "Failed";
-    case "no_pdf":
-    case "nopdf":
-      return isZh ? "无 PDF" : "No PDF";
-    default:
-      return s;
-  }
+  return s ? (OCR_STATUS_LABELS[s]?.[isZh ? 0 : 1] ?? s) : "";
 }
 
 function formatOcrHealthLabel(
@@ -93,32 +141,7 @@ function formatOcrHealthLabel(
   const h = String(health ?? "")
     .trim()
     .toLowerCase();
-  if (!h) return "";
-  switch (h) {
-    case "healthy":
-    case "ok":
-    case "ready":
-    case "current":
-      return isZh ? "状态健康" : "Healthy";
-    case "outdated":
-    case "stale":
-    case "upgrade":
-      return isZh ? "可本地免费升级" : "Local upgrade available";
-    case "incomplete":
-    case "repair":
-    case "degraded":
-      return isZh ? "需本地修复" : "Needs local repair";
-    case "conflict":
-    case "source_conflict":
-      return isZh ? "源文件待核对" : "Source conflict";
-    case "quarantined":
-      return isZh ? "已异常隔离" : "Quarantined";
-    case "missing":
-    case "pdf_missing":
-      return isZh ? "缺少 PDF 文件" : "PDF missing";
-    default:
-      return h;
-  }
+  return h ? (OCR_HEALTH_LABELS[h]?.[isZh ? 0 : 1] ?? h) : "";
 }
 
 function formatRecommendedActionSentence(
@@ -129,35 +152,20 @@ function formatRecommendedActionSentence(
   const rec = String(recommendedAction ?? "")
     .trim()
     .toLowerCase();
-  if (rec === "upgrade" || primaryAction === "local_upgrade") {
-    return isZh
-      ? "检测到新版排版规则，可直接零费用在本地升级全文与图表结构。"
-      : "A newer layout version is available. Upgrade locally at zero OCR cost.";
-  }
-  if (
-    rec === "rebuild" ||
-    rec === "repair" ||
-    primaryAction === "local_repair"
-  ) {
-    return isZh
-      ? "部分本地产物缺失，可直接零费用本地修复，无需重新调用云端 OCR。"
-      : "Some derived local artifacts are missing. Repair locally without re-running cloud OCR.";
-  }
-  if (rec === "re_ocr" || rec === "rerun" || rec === "run") {
-    return isZh
-      ? "建议重新运行 PDF 解析以生成完整的正文与图表结构。"
-      : "Re-run PDF parsing to regenerate structured full text and figures.";
-  }
-  if (rec === "accept_existing") {
-    return isZh
-      ? "PDF 页数未变，可直接保留现有 OCR 结果（零费用）。"
-      : "Page count is unchanged — keep the existing OCR output at no cost.";
-  }
-  if (rec === "lock_pdf") {
-    return isZh
-      ? "该条目包含多个 PDF 附件，请指定主 PDF 后继续。"
-      : "Multiple PDF attachments found — select the primary PDF to continue.";
-  }
+  const key =
+    rec in OCR_REC_COPY
+      ? rec
+      : rec === "rebuild_result" || rec === "repair"
+        ? "rebuild"
+        : rec === "retry_ocr" || rec === "rerun" || rec === "run"
+          ? "re_ocr"
+          : primaryAction === "local_upgrade"
+            ? "upgrade"
+            : primaryAction === "local_repair"
+              ? "rebuild"
+              : "";
+  const pair = OCR_REC_COPY[key];
+  if (pair) return pair[isZh ? 0 : 1];
   return isZh
     ? "建议先检查 PDF 来源，然后按需本地修复或重新解析。"
     : "Review the source PDF, then repair locally or re-run parsing as needed.";

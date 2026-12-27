@@ -151,6 +151,7 @@ export interface OrbTranslationSnapshot {
   missingUnits?: number;
   tasksHit?: number;
   tasksTotal?: number;
+  ocrBundleMissing?: boolean;
   hasApiKey: boolean;
   hasTransBin: boolean;
   targetLang: string;
@@ -189,6 +190,8 @@ export interface OrbFetchQueueItem {
   statusText?: string;
   zoteroCollection?: string;
   error?: string;
+  manualUrl?: string;
+  localPdfPath?: string;
 }
 
 export interface FloatingOrbState {
@@ -232,7 +235,7 @@ export interface FloatingOrbOptions {
     }
   ) => void;
   getTranslationBridge?: () => OrbTranslationSnapshot | null;
-  onOpenChrome?: () => void;
+  onOpenChrome?: (url?: string) => void;
   onSyncNow?: () => void;
   onPauseAll?: () => void;
   onPauseOcr?: (jobId: string) => void;
@@ -308,7 +311,7 @@ export function parseFetchInputEntries(raw: string): string[] {
     out.push(clean);
   };
 
-  // BibTeX entries: prefer DOI per record, fallback to title
+  // BibTeX entries: prefer DOI -> eprint (arXiv) -> PMID -> PMCID -> title
   if (/@[a-zA-Z]+\s*\{/.test(text)) {
     const blocks = text.split(/(?=@[a-zA-Z]+\s*\{)/);
     for (const block of blocks) {
@@ -316,6 +319,27 @@ export function parseFetchInputEntries(raw: string): string[] {
       const doiMatch = block.match(/\bdoi\s*=\s*[{"]([^}"]+)[}"]/i);
       if (doiMatch?.[1]) {
         push(doiMatch[1]);
+        continue;
+      }
+      const epMatch = block.match(/\beprint\s*=\s*[{"]([^}"]+)[}"]/i);
+      if (epMatch?.[1]) {
+        const ep = epMatch[1].trim();
+        const isArxiv =
+          /^arxiv:/i.test(ep) ||
+          /^\d{4}\.\d{4,5}(?:v\d+)?$/i.test(ep) ||
+          /^[a-z-]+(?:\.[A-Z]{2})?\/\d{7}(?:v\d+)?$/i.test(ep) ||
+          /\barchiveprefix\s*=\s*[{"']?\s*arxiv\b/i.test(block);
+        push(isArxiv && !/^arxiv:/i.test(ep) ? `arXiv:${ep}` : ep);
+        continue;
+      }
+      const pmidMatch = block.match(/\bpmid\s*=\s*[{"]?(\d{4,12})[}"]?/i);
+      if (pmidMatch?.[1]) {
+        push(`PMID:${pmidMatch[1]}`);
+        continue;
+      }
+      const pmcidMatch = block.match(/\bpmcid\s*=\s*[{"]?(PMC\d+)[}"]?/i);
+      if (pmcidMatch?.[1]) {
+        push(pmcidMatch[1].toUpperCase());
         continue;
       }
       const titleMatch = block.match(/\btitle\s*=\s*[{"]([^}"]+)[}"]/i);
@@ -389,14 +413,29 @@ const FETCH_SUCCESS_STATUSES = new Set([
   "CACHED",
   "COMPLETED",
   "WRITTEN",
+  "FOUND_LOCAL",
 ]);
 
-export function classifyFetchOutcome(res: NativeFetchRunDto | null): {
+export function isFetchSuccessStatus(rawStatus?: string): boolean {
+  const s = String(rawStatus ?? "")
+    .trim()
+    .toUpperCase();
+  return (
+    s.length > 0 && (s.startsWith("FETCHED_") || FETCH_SUCCESS_STATUSES.has(s))
+  );
+}
+
+export function classifyFetchOutcome(
+  res: NativeFetchRunDto | null,
+  opts?: { targetZoteroKey?: string }
+): {
   stage: OrbFetchQueueItem["stage"];
   source: string;
   statusTextZh: string;
   statusTextEn: string;
   title?: string;
+  manualUrl?: string;
+  localPdfPath?: string;
 } {
   if (!res) {
     return {
@@ -427,6 +466,24 @@ export function classifyFetchOutcome(res: NativeFetchRunDto | null): {
       : typeof fetchObj.message === "string" && fetchObj.message.trim()
         ? fetchObj.message.trim()
         : "";
+  const manualDl =
+    fetchObj.manual_download && typeof fetchObj.manual_download === "object"
+      ? (fetchObj.manual_download as Record<string, unknown>)
+      : null;
+  const manualAct =
+    fetchObj.manual_action && typeof fetchObj.manual_action === "object"
+      ? (fetchObj.manual_action as Record<string, unknown>)
+      : null;
+  const rawManualUrl = String(
+    manualDl?.open_url ??
+      manualAct?.url ??
+      fetchObj.open_url ??
+      fetchObj.manual_url ??
+      ""
+  ).trim();
+  const manualUrl = /^https?:\/\//i.test(rawManualUrl)
+    ? rawManualUrl
+    : undefined;
 
   if (rawStatus === "WEBVPN_EXPIRED" || fetchObj.webvpn_expired === true) {
     return {
@@ -435,6 +492,7 @@ export function classifyFetchOutcome(res: NativeFetchRunDto | null): {
       statusTextZh: "WebVPN 已过期 · 请重新登录",
       statusTextEn: "WebVPN expired · Sign in again",
       title,
+      manualUrl,
     };
   }
 
@@ -445,6 +503,7 @@ export function classifyFetchOutcome(res: NativeFetchRunDto | null): {
       statusTextZh: "目标站点拦截 · 请在 Chrome 打开",
       statusTextEn: "Blocked by host · Open in Chrome",
       title,
+      manualUrl,
     };
   }
 
@@ -455,6 +514,7 @@ export function classifyFetchOutcome(res: NativeFetchRunDto | null): {
       statusTextZh: "需手动下载 · 打开 Chrome",
       statusTextEn: "Manual download · Open Chrome",
       title,
+      manualUrl,
     };
   }
 
@@ -471,6 +531,7 @@ export function classifyFetchOutcome(res: NativeFetchRunDto | null): {
       statusTextZh: "需登录 → 打开 Chrome",
       statusTextEn: "Sign in → Open Chrome",
       title,
+      manualUrl,
     };
   }
 
@@ -485,6 +546,7 @@ export function classifyFetchOutcome(res: NativeFetchRunDto | null): {
       statusTextZh: "无机构订阅权限 / 付费墙",
       statusTextEn: "Not entitled / Paywalled",
       title,
+      manualUrl,
     };
   }
 
@@ -495,6 +557,7 @@ export function classifyFetchOutcome(res: NativeFetchRunDto | null): {
       statusTextZh: "请求受限 · 请稍后重试",
       statusTextEn: "Rate limited · Retry shortly",
       title,
+      manualUrl,
     };
   }
 
@@ -509,6 +572,7 @@ export function classifyFetchOutcome(res: NativeFetchRunDto | null): {
       statusTextZh: "未找到可下载全文",
       statusTextEn: "Full text not found",
       title,
+      manualUrl,
     };
   }
 
@@ -518,29 +582,43 @@ export function classifyFetchOutcome(res: NativeFetchRunDto | null): {
     rawStatus === "TIMEOUT" ||
     rawStatus === "NETWORK_ERROR" ||
     fetchObj.ok === false ||
-    (rawStatus.length > 0 && !FETCH_SUCCESS_STATUSES.has(rawStatus))
+    (rawStatus.length > 0 && !isFetchSuccessStatus(rawStatus))
   ) {
+    const zhFallback =
+      errText && /[\u4e00-\u9fff]/.test(errText)
+        ? errText
+        : rawStatus === "TIMEOUT"
+          ? "抓取超时 · 请重试"
+          : rawStatus === "NETWORK_ERROR"
+            ? "网络异常 · 请检查网络或代理"
+            : rawStatus
+              ? `抓取未通过 (${rawStatus})`
+              : "抓取未通过";
     return {
       stage: "failed",
       source: sourceLabel,
-      statusTextZh:
-        errText || (rawStatus ? `抓取未通过 (${rawStatus})` : "抓取未通过"),
+      statusTextZh: zhFallback,
       statusTextEn:
         errText || (rawStatus ? `Fetch failed (${rawStatus})` : "Fetch failed"),
       title,
+      manualUrl,
     };
   }
 
   const zoteroStatus = String(res.zotero_status ?? fetchObj.zotero_status ?? "")
     .trim()
     .toLowerCase();
-  const isStagedLocally =
-    res.local_pdf_archived === true || zoteroStatus === "staged_locally";
   const assignedFolderId = String(
     res.assigned_folder_id ?? fetchObj.assigned_folder_id ?? ""
   ).trim();
+  const localPdfPath =
+    typeof res.local_pdf_path === "string" && res.local_pdf_path.trim()
+      ? res.local_pdf_path.trim()
+      : typeof fetchObj.pdf_path === "string" && fetchObj.pdf_path.trim()
+        ? fetchObj.pdf_path.trim()
+        : undefined;
 
-  if (isStagedLocally) {
+  if (res.local_pdf_archived === true) {
     return {
       stage: "done",
       source: sourceLabel,
@@ -551,6 +629,18 @@ export function classifyFetchOutcome(res: NativeFetchRunDto | null): {
         ? "Archived locally & assigned · Zotero offline"
         : "Archived locally · Zotero offline",
       title,
+      localPdfPath,
+    };
+  }
+
+  if (zoteroStatus === "staged_locally" && !opts?.targetZoteroKey) {
+    return {
+      stage: "done",
+      source: sourceLabel,
+      statusTextZh: "PDF 已下载（Zotero 未运行，打开 Zotero 后重试导入）",
+      statusTextEn: "PDF saved (open Zotero to import)",
+      title,
+      localPdfPath,
     };
   }
 
@@ -628,8 +718,10 @@ export class PaperForgeFloatingOrb {
   private _fetchAvailable: boolean | null = null;
   private _webvpnValid = false;
   private _webvpnExpired = false;
+  private _webvpnNeedsLogin = false;
   private _webvpnBase = "";
   private _webvpnLoginWaiting = false;
+  private _webvpnLoginError: string | null = null;
   private _fetchMetaLoadedAt = 0;
   private _fetchMetaInFlight = false;
   private _webvpnPollTimer: ReturnType<typeof setInterval> | null = null;
@@ -1888,48 +1980,62 @@ export class PaperForgeFloatingOrb {
       ]);
       if (this._destroyed) return;
 
-      if (status) {
-        this._fetchAvailable = status.available;
-        this._chromeSessionReady = status.chrome_session_ready === true;
-        const stRec = status as Record<string, unknown>;
-        const diagRec =
-          diag && typeof diag === "object"
-            ? (diag as unknown as Record<string, unknown>)
-            : null;
-        const diagDetails =
-          diagRec &&
-          typeof diagRec.details === "object" &&
-          diagRec.details !== null
-            ? (diagRec.details as Record<string, unknown>)
-            : null;
+      const stRec =
+        status && typeof status === "object"
+          ? (status as Record<string, unknown>)
+          : null;
+      const diagRec =
+        diag && typeof diag === "object"
+          ? (diag as unknown as Record<string, unknown>)
+          : null;
+      const diagDetails =
+        diagRec &&
+        typeof diagRec.details === "object" &&
+        diagRec.details !== null
+          ? (diagRec.details as Record<string, unknown>)
+          : null;
+
+      if (stRec || diagRec) {
+        this._fetchAvailable =
+          typeof diagRec?.available === "boolean"
+            ? diagRec.available
+            : stRec?.available === true;
+        this._chromeSessionReady =
+          typeof diagRec?.chrome_ready === "boolean"
+            ? diagRec.chrome_ready
+            : stRec?.chrome_session_ready === true;
         const webvpnBase = String(
-          stRec.webvpn_base ?? diagRec?.webvpn_base ?? ""
+          diagRec?.webvpn_base ?? stRec?.webvpn_base ?? ""
         ).trim();
         this._webvpnBase = webvpnBase;
         const webvpnState = String(
-          stRec.webvpn_state ??
-            diagRec?.webvpn_state ??
+          diagRec?.webvpn_state ??
             diagDetails?.webvpn_state ??
+            stRec?.webvpn_state ??
             ""
         )
           .trim()
           .toLowerCase();
-        const isUnconfiguredOrMissing =
-          webvpnState === "missing" ||
+        const isUnconfigured =
           webvpnState === "unconfigured" ||
           webvpnState === "none" ||
           webvpnState === "disabled";
+        const isMissing = webvpnState === "missing";
         const isValidNow =
-          stRec.webvpn_valid === true ||
-          diagRec?.webvpn_valid === true ||
-          diagRec?.network_mode === "webvpn";
+          diagRec?.webvpn_valid === true || stRec?.webvpn_valid === true;
         this._webvpnValid = isValidNow;
+        if (isValidNow) this._webvpnLoginError = null;
         this._webvpnExpired =
           !isValidNow &&
-          !isUnconfiguredOrMissing &&
-          (stRec.webvpn_expired === true ||
+          !isUnconfigured &&
+          !isMissing &&
+          (stRec?.webvpn_expired === true ||
             diagRec?.webvpn_expired === true ||
             webvpnState === "expired");
+        this._webvpnNeedsLogin =
+          !isValidNow &&
+          !isUnconfigured &&
+          (this._webvpnExpired || isMissing || webvpnBase.length > 0);
         this._fetchMetaLoadedAt = Date.now();
         if (isValidNow && this._webvpnLoginWaiting) {
           this._webvpnLoginWaiting = false;
@@ -1945,6 +2051,7 @@ export class PaperForgeFloatingOrb {
         this._chromeSessionReady = false;
         this._webvpnValid = false;
         this._webvpnExpired = false;
+        this._webvpnNeedsLogin = false;
       }
 
       if (tree && Array.isArray(tree.folders)) {
@@ -1978,19 +2085,37 @@ export class PaperForgeFloatingOrb {
           "",
           zh ? "等待 Chrome 登录…" : "Waiting for Chrome sign-in…"
         );
-      } else if (this._webvpnExpired) {
+      } else if (this._webvpnExpired || this._webvpnNeedsLogin) {
+        const expired = this._webvpnExpired;
+        const errTxt = this._webvpnLoginError;
         const badge = this._el(
           this._fetchChromeMetaEl,
           "span",
-          "pf-orb-webvpn-badge is-warning",
+          `pf-orb-webvpn-badge ${errTxt ? "is-error" : expired ? "is-warning" : "is-idle"}`,
           undefined,
-          "floating-orb-webvpn-expired"
+          expired
+            ? "floating-orb-webvpn-expired"
+            : "floating-orb-webvpn-missing"
         );
         this._el(badge, "span", "pf-orb-chrome-dot").setAttribute(
           "data-tone",
-          "warning"
+          errTxt ? "error" : expired ? "warning" : "idle"
         );
-        this._el(badge, "span", "", zh ? "WebVPN 已过期" : "WebVPN expired");
+        const msgEl = this._el(
+          badge,
+          "span",
+          errTxt ? "pf-orb-webvpn-error" : "",
+          errTxt ||
+            (expired
+              ? zh
+                ? "WebVPN 已过期"
+                : "WebVPN expired"
+              : zh
+                ? "WebVPN 未登录"
+                : "WebVPN sign-in"),
+          errTxt ? "floating-orb-webvpn-error" : undefined
+        );
+        if (errTxt) msgEl.title = errTxt;
         const loginBtn = this._el(
           badge,
           "button",
@@ -2001,10 +2126,10 @@ export class PaperForgeFloatingOrb {
         loginBtn.type = "button";
         loginBtn.title = this._webvpnBase
           ? zh
-            ? `打开 WebVPN 重新登录 (${this._webvpnBase})`
+            ? `打开 WebVPN 登录 (${this._webvpnBase})`
             : `Sign in to WebVPN (${this._webvpnBase})`
           : zh
-            ? "打开 WebVPN 重新登录"
+            ? "打开 WebVPN 登录"
             : "Sign in to WebVPN";
         loginBtn.addEventListener("click", (ev) => {
           ev.stopPropagation();
@@ -2012,28 +2137,32 @@ export class PaperForgeFloatingOrb {
             | (PaperForgeClient & {
                 nativeFetchLogin?: (
                   kind?: "webvpn" | "publisher"
-                ) => Promise<{ launched?: boolean } | null>;
+                ) => Promise<{ launched?: boolean; error?: string } | null>;
               })
             | null
             | undefined;
           if (typeof c?.nativeFetchLogin === "function") {
+            const fail = (msg?: string) => {
+              if (this._destroyed) return;
+              this._webvpnLoginWaiting = false;
+              this._stopWebvpnLoginWatch();
+              this._webvpnLoginError =
+                (msg || "").trim() ||
+                (zh
+                  ? "无法启动 WebVPN 登录窗口"
+                  : "Failed to launch WebVPN sign-in");
+              this._syncFetchMetaDom();
+            };
+            this._webvpnLoginError = null;
             this._startWebvpnLoginWatch();
             void c
               .nativeFetchLogin("webvpn")
               .then((res) => {
-                if (this._destroyed) return;
-                if (!res?.launched) {
-                  this._webvpnLoginWaiting = false;
-                  this._stopWebvpnLoginWatch();
-                  this._syncFetchMetaDom();
-                }
+                if (!res?.launched) fail(res?.error);
               })
-              .catch(() => {
-                if (this._destroyed) return;
-                this._webvpnLoginWaiting = false;
-                this._stopWebvpnLoginWatch();
-                this._syncFetchMetaDom();
-              });
+              .catch((e) =>
+                fail(e instanceof Error ? e.message : String(e || ""))
+              );
           } else if (this._opts.onOpenChrome) {
             this._opts.onOpenChrome();
           } else {
@@ -2392,22 +2521,40 @@ export class PaperForgeFloatingOrb {
 
       const line2 = this._el(row, "div", "pf-orb-fetch-row-meta");
       this._el(line2, "span", "pf-orb-row-dot").setAttribute("data-tone", tone);
-      this._el(
+      const stageEl = this._el(
         line2,
         "span",
         "pf-orb-fetch-row-stage pf-tnum",
         item.statusText || (zh ? lz : le)
       );
+      if (item.localPdfPath) stageEl.title = item.localPdfPath;
 
-      if (item.stage === "needs_login" && this._opts.onOpenChrome) {
+      if (
+        (item.stage === "needs_login" ||
+          (item.stage === "failed" && Boolean(item.manualUrl))) &&
+        this._opts.onOpenChrome
+      ) {
         const chromeBtn = this._el(
           line2,
           "button",
           "pf-orb-inline-link",
-          zh ? "打开 Chrome" : "Open Chrome"
+          item.manualUrl
+            ? zh
+              ? "打开原文"
+              : "Open paper"
+            : zh
+              ? "打开 Chrome"
+              : "Open Chrome"
         );
         chromeBtn.type = "button";
-        chromeBtn.addEventListener("click", () => this._opts.onOpenChrome?.());
+        if (item.manualUrl) chromeBtn.title = item.manualUrl;
+        chromeBtn.addEventListener("click", () => {
+          if (item.manualUrl) {
+            this._opts.onOpenChrome?.(item.manualUrl);
+          } else {
+            this._opts.onOpenChrome?.();
+          }
+        });
       }
     }
   }
@@ -2474,19 +2621,26 @@ export class PaperForgeFloatingOrb {
       const classified = classifyFetchOutcome(res);
       item.stage = classified.stage;
       item.source = classified.source;
+      item.manualUrl = classified.manualUrl;
+      item.localPdfPath = classified.localPdfPath;
       if (classified.title) item.title = classified.title;
       item.statusText = zh ? classified.statusTextZh : classified.statusTextEn;
 
       this._fetchBatchDone += 1;
       this._fetchRunningCount = Math.max(0, this._fetchRunningCount - 1);
       if (res && classified.stage === "done") {
-        const key = String(
-          res.resolved_zotero_key ??
-            res.fetch?.zotero_key ??
-            res.fetch?.item_key ??
-            ""
-        ).trim();
-        if (key && !resolvedKeys.includes(key)) {
+        const isConn =
+          String(res.zotero_status ?? "").toLowerCase() ===
+          "attached_connector";
+        const fallbackKey = isConn
+          ? ""
+          : String(res.fetch?.zotero_key ?? res.fetch?.item_key ?? "").trim();
+        const key = String(res.resolved_zotero_key ?? fallbackKey).trim();
+        if (
+          key &&
+          !/^item-[0-9a-f-]{8,}$/i.test(key) &&
+          !resolvedKeys.includes(key)
+        ) {
           resolvedKeys.push(key);
         }
         succeededItems.push({ query: item.query, res });
@@ -2532,7 +2686,7 @@ export class PaperForgeFloatingOrb {
     const snap = this._opts.getTranslationBridge?.() ?? null;
     if (!snap) return `translate|${zh ? "zh" : "en"}|none`;
     const pct = Math.max(0, Math.min(100, Math.round(snap.progressPct ?? 0)));
-    return `translate|${zh ? "zh" : "en"}|${snap.status}|${snap.mode}|${pct}|${snap.hasApiKey ? "1" : "0"}|${snap.hasTransBin ? "1" : "0"}|${snap.cacheBytes ?? 0}|${snap.pageCount ?? 0}|${snap.stage ?? ""}|${snap.error ?? ""}|${snap.targetLang ?? ""}|${snap.fontPreset ?? ""}|${this._transHighlightAction ? "1" : "0"}|${this._transPendingMode ?? ""}`;
+    return `translate|${zh ? "zh" : "en"}|${snap.status}|${snap.mode}|${pct}|${snap.hasApiKey ? "1" : "0"}|${snap.hasTransBin ? "1" : "0"}|${snap.cacheBytes ?? 0}|${snap.pageCount ?? 0}|${snap.stage ?? ""}|${snap.error ?? ""}|${snap.targetLang ?? ""}|${snap.fontPreset ?? ""}|${this._transHighlightAction ? "1" : "0"}|${this._transPendingMode ?? ""}|${snap.missingUnits ?? 0}|${snap.tasksHit ?? 0}|${snap.tasksTotal ?? 0}|${snap.ocrBundleMissing ? "1" : "0"}`;
   }
 
   private _computeReaderAppearancePopoverSignature(): string {
@@ -3302,12 +3456,16 @@ export class PaperForgeFloatingOrb {
             ? `${(cb / 1024).toFixed(1)} KB`
             : `${(cb / 1048576).toFixed(1)} MB`;
     const mu = snap.missingUnits ?? 0;
+    const ocrMissing = Boolean(snap.ocrBundleMissing);
     const badgeMap = {
       done: `${zh ? "已译" : "Ready"}${sz ? ` · ${sz}` : ""}`,
       queued: `${zh ? "翻译中" : "Translating"} ${pct}%`,
       translating: `${zh ? "翻译中" : "Translating"} ${pct}%`,
-      stale:
-        mu > 0
+      stale: ocrMissing
+        ? zh
+          ? "缺文本包"
+          : "No OCR"
+        : mu > 0
           ? `${zh ? "缺段" : "Partial"} ${snap.tasksHit ?? 0}/${snap.tasksTotal ?? 0}`
           : zh
             ? "过期"
@@ -3331,13 +3489,17 @@ export class PaperForgeFloatingOrb {
           : st === "queued" || st === "translating"
             ? `${snap.stage || (zh ? "正在排版翻译…" : "Translating…")} (${pct}%)`
             : st === "stale"
-              ? mu > 0
+              ? ocrMissing
                 ? zh
-                  ? `译文缓存不完整（命中 ${snap.tasksHit ?? 0}/${snap.tasksTotal ?? 0}，缺 ${mu} 段），请重新翻译`
-                  : `Incomplete cache (${snap.tasksHit ?? 0}/${snap.tasksTotal ?? 0}, ${mu} missing) — re-translate`
-                : zh
-                  ? "原 PDF 已更新，建议重新翻译"
-                  : "Source PDF updated — re-translate"
+                  ? "缺少 OCR 文本包，需重新生成"
+                  : "OCR bundle missing — regenerate needed"
+                : mu > 0
+                  ? zh
+                    ? `译文缓存不完整（命中 ${snap.tasksHit ?? 0}/${snap.tasksTotal ?? 0}，缺 ${mu} 段），点击继续补全`
+                    : `Incomplete cache (${snap.tasksHit ?? 0}/${snap.tasksTotal ?? 0}, ${mu} missing) — resume`
+                  : zh
+                    ? "原 PDF 已更新，建议重新翻译"
+                    : "Source PDF updated — re-translate"
               : st === "failed"
                 ? snap.error || (zh ? "上次翻译失败" : "Translation failed")
                 : zh
@@ -3473,23 +3635,28 @@ export class PaperForgeFloatingOrb {
       return;
     }
 
-    const force = st === "stale";
+    const isPartial = st === "stale" && mu > 0 && !ocrMissing;
+    const force = st === "stale" && !isPartial;
     this._capBtn(strip, {
       label: needsSetup
         ? zh
           ? "去设置"
           : "Settings"
-        : force
+        : isPartial
           ? zh
-            ? "重译"
-            : "Redo"
-          : st === "failed"
+            ? "补全"
+            : "Resume"
+          : force
             ? zh
-              ? "重试"
-              : "Retry"
-            : zh
-              ? "开始翻译"
-              : "Translate",
+              ? "重译"
+              : "Redo"
+            : st === "failed"
+              ? zh
+                ? "重试"
+                : "Retry"
+              : zh
+                ? "开始翻译"
+                : "Translate",
       tip: detailTip,
       cls: "pf-orb-trans-action-btn is-primary",
       testid: needsSetup ? "orb-trans-settings-btn" : "orb-trans-start-btn",

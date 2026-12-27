@@ -107,6 +107,7 @@ import {
 } from "../client/paperforge-client";
 import { diffFulltext } from "../services/version-diff";
 import { openVaultFileSafely } from "./paper-interactions";
+import { isFetchSuccessStatus } from "./floating-orb";
 import { VersionRestoreModal } from "./version-restore-modal";
 import {
   rejectionCode,
@@ -143,12 +144,6 @@ interface IPluginRef {
   [key: string]: unknown;
 }
 
-function recordValue(value: unknown, key: string): unknown {
-  return value && typeof value === "object" && key in value
-    ? Reflect.get(value, key)
-    : undefined;
-}
-
 export class PaperForgeStatusView extends ItemView {
   _currentMode: "global" | "paper" | "collection" | "versions" | null = null;
   _currentDomain: string | null = null;
@@ -159,12 +154,17 @@ export class PaperForgeStatusView extends ItemView {
   private _baseSnapshot: BaseTableSnapshotDto | null = null;
   _modeSubscribers: { event: string; ref: any }[] = [];
 
+  private _pf(): any {
+    return (this.app as any)?.plugins?.plugins?.paperforge;
+  }
+
+  private _zh(): boolean {
+    return getActiveLang(this.app) === "zh";
+  }
+
   _getClient(): PaperForgeClient | null {
-    const plugin = ((this.app as any).plugins?.plugins as any)?.["paperforge"];
-    if (typeof plugin?.getClient === "function") {
-      return plugin.getClient();
-    }
-    return null;
+    const plugin = this._pf();
+    return typeof plugin?.getClient === "function" ? plugin.getClient() : null;
   }
 
   private _snapshotHost():
@@ -173,9 +173,7 @@ export class PaperForgeStatusView extends ItemView {
         refreshBaseSnapshot?: () => Promise<BaseTableSnapshotDto | null>;
       }
     | undefined {
-    return (
-      this.app as App & { plugins?: { plugins?: Record<string, object> } }
-    ).plugins?.plugins?.paperforge;
+    return this._pf();
   }
 
   _leafChangeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -336,6 +334,7 @@ export class PaperForgeStatusView extends ItemView {
   _companionAnnFilter: "all" | "user" | "agent" = "all";
   _activeLibraryCollectionKey = "";
   private _figureZoomPeekEl: HTMLElement | null = null;
+  private _figureZoomPeekCleanup: (() => void) | null = null;
   private _figureLightboxEl: HTMLElement | null = null;
   private _figureLightboxCleanup: (() => void) | null = null;
   private _companionAnnReqSeq = 0;
@@ -359,84 +358,6 @@ export class PaperForgeStatusView extends ItemView {
       }>;
     }
   >();
-  private _zoteroCollectionsCache: {
-    ts: number;
-    data: {
-      collections?: Array<{
-        key?: string;
-        name?: string;
-        parent_key?: string | null;
-        parentKey?: string | null;
-        item_count?: number;
-        count?: number;
-      }>;
-    } | null;
-  } | null = null;
-  private _zoteroCollectionsInflight: Promise<{
-    collections?: Array<{
-      key?: string;
-      name?: string;
-      parent_key?: string | null;
-      parentKey?: string | null;
-      item_count?: number;
-      count?: number;
-    }>;
-  } | null> | null = null;
-  private _fetchZoteroCollectionsDedup(client: {
-    nativeZoteroCollections?: (zoteroDataDir?: string) => Promise<{
-      collections?: Array<{
-        key?: string;
-        name?: string;
-        parent_key?: string | null;
-        parentKey?: string | null;
-        item_count?: number;
-        count?: number;
-      }>;
-    } | null>;
-  }): Promise<{
-    collections?: Array<{
-      key?: string;
-      name?: string;
-      parent_key?: string | null;
-      parentKey?: string | null;
-      item_count?: number;
-      count?: number;
-    }>;
-  } | null> {
-    if (
-      this._zoteroCollectionsCache &&
-      Date.now() - this._zoteroCollectionsCache.ts < 5000
-    ) {
-      return Promise.resolve(this._zoteroCollectionsCache.data);
-    }
-    if (this._zoteroCollectionsInflight) {
-      return this._zoteroCollectionsInflight;
-    }
-    if (typeof client.nativeZoteroCollections !== "function") {
-      return Promise.resolve(null);
-    }
-    const pfPlugin = (
-      this.app as unknown as {
-        plugins?: {
-          plugins?: Record<string, { settings?: { zotero_data_dir?: string } }>;
-        };
-      }
-    )?.plugins?.plugins?.["paperforge"];
-    const zoteroDir = pfPlugin?.settings?.zotero_data_dir?.trim() || undefined;
-    const req = client
-      .nativeZoteroCollections(zoteroDir)
-      .then((res) => {
-        this._zoteroCollectionsCache = { ts: Date.now(), data: res ?? null };
-        return res ?? null;
-      })
-      .finally(() => {
-        if (this._zoteroCollectionsInflight === req) {
-          this._zoteroCollectionsInflight = null;
-        }
-      });
-    this._zoteroCollectionsInflight = req;
-    return req;
-  }
   private _companionPaperViewEl: HTMLElement | null = null;
   private _companionPulseFillEl: HTMLElement | null = null;
   private _companionLensCountEls = new Map<string, HTMLElement>();
@@ -613,6 +534,7 @@ export class PaperForgeStatusView extends ItemView {
   /*  Build Panel                                                           */
   /* ---------------------------------------------------------------------- */
   _buildPanel() {
+    this._hideFigureZoomPeek();
     const root = this.containerEl;
     root.empty();
     root.addClass("paperforge-status-panel");
@@ -676,11 +598,7 @@ export class PaperForgeStatusView extends ItemView {
       testid: "companion-open-hub",
     });
     hubAction.addEventListener("click", () => {
-      const pf = (
-        this.app as unknown as {
-          plugins?: { plugins?: Record<string, unknown> };
-        }
-      )?.plugins?.plugins?.["paperforge"] as
+      const pf = this._pf() as
         { openLiteratureBase?: () => Promise<void> } | undefined;
       void pf?.openLiteratureBase?.();
     });
@@ -878,7 +796,7 @@ export class PaperForgeStatusView extends ItemView {
   }
 
   private _sanitizeRecoveryText(raw: unknown): string {
-    const isZh = getActiveLang(this.app) === "zh";
+    const isZh = this._zh();
     const fallback = isZh
       ? "伴读面板遇到本地异常，请打开「设置 → 存储与维护」检查本地内核后重试。"
       : "Companion encountered a local error. Open Settings → Storage & Maintenance to check the local engine and retry.";
@@ -961,21 +879,7 @@ export class PaperForgeStatusView extends ItemView {
 
   private _renderUpgradeBanner(): void {
     if (!this._upgradeBannerEl) return;
-    const plugin = (
-      this.app as unknown as {
-        plugins?: {
-          plugins?: Record<
-            string,
-            {
-              getUpgradePlanCache?: () => VaultUpgradePlanDto | null;
-              isUpgradeBannerDismissed?: () => boolean;
-              dismissUpgradeBannerForSession?: () => void;
-              openUpgradeModal?: () => Promise<void>;
-            }
-          >;
-        };
-      }
-    )?.plugins?.plugins?.["paperforge"];
+    const plugin = this._pf();
     const plan = plugin?.getUpgradePlanCache?.() ?? null;
     const dismissed = Boolean(plugin?.isUpgradeBannerDismissed?.());
     const sig = `${plan?.provenance?.needs_upgrade ? "1" : "0"}:${dismissed ? "1" : "0"}`;
@@ -996,21 +900,7 @@ export class PaperForgeStatusView extends ItemView {
 
   private _renderGlobalActivityStrip(): void {
     if (!this._activityStripEl) return;
-    const plugin = (
-      this.app as unknown as {
-        plugins?: {
-          plugins?: Record<
-            string,
-            {
-              getActiveBackgroundTasks?: () => ActiveBackgroundTask[];
-              openPaperPdf?: (key: string) => Promise<void>;
-              openOcrDiagnostic?: (key?: string) => void;
-              pauseEmbedBuild?: () => Promise<void>;
-            }
-          >;
-        };
-      }
-    )?.plugins?.plugins?.["paperforge"];
+    const plugin = this._pf();
     const tasks = plugin?.getActiveBackgroundTasks?.() ?? [];
     if (!tasks.length) {
       if (
@@ -1025,7 +915,7 @@ export class PaperForgeStatusView extends ItemView {
 
     const sig = tasks
       .map(
-        (tk) =>
+        (tk: any) =>
           `${tk.kind}|${typeof tk.current === "number" && typeof tk.total === "number" && tk.total > 0 ? 1 : 0}|${tk.kind === "embed" && tk.pausable !== false && plugin?.pauseEmbedBuild ? 1 : 0}|${tk.key ? 1 : 0}`
       )
       .join(";");
@@ -1367,7 +1257,6 @@ export class PaperForgeStatusView extends ItemView {
     this._overviewTextCache.clear();
     this._memoryCardCache.clear();
     this._companionAnnCache.clear();
-    this._zoteroCollectionsCache = null;
     await this._loadDashboardData(true);
   }
 
@@ -1566,7 +1455,7 @@ export class PaperForgeStatusView extends ItemView {
   }
 
   private _renderLibraryCompanion(view: HTMLElement): void {
-    const isZh = getActiveLang(this.app) === "zh";
+    const isZh = this._zh();
     const items = this._baseSnapshot
       ? Object.values(this._baseSnapshot.rows)
       : this._getCachedIndex();
@@ -1663,11 +1552,7 @@ export class PaperForgeStatusView extends ItemView {
         count: pendingOcr,
         action: isZh ? "运行 →" : "Run →",
         onClick: () => {
-          const pf = (
-            this.app as unknown as {
-              plugins?: { plugins?: Record<string, Record<string, unknown>> };
-            }
-          )?.plugins?.plugins?.["paperforge"] as
+          const pf = this._pf() as
             { requestOcrRun?: (scope?: unknown) => void } | undefined;
           pf?.requestOcrRun?.({ kind: "pending" });
         },
@@ -1812,11 +1697,7 @@ export class PaperForgeStatusView extends ItemView {
             });
           }
           btn.addEventListener("click", () => {
-            const pf = (
-              this.app as unknown as {
-                plugins?: { plugins?: Record<string, Record<string, unknown>> };
-              }
-            )?.plugins?.plugins?.["paperforge"] as
+            const pf = this._pf() as
               { openPaperPdf?: (k: string) => Promise<void> } | undefined;
             if (itemKey && typeof pf?.openPaperPdf === "function") {
               void pf.openPaperPdf(itemKey);
@@ -1848,22 +1729,6 @@ export class PaperForgeStatusView extends ItemView {
         });
       }
     }
-  }
-
-  private _filterLibraryCollection(key: string, name?: string): void {
-    this._activeLibraryCollectionKey = key;
-    const ws = this.app?.workspace as unknown as {
-      trigger?: (ev: string, payload?: unknown) => void;
-    };
-    ws?.trigger?.("paperforge:filter-collection", { key, name: name || key });
-    const rows =
-      this._contentEl?.querySelectorAll<HTMLElement>(".pf-lib-tree-row");
-    rows?.forEach((el) => {
-      el.classList.toggle(
-        "is-active",
-        (el.getAttribute("data-collection-key") ?? "") === key
-      );
-    });
   }
 
   private _renderLibrarySnapshot(view: HTMLElement): void {
@@ -2011,7 +1876,7 @@ export class PaperForgeStatusView extends ItemView {
     const indexItems = this._getCachedIndex();
     const totalPapers = indexItems.length;
     const indexOk = totalPapers > 0;
-    const isZh = getActiveLang(this.app) === "zh";
+    const isZh = this._zh();
     const isLegacyBbtMode = plugin?.settings?.zotero_source_mode === "bbt";
     // Export health is Python's check_permissions().can_sync — the
     // host-local filesystem scan (Semantic Fact) is retired (#TB-2).
@@ -2055,7 +1920,7 @@ export class PaperForgeStatusView extends ItemView {
       exportOk ? "healthy" : isLegacyBbtMode ? "missing" : "optional",
       exportDetail
     );
-    const pfPlugin = (this.app as any).plugins?.plugins?.["paperforge"];
+    const pfPlugin = this._pf();
     const tokenRow = this._renderSystemStatusRow(
       statusGrid,
       t("dash_row_ocr_token"),
@@ -2308,7 +2173,7 @@ export class PaperForgeStatusView extends ItemView {
         );
       }
     });
-    const isZhGlobal = getActiveLang(this.app) === "zh";
+    const isZhGlobal = this._zh();
     const inboxBtn = btnsRow.createEl("button", {
       cls: "paperforge-contextual-btn",
       attr: { "data-pf-testid": "open-inbox-base" },
@@ -2341,7 +2206,7 @@ export class PaperForgeStatusView extends ItemView {
   /** Guide users to install the external Core, then return to configure this Vault. */
   private _renderBackendMissingCard(view: HTMLElement): void {
     this._clearBootstrapLoadingPlaceholder();
-    const isZh = getActiveLang(this.app) === "zh";
+    const isZh = this._zh();
     const card = view.createEl("div", { cls: "paperforge-setup-cta" });
     card.createEl("div", {
       cls: "paperforge-setup-cta-title",
@@ -2362,11 +2227,7 @@ export class PaperForgeStatusView extends ItemView {
       text: t("backend_missing_btn") || "Open Setup",
     });
     btn.addEventListener("click", () => {
-      const plugin = (
-        this.app as unknown as {
-          plugins?: { plugins?: Record<string, unknown> };
-        }
-      ).plugins?.plugins?.["paperforge"] as
+      const plugin = this._pf() as
         Pick<IPluginRef, "openSetupJourney"> | undefined;
       if (!plugin?.openSetupJourney?.()) {
         new Notice(t("dash_setup_unavailable"), 6000);
@@ -2388,22 +2249,7 @@ export class PaperForgeStatusView extends ItemView {
     if (this._recoveryState) {
       return;
     }
-    const pfPlugin = (
-      this.app as unknown as {
-        plugins?: {
-          plugins?: Record<
-            string,
-            {
-              getLastAutoSyncError?: () => {
-                message: string;
-                at: number;
-              } | null;
-              triggerManualSync?: () => void;
-            }
-          >;
-        };
-      }
-    )?.plugins?.plugins?.["paperforge"];
+    const pfPlugin = this._pf();
     const syncErr = pfPlugin?.getLastAutoSyncError?.();
     if (syncErr?.message) {
       const bar = this._contentEl.createDiv({
@@ -2508,9 +2354,7 @@ export class PaperForgeStatusView extends ItemView {
     const noteLink = entry.main_note_path || entry.note_path || null;
     bindObsidianHoverPreview(this.app, titleEl, "paperforge", noteLink);
     header.addEventListener("contextmenu", (ev: MouseEvent) => {
-      const pfPlugin = ((this.app as any).plugins?.plugins as any)?.[
-        "paperforge"
-      ];
+      const pfPlugin = this._pf();
       openUnifiedPaperContextMenu(ev, {
         key: key!,
         title: entry.title || key!,
@@ -2537,7 +2381,7 @@ export class PaperForgeStatusView extends ItemView {
             : undefined,
       });
     });
-    const isZh = getActiveLang(this.app) === "zh";
+    const isZh = this._zh();
     const meta = header.createEl("div", { cls: "paperforge-paper-meta" });
     if (entry.authors && entry.authors.length > 0) {
       const authorsRow = meta.createEl("div", {
@@ -2701,9 +2545,7 @@ export class PaperForgeStatusView extends ItemView {
       setPfIcon(pdfIcon, "file-text", 14);
       pdfBtn.createEl("span", { text: t("base_open_pdf") });
       pdfBtn.addEventListener("click", () => {
-        const pfPlugin = ((this.app as any).plugins?.plugins as any)?.[
-          "paperforge"
-        ];
+        const pfPlugin = this._pf();
         if (key && typeof pfPlugin?.openPaperPdf === "function") {
           void pfPlugin.openPaperPdf(key);
           return;
@@ -2776,9 +2618,7 @@ export class PaperForgeStatusView extends ItemView {
         });
         setPfIcon(splitIcon, "columns-2", 14);
         splitBtn.addEventListener("click", () => {
-          const pfPlugin = ((this.app as any).plugins?.plugins as any)?.[
-            "paperforge"
-          ];
+          const pfPlugin = this._pf();
           if (key && typeof pfPlugin?.openPaperSplitReading === "function") {
             void pfPlugin.openPaperSplitReading(key, noteLink);
           }
@@ -2863,7 +2703,7 @@ export class PaperForgeStatusView extends ItemView {
       });
       setPfIcon(idxIcon, "database", 14);
       idxBtn.addEventListener("click", () => {
-        const pfPlugin = (this.app as any).plugins?.plugins?.["paperforge"];
+        const pfPlugin = this._pf();
         if (typeof pfPlugin?.requestIndexRun === "function") {
           void pfPlugin.requestIndexRun({ kind: "papers", keys: [key!] });
         } else if (typeof pfPlugin?.requestOcrRun === "function") {
@@ -2892,7 +2732,7 @@ export class PaperForgeStatusView extends ItemView {
           t("dash_vectors_building") || "正在后台补全语义向量…"
         );
         buildVecBtn.classList.add("pf-is-hidden");
-        const pfPlugin = (this.app as any).plugins?.plugins?.["paperforge"];
+        const pfPlugin = this._pf();
         if (typeof pfPlugin?.requestIndexRun === "function") {
           void pfPlugin.requestIndexRun({ kind: "papers", keys: [key!] });
         } else {
@@ -2982,7 +2822,7 @@ export class PaperForgeStatusView extends ItemView {
     key: string,
     entry: Record<string, any>
   ): void {
-    const isZh = getActiveLang(this.app) === "zh";
+    const isZh = this._zh();
     this._companionAnnLiveCount = null;
     this._companionLensChips.clear();
     this._companionLensPanels.clear();
@@ -3194,7 +3034,7 @@ export class PaperForgeStatusView extends ItemView {
   }
 
   private _renderCompanionOutlineLens(panel: HTMLElement, key: string): void {
-    const isZh = getActiveLang(this.app) === "zh";
+    const isZh = this._zh();
     const renderItems = (
       items: Array<{
         title: string;
@@ -3213,26 +3053,7 @@ export class PaperForgeStatusView extends ItemView {
         });
         return;
       }
-      const pfPlugin = (
-        this.app as unknown as {
-          plugins?: {
-            plugins?: Record<
-              string,
-              {
-                openPaperPdf?: (
-                  k: string,
-                  opts?: {
-                    page?: number;
-                    focusRects?: number[][];
-                    focusLabel?: string;
-                    targetId?: string;
-                  }
-                ) => Promise<void>;
-              }
-            >;
-          };
-        }
-      )?.plugins?.plugins?.["paperforge"];
+      const pfPlugin = this._pf();
       for (const item of items) {
         const isActive = item.page === this._companionActivePage;
         const row = panel.createEl("button", {
@@ -3360,7 +3181,7 @@ export class PaperForgeStatusView extends ItemView {
     key: string,
     opts?: { forceRefresh?: boolean }
   ): void {
-    const isZh = getActiveLang(this.app) === "zh";
+    const isZh = this._zh();
     const wasConnected = panel.isConnected;
     const reqSeq = (this._companionAnnReqSeq =
       (this._companionAnnReqSeq || 0) + 1);
@@ -3460,21 +3281,7 @@ export class PaperForgeStatusView extends ItemView {
         return;
       }
 
-      const pfPlugin = (
-        this.app as unknown as {
-          plugins?: {
-            plugins?: Record<
-              string,
-              {
-                openPaperPdf?: (
-                  k: string,
-                  opts?: { page?: number; annId?: string }
-                ) => Promise<void>;
-              }
-            >;
-          };
-        }
-      )?.plugins?.plugins?.["paperforge"];
+      const pfPlugin = this._pf();
 
       for (const ann of visible) {
         const annId = String(ann.ann_id || ann.id || "");
@@ -3624,12 +3431,13 @@ export class PaperForgeStatusView extends ItemView {
     opts: { imgSrc: string; caption: string; page: number; isTable: boolean }
   ): void {
     this._hideFigureZoomPeek();
+    if (this.containerEl?.isConnected && !anchorEl.isConnected) return;
     const doc = anchorEl.ownerDocument || document;
-    const isZh = getActiveLang(this.app) === "zh";
+    const win = doc.defaultView;
+    const isZh = this._zh();
     const peek = doc.createElement("div");
     peek.className = "pf-companion-fig-zoom-peek";
     peek.setAttribute("data-pf-testid", "companion-figure-zoom-peek");
-    peek.setAttribute("data-peek-side", "left");
 
     if (opts.imgSrc) {
       const img = doc.createElement("img");
@@ -3651,18 +3459,48 @@ export class PaperForgeStatusView extends ItemView {
 
     const rect = anchorEl.getBoundingClientRect();
     const sidebarRect = this.containerEl?.getBoundingClientRect?.() ?? rect;
-    const vw = doc.defaultView?.innerWidth || 1280;
-    const vh = doc.defaultView?.innerHeight || 800;
-    const rightPx = Math.max(12, vw - sidebarRect.left + 10);
-    const topPx = Math.max(12, Math.min(vh - 260, rect.top));
-    peek.style.right = `${Math.round(rightPx)}px`;
+    const vw = win?.innerWidth || 1280;
+    const vh = win?.innerHeight || 800;
+    const peekW = Math.min(380, Math.round(vw * 0.44));
+    const peekH = Math.min(320, Math.round(vh * 0.7));
+    const hasLayout =
+      sidebarRect.width > 0 || sidebarRect.left > 0 || sidebarRect.right > 0;
+    const openLeft = !hasLayout || sidebarRect.left >= peekW + 20;
+    const rawLeft = openLeft
+      ? hasLayout
+        ? sidebarRect.left - peekW - 10
+        : vw - peekW - 12
+      : sidebarRect.right + 10;
+    const leftPx = Math.max(12, Math.min(vw - peekW - 12, rawLeft));
+    const topPx = Math.max(12, Math.min(vh - peekH - 12, rect.top));
+    peek.setAttribute("data-peek-side", openLeft ? "left" : "right");
+    peek.style.left = `${Math.round(leftPx)}px`;
     peek.style.top = `${Math.round(topPx)}px`;
 
     doc.body.appendChild(peek);
     this._figureZoomPeekEl = peek;
+
+    const wasConnected = anchorEl.isConnected;
+    const dismiss = () => this._hideFigureZoomPeek();
+    const guard = () => {
+      if (wasConnected && !anchorEl.isConnected) this._hideFigureZoomPeek();
+    };
+    const evs: [string, boolean][] = [
+      ["scroll", true],
+      ["blur", false],
+      ["resize", false],
+    ];
+    for (const [n, c] of evs) win?.addEventListener(n, dismiss, c);
+    doc.addEventListener("pointermove", guard, true);
+    this._figureZoomPeekCleanup = () => {
+      for (const [n, c] of evs) win?.removeEventListener(n, dismiss, c);
+      doc.removeEventListener("pointermove", guard, true);
+    };
   }
 
   private _hideFigureZoomPeek(): void {
+    this._figureZoomPeekCleanup?.();
+    this._figureZoomPeekCleanup = null;
     if (this._figureZoomPeekEl) {
       this._figureZoomPeekEl.remove();
       this._figureZoomPeekEl = null;
@@ -3724,7 +3562,7 @@ export class PaperForgeStatusView extends ItemView {
     if (!cleanSrc) return;
     this._closeFigureLightbox();
     const doc = this.containerEl?.ownerDocument || document;
-    const isZh = getActiveLang(this.app) === "zh";
+    const isZh = this._zh();
     let zoom = 1;
 
     const backdrop = doc.createElement("div");
@@ -3853,21 +3691,7 @@ export class PaperForgeStatusView extends ItemView {
       }
     };
     doc.addEventListener("keydown", onEsc, true);
-    const layerStack = (
-      this.app as unknown as {
-        plugins?: {
-          plugins?: Record<
-            string,
-            {
-              layerStack?: {
-                register?: (id: string, cb: () => void) => void;
-                unregister?: (id: string) => void;
-              };
-            }
-          >;
-        };
-      }
-    )?.plugins?.plugins?.["paperforge"]?.layerStack;
+    const layerStack = this._pf()?.layerStack;
     const layerId = "companion:figure-lightbox";
     layerStack?.register?.(layerId, () => this._closeFigureLightbox());
     this._figureLightboxCleanup = () => {
@@ -3971,9 +3795,7 @@ export class PaperForgeStatusView extends ItemView {
     loading: boolean,
     error: string | null
   ): void {
-    const pfPlugin = ((this.app as any).plugins?.plugins as any)?.[
-      "paperforge"
-    ] as
+    const pfPlugin = this._pf() as
       | {
           openPaperPdf?: (
             key: string,
@@ -4642,7 +4464,7 @@ export class PaperForgeStatusView extends ItemView {
     previousContent: string,
     bodyHost: HTMLElement
   ): void {
-    const isZh = getActiveLang(this.app) === "zh";
+    const isZh = this._zh();
     const msg = isZh ? `已清除「${facetLabel}」` : `Cleared "${facetLabel}"`;
     const client = this._getClient() as {
       refineMemoryCard?: (
@@ -4720,7 +4542,7 @@ export class PaperForgeStatusView extends ItemView {
       cls: "pf-companion-figures-section pf-is-hidden",
       attr: { "data-pf-testid": "companion-figures-section" },
     });
-    const isZh = getActiveLang(this.app) === "zh";
+    const isZh = this._zh();
 
     const renderObjects = (
       objs: Array<{
@@ -4763,26 +4585,7 @@ export class PaperForgeStatusView extends ItemView {
         getFiles?: () => Array<{ path: string; name: string }>;
         adapter?: { getResourcePath?: (p: string) => string };
       };
-      const pfPlugin = (
-        this.app as unknown as {
-          plugins?: {
-            plugins?: Record<
-              string,
-              {
-                openPaperPdf?: (
-                  k: string,
-                  opts?: {
-                    page?: number;
-                    focusRects?: number[][];
-                    focusLabel?: string;
-                    targetId?: string;
-                  }
-                ) => Promise<void>;
-              }
-            >;
-          };
-        }
-      )?.plugins?.plugins?.["paperforge"];
+      const pfPlugin = this._pf();
 
       for (const obj of objs) {
         const isTable = obj.kind === "table";
@@ -4967,26 +4770,7 @@ export class PaperForgeStatusView extends ItemView {
     if (!raw) return;
 
     const doc = container.ownerDocument || document;
-    const pfPlugin = (
-      this.app as unknown as {
-        plugins?: {
-          plugins?: Record<
-            string,
-            {
-              openPaperPdf?: (
-                key: string,
-                opts?: {
-                  page?: number;
-                  annId?: string;
-                  focusRects?: number[][];
-                  focusLabel?: string;
-                }
-              ) => Promise<void>;
-            }
-          >;
-        };
-      }
-    )?.plugins?.plugins?.["paperforge"];
+    const pfPlugin = this._pf();
 
     const resolveObjectTarget = (
       kind: "figure" | "table",
@@ -5044,7 +4828,7 @@ export class PaperForgeStatusView extends ItemView {
               ) => Promise<void> | void;
             };
             const snapRows = (
-              (this.app as any)?.plugins?.plugins?.["paperforge"] as {
+              this._pf() as {
                 _baseSnapshotCache?: {
                   rows?: Record<
                     string,
@@ -5421,16 +5205,7 @@ export class PaperForgeStatusView extends ItemView {
                   label: t("backend_missing_btn") || "打开设置",
                   primary: true,
                   run: () => {
-                    const pf = (
-                      this.app as unknown as {
-                        plugins?: {
-                          plugins?: Record<
-                            string,
-                            { openSetupJourney?: () => boolean }
-                          >;
-                        };
-                      }
-                    )?.plugins?.plugins?.["paperforge"];
+                    const pf = this._pf();
                     pf?.openSetupJourney?.();
                   },
                 },
@@ -5881,7 +5656,7 @@ export class PaperForgeStatusView extends ItemView {
 
   /* ── Next-Step Recommendation Card (D-08, D-09) ── */
   _renderNextStepCard(container: HTMLElement, entry: any, key: string) {
-    const isZh = getActiveLang(this.app) === "zh";
+    const isZh = this._zh();
     const isMissingPdf =
       !entry.pdf_path &&
       (entry.has_pdf === false || entry.index_status === "no_pdf");
@@ -5925,25 +5700,38 @@ export class PaperForgeStatusView extends ItemView {
         trigger.disabled = true;
         labelEl.setText(isZh ? "抓取中…" : "Fetching…");
         void client
-          .nativeFetchRun(query, { autoSync: true })
+          .nativeFetchRun(query, { autoSync: true, targetZoteroKey: key })
           .then((res) => {
-            if (
-              res?.fetch?.pdf_downloaded ||
-              res?.fetch?.status === "downloaded"
-            ) {
+            const rawSt = String(
+              res?.fetch?.status ?? res?.fetch?.outcome ?? ""
+            );
+            const ok =
+              res?.fetch?.ok !== false &&
+              (res?.fetch?.pdf_downloaded === true ||
+                res?.local_pdf_archived === true ||
+                isFetchSuccessStatus(rawSt));
+            if (ok) {
               labelEl.setText(isZh ? "已获取 PDF" : "PDF fetched");
               new Notice(
-                isZh
-                  ? "PDF 抓取成功并已触发同步"
-                  : "PDF fetched and queued for sync"
+                res?.local_pdf_archived
+                  ? isZh
+                    ? "PDF 已本地归档（Zotero 离线）并已触发同步"
+                    : "PDF archived locally (Zotero offline) and queued for sync"
+                  : isZh
+                    ? "PDF 抓取成功并已触发同步"
+                    : "PDF fetched and queued for sync"
               );
               void this._loadDashboardData(true);
             } else {
               trigger.disabled = false;
               labelEl.setText(isZh ? "抓取 PDF" : "Fetch PDF");
-              const errMsg =
-                typeof res?.fetch?.error === "string" && res.fetch.error.trim()
+              const rawErr =
+                typeof res?.fetch?.error === "string"
                   ? res.fetch.error.trim()
+                  : "";
+              const errMsg =
+                rawErr && (!isZh || /[\u4e00-\u9fff]/.test(rawErr))
+                  ? rawErr
                   : isZh
                     ? "未能自动获取 PDF，可尝试通过机构/WebVPN 登录或手动下载"
                     : "Could not auto-fetch PDF — try campus/WebVPN login or manual download";
@@ -6031,7 +5819,7 @@ export class PaperForgeStatusView extends ItemView {
         if (action) this._runAction(action, trigger);
       });
     } else if (nextStep === "/pf-deep") {
-      const isZh = getActiveLang(this.app) === "zh";
+      const isZh = this._zh();
       const trigger = card.createEl("button", {
         cls: "paperforge-next-step-trigger",
         attr: { "data-pf-testid": "copy-mcp-deep-read" },
@@ -7788,11 +7576,7 @@ export class PaperForgeStatusView extends ItemView {
    * action, never starts a build/embedding — navigation only.
    */
   _openModuleDetail(module: string): void {
-    const plugin = (
-      this.app as unknown as {
-        plugins?: { plugins?: Record<string, unknown> };
-      }
-    ).plugins?.plugins?.["paperforge"];
+    const plugin = this._pf();
     const open =
       plugin !== null &&
       typeof plugin === "object" &&
@@ -8139,9 +7923,7 @@ export class PaperForgeStatusView extends ItemView {
     }
 
     if (isDeep) {
-      const pfPlugin = ((this.app as any).plugins?.plugins as any)?.[
-        "paperforge"
-      ];
+      const pfPlugin = this._pf();
       const activeQuery = (
         this._searchRequestInput ||
         this._searchQuery ||
@@ -8526,9 +8308,7 @@ export class PaperForgeStatusView extends ItemView {
       bindObsidianHoverPreview(this.app, card, "paperforge", resolvedPath);
       if (zoteroKey) {
         card.addEventListener("contextmenu", (ev: MouseEvent) => {
-          const pfPlugin = ((this.app as any).plugins?.plugins as any)?.[
-            "paperforge"
-          ];
+          const pfPlugin = this._pf();
           openUnifiedPaperContextMenu(ev, {
             key: zoteroKey,
             title: titleText,
@@ -8605,10 +8385,7 @@ export class PaperForgeStatusView extends ItemView {
         });
       }
       if (rec["score"] !== undefined) {
-        const rel = formatNormalizedRelevance(
-          rec["score"],
-          getActiveLang(this.app) === "zh"
-        );
+        const rel = formatNormalizedRelevance(rec["score"], this._zh());
         if (rel) {
           const pill = meta.createEl("span", {
             cls: `paperforge-search-result-score pf-relevance-pill is-${rel.tier} pf-tnum`,
@@ -8759,20 +8536,7 @@ export class PaperForgeStatusView extends ItemView {
       // Committed mutation → refresh the read model and re-check orphans
       // through the shared client (same behavior as the legacy sync path).
       this._cachedStats = null;
-      this._zoteroCollectionsCache = null;
-      const pfPlugin = (
-        this.app as unknown as {
-          plugins?: {
-            plugins?: Record<
-              string,
-              {
-                refreshBaseSnapshot?: (keys?: string[]) => Promise<unknown>;
-                _emitStateChanged?: () => void;
-              }
-            >;
-          };
-        }
-      )?.plugins?.plugins?.["paperforge"];
+      const pfPlugin = this._pf();
       if (exitOk) {
         await pfPlugin?.refreshBaseSnapshot?.([]).catch(() => undefined);
         pfPlugin?._emitStateChanged?.();
