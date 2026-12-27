@@ -5448,7 +5448,9 @@ mod tests {
                   exit /b 0\r\n\
                 )\r\n\
                 if \"%1\"==\"fetch\" (\r\n\
-                  if \"%3\"==\"--output-dir\" (\r\n\
+                  if \"%2\"==\"--output-dir\" (\r\n\
+                    echo {\"status\":\"ready\",\"has_output_dir\":true}\r\n\
+                  ) else if \"%3\"==\"--output-dir\" (\r\n\
                     echo {\"status\":\"ready\",\"has_output_dir\":true}\r\n\
                   ) else (\r\n\
                     echo {\"status\":\"ready\",\"has_output_dir\":false}\r\n\

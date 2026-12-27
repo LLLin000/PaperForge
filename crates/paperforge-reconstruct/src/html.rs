@@ -1697,7 +1697,12 @@ mod tests {
   <front><article-meta><title-group><article-title>Font Scale Check</article-title></title-group></article-meta></front>
   <body><sec id="s1"><title>Intro</title><p id="p1">Sample text.</p></sec></body>
 </article>"#;
-        let doc = crate::ingest_xml::parse_jats_xml(xml, Some("FONT_TEST"), &crate::LoadOptions::default()).unwrap();
+        let doc = crate::ingest_xml::parse_jats_xml(
+            xml,
+            Some("FONT_TEST"),
+            &crate::LoadOptions::default(),
+        )
+        .unwrap();
         let html = emit_html_with_options(&doc, HtmlLayout::Zen, true);
         assert!(html.contains("--pf-font-scale: 1;"));
         assert!(html.contains("var(--pf-font-scale, 1)"));
