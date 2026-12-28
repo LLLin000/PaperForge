@@ -1,0 +1,65 @@
+# ~60s Plugin-Only Pre-release Fast-Ship Workflow.
+# Safe for Obsidian official registry:
+#   - Never modifies master/manifest.json or versions.json (projects metadata in temp staging only)
+#   - Strictly requires prerelease SemVer (X.Y.Z-{alpha|beta|rc}.N) and publishes --prerelease=true
+#   - Enforces zero diff under crates/ vs base_daemon_tag and verifies every daemon SHA-256
+
+name: Fast Prerelease (Plugin-Only)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Prerelease SemVer tag (e.g. 2.1.14-beta.1)"
+        required: true
+        type: string
+      base_daemon_tag:
+        description: "Existing release tag to reuse verified Rust daemon binaries from (e.g. 2.1.13)"
+        required: true
+        type: string
+      notes:
+        description: "Optional release notes"
+        required: false
+        default: ""
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: fast-prerelease-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  fast-prerelease:
+    name: Build plugin & publish Pre-release (${{ inputs.tag }})
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+
+      - name: Install plugin deps
+        working-directory: paperforge/plugin
+        run: npm ci --prefer-offline --no-audit --no-fund
+
+      - name: Build, verify & publish fast Pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_BASE_TAG: ${{ inputs.base_daemon_tag }}
+          INPUT_NOTES: ${{ inputs.notes }}
+        run: |
+          python3 scripts/fast_prerelease.py \
+            --tag "$INPUT_TAG" \
+            --base-daemon-tag "$INPUT_BASE_TAG" \
+            --notes "$INPUT_NOTES"
