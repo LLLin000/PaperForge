@@ -686,8 +686,17 @@ fn inject_default_db_and_model(
     if inject_model {
         if let Some(ref vp) = vault_path_opt {
             let cloud_cfg = resolve_vault_embed_runtime_config(vp);
-            if cloud_cfg.is_cloud_openai && is_missing_or_empty_str(body.get("provider")) {
-                body.insert("provider".to_string(), Value::String("openai".to_string()));
+            let explicit_openai = body
+                .get("provider")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().eq_ignore_ascii_case("openai"))
+                .unwrap_or(false);
+            if cloud_cfg.is_cloud_openai
+                && (is_missing_or_empty_str(body.get("provider")) || explicit_openai)
+            {
+                if is_missing_or_empty_str(body.get("provider")) {
+                    body.insert("provider".to_string(), Value::String("openai".to_string()));
+                }
                 if is_missing_or_empty_str(body.get("base_url")) {
                     if let Some(ref bu) = cloud_cfg.base_url {
                         body.insert("base_url".to_string(), Value::String(bu.clone()));
@@ -1029,6 +1038,8 @@ impl WarmEmbedProcess {
             .stderr(Stdio::null());
         if let Some(k) = api_key.map(str::trim).filter(|s| !s.is_empty()) {
             cmd.env("PAPERFORGE_EMBED_API_KEY", k);
+        } else {
+            cmd.env_remove("PAPERFORGE_EMBED_API_KEY");
         }
         configure_worker_command(&mut cmd);
 
@@ -1256,7 +1267,7 @@ impl EmbedBridge {
                     !p.is_alive()
                         || p.program != program
                         || p.extra_args != extra_args
-                        || (norm_key.is_some() && p.api_key.as_deref() != norm_key)
+                        || p.api_key.as_deref() != norm_key
                 }
                 None => true,
             };
@@ -3332,5 +3343,50 @@ for line in sys.stdin:
             std::env::remove_var("PF_EMBED_RPC_TIMEOUT_MS");
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inject_default_db_and_model_preserves_cloud_api_key_when_provider_already_openai() {
+        let _g = crate::platform::env_test_lock();
+        let dir = make_temp_dir("cloud_embed_key_inject");
+        let keyring_path = dir.join("keyring.json");
+        fs::write(
+            &keyring_path,
+            r#"{"paperforge:embedding:default":"sk-test-cloud-embed-999"}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("paperforge.json"),
+            serde_json::to_string_pretty(&json!({
+                "schema_version": 2,
+                "vault_config": { "system_dir": ".paperforge" },
+                "vector_db_provider_type": "openai_sdk",
+                "local_embedding_enabled": false,
+                "vector_db_api_base": "http://127.0.0.1:9999/v1",
+                "vector_db_api_model": "text-embedding-3-small"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let old_kr = std::env::var_os("PAPERFORGE_TEST_KEYRING_FILE");
+        std::env::set_var("PAPERFORGE_TEST_KEYRING_FILE", &keyring_path);
+
+        let mut body = Map::new();
+        body.insert("provider".to_string(), Value::String("openai".to_string()));
+        let params = json!({ "vault": dir.to_string_lossy() });
+        let key = inject_default_db_and_model(&mut body, &params, true);
+
+        if let Some(v) = old_kr {
+            std::env::set_var("PAPERFORGE_TEST_KEYRING_FILE", v);
+        } else {
+            std::env::remove_var("PAPERFORGE_TEST_KEYRING_FILE");
+        }
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(key.as_deref(), Some("sk-test-cloud-embed-999"));
+        assert_eq!(
+            body.get("base_url").and_then(Value::as_str),
+            Some("http://127.0.0.1:9999/v1")
+        );
     }
 }
