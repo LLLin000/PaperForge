@@ -4751,12 +4751,11 @@ export default class PaperForgePlugin extends Plugin {
   }
 
   isOcrRunningForKey(key: string): boolean {
-    if (!key || this._ocrProgress?.key !== key) return false;
-    try {
-      return this.getClient().isOperationActive();
-    } catch {
-      return false;
-    }
+    if (!key) return false;
+    if (this._ocrRunning && this._ocrProgress?.key === key) return true;
+    return this.getActiveBackgroundTasks().some(
+      (t) => t.kind === "ocr" && t.key === key
+    );
   }
 
   private _emitStateChanged(

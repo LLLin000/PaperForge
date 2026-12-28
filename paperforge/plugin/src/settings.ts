@@ -7316,6 +7316,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   }
 
   _runOcrForKeys(keys: string[], opts?: { mode?: "run" | "redo" }): void {
+    if (process.env.PF_INCLUDE_GALLERY === "0") return;
     if (keys.length === 0) return;
     const runMode = opts?.mode ?? "redo";
     const report = this.plugin?._ocrUpgradesReport;

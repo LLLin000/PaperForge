@@ -171,6 +171,21 @@ def main() -> int:
             ],
         )
 
+        # Seed a legacy broken unindented Bases/pf-inbox.base to verify startup auto-heal in real Obsidian
+        (vault / "Bases").mkdir(parents=True, exist_ok=True)
+        (vault / "Bases" / "pf-inbox.base").write_text(
+            "# paperforge-managed: __pf_managed_inbox_v1__\n"
+            "filters:\n"
+            "and:\n"
+            '- file.inFolder("Resources/Literature")\n'
+            "views:\n"
+            "- type: paperforge-table\n"
+            'name: "pf-inbox"\n'
+            "order:\n"
+            "- title\n",
+            encoding="utf-8",
+        )
+
         # 3. Install REAL built plugin (`main.js`, `styles.css`, `manifest.json`) into `.obsidian/plugins/paperforge/`
         obs_dir = vault / ".obsidian"
         plugin_dest = obs_dir / "plugins" / "paperforge"
@@ -423,6 +438,75 @@ def main() -> int:
                 and th_col_map.get("title", 0) >= 100
                 and th_col_map.get("ocr_status", 0) >= 50,
                 f"keys={obs2.get('synced_keys')} md={obs2.get('md_files')} rows={obs2.get('rowCount')} thCols={obs2.get('thCols')} file={obs2.get('activeFile')}",
+            )
+
+            # ── OBS-2b: Broken pf-inbox.base Auto-Heal + Zero Base Activity Strip Overlap ──
+            healed_inbox_txt = (vault / "Bases" / "pf-inbox.base").read_text(encoding="utf-8")
+            obs2b = page.evaluate(
+                """async () => {
+                    const a = window.app;
+                    const pl = a.plugins.getPlugin("paperforge");
+
+                    // 1. Verify active OCR Base status strip sits in normal flow with ZERO overlap against search/view toolbar
+                    pl._ocrRunning = true;
+                    pl._ocrProgress = { current: 0, total: 1, key: "NEW00973", progressPct: 42 };
+                    a.workspace.trigger("paperforge:state-changed", { changedKeys: ["NEW00973"], progressOnly: true });
+                    await new Promise((r) => setTimeout(r, 250));
+
+                    const strip = document.querySelector("[data-pf-testid='base-activity-strip']");
+                    const stripText = (strip?.textContent || "").trim();
+                    const sr = strip ? strip.getBoundingClientRect() : null;
+                    const searchEl = document.querySelector(".pf-org-search-input");
+                    const segEl = document.querySelector(".pf-org-view-seg");
+                    const intersects = (r1, r2) => {
+                        if (!r1 || !r2 || r1.width <= 0 || r1.height <= 0 || r2.width <= 0 || r2.height <= 0) return false;
+                        return !(r1.right <= r2.left + 1 || r2.right <= r1.left + 1 || r1.bottom <= r2.top + 1 || r2.bottom <= r1.top + 1);
+                    };
+                    const overlapsSearch = intersects(sr, searchEl ? searchEl.getBoundingClientRect() : null);
+                    const overlapsSeg = intersects(sr, segEl ? segEl.getBoundingClientRect() : null);
+
+                    // 2. Verify clearing _ocrRunning hides the strip even if stale _ocrProgress.key remains
+                    pl._ocrRunning = false;
+                    a.workspace.trigger("paperforge:state-changed", { changedKeys: ["NEW00973"], progressOnly: true });
+                    await new Promise((r) => setTimeout(r, 250));
+                    const stripAfterIdle = Boolean(document.querySelector("[data-pf-testid='base-activity-strip']"));
+
+                    // 3. Open healed Bases/pf-inbox.base in real Obsidian and confirm zero Bases YAML parse error
+                    await a.workspace.openLinkText("Bases/pf-inbox.base", "", false);
+                    await new Promise((r) => setTimeout(r, 1000));
+                    const inboxErrEl = document.querySelector(".bases-error, .bases-parse-error");
+                    const inboxErrText = (inboxErrEl?.textContent || "").trim();
+                    const inboxHasBaseDom = Boolean(
+                        document.querySelector(".pf-base-root, .pf-base-wrap, .pf-base-table, .bases-view")
+                    );
+
+                    // Return to PaperForge Hub for subsequent checks
+                    a.commands.executeCommandById("paperforge:paperforge-open-literature-base");
+                    await new Promise((r) => setTimeout(r, 500));
+
+                    return {
+                        stripVisible: Boolean(strip && sr && sr.height > 0),
+                        stripText,
+                        overlapsSearch,
+                        overlapsSeg,
+                        stripAfterIdle,
+                        inboxErrText,
+                        inboxHasBaseDom,
+                    };
+                }"""
+            )
+            check(
+                "OBS-2b Broken pf-inbox.base auto-heals & opens cleanly + Base status pill has zero toolbar overlap & clears on idle",
+                '  - type: paperforge-table\n    name: "pf-inbox"' in healed_inbox_txt
+                and "# paperforge-managed: __pf_managed_inbox_v1__" in healed_inbox_txt
+                and obs2b.get("stripVisible") is True
+                and "42%" in str(obs2b.get("stripText") or "")
+                and obs2b.get("overlapsSearch") is False
+                and obs2b.get("overlapsSeg") is False
+                and obs2b.get("stripAfterIdle") is False
+                and obs2b.get("inboxErrText") == ""
+                and obs2b.get("inboxHasBaseDom") is True,
+                f"obs2b={obs2b}",
             )
 
             # ── OBS-3: Real Organizer CRUD inside Live Obsidian -> SQLite + Base Snapshot ──

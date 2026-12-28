@@ -1,30 +1,40 @@
+import * as fs from "node:fs";
+import * as path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { DEFAULT_SETTINGS } from "../src/constants";
 import { PaperForgeConfirmModal } from "../src/views/modals";
 import { PaperForgeFloatingOrb } from "../src/views/floating-orb";
 
 describe("v2.1.14-beta.5 key persistence, OCR progress, direct indexing & sidebar/orb sync", () => {
-  it("keeps translation and OCR config keys in DEFAULT_SETTINGS so saveSettings never strips them", () => {
-    const mustPersist = [
+  it("keeps 100% of settings-v21-layout persisted keys & configuredFlags in DEFAULT_SETTINGS so saveSettings never strips them across updates", () => {
+    const layoutPath = path.resolve(__dirname, "../src/settings-v21-layout.ts");
+    const src = fs.readFileSync(layoutPath, "utf-8");
+    const discovered = new Set<string>([
       "_trans_configured",
       "_paddleocr_configured",
       "_vector_db_configured",
       "_easyscholar_configured",
-      "trans_provider",
-      "trans_base_url",
-      "trans_model",
-      "trans_font_preset",
-      "trans_target_lang",
-      "ocr_provider",
-      "mineru_ocr_mode",
       "engine_download_consented",
+    ]);
+    const patterns = [
+      /persistConfigField\(\s*[^,]+,\s*"([a-zA-Z0-9_]+)"/g,
+      /writeSetting\(\s*[^,]+,\s*"([a-zA-Z0-9_]+)"/g,
+      /(?:configuredFlag|baseField|modelField):\s*"([a-zA-Z0-9_]+)"/g,
     ];
-    for (const key of mustPersist) {
-      expect(
-        Object.prototype.hasOwnProperty.call(DEFAULT_SETTINGS, key),
-        `DEFAULT_SETTINGS missing persisted key: ${key}`
-      ).toBe(true);
+    for (const re of patterns) {
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(src)) !== null) {
+        if (m[1]) discovered.add(m[1]);
+      }
     }
+    expect(discovered.size).toBeGreaterThanOrEqual(12);
+    const missing = [...discovered].filter(
+      (k) => !Object.prototype.hasOwnProperty.call(DEFAULT_SETTINGS, k)
+    );
+    expect(
+      missing,
+      `Keys written by Settings UI are missing from DEFAULT_SETTINGS (would be stripped on reload/update): ${missing.join(", ")}`
+    ).toEqual([]);
   });
 
   it("requestIndexRun runs directly without confirmation modal and submits explicit embed job when needs_ocr is 0", async () => {

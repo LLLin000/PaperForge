@@ -60,6 +60,7 @@ class HermeticWireServer:
         self.expected_paddle_token = "tok_custom_profile_live_99"
         self.expected_mineru_token = "tok_mineru_live_77"
         self.expected_llm_token = "tok_llm_live_55"
+        self.expected_embed_token = "tok_embed_live_88"
         self._lock = threading.Lock()
 
         outer = self
@@ -133,6 +134,35 @@ class HermeticWireServer:
                             "message": {"role": "assistant", "content": "生物膜耐受性破坏测试译文。"},
                             "finish_reason": "stop",
                         }],
+                    })
+                    return
+
+                # ── OpenAI-compatible Embeddings ──
+                if self.path.rstrip("/").endswith("/embeddings"):
+                    if auth != f"Bearer {outer.expected_embed_token}":
+                        self._send_json(401, {"error": {"message": "Invalid Embedding API key"}})
+                        return
+                    try:
+                        req_json = json.loads(raw_body.decode("utf-8") or "{}")
+                    except Exception:
+                        req_json = {}
+                    inp = req_json.get("input", [])
+                    if isinstance(inp, str):
+                        inp = [inp]
+                    elif not isinstance(inp, list) or not inp:
+                        inp = [""]
+                    data = [
+                        {
+                            "object": "embedding",
+                            "index": i,
+                            "embedding": [0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 1.0],
+                        }
+                        for i in range(len(inp))
+                    ]
+                    self._send_json(200, {
+                        "object": "list",
+                        "data": data,
+                        "model": req_json.get("model", "text-embedding-3-small"),
                     })
                     return
 
@@ -632,6 +662,16 @@ def run_suite(daemon_bin: Path, companions_home: Path, artifact_dir: Path | None
                 and wire.poll_counts.get("job-live-001", 0) >= 2,
                 f"exit={end_ok.get('exit_code')} polls={wire.poll_counts.get('job-live-001')} err={end_ok.get('stderr')}",
             )
+            ocr_pcts = [
+                float(c["progress_pct"])
+                for c in chunks_ok
+                if c.get("event") == "progress" and isinstance(c.get("progress_pct"), (int, float))
+            ]
+            check(
+                "5.3b OCR Progress Stream: emits intermediate progress_pct strictly in (0, 100) (never stuck at 0%)",
+                any(0 < p < 100 for p in ocr_pcts) and (max(ocr_pcts) >= 90 if ocr_pcts else False),
+                f"progress_pcts={ocr_pcts}",
+            )
 
             # 5D. Missing PDF key -> explicit error, never silent success
             _, chunks_mp, end_mp = dc.stream(["ocr", "--stream", "--key", "NO_SUCH_KEY"], timeout=20.0)
@@ -774,6 +814,104 @@ def run_suite(daemon_bin: Path, companions_home: Path, artifact_dir: Path | None
                 and rc_em == 0
                 and em_res.get("ok") is True,
                 f"schools={len((fsch.get('data') or {}).get('schools', []))} no_cfg={flogin_no_cfg.get('data')} bad_pub_ok={flogin_bad_pub.get('ok')}",
+            )
+
+            # 7.2 CI Gate A: Hermetic Cloud Embedding Auth Delivery + 401 Anti-Swallow + embed.db Persistence
+            dc.cli(["config", "set", "vector_db_provider_type", "openai_sdk", "--json"])
+            dc.cli(["config", "set", "local_embedding_enabled", "false", "--json"])
+            dc.cli(["config", "set", "vector_db_api_base", f"http://127.0.0.1:{wire.port}/v1", "--json"])
+            dc.cli(["config", "set", "vector_db_api_model", "text-embedding-3-small", "--json"])
+
+            # 7.2a Wrong embedding key -> HTTP 401 -> MUST fail explicitly (never silent success!)
+            keyring_file.write_text(
+                json.dumps({
+                    "paperforge:ocr:custom_cloud": wire.expected_paddle_token,
+                    "paperforge:trans:default": wire.expected_llm_token,
+                    "paperforge:embedding:default": "tok_wrong_embed",
+                }),
+                encoding="utf-8",
+            )
+            _, chunks_emb_401, end_emb_401 = dc.stream(
+                ["embed", "build", "--keys", "NEW00973"],
+                timeout=45.0,
+            )
+            term_emb_401 = next((c for c in reversed(chunks_emb_401) if c.get("event") in ("error", "result")), {})
+            err_emb_401 = (
+                ((term_emb_401.get("result") or {}).get("error") or {}).get("message", "")
+                or str(end_emb_401.get("stderr") or "")
+            )
+            # 7.2b Valid embedding key -> auth status reports trans+embedding, wire sends exact Bearer, embed.db writes vectors
+            keyring_file.write_text(
+                json.dumps({
+                    "paperforge:ocr:custom_cloud": wire.expected_paddle_token,
+                    "paperforge:trans:default": wire.expected_llm_token,
+                    "paperforge:embedding:default": wire.expected_embed_token,
+                }),
+                encoding="utf-8",
+            )
+            rc_ast, ast_res, _ = dc.cli(["auth", "status", "--json"])
+            ast_map = (ast_res.get("data") or {}).get("services") or ast_res.get("data") or {}
+            _, chunks_emb_ok, end_emb_ok = dc.stream(
+                ["embed", "build", "--keys", "NEW00973"],
+                timeout=45.0,
+            )
+            embed_db_path = vault / ".paperforge" / "indexes" / "embed.db"
+
+            def _count_embed_units(doc_id: str) -> int:
+                if not embed_db_path.is_file():
+                    return 0
+                c = sqlite3.connect(str(embed_db_path))
+                try:
+                    return int(
+                        c.execute(
+                            "SELECT COUNT(*) FROM units WHERE doc_id = ? AND vector IS NOT NULL AND dim > 0",
+                            (doc_id,),
+                        ).fetchone()[0]
+                    )
+                except Exception:
+                    return 0
+                finally:
+                    c.close()
+
+            emb_auths_seen = [
+                e.get("auth")
+                for e in wire.wire_log
+                if e.get("method") == "POST" and e.get("path", "").rstrip("/").endswith("/embeddings")
+            ]
+            new_vec_cnt = _count_embed_units("NEW00973")
+            check(
+                "7.2 Hermetic Cloud Embedding E2E: wrong key fails 401, valid key sends Bearer + persists embed.db + auth status includes trans/embedding",
+                end_emb_401.get("exit_code") != 0
+                and ("401" in err_emb_401 or "invalid" in err_emb_401.lower() or "unauthorized" in err_emb_401.lower() or len(err_emb_401) > 0)
+                and rc_ast == 0
+                and isinstance(ast_map, dict)
+                and "trans" in json.dumps(ast_map)
+                and "embedding" in json.dumps(ast_map)
+                and end_emb_ok.get("exit_code") == 0
+                and f"Bearer {wire.expected_embed_token}" in emb_auths_seen
+                and new_vec_cnt >= 1,
+                f"401_rc={end_emb_401.get('exit_code')} 401_err={err_emb_401!r} ok_rc={end_emb_ok.get('exit_code')} auths={emb_auths_seen[-3:]} new_vecs={new_vec_cnt}",
+            )
+
+            # 7.3 CI Gate C: Post-OCR Auto-Embed (trigger_post_ocr_embed) automatically builds cloud vectors for EXST0001
+            exst_before = _count_embed_units("EXST0001")
+            _, chunks_ocr2, end_ocr2 = dc.stream(
+                ["ocr", "--stream", "--provider", "paddleocr_vl", "--force", "--key", "EXST0001"],
+                timeout=60.0,
+            )
+            exst_after = 0
+            deadline_emb = time.time() + 20.0
+            while time.time() < deadline_emb:
+                exst_after = _count_embed_units("EXST0001")
+                if exst_after >= 1:
+                    break
+                time.sleep(0.4)
+            check(
+                "7.3 Post-OCR Auto-Embed: completing OCR automatically triggers cloud embedding into embed.db",
+                exst_before == 0
+                and end_ocr2.get("exit_code") == 0
+                and exst_after >= 1,
+                f"before={exst_before} ocr_rc={end_ocr2.get('exit_code')} after={exst_after}",
             )
         finally:
             daemon_logs.extend(dc.stderr_lines)

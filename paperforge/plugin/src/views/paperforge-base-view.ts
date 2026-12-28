@@ -6518,9 +6518,26 @@ export class PaperForgeBasesView extends RuntimeBasesView {
   private _renderActivityStrip(rawFlatItems: RenderItem[]): void {
     const slot = this._activitySlotEl;
     if (!slot) return;
+    const activeTasks =
+      (
+        this.plugin as unknown as {
+          getActiveBackgroundTasks?: () => Array<{
+            kind?: string;
+            current?: number;
+            total?: number;
+            progressPct?: number;
+          }>;
+        }
+      ).getActiveBackgroundTasks?.() ?? [];
+    const activeOcrTask = activeTasks.find(
+      (tk) => tk.kind === "ocr" || tk.kind === "index"
+    );
     const activeProg = this.plugin._ocrProgress;
     const isRunningAny =
-      Boolean(activeProg && activeProg.key) ||
+      Boolean(activeOcrTask) ||
+      Boolean(
+        (this.plugin as unknown as { _ocrRunning?: boolean })._ocrRunning
+      ) ||
       rawFlatItems.some((it) =>
         this.plugin.isOcrRunningForKey(it.row.zotero_key)
       );
@@ -6531,13 +6548,32 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       this._activityStripTextEl = null;
       return;
     }
-    const countText =
-      activeProg && activeProg.total > 0
-        ? ` ${activeProg.current} / ${activeProg.total}`
-        : "";
+    const cur = activeOcrTask?.current ?? activeProg?.current ?? 0;
+    const tot = activeOcrTask?.total ?? activeProg?.total ?? 0;
+    const pctVal =
+      typeof activeOcrTask?.progressPct === "number" &&
+      Number.isFinite(activeOcrTask.progressPct)
+        ? Math.max(0, Math.min(100, Math.round(activeOcrTask.progressPct)))
+        : typeof (activeProg as { progressPct?: number } | undefined)
+              ?.progressPct === "number" &&
+            Number.isFinite(
+              (activeProg as { progressPct?: number }).progressPct
+            )
+          ? Math.max(
+              0,
+              Math.min(
+                100,
+                Math.round(
+                  (activeProg as { progressPct?: number }).progressPct!
+                )
+              )
+            )
+          : null;
+    const countPart = tot > 0 ? ` ${cur}/${tot}` : "";
+    const pctPart = pctVal !== null ? ` · ${pctVal}%` : "";
     const nextText = t("base_parsing_progress").replace(
       "{progress}",
-      countText
+      `${countPart}${pctPart}`
     );
     if (this._activityStripTextEl && slot.contains(this._activityStripTextEl)) {
       if (this._activityStripTextEl.textContent !== nextText) {
@@ -6548,6 +6584,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     slot.textContent = "";
     const strip = mkEl(slot, "div", {
       cls: "pf-base-activity-strip pf-tnum",
+      attr: { "data-pf-testid": "base-activity-strip" },
     });
     const iconHost = mkEl(strip, "span", { cls: "pf-base-activity-icon" });
     setPfIcon(iconHost, "refresh-cw", 13);

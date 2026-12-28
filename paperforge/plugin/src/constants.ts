@@ -168,6 +168,9 @@ export interface PaperForgeSettings {
   trans_model?: string;
   trans_font_preset?: string;
   trans_target_lang?: string;
+  trans_default_view?: string;
+  fetch_default_collection?: string;
+  fetch_unpaywall_email?: string;
   pdf_dark_mode_default?: boolean;
   pdf_default_highlight_color?: string;
   engine_download_consented?: boolean;
@@ -236,6 +239,9 @@ export const DEFAULT_SETTINGS: PaperForgeSettings = {
   trans_model: "",
   trans_font_preset: "medium_serif",
   trans_target_lang: "zh",
+  trans_default_view: "original",
+  fetch_default_collection: "",
+  fetch_unpaywall_email: "",
   pdf_dark_mode_default: false,
   pdf_default_highlight_color: "yellow",
   engine_download_consented: false,

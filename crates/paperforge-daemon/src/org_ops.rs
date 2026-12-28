@@ -1104,7 +1104,12 @@ pub fn ensure_managed_inbox_base(
     }
     let inbox_path = vault.join(rel);
     if inbox_path.exists() {
-        return Ok(false);
+        let broken_unindented = fs::read_to_string(&inbox_path)
+            .ok()
+            .is_some_and(|s| crate::sync_ops::is_broken_unindented_base_yaml(&s));
+        if !broken_unindented {
+            return Ok(false);
+        }
     }
     let clean_filter = lit_dir_rel
         .trim()

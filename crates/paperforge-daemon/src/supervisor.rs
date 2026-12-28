@@ -761,6 +761,7 @@ impl NativeControlDaemon {
             }
         }
 
+        let _ = crate::sync_ops::heal_broken_paperforge_bases_in_vault(vault);
         let (ws_map, ocr_counts) = Self::query_bounded_sqlite(vault);
         let (out_entry, prev_seq) = {
             let mut g = self.inner.lock_recover();

@@ -542,41 +542,31 @@ pub(crate) fn resolve_lit_dir_rel(vault: &Path) -> String {
 
 /// Create `<vault>/<base_dir>/PaperForge Hub.base` (default `<vault>/Bases/PaperForge Hub.base`)
 /// with the canonical Obsidian Bases YAML schema ONLY if it does not already exist.
-/// Atomic write; never overwrites user customizations.
-pub(crate) fn ensure_literature_hub_base(vault: &Path, lit_dir_rel: &str) -> Result<bool, String> {
-    let base_dir = load_canonical_config(vault)
-        .ok()
-        .and_then(|cfg| {
-            resolve_vault_paths(vault, &cfg.doc)
-                .get("bases")
-                .and_then(Value::as_str)
-                .map(PathBuf::from)
-        })
-        .unwrap_or_else(|| vault.join("Bases"));
-    let hub_path = base_dir.join("PaperForge Hub.base");
-    if hub_path.exists() {
-        let broken_unindented = fs::read_to_string(&hub_path)
-            .ok()
-            .is_some_and(|s| s.contains("\n- type: paperforge-table\nname: "));
-        if !broken_unindented {
-            return Ok(false);
+pub(crate) fn is_broken_unindented_base_yaml(text: &str) -> bool {
+    text.contains("\n- type: paperforge-table\nname: ")
+        || text.contains("\r\n- type: paperforge-table\r\nname: ")
+}
+
+fn build_canonical_base_yaml(
+    header_comments: &[String],
+    folder_filter: &str,
+    view_name: &str,
+) -> String {
+    let mut lines: Vec<String> = Vec::with_capacity(64);
+    if header_comments.is_empty() {
+        lines.push("# paperforge-base-schema: 2".to_string());
+    } else {
+        for c in header_comments {
+            lines.push(c.clone());
         }
     }
-    fs::create_dir_all(&base_dir)
-        .map_err(|e| format!("Failed to create bases directory: {e}"))?;
-    let clean_filter = lit_dir_rel
-        .replace(['\r', '\n'], "")
-        .trim()
-        .replace('\\', "/")
-        .trim_matches('/')
-        .replace('"', "\\\"");
-    let folder_filter = if clean_filter.is_empty() {
-        "Resources/Literature".to_string()
+    let clean_view = view_name.replace(['\r', '\n'], "").replace('"', "\\\"");
+    let effective_view = if clean_view.trim().is_empty() {
+        "文献库".to_string()
     } else {
-        clean_filter
+        clean_view
     };
-    let content = [
-        "# paperforge-base-schema: 2".to_string(),
+    lines.extend([
         "filters:".to_string(),
         "  and:".to_string(),
         format!("    - file.inFolder(\"{folder_filter}\")"),
@@ -614,9 +604,9 @@ pub(crate) fn ensure_literature_hub_base(vault: &Path, lit_dir_rel: &str) -> Res
         "  pdf_path:".to_string(),
         "    displayName: \"PDF 路径\"".to_string(),
         "views:".to_string(),
-        "  # PAPERFORGE_VIEW: 文献库".to_string(),
+        format!("  # PAPERFORGE_VIEW: {effective_view}"),
         "  - type: paperforge-table".to_string(),
-        "    name: \"文献库\"".to_string(),
+        format!("    name: \"{effective_view}\""),
         "    order:".to_string(),
         "      - title".to_string(),
         "      - first_author".to_string(),
@@ -627,8 +617,126 @@ pub(crate) fn ensure_literature_hub_base(vault: &Path, lit_dir_rel: &str) -> Res
         "      - domain".to_string(),
         "      - ocr_status".to_string(),
         String::new(),
-    ]
-    .join("\n");
+    ]);
+    lines.join("\n")
+}
+
+/// Auto-heal any existing `.base` file in `<vault>/Bases/` that was generated with
+/// the broken unindented YAML from earlier Rust line-continuation builds (such as
+/// `Bases/pf-inbox.base`, `Bases/PaperForge Hub.base`, or `Bases/Literature Hub.base`).
+/// Never creates new files and never touches healthy or user-authored `.base` files.
+pub(crate) fn heal_broken_paperforge_bases_in_vault(vault: &Path) -> usize {
+    let base_dir = load_canonical_config(vault)
+        .ok()
+        .and_then(|cfg| {
+            resolve_vault_paths(vault, &cfg.doc)
+                .get("bases")
+                .and_then(Value::as_str)
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| vault.join("Bases"));
+    let Ok(entries) = fs::read_dir(&base_dir) else {
+        return 0;
+    };
+    let mut healed = 0usize;
+    for ent in entries.flatten() {
+        let p = ent.path();
+        if !p.is_file() {
+            continue;
+        }
+        let is_base = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("base"));
+        if !is_base {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&p) else {
+            continue;
+        };
+        if !is_broken_unindented_base_yaml(&raw) {
+            continue;
+        }
+        let mut headers: Vec<String> = Vec::new();
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('#') {
+                headers.push(trimmed.to_string());
+            } else if !trimmed.is_empty() {
+                break;
+            }
+        }
+        let mut folder_filter = "Resources/Literature".to_string();
+        let mut view_name = String::new();
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("- file.inFolder(\"") {
+                if let Some(end) = rest.find("\")") {
+                    let f = rest[..end].trim();
+                    if !f.is_empty() {
+                        folder_filter = f.to_string();
+                    }
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("name: \"") {
+                if let Some(end) = rest.rfind('"') {
+                    let n = rest[..end].trim();
+                    if !n.is_empty() {
+                        view_name = n.to_string();
+                    }
+                }
+            }
+        }
+        if view_name.is_empty() {
+            view_name = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty() && *s != "PaperForge Hub" && *s != "Literature Hub")
+                .unwrap_or("文献库")
+                .to_string();
+        }
+        let fixed = build_canonical_base_yaml(&headers, &folder_filter, &view_name);
+        if atomic_write_bytes(&p, fixed.as_bytes()).is_ok() {
+            healed += 1;
+        }
+    }
+    healed
+}
+
+/// Atomic write; never overwrites user customizations.
+pub(crate) fn ensure_literature_hub_base(vault: &Path, lit_dir_rel: &str) -> Result<bool, String> {
+    let _ = heal_broken_paperforge_bases_in_vault(vault);
+    let base_dir = load_canonical_config(vault)
+        .ok()
+        .and_then(|cfg| {
+            resolve_vault_paths(vault, &cfg.doc)
+                .get("bases")
+                .and_then(Value::as_str)
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| vault.join("Bases"));
+    let hub_path = base_dir.join("PaperForge Hub.base");
+    if hub_path.exists() {
+        let broken_unindented = fs::read_to_string(&hub_path)
+            .ok()
+            .is_some_and(|s| is_broken_unindented_base_yaml(&s));
+        if !broken_unindented {
+            return Ok(false);
+        }
+    }
+    fs::create_dir_all(&base_dir)
+        .map_err(|e| format!("Failed to create bases directory: {e}"))?;
+    let clean_filter = lit_dir_rel
+        .replace(['\r', '\n'], "")
+        .trim()
+        .replace('\\', "/")
+        .trim_matches('/')
+        .replace('"', "\\\"");
+    let folder_filter = if clean_filter.is_empty() {
+        "Resources/Literature".to_string()
+    } else {
+        clean_filter
+    };
+    let content = build_canonical_base_yaml(&[], &folder_filter, "文献库");
     atomic_write_bytes(&hub_path, content.as_bytes())
         .map_err(|e| format!("Failed to write PaperForge Hub.base: {e}"))?;
     Ok(true)
@@ -3129,6 +3237,56 @@ mod tests {
             )
             .expect("newly added Zotero paper must be in paperforge.db");
         assert_eq!(title2, "Newly Added Zotero Paper");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_heal_broken_paperforge_bases_in_vault_repairs_legacy_pf_inbox_and_preserves_healthy() {
+        let root = std::env::temp_dir().join(format!(
+            "pf_heal_base_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let bases = root.join("Bases");
+        fs::create_dir_all(&bases).unwrap();
+
+        let broken_inbox = bases.join("pf-inbox.base");
+        fs::write(
+            &broken_inbox,
+            "# paperforge-managed: __pf_managed_inbox_v1__\nfilters:\nand:\n- file.inFolder(\"Resources/Literature\")\nviews:\n- type: paperforge-table\nname: \"pf-inbox\"\norder:\n- title\n",
+        )
+        .unwrap();
+
+        let healthy_user = bases.join("custom-user.base");
+        let healthy_src = "views:\n  - type: table\n    name: \"My Reading List\"\n";
+        fs::write(&healthy_user, healthy_src).unwrap();
+
+        let healed = heal_broken_paperforge_bases_in_vault(&root);
+        assert_eq!(healed, 1, "exactly one broken PaperForge .base should be healed");
+
+        let fixed = fs::read_to_string(&broken_inbox).unwrap();
+        assert!(
+            fixed.starts_with("# paperforge-managed: __pf_managed_inbox_v1__\n"),
+            "must preserve managed header comment: {fixed}"
+        );
+        assert!(
+            fixed.contains("  - type: paperforge-table\n    name: \"pf-inbox\"\n"),
+            "must indent view block properly for Obsidian Bases parser: {fixed}"
+        );
+        assert!(
+            !is_broken_unindented_base_yaml(&fixed),
+            "repaired file must no longer trigger broken detector"
+        );
+        assert_eq!(
+            fs::read_to_string(&healthy_user).unwrap(),
+            healthy_src,
+            "healthy user .base file must remain untouched"
+        );
+        // Idempotent second pass
+        assert_eq!(heal_broken_paperforge_bases_in_vault(&root), 0);
 
         let _ = fs::remove_dir_all(&root);
     }
