@@ -280,8 +280,9 @@ def main() -> int:
             page.on("pageerror", lambda e: page_errors.append(str(e)))
 
             # If Obsidian shows the first-time "Trust author and enable plugins" modal, click Trust or enable cleanly
-            for _ in range(12):
-                state = page.evaluate(
+            boot_state: dict[str, Any] = {}
+            for _ in range(30):
+                boot_state = page.evaluate(
                     """async () => {
                         const a = window.app;
                         // Dismiss trust modal if present
@@ -292,24 +293,35 @@ def main() -> int:
                                 b.click();
                             }
                         }
-                        if (!a.plugins.enabledPlugins.has("paperforge")) {
+                        if (!a.plugins.getPlugin("paperforge")) {
                             try {
-                                await a.plugins.setEnable(true);
-                                await a.plugins.enablePluginAndSave("paperforge");
+                                if (typeof a.plugins.loadManifests === "function" && !a.plugins.manifests?.paperforge) {
+                                    await a.plugins.loadManifests();
+                                }
+                                if (typeof a.plugins.setEnable === "function") {
+                                    await a.plugins.setEnable(true);
+                                }
+                                if (!a.plugins.enabledPlugins.has("paperforge")) {
+                                    await a.plugins.enablePluginAndSave("paperforge");
+                                } else if (typeof a.plugins.loadPlugin === "function") {
+                                    await a.plugins.loadPlugin("paperforge");
+                                }
                             } catch (e) {}
                         }
                         const pl = a.plugins.getPlugin("paperforge");
                         return {
-                            obsidian_version: window.electron?.remote?.app?.getVersion?.() || document.title,
                             enabled: a.plugins.enabledPlugins.has("paperforge"),
+                            has_manifest: Boolean(a.plugins.manifests?.paperforge),
                             has_plugin: Boolean(pl),
                             has_client: Boolean(pl && typeof pl.getClient === "function"),
                         };
                     }"""
                 )
-                if state.get("enabled") and state.get("has_plugin") and state.get("has_client"):
+                if boot_state.get("enabled") and boot_state.get("has_plugin") and boot_state.get("has_client"):
                     break
                 time.sleep(1.0)
+            if not (boot_state.get("enabled") and boot_state.get("has_plugin") and boot_state.get("has_client")):
+                raise RuntimeError(f"PaperForge plugin did not become ready in Obsidian within 30s: {boot_state}")
 
             # Give startup checks (including upgrade check) 2s to settle so we catch any false modal
             time.sleep(2.0)
