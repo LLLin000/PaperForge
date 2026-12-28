@@ -1033,6 +1033,31 @@ html, body, #app {{ margin: 0; padding: 0; width: 100vw; height: 100vh; overflow
                     f"SBS ratio={st['ratio']}: Left={st['L']} vs Right={st['R']} (fracDiff={st['fracDiff']})",
                 )
 
+            # 3b. Side-by-side 210% Zoom Sync: right Chinese PDF MUST scale 1:1 beyond pane width and stay page-locked
+            sbs_zoom = page.evaluate("""async () => {
+              const v = window.__PF_VIEW__;
+              const leftS = document.querySelector('.pf-pdf-scroll');
+              const rightS = document.querySelector('.pf-trans-sbs-scroll');
+              const leftP1 = leftS.querySelector('.pf-pdf-page[data-page-number="1"]');
+              const rightP1 = rightS.querySelector('.pf-trans-sbs-page-wrap[data-page-number="1"]');
+              const wBefore = rightP1 ? Math.round(rightP1.getBoundingClientRect().width) : 0;
+              v._setScaleAnchored(2.1, undefined, undefined, false);
+              await new Promise(r => setTimeout(r, 220));
+              const lw = leftP1 ? Math.round(leftP1.getBoundingClientRect().width) : 0;
+              const rw = rightP1 ? Math.round(rightP1.getBoundingClientRect().width) : 0;
+              const paneW = rightS ? rightS.clientWidth : 0;
+              const topDiff = Math.abs((leftS.scrollTop / Math.max(1, leftS.scrollHeight)) - (rightS.scrollTop / Math.max(1, rightS.scrollHeight)));
+              return { wBefore, lw, rw, paneW, topDiff: +topDiff.toFixed(3) };
+            }""")
+            print("  Side-by-side 210% zoom:", json.dumps(sbs_zoom))
+            check(
+                sbs_zoom["rw"] > sbs_zoom["wBefore"] + 200
+                and sbs_zoom["rw"] > sbs_zoom["paneW"]
+                and abs(sbs_zoom["lw"] - sbs_zoom["rw"]) <= 6
+                and sbs_zoom["topDiff"] <= 0.06,
+                f"SBS 210% zoom scales Chinese PDF 1:1 beyond pane width with zero slide drift ({sbs_zoom})",
+            )
+
             # ─────────────────────────────────────────────────────────────
             # SUITE 4: Dark / Sepia / Paper Multi-Page Real Pixel Luminance
             # ─────────────────────────────────────────────────────────────

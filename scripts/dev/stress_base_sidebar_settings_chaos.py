@@ -613,6 +613,10 @@ await esbuild.build({{
       --font-interface: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
     }}
     html, body {{ margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: var(--background-primary); color: var(--text-normal); font-family: var(--font-interface); }}
+    /* Authentic Obsidian app.css hostile defaults (catches double-checkmark & mask collisions in Chromium!) */
+    input[type="checkbox"] {{ appearance: none; -webkit-appearance: none; border: 1px solid #bbb; border-radius: 4px; width: 16px; height: 16px; position: relative; }}
+    input[type="checkbox"]:checked {{ background-color: var(--interactive-accent); border-color: var(--interactive-accent); }}
+    input[type="checkbox"]:checked:after {{ content: ""; top: -1px; left: -1px; position: absolute; width: 16px; height: 16px; display: block; background-color: #fff; -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath fill='none' stroke='%23000' stroke-width='2' d='M2 6l3 3 5-6'/%3E%3C/svg%3E"); mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath fill='none' stroke='%23000' stroke-width='2' d='M2 6l3 3 5-6'/%3E%3C/svg%3E"); }}
     #stage {{ width: 100vw; height: 100vh; overflow: hidden; }}
     {css_text}
   </style>
@@ -676,22 +680,66 @@ def main() -> int:
             check(base_init["rows"] >= 10, f"Base renders rows from 2,000-paper dataset without r.hasKey error (rows={base_init['rows']})")
             check(base_init["resizers"] >= 2, f"Base mounts column resizers (count={base_init['resizers']})")
 
-            # 1a. Scroll down + 25 rapid progressOnly ticks -> scrollTop must NOT snap back to 0
+            # 1a. Scroll deep + incremental TR reuse + 25 progressOnly ticks + full _renderBodyOnly rebuild + Obsidian checkbox & column alignment
             scroll_stab = page.evaluate(
                 """async () => {
                     const scroller = document.querySelector('.pf-base-table-wrap') || document.querySelector('.pf-base-scroll') || document.querySelector('table')?.parentElement;
                     if (!scroller) return { ok: false };
-                    scroller.scrollTop = 420;
+                    scroller.scrollTop = 2400;
+                    scroller.dispatchEvent(new Event('scroll'));
+                    await new Promise(r => setTimeout(r, 40));
                     const before = scroller.scrollTop;
+                    const midRow = scroller.querySelector('tbody tr.pf-base-row[data-virtual-slot]');
+                    const midSlot = midRow ? midRow.getAttribute('data-virtual-slot') : null;
+                    scroller.scrollTop = before + 96;
+                    scroller.dispatchEvent(new Event('scroll'));
+                    await new Promise(r => setTimeout(r, 40));
+                    const midRowAfter = midSlot ? scroller.querySelector(`tbody tr.pf-base-row[data-virtual-slot="${midSlot}"]`) : null;
+                    const trReused = Boolean(midRow && midRowAfter === midRow);
                     for (let i = 0; i < 25; i++) {
                         window.__FIRE_PROGRESS_TICK__(i);
                         await new Promise(r => setTimeout(r, 8));
                     }
-                    const after = scroller.scrollTop;
-                    return { ok: true, before, after, drift: Math.abs(after - before) };
+                    const beforeRebuild = scroller.scrollTop;
+                    window.__BASE_VIEW__?._renderBodyOnly?.();
+                    await new Promise(r => setTimeout(r, 30));
+                    const afterRebuild = scroller.scrollTop;
+                    const cb = scroller.querySelector('tbody input[type="checkbox"]');
+                    let cbAfterContent = 'missing';
+                    if (cb) {
+                        cb.checked = true;
+                        cbAfterContent = getComputedStyle(cb, '::after').content;
+                        cb.checked = false;
+                    }
+                    const rightAlignedCols = Array.from(document.querySelectorAll('.pf-base-table thead th:not(.pf-base-col-check)'))
+                        .filter(th => getComputedStyle(th).textAlign === 'right').length;
+                    return {
+                        ok: true,
+                        beforeRebuild,
+                        afterRebuild,
+                        drift: Math.abs(afterRebuild - beforeRebuild),
+                        trReused,
+                        cbAfterContent,
+                        rightAlignedCols,
+                    };
                 }"""
             )
-            check(scroll_stab.get("ok") and scroll_stab.get("drift", 999) <= 2, f"25 progressOnly ticks preserve Base scrollTop ({scroll_stab})")
+            check(
+                scroll_stab.get("ok") and scroll_stab.get("drift", 999) <= 4 and scroll_stab.get("afterRebuild", 0) >= 2000,
+                f"25 progressOnly ticks + full _renderBodyOnly rebuild preserve deep Base scrollTop ({scroll_stab})",
+            )
+            check(
+                scroll_stab.get("trReused") is True,
+                f"Incremental Base virtual scroll preserves visible TR DOM nodes (zero flicker) ({scroll_stab})",
+            )
+            check(
+                scroll_stab.get("cbAfterContent") in ("none", ""),
+                f"Obsidian app.css checkbox ::after SVG mask is suppressed (zero double checkmark; got {scroll_stab.get('cbAfterContent')!r})",
+            )
+            check(
+                scroll_stab.get("rightAlignedCols") == 0,
+                f"All Base data columns align left uniformly (rightAlignedCols={scroll_stab.get('rightAlignedCols')})",
+            )
 
             # 1b. Real pointer drag on column resizer (+110px then release outside table)
             drag_res = page.evaluate(

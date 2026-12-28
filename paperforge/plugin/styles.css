@@ -11569,8 +11569,6 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
 .pf-base-view-root .pf-base-col-check input[type="checkbox"],
 .pf-base-view-root .pf-base-cell-check input[type="checkbox"],
 .pf-base-view-root .pf-card-top-left input[type="checkbox"] {
-  appearance: none;
-  -webkit-appearance: none;
   position: relative;
   display: inline-flex;
   align-items: center;
@@ -11581,81 +11579,7 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
   min-height: 15px;
   margin: 0;
   padding: 0;
-  border-radius: 4px;
-  border: 1.5px solid var(--pf-border-strong);
-  background: var(--pf-surface);
-  background-image: none;
-  box-shadow: none;
-  filter: none;
-  cursor: pointer;
   vertical-align: middle;
-  transition:
-    background-color var(--pf-motion-micro, 100ms ease),
-    border-color var(--pf-motion-micro, 100ms ease);
-}
-
-.pf-base-view-root .pf-base-col-check input[type="checkbox"]::before,
-.pf-base-view-root .pf-base-cell-check input[type="checkbox"]::before,
-.pf-base-view-root .pf-card-top-left input[type="checkbox"]::before {
-  content: none;
-  display: none;
-}
-
-.pf-base-view-root .pf-base-col-check input[type="checkbox"]:checked,
-.pf-base-view-root .pf-base-cell-check input[type="checkbox"]:checked,
-.pf-base-view-root .pf-card-top-left input[type="checkbox"]:checked,
-.pf-base-view-root .pf-base-col-check input[type="checkbox"]:indeterminate,
-.pf-base-view-root .pf-base-cell-check input[type="checkbox"]:indeterminate {
-  background: var(--pf-accent);
-  background-color: var(--pf-accent);
-  background-image: none;
-  border-color: var(--pf-accent);
-  box-shadow: none;
-}
-
-.pf-base-view-root .pf-base-col-check input[type="checkbox"]:checked::after,
-.pf-base-view-root .pf-base-cell-check input[type="checkbox"]:checked::after,
-.pf-base-view-root .pf-card-top-left input[type="checkbox"]:checked::after {
-  content: "";
-  position: absolute;
-  inset: auto;
-  top: 50%;
-  left: 50%;
-  width: 4px;
-  height: 8px;
-  margin: 0;
-  padding: 0;
-  border: 0;
-  border-right: 2px solid var(--pf-accent-fg);
-  border-bottom: 2px solid var(--pf-accent-fg);
-  border-radius: 0;
-  background: transparent;
-  background-color: transparent;
-  background-image: none;
-  -webkit-mask-image: none;
-  mask-image: none;
-  transform: translate(-50%, -62%) rotate(42deg);
-}
-
-.pf-base-view-root
-  .pf-base-col-check
-  input[type="checkbox"]:indeterminate::after {
-  content: "";
-  position: absolute;
-  inset: auto;
-  top: 50%;
-  left: 50%;
-  width: 7px;
-  height: 2px;
-  margin: 0;
-  padding: 0;
-  border: 0;
-  border-radius: 1px;
-  background: var(--pf-accent-fg);
-  background-image: none;
-  -webkit-mask-image: none;
-  mask-image: none;
-  transform: translate(-50%, -50%);
 }
 
 .pf-base-title-cell {
@@ -18994,7 +18918,7 @@ body.theme-dark.pf-theme-obsidian,
   width: 16px;
   height: 16px;
   margin: 0;
-  border-radius: 4.5px;
+  border-radius: 4px;
   border: 1.5px solid var(--pf-border-strong);
   background: var(--pf-surface);
   box-shadow: var(--pf-well-inset);
@@ -19005,6 +18929,54 @@ body.theme-dark.pf-theme-obsidian,
     background-color 140ms var(--pf-ease-out),
     border-color 140ms var(--pf-ease-out),
     transform 160ms var(--pf-ease-overshoot);
+}
+
+:is(
+    .pf-base-view-root.pf-base-view-root,
+    .paperforge-status-panel.paperforge-status-panel,
+    .paperforge-modal.paperforge-modal,
+    .pf-control-center.pf-control-center,
+    .pf-setup-journey.pf-setup-journey
+  )
+  input[type="checkbox"]:not(.pf-switch.pf-switch):not(
+    .pf-kit-switch-input.pf-kit-switch-input
+  )::before,
+:is(
+    .pf-base-view-root.pf-base-view-root,
+    .paperforge-status-panel.paperforge-status-panel,
+    .paperforge-modal.paperforge-modal,
+    .pf-control-center.pf-control-center,
+    .pf-setup-journey.pf-setup-journey
+  )
+  input[type="checkbox"]:not(.pf-switch.pf-switch):not(
+    .pf-kit-switch-input.pf-kit-switch-input
+  )::after,
+:is(
+    .pf-base-view-root.pf-base-view-root,
+    .paperforge-status-panel.paperforge-status-panel,
+    .paperforge-modal.paperforge-modal,
+    .pf-control-center.pf-control-center,
+    .pf-setup-journey.pf-setup-journey
+  )
+  input[type="checkbox"]:not(.pf-switch.pf-switch):not(
+    .pf-kit-switch-input.pf-kit-switch-input
+  ):checked::after,
+:is(
+    .pf-base-view-root.pf-base-view-root,
+    .paperforge-status-panel.paperforge-status-panel,
+    .paperforge-modal.paperforge-modal,
+    .pf-control-center.pf-control-center,
+    .pf-setup-journey.pf-setup-journey
+  )
+  input[type="checkbox"]:not(.pf-switch.pf-switch):not(
+    .pf-kit-switch-input.pf-kit-switch-input
+  ):indeterminate::after {
+  content: none;
+  display: none;
+  background: none;
+  background-image: none;
+  -webkit-mask-image: none;
+  mask-image: none;
 }
 
 :is(
@@ -26950,6 +26922,7 @@ body.theme-dark .pf-companion-fig-img:hover {
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
+  overflow-anchor: none;
   padding: 16px 20px 80px;
 }
 

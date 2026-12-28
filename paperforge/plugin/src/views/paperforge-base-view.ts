@@ -7305,8 +7305,18 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     if (this._viewMode === "cards") {
       if (this._tableWrapEl) this._tableWrapEl.classList.add("pf-is-hidden");
       if (this._cardsWrapEl) {
+        const resetCardsScroll = this._pendingScrollReset;
+        this._pendingScrollReset = false;
+        const savedCardsTop = resetCardsScroll
+          ? 0
+          : this._cardsWrapEl.scrollTop;
         this._cardsWrapEl.classList.remove("pf-is-hidden");
         this._renderCards(flatItems, true);
+        if (resetCardsScroll) {
+          this._cardsWrapEl.scrollTop = 0;
+        } else if (savedCardsTop > 0) {
+          this._cardsWrapEl.scrollTop = savedCardsTop;
+        }
       }
       return;
     }

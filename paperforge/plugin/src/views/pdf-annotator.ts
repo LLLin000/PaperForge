@@ -3091,6 +3091,20 @@ export class PaperForgePdfView extends ItemView {
       this._syncChromeState();
       this._refreshOverlays();
       this._renderSidebarBody();
+      if (this._showAgentLayer) {
+        const aiCnt = this._annotations.filter(
+          (a) => a.author === "agent"
+        ).length;
+        if (aiCnt === 0) {
+          const isZh = t("nav_close") === "关闭";
+          new Notice(
+            isZh
+              ? "已开启 AI 导读图层（当前文献暂无 AI 批注，运行精读/MCP 导读后将自动叠加显示）"
+              : "AI Guide layer enabled (no AI annotations on this paper yet)",
+            4000
+          );
+        }
+      }
     });
 
     this._marginToggleBtn = createPfIconBtn(rightGroup, {
@@ -4647,6 +4661,15 @@ export class PaperForgePdfView extends ItemView {
     this._sideToggleBtn?.classList.toggle("is-active", this._sidebarOpen);
     this._markupToggleBtn?.classList.toggle("is-active", this._markupOpen);
     this._aiToggleBtn?.classList.toggle("is-active", this._showAgentLayer);
+    if (this._aiToggleBtn) {
+      const aiBase = t("pdf_ai_layer_toggle") || "AI Guide";
+      const aiCnt = this._annotations.filter(
+        (a) => a.author === "agent"
+      ).length;
+      const aiTip = `${aiBase} (${aiCnt})`;
+      this._aiToggleBtn.setAttribute("aria-label", aiTip);
+      this._aiToggleBtn.setAttribute("title", aiTip);
+    }
     this._marginToggleBtn?.classList.toggle("is-active", this._showMarginRail);
     if (this._marginToggleBtn) {
       const baseLabel = t("pdf_margin_rail_toggle") || "Margin Notes";

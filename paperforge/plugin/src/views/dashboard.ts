@@ -5699,6 +5699,27 @@ export class PaperForgeStatusView extends ItemView {
         }
         trigger.disabled = true;
         labelEl.setText(isZh ? "抓取中…" : "Fetching…");
+        const pfHost = this._pf() as unknown as
+          | {
+              setLocalFetchTask?: (
+                task: {
+                  current: number;
+                  total: number;
+                  phase?: string;
+                  key?: string;
+                } | null
+              ) => void;
+            }
+          | undefined;
+        const shortTitle = String(entry.title || query).slice(0, 28);
+        pfHost?.setLocalFetchTask?.({
+          current: 1,
+          total: 1,
+          key,
+          phase: isZh
+            ? `补抓 PDF · ${shortTitle}`
+            : `Fetching PDF · ${shortTitle}`,
+        });
         void client
           .nativeFetchRun(query, { autoSync: true, targetZoteroKey: key })
           .then((res) => {
@@ -5742,6 +5763,9 @@ export class PaperForgeStatusView extends ItemView {
             trigger.disabled = false;
             labelEl.setText(isZh ? "抓取 PDF" : "Fetch PDF");
             new Notice(formatHumanError(err), 6000);
+          })
+          .finally(() => {
+            pfHost?.setLocalFetchTask?.(null);
           });
       });
       return;
