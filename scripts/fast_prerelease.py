@@ -131,8 +131,9 @@ def main() -> int:
     head_sha = run(["git", "rev-parse", "HEAD"], capture=True)
     mtime = int(run(["git", "log", "-1", "--format=%ct"], capture=True))
 
-    print(f"[1/6] Checking zero crates/ diff since {base_tag}...", flush=True)
+    print(f"[1/6] Checking zero crates/ diff since {base_tag} & IPC route coverage...", flush=True)
     verify_zero_crates_diff(base_tag)
+    run(["node", str(ROOT / "scripts" / "check_ipc_route_coverage.mjs")])
 
     if not args.skip_build:
         print("[2/6] Building Obsidian plugin bundle...", flush=True)

@@ -2156,6 +2156,210 @@ pub fn plan_ocr_dry_run(
     )
 }
 
+/// Native Rust `note set-flag --key <K> --field <do_ocr|analyze> --value <true|false> --json`.
+pub fn try_handle_note_cli(vault: &Path, argv: &[String]) -> Option<(i32, String, String)> {
+    if argv.first().map(String::as_str) != Some("note")
+        || argv.get(1).map(String::as_str) != Some("set-flag")
+    {
+        return None;
+    }
+    let mut key = String::new();
+    let mut field = String::new();
+    let mut raw_val = String::new();
+    let mut i = 2usize;
+    while i < argv.len() {
+        let a = argv[i].as_str();
+        match a {
+            "--key" => {
+                if let Some(v) = argv.get(i + 1) {
+                    key = v.trim().to_string();
+                    i += 1;
+                }
+            }
+            "--field" => {
+                if let Some(v) = argv.get(i + 1) {
+                    field = v.trim().to_string();
+                    i += 1;
+                }
+            }
+            "--value" => {
+                if let Some(v) = argv.get(i + 1) {
+                    raw_val = v.trim().to_ascii_lowercase();
+                    i += 1;
+                }
+            }
+            "--json" => {}
+            s if s.starts_with("--key=") => key = s["--key=".len()..].trim().to_string(),
+            s if s.starts_with("--field=") => field = s["--field=".len()..].trim().to_string(),
+            s if s.starts_with("--value=") => {
+                raw_val = s["--value=".len()..].trim().to_ascii_lowercase()
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if key.is_empty() {
+        let out = pf_err("note set-flag", "INVALID_KEY", "Paper key is required", json!({}), &[]);
+        return Some((2, format!("{out}\n"), String::new()));
+    }
+    if !matches!(field.as_str(), "do_ocr" | "analyze") {
+        let out = pf_err(
+            "note set-flag",
+            "INVALID_FIELD",
+            &format!("Unsupported workflow flag '{field}' (expected 'do_ocr' or 'analyze')"),
+            json!({ "field": field }),
+            &[],
+        );
+        return Some((2, format!("{out}\n"), String::new()));
+    }
+    let bool_val = match raw_val.as_str() {
+        "true" | "1" | "yes" => true,
+        "false" | "0" | "no" => false,
+        _ => {
+            let out = pf_err(
+                "note set-flag",
+                "INVALID_VALUE",
+                &format!("Invalid boolean value '{raw_val}'"),
+                json!({ "value": raw_val }),
+                &[],
+            );
+            return Some((2, format!("{out}\n"), String::new()));
+        }
+    };
+
+    let engine_root = resolve_engine_dir(vault);
+    let db_path = engine_root.join("indexes").join("paperforge.db");
+    let idx_path = engine_root.join("indexes").join("formal-library.json");
+    let mut changed = false;
+    let mut found = false;
+    let mut note_rel = String::new();
+
+    if db_path.is_file() {
+        if let Ok(conn) = Connection::open(&db_path) {
+            let cols = crate::query_ops::table_columns(&conn, "papers");
+            if cols.iter().any(|c| c == "zotero_key") {
+                if let Ok(nr) = conn.query_row::<String, _, _>(
+                    "SELECT COALESCE(main_note_path, '') FROM papers WHERE zotero_key = ?1 LIMIT 1",
+                    [key.as_str()],
+                    |r| r.get(0),
+                ) {
+                    found = true;
+                    note_rel = nr;
+                }
+                if found && cols.iter().any(|c| c == &field) {
+                    let sql = format!("UPDATE papers SET {field} = ?1 WHERE zotero_key = ?2");
+                    if let Ok(n) = conn.execute(&sql, rusqlite::params![if bool_val { 1 } else { 0 }, key]) {
+                        if n > 0 {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if idx_path.is_file() {
+        let lock_path = PathBuf::from(format!("{}.lock", idx_path.to_string_lossy()));
+        let _guard = acquire_advisory_lock(&lock_path, 5000).ok();
+        if let Ok(raw) = fs::read_to_string(&idx_path) {
+            if let Ok(mut doc) = serde_json::from_str::<Value>(&raw) {
+                let mut json_changed = false;
+                if let Some(items) = doc.get_mut("items").and_then(Value::as_array_mut) {
+                    for item in items.iter_mut() {
+                        if item.get("zotero_key").and_then(Value::as_str) == Some(key.as_str()) {
+                            found = true;
+                            if note_rel.is_empty() {
+                                if let Some(np) = item
+                                    .get("main_note_path")
+                                    .or_else(|| item.get("note_path"))
+                                    .and_then(Value::as_str)
+                                {
+                                    note_rel = np.to_string();
+                                }
+                            }
+                            if let Some(obj) = item.as_object_mut() {
+                                let prev = obj.get(&field).and_then(Value::as_bool);
+                                if prev != Some(bool_val) {
+                                    obj.insert(field.clone(), Value::Bool(bool_val));
+                                    json_changed = true;
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if json_changed {
+                    if let Ok(mut bytes) = serde_json::to_vec_pretty(&doc) {
+                        bytes.push(b'\n');
+                        let _ = atomic_write_bytes(&idx_path, &bytes);
+                    }
+                }
+            }
+        }
+    }
+
+    if !found {
+        let out = pf_err(
+            "note set-flag",
+            "PAPER_NOT_FOUND",
+            &format!("Paper '{key}' not found in library"),
+            json!({ "key": key }),
+            &[],
+        );
+        return Some((1, format!("{out}\n"), String::new()));
+    }
+
+    if !note_rel.is_empty() {
+        let note_path = vault.join(note_rel.replace('\\', "/"));
+        if note_path.is_file() {
+            if let Ok(text) = fs::read_to_string(&note_path) {
+                if let Some(rest) = text.strip_prefix("---\n") {
+                    if let Some(end_idx) = rest.find("\n---\n") {
+                        let fm = &rest[..end_idx];
+                        let tail = &rest[end_idx..];
+                        let target_prefix = format!("{field}:");
+                        let replacement = format!("{field}: {bool_val}");
+                        let mut replaced = false;
+                        let mut lines: Vec<String> = fm
+                            .lines()
+                            .map(|l| {
+                                if l.trim_start().starts_with(&target_prefix) {
+                                    replaced = true;
+                                    replacement.clone()
+                                } else {
+                                    l.to_string()
+                                }
+                            })
+                            .collect();
+                        if !replaced {
+                            lines.push(replacement);
+                        }
+                        let new_text = format!("---\n{}{}", lines.join("\n"), tail);
+                        if new_text != text {
+                            let _ = atomic_write_bytes(&note_path, new_text.as_bytes());
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if changed {
+        let _ = crate::mcp::bump_vault_state_seq(vault, "note.set_flag", &[key.as_str()]);
+    }
+    let out = pf_ok(
+        "note set-flag",
+        json!({
+            "changed": changed,
+            "key": key,
+            "field": field,
+            "value": bool_val,
+        }),
+    );
+    Some((0, format!("{out}\n"), String::new()))
+}
+
 /// Handle `ocr [run|redo] --dry-run --json [--key K ... | --keys K ... | --all]`
 /// and thin compatibility alias `index --dry-run --json [--key K ... | --all]`.
 pub fn try_handle_ocr_dry_run_cli(
@@ -2655,6 +2859,114 @@ mod tests {
         } else {
             std::env::remove_var("PAPERFORGE_CREDENTIAL_OCR__DEFAULT");
         }
+        let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn test_note_set_flag_updates_db_json_and_frontmatter() {
+        let vault = std::env::temp_dir().join(format!(
+            "pf_note_set_flag_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&vault);
+        fs::create_dir_all(vault.join(".paperforge/indexes")).unwrap();
+        fs::create_dir_all(vault.join("Literature/KFLAG01")).unwrap();
+        let note_path = vault.join("Literature/KFLAG01/KFLAG01.md");
+        fs::write(
+            &note_path,
+            "---\nzotero_key: KFLAG01\ndo_ocr: false\nanalyze: false\n---\n\n# Paper Body\n",
+        )
+        .unwrap();
+        fs::write(
+            vault.join("paperforge.json"),
+            json!({
+                "schema_version": 2,
+                "vault_config": { "system_dir": ".paperforge", "literature_dir": "Literature" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            vault.join(".paperforge/indexes/formal-library.json"),
+            json!({
+                "items": [{
+                    "zotero_key": "KFLAG01",
+                    "main_note_path": "Literature/KFLAG01/KFLAG01.md",
+                    "do_ocr": false,
+                    "analyze": false
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let db = Connection::open(vault.join(".paperforge/indexes/paperforge.db")).unwrap();
+        db.execute(
+            "CREATE TABLE papers (zotero_key TEXT PRIMARY KEY, main_note_path TEXT, do_ocr INTEGER DEFAULT 0, analyze INTEGER DEFAULT 0, updated_at TEXT)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO papers (zotero_key, main_note_path, do_ocr, analyze, updated_at) VALUES ('KFLAG01', 'Literature/KFLAG01/KFLAG01.md', 0, 0, '')",
+            [],
+        )
+        .unwrap();
+        drop(db);
+
+        // Valid mutation: analyze -> true
+        let (rc, out, _) = try_handle_note_cli(
+            &vault,
+            &[
+                "note".into(),
+                "set-flag".into(),
+                "--key".into(),
+                "KFLAG01".into(),
+                "--field".into(),
+                "analyze".into(),
+                "--value".into(),
+                "true".into(),
+                "--json".into(),
+            ],
+        )
+        .expect("note set-flag handled");
+        assert_eq!(rc, 0, "out={out}");
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["data"]["field"], "analyze");
+        assert_eq!(parsed["data"]["value"], true);
+
+        let md = fs::read_to_string(&note_path).unwrap();
+        assert!(md.contains("analyze: true"), "frontmatter not updated: {md}");
+        let db2 = Connection::open(vault.join(".paperforge/indexes/paperforge.db")).unwrap();
+        let analyze_val: i64 = db2
+            .query_row(
+                "SELECT analyze FROM papers WHERE zotero_key = 'KFLAG01'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(analyze_val, 1);
+
+        // Invalid field rejected cleanly
+        let (rc_bad, out_bad, _) = try_handle_note_cli(
+            &vault,
+            &[
+                "note".into(),
+                "set-flag".into(),
+                "--key".into(),
+                "KFLAG01".into(),
+                "--field".into(),
+                "evil_col".into(),
+                "--value".into(),
+                "true".into(),
+                "--json".into(),
+            ],
+        )
+        .expect("note set-flag validation handled");
+        assert_eq!(rc_bad, 2);
+        let parsed_bad: Value = serde_json::from_str(&out_bad).unwrap();
+        assert_eq!(parsed_bad["ok"], false);
+        assert_eq!(parsed_bad["error"]["code"], "INVALID_FIELD");
+
         let _ = fs::remove_dir_all(&vault);
     }
 }

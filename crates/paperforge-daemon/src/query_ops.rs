@@ -4124,7 +4124,24 @@ pub fn try_handle_annotations_cli(vault: &Path, argv: &[String]) -> Option<(i32,
     }
 
     if !found_item || paper_root.is_empty() {
-        return None;
+        if verb == "list" {
+            let out = pf_ok(
+                "annotations",
+                json!({
+                    "paper_id": paper_key,
+                    "annotations": [],
+                }),
+            );
+            return Some((0, format!("{out}\n"), String::new()));
+        }
+        let out = pf_err(
+            "annotations",
+            "PAPER_NOT_FOUND",
+            &format!("Paper '{paper_key}' not found in library index"),
+            json!({ "paper_id": paper_key }),
+            &[],
+        );
+        return Some((1, format!("{out}\n"), String::new()));
     }
 
     let ws_rel = paper_root.replace('\\', "/").trim_end_matches('/').to_string();

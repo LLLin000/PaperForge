@@ -30,8 +30,8 @@ use crate::memory_log_ops::{try_handle_log_cli, try_handle_memory_card_mutation_
 use crate::native_engines::handle_native_zotero_discover;
 use crate::ocr_conflicts_ops::try_handle_ocr_conflicts_cli;
 use crate::ops_misc::{
-    try_handle_action_cli, try_handle_ocr_dry_run_cli, try_handle_reconcile_cli,
-    try_handle_render_cli, try_handle_repair_cli,
+    try_handle_action_cli, try_handle_note_cli, try_handle_ocr_dry_run_cli,
+    try_handle_reconcile_cli, try_handle_render_cli, try_handle_repair_cli,
 };
 use crate::pdf_render_ops::try_handle_view_pdf_cli;
 use crate::probe_ops::try_handle_probe_cli;
@@ -987,6 +987,9 @@ pub fn try_dispatch_native_cli(
         return Some(res);
     }
     if let Some(res) = try_handle_repair_cli(vault, argv) {
+        return Some(res);
+    }
+    if let Some(res) = try_handle_note_cli(vault, argv) {
         return Some(res);
     }
     if let Some(res) = try_handle_read_cli(vault, argv) {
