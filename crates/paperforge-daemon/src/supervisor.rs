@@ -4411,7 +4411,7 @@ impl NativeControlDaemon {
     /// newly parsed papers transition automatically from "已 OCR" -> "已索引"
     /// for BOTH Local ONNX and Cloud OpenAI-compatible embedding providers.
     pub fn trigger_post_ocr_embed(&self, vault: &Path, keys: &[String]) {
-        if self.is_auto_embed_paused(vault) || self.has_exclusive_barrier(vault).is_some() {
+        if self.has_exclusive_barrier(vault).is_some() {
             return;
         }
         let Ok(cfg) = crate::config_ops::load_canonical_config(vault) else {
@@ -4434,7 +4434,7 @@ impl NativeControlDaemon {
             && (cloud_cfg.api_key.is_some() || cloud_cfg.is_keyless_local_http);
 
         let build_argv = || -> Vec<String> {
-            let mut argv = vec!["build".to_string()];
+            let mut argv = vec!["embed".to_string(), "build".to_string()];
             for k in keys {
                 let clean = k.trim();
                 if !clean.is_empty() {
@@ -4451,9 +4451,16 @@ impl NativeControlDaemon {
             .find(|k| !k.is_empty())
             .map(ToOwned::to_owned);
 
+        // Cloud OpenAI-compatible embedding is independent of the local ONNX
+        // `auto_embed_paused` toggle (which is set whenever `local_embedding_enabled`
+        // is disabled and cannot be resumed while local embedding is off).
         if cloud_ready {
             let argv = build_argv();
             let _ = self.submit_job(vault, "embed", Some(argv), priority_key, false);
+            return;
+        }
+
+        if self.is_auto_embed_paused(vault) {
             return;
         }
 
