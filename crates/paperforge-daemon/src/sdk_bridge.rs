@@ -79,7 +79,8 @@ fn resolve_managed_ocr_command_with(
 
 /// Resolve a standalone `paperforge-ocr-rs` binary in priority order:
 /// 1. `PAPERFORGE_OCR_BIN` env var (existing executable)
-/// 2. Sibling `paperforge-ocr-rs.exe` / `paperforge-ocr-rs` next to `current_exe()`.
+/// 2. Sibling `paperforge-ocr-rs.exe` / `paperforge-ocr-rs` next to `current_exe()`
+/// 3. `~/.paperforge/bin/paperforge-ocr-rs(.exe)` (companion binary install directory).
 pub fn resolve_standalone_ocr_rs_bin() -> Option<std::path::PathBuf> {
     let env_ocr_bin = std::env::var("PAPERFORGE_OCR_BIN").ok();
     if let Some(raw) = env_ocr_bin.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -88,12 +89,22 @@ pub fn resolve_standalone_ocr_rs_bin() -> Option<std::path::PathBuf> {
             return Some(candidate.to_path_buf());
         }
     }
-    let current_exe = std::env::current_exe().ok()?;
-    let exe_dir = current_exe.parent()?;
-    for name in sibling_rs_ocr_binary_names() {
-        let candidate = exe_dir.join(name);
-        if is_existing_executable(&candidate) {
-            return Some(candidate);
+    if let Ok(current_exe) = std::env::current_exe() {
+        if let Some(exe_dir) = current_exe.parent() {
+            for name in sibling_rs_ocr_binary_names() {
+                let candidate = exe_dir.join(name);
+                if is_existing_executable(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    if let Some(home_bin) = crate::mcp::paperforge_home_dir().map(|h| h.join("bin")) {
+        for name in sibling_rs_ocr_binary_names() {
+            let candidate = home_bin.join(name);
+            if is_existing_executable(&candidate) {
+                return Some(candidate);
+            }
         }
     }
     None

@@ -1924,21 +1924,27 @@ export default class PaperForgePlugin extends Plugin {
         } else if (result.cancelled || sawCancelled) {
           new Notice(t("ocr_stopped_notice"));
         } else {
-          // Surface the real reason instead of a generic failure — failed
-          // keys, then the registry's availability_reason, then the exit
-          // code.
           const payload = result.payload as Record<string, unknown> | null;
           const payloadError = payload?.error as
             { message?: unknown } | undefined;
+          const failedList = Array.isArray(
+            (payload?.data as { failed?: unknown } | undefined)?.failed
+          )
+            ? (payload?.data as { failed: Array<{ error?: unknown }> }).failed
+            : [];
+          const firstItemErr = failedList
+            .map((f) => (typeof f?.error === "string" ? f.error.trim() : ""))
+            .find(Boolean);
           const payloadReason =
-            typeof payload?.availability_reason === "string"
-              ? payload.availability_reason
-              : typeof payloadError?.message === "string"
-                ? payloadError.message
-                : "";
+            (typeof payloadError?.message === "string" &&
+              payloadError.message.trim()) ||
+            firstItemErr ||
+            (typeof payload?.availability_reason === "string" &&
+              payload.availability_reason.trim()) ||
+            "";
           const detail =
-            failedKeys.filter(Boolean).join(", ") ||
             (payloadReason ? formatHumanError(payloadReason) : "") ||
+            failedKeys.filter(Boolean).join(", ") ||
             formatHumanError(
               `exit code ${result.exitCode}`,
               "ocr_error_notice"

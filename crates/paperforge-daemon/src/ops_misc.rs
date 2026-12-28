@@ -1085,21 +1085,47 @@ pub fn try_handle_action_cli(
                     Some((0, out, String::new()))
                 }
                 "ocr.rebuild_derived" => {
-                    if scope_kind == "papers" {
-                        let mut submitted = Vec::new();
-                        for k in &keys {
-                            submitted.push(daemon.submit_structure_rebuild(vault, k, false));
-                        }
-                        let env = pf_ok("action run", json!({ "action_id": action_id, "jobs": submitted }));
-                        let out = if json_out {
-                            format!("{env}\n")
-                        } else {
-                            format!("ok: {action_id}\n")
-                        };
-                        Some((0, out, String::new()))
+                    let target_keys: Vec<String> = if scope_kind == "papers" {
+                        keys.clone()
                     } else {
-                        None
+                        let plan =
+                            crate::ocr_upgrade_eval::handle_ocr_upgrades_native(vault, None);
+                        plan.get("ocr_engine_upgrades")
+                            .and_then(|u| u.get("candidates"))
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter(|c| {
+                                        c.get("action").and_then(Value::as_str) == Some("rebuild")
+                                    })
+                                    .filter_map(|c| {
+                                        c.get("paper_key")
+                                            .or_else(|| c.get("zotero_key"))
+                                            .and_then(Value::as_str)
+                                            .map(ToOwned::to_owned)
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    };
+                    let mut submitted = Vec::new();
+                    for k in &target_keys {
+                        submitted.push(daemon.submit_structure_rebuild(vault, k, false));
                     }
+                    let env = pf_ok(
+                        "action run",
+                        json!({
+                            "action_id": action_id,
+                            "scope": scope_kind,
+                            "jobs": submitted,
+                        }),
+                    );
+                    let out = if json_out {
+                        format!("{env}\n")
+                    } else {
+                        format!("ok: {action_id}\n")
+                    };
+                    Some((0, out, String::new()))
                 }
                 _ => None,
             }

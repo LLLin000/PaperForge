@@ -2222,9 +2222,10 @@ impl NativeControlDaemon {
     }
 
     /// Resolve OCR provider API key from process environment, falling back to
-    /// the canonical OS keyring entry via `auth_ops::read_secret("ocr", None)`.
-    pub fn resolve_ocr_api_key(provider: &str) -> Option<String> {
-        let p_low = provider.trim().to_ascii_lowercase();
+    /// the canonical OS keyring entry using the vault's configured `ocr_profile`,
+    /// the normalized provider name, and finally `"default"`.
+    pub fn resolve_ocr_api_key_for_vault(vault: Option<&Path>, provider: &str) -> Option<String> {
+        let p_low = normalize_ocr_provider(provider);
         let candidates: &[&str] = match p_low.as_str() {
             "mineru" => &[
                 "MINERU_API_KEY",
@@ -2251,7 +2252,30 @@ impl NativeControlDaemon {
                 }
             }
         }
+        let mut profiles: Vec<String> = Vec::new();
+        if let Some(vp) = vault {
+            let configured = resolve_canonical_ocr_field(vp, "ocr_profile", "default");
+            if !configured.is_empty() {
+                profiles.push(configured);
+            }
+        }
+        if !p_low.is_empty() && !profiles.iter().any(|p| p == &p_low) {
+            profiles.push(p_low);
+        }
+        if !profiles.iter().any(|p| p == "default") {
+            profiles.push("default".to_string());
+        }
+        for prof in &profiles {
+            if let Some(secret) = crate::auth_ops::read_secret("ocr", Some(prof.as_str())) {
+                return Some(secret);
+            }
+        }
         crate::auth_ops::read_secret("ocr", None)
+    }
+
+    /// Resolve OCR provider API key without vault context (delegates to vault-aware resolver).
+    pub fn resolve_ocr_api_key(provider: &str) -> Option<String> {
+        Self::resolve_ocr_api_key_for_vault(None, provider)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2283,6 +2307,7 @@ impl NativeControlDaemon {
             NativeJobRoute::Ocr => "ocr",
             NativeJobRoute::EmbedModelInstall => "embed.model_install",
             NativeJobRoute::Setup => "setup",
+            NativeJobRoute::UpgradeHeal => "upgrade.heal",
         };
         let native_source = if stream_id.is_some() {
             "stream_native"
@@ -2596,6 +2621,48 @@ impl NativeControlDaemon {
                 }
                 NativeJobRoute::Setup => {
                     run_native_setup_cli(&vault_owned, &argv_owned, &update_progress, &emit_ndjson)
+                }
+                NativeJobRoute::UpgradeHeal => {
+                    update_progress(0, 1, "upgrade.heal", "");
+                    let (code, stdout, stderr) = if argv_owned.iter().any(|a| a == "--refresh-assets")
+                    {
+                        crate::query_ops::handle_zero_python_upgrade_refresh_assets(
+                            &vault_owned,
+                            &argv_owned,
+                        )
+                    } else if argv_owned.iter().any(|a| a == "--apply") {
+                        crate::query_ops::handle_zero_python_upgrade_apply(
+                            &vault_owned,
+                            &argv_owned,
+                        )
+                    } else {
+                        crate::query_ops::handle_zero_python_upgrade_heal(
+                            &vault_owned,
+                            &argv_owned,
+                        )
+                    };
+                    let parsed = serde_json::from_str::<Value>(stdout.trim())
+                        .unwrap_or_else(|_| json!({"ok": code == 0, "stdout": stdout.trim()}));
+                    update_progress(1, 1, "upgrade.heal", "");
+                    emit_ndjson(json!({
+                        "schema_version": 1,
+                        "event": if code == 0 { "result" } else { "error" },
+                        "operation": "upgrade.heal",
+                        "result": parsed,
+                    }));
+                    if code == 0 {
+                        (0, false, String::new())
+                    } else {
+                        (
+                            code,
+                            false,
+                            if stderr.trim().is_empty() {
+                                format!("upgrade.heal exited with code {code}")
+                            } else {
+                                stderr.trim().to_string()
+                            },
+                        )
+                    }
                 }
             };
 
@@ -4339,6 +4406,7 @@ enum NativeJobRoute {
     Ocr,
     EmbedModelInstall,
     Setup,
+    UpgradeHeal,
 }
 
 fn classify_native_job_route(
@@ -4378,6 +4446,11 @@ fn classify_native_job_route(
     // (e) setup — always native Rust (no Python gate)
     if kind == "setup" || first == "setup" {
         return Some(NativeJobRoute::Setup);
+    }
+
+    // (f) upgrade.heal — always native Rust (Zero-Python ADR-018/ADR-024)
+    if kind == "upgrade.heal" || first == "upgrade" {
+        return Some(NativeJobRoute::UpgradeHeal);
     }
 
     None
@@ -4440,6 +4513,9 @@ fn parse_argv_keys(argv: &[String]) -> Vec<String> {
                 | "--vault"
                 | "--output"
                 | "--format"
+                | "--plan-token"
+                | "--scope"
+                | "--confirm"
         ) {
             i += 1;
             if i < argv.len() && !argv[i].starts_with('-') {
@@ -4604,8 +4680,27 @@ fn resolve_canonical_ocr_field(vault: &Path, key: &str, default_val: &str) -> St
     default_val.to_string()
 }
 
+fn normalize_ocr_provider(raw: &str) -> String {
+    let key = raw.trim().to_ascii_lowercase();
+    match key.as_str() {
+        "" | "paddleocr" | "paddle" | "paddleocr_vl" | "paddleocr-vl" | "paddleocr_cloud" => {
+            "paddleocr".to_string()
+        }
+        "mineru" | "magic-pdf" | "mineru-api" | "mineru-cloud" | "mineru_cloud" => {
+            "mineru".to_string()
+        }
+        "native_pdf" | "native-pdf" | "native" | "pdf" | "pdfium" => "native_pdf".to_string(),
+        "preparsed" | "pre-parsed" | "json" | "jsonl" | "raw" => "preparsed".to_string(),
+        other => other.to_string(),
+    }
+}
+
 fn resolve_ocr_provider(vault: &Path) -> String {
-    resolve_canonical_ocr_field(vault, "ocr_provider", "paddleocr")
+    normalize_ocr_provider(&resolve_canonical_ocr_field(
+        vault,
+        "ocr_provider",
+        "paddleocr",
+    ))
 }
 
 fn resolve_mineru_ocr_mode(vault: &Path) -> String {
@@ -4819,7 +4914,7 @@ fn collect_ocr_queue_items_filtered(
             }
         }
     }
-    if items.is_empty() {
+    {
         let db_path = resolve_engine_dir(&vault_root)
             .join("indexes")
             .join("paperforge.db");
@@ -4852,6 +4947,11 @@ fn collect_ocr_queue_items_filtered(
                         r.get::<_, String>(5).unwrap_or_default(),
                     ))
                 }) {
+                    let mut idx_by_key: HashMap<String, usize> = items
+                        .iter()
+                        .enumerate()
+                        .map(|(i, c)| (c.key.clone(), i))
+                        .collect();
                     for (k, raw_pdf, st, domain, cols_json, col_path) in rows.flatten() {
                         let pdf = resolve_ocr_pdf_path(
                             &vault_root,
@@ -4860,17 +4960,37 @@ fn collect_ocr_queue_items_filtered(
                             &k,
                             &raw_pdf,
                         );
-                        if !pdf.is_empty() {
-                            let mut collections: Vec<String> =
-                                serde_json::from_str::<Vec<String>>(&cols_json).unwrap_or_default();
-                            if !col_path.trim().is_empty() {
-                                collections.push(col_path.trim().to_string());
+                        let st_clean = st.trim().to_ascii_lowercase();
+                        let domain_clean = domain.trim().to_string();
+                        let mut collections: Vec<String> =
+                            serde_json::from_str::<Vec<String>>(&cols_json).unwrap_or_default();
+                        if !col_path.trim().is_empty() {
+                            collections.push(col_path.trim().to_string());
+                        }
+                        if let Some(&pos) = idx_by_key.get(&k) {
+                            // Prefer SQLite SSOT status and repair missing/non-existent JSON pdf_path.
+                            if !st_clean.is_empty() {
+                                items[pos].ocr_status = st_clean;
                             }
+                            if !pdf.is_empty()
+                                && (!Path::new(&items[pos].pdf_path).is_file()
+                                    || Path::new(&pdf).is_file())
+                            {
+                                items[pos].pdf_path = pdf;
+                            }
+                            if items[pos].domain.is_empty() && !domain_clean.is_empty() {
+                                items[pos].domain = domain_clean;
+                            }
+                            if items[pos].collections.is_empty() && !collections.is_empty() {
+                                items[pos].collections = collections;
+                            }
+                        } else if !pdf.is_empty() {
+                            idx_by_key.insert(k.clone(), items.len());
                             items.push(OcrQueueCandidate {
                                 key: k,
                                 pdf_path: pdf,
-                                ocr_status: st.trim().to_ascii_lowercase(),
-                                domain: domain.trim().to_string(),
+                                ocr_status: st_clean,
+                                domain: domain_clean,
                                 collections,
                             });
                         }
@@ -4926,6 +5046,22 @@ fn collect_ocr_queue_items_filtered(
     out
 }
 
+fn summarize_ocr_error(stderr_text: &str, stdout_tail: &str, code: i32) -> String {
+    for raw in [stderr_text, stdout_tail] {
+        for line in raw.lines().rev() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let cleaned = trimmed.strip_prefix("error:").map(str::trim).unwrap_or(trimmed);
+            if !cleaned.is_empty() {
+                return cleaned.chars().take(280).collect();
+            }
+        }
+    }
+    format!("paperforge-ocr-rs exited with code {code}")
+}
+
 fn run_native_ocr_queue(
     vault: &Path,
     argv: &[String],
@@ -4949,13 +5085,13 @@ fn run_native_ocr_queue(
     let redo = filter.force;
     let requested_keys = parse_argv_keys(argv);
     let queue = collect_ocr_queue_items_filtered(vault, &requested_keys, &filter);
-    let total = queue.len() as i64;
     let provider = filter
         .provider
-        .clone()
+        .as_deref()
+        .map(normalize_ocr_provider)
         .unwrap_or_else(|| resolve_ocr_provider(vault));
     let mineru_ocr_mode = resolve_mineru_ocr_mode(vault);
-    let api_key = NativeControlDaemon::resolve_ocr_api_key(&provider);
+    let api_key = NativeControlDaemon::resolve_ocr_api_key_for_vault(Some(vault), &provider);
     let ocr_root = resolve_engine_dir(vault).join("ocr");
 
     let cfg_doc = crate::config_ops::load_canonical_config(vault).ok();
@@ -4979,6 +5115,28 @@ fn run_native_ocr_queue(
 
     let mut succeeded: Vec<String> = Vec::new();
     let mut failed: Vec<Value> = Vec::new();
+
+    // If caller explicitly targeted keys that have no resolvable PDF in library, surface it clearly.
+    if !requested_keys.is_empty() {
+        let queued_set: std::collections::HashSet<&str> =
+            queue.iter().map(|(k, _)| k.as_str()).collect();
+        for req_k in &requested_keys {
+            if !queued_set.contains(req_k.as_str()) {
+                let err = format!("Paper {req_k} has no local PDF attachment configured for OCR.");
+                failed.push(json!({"key": req_k, "exit_code": 1, "error": err}));
+                emit_ndjson(json!({
+                    "schema_version": 1,
+                    "event": "item_result",
+                    "operation": "ocr",
+                    "item_id": req_k,
+                    "status": "failed",
+                    "error": err,
+                }));
+            }
+        }
+    }
+
+    let total = (queue.len() + failed.len()) as i64;
 
     let emit_cancelled = |idx_i64: i64, item_key: &str, succ: &[String], fail: &[Value]| {
         emit_ndjson(json!({
@@ -5010,6 +5168,21 @@ fn run_native_ocr_queue(
             return (130, true, String::new());
         }
         update_progress(idx as i64, total, "ocr", &key);
+        if !Path::new(&pdf_path).is_file() {
+            let err = format!("PDF file not found: {pdf_path}");
+            failed.push(json!({"key": key, "exit_code": 1, "error": err}));
+            emit_ndjson(json!({
+                "schema_version": 1,
+                "event": "item_result",
+                "operation": "ocr",
+                "current": (idx + 1) as i64,
+                "total": total,
+                "item_id": key,
+                "status": "failed",
+                "error": err,
+            }));
+            continue;
+        }
         let out_dir = ocr_root.join(&key);
         let _ = fs::create_dir_all(&out_dir);
 
@@ -5059,7 +5232,7 @@ fn run_native_ocr_queue(
                 let child_stderr = child.stderr.take();
                 let child_done = AtomicBool::new(false);
 
-                let (wait_res, stderr_text) = thread::scope(|scope| {
+                let (wait_res, stderr_text, stdout_err_hint) = thread::scope(|scope| {
                     let stderr_handle = child_stderr.map(|pipe| {
                         scope.spawn(move || {
                             let mut buf = String::new();
@@ -5083,6 +5256,7 @@ fn run_native_ocr_queue(
                         drop(sin_opt);
                     });
 
+                    let mut stdout_err_lines: Vec<String> = Vec::new();
                     if let Some(stdout) = child_stdout {
                         let reader = BufReader::new(stdout);
                         for line in reader.lines().map_while(Result::ok) {
@@ -5117,8 +5291,34 @@ fn run_native_ocr_queue(
                                                 &key,
                                             );
                                         }
+                                    } else if let Some(errs) =
+                                        ev.get("consistency_errors").and_then(Value::as_array)
+                                    {
+                                        let joined: Vec<&str> = errs
+                                            .iter()
+                                            .filter_map(Value::as_str)
+                                            .take(3)
+                                            .collect();
+                                        if !joined.is_empty() {
+                                            stdout_err_lines.push(format!(
+                                                "Consistency check failed: {}",
+                                                joined.join("; ")
+                                            ));
+                                        }
+                                    } else if let Some(msg) = ev
+                                        .get("error")
+                                        .and_then(|e| {
+                                            e.as_str().or_else(|| {
+                                                e.get("message").and_then(Value::as_str)
+                                            })
+                                        })
+                                        .filter(|s| !s.trim().is_empty())
+                                    {
+                                        stdout_err_lines.push(msg.trim().to_string());
                                     }
                                 }
+                            } else if !trimmed.is_empty() {
+                                stdout_err_lines.push(trimmed.to_string());
                             }
                         }
                     }
@@ -5129,7 +5329,7 @@ fn run_native_ocr_queue(
                     let err_out = stderr_handle
                         .and_then(|h| h.join().ok())
                         .unwrap_or_default();
-                    (status_res, err_out)
+                    (status_res, err_out, stdout_err_lines.join("\n"))
                 });
 
                 runtime_child_pid.store(0, Ordering::SeqCst);
@@ -5169,6 +5369,15 @@ fn run_native_ocr_queue(
                         );
                         let _ = crate::mcp::bump_vault_state_seq(vault, "ocr", &[&key]);
                         update_progress((idx + 1) as i64, total, "ocr", &key);
+                        emit_ndjson(json!({
+                            "schema_version": 1,
+                            "event": "item_result",
+                            "operation": "ocr",
+                            "current": (idx + 1) as i64,
+                            "total": total,
+                            "item_id": key,
+                            "status": "succeeded",
+                        }));
                         succeeded.push(key);
                     }
                     Ok(status) => {
@@ -5177,27 +5386,66 @@ fn run_native_ocr_queue(
                             emit_cancelled(idx as i64, &key, &succeeded, &failed);
                             return (130, true, String::new());
                         }
-                        let err = stderr_text.trim().to_string();
+                        let err = summarize_ocr_error(&stderr_text, &stdout_err_hint, code);
                         failed.push(json!({"key": key, "exit_code": code, "error": err}));
+                        emit_ndjson(json!({
+                            "schema_version": 1,
+                            "event": "item_result",
+                            "operation": "ocr",
+                            "current": (idx + 1) as i64,
+                            "total": total,
+                            "item_id": key,
+                            "status": "failed",
+                            "error": err,
+                        }));
                     }
                     Err(e) => {
                         if cancel_flag.load(Ordering::Relaxed) {
                             emit_cancelled(idx as i64, &key, &succeeded, &failed);
                             return (130, true, String::new());
                         }
-                        failed.push(json!({"key": key, "exit_code": 1, "error": e.to_string()}));
+                        let err = e.to_string();
+                        failed.push(json!({"key": key, "exit_code": 1, "error": err}));
+                        emit_ndjson(json!({
+                            "schema_version": 1,
+                            "event": "item_result",
+                            "operation": "ocr",
+                            "current": (idx + 1) as i64,
+                            "total": total,
+                            "item_id": key,
+                            "status": "failed",
+                            "error": err,
+                        }));
                     }
                 }
             }
             Err(e) => {
-                failed.push(json!({"key": key, "exit_code": 1, "error": e.to_string()}));
+                let err = format!("Failed to spawn paperforge-ocr-rs: {e}");
+                failed.push(json!({"key": key, "exit_code": 1, "error": err}));
+                emit_ndjson(json!({
+                    "schema_version": 1,
+                    "event": "item_result",
+                    "operation": "ocr",
+                    "current": (idx + 1) as i64,
+                    "total": total,
+                    "item_id": key,
+                    "status": "failed",
+                    "error": err,
+                }));
             }
         }
     }
 
     update_progress(total, total, "ocr", "");
     let ok = failed.is_empty();
-    let payload = json!({
+    let first_err = failed
+        .first()
+        .and_then(|f| f.get("error"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| format!("{} OCR item(s) failed", failed.len()));
+    let mut payload = json!({
         "ok": ok,
         "command": "ocr",
         "data": {
@@ -5208,6 +5456,17 @@ fn run_native_ocr_queue(
             "total": total,
         }
     });
+    if !ok {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert(
+                "error".to_string(),
+                json!({
+                    "code": "OCR_FAILED",
+                    "message": first_err,
+                }),
+            );
+        }
+    }
     emit_ndjson(json!({
         "schema_version": 1,
         "event": if ok { "result" } else { "error" },
@@ -5217,7 +5476,7 @@ fn run_native_ocr_queue(
     if ok {
         (0, false, String::new())
     } else {
-        (1, false, format!("{} OCR item(s) failed", failed.len()))
+        (1, false, first_err)
     }
 }
 
@@ -8114,6 +8373,205 @@ for line in sys.stdin:
         let (ocr_done, embedded, stale, _) = entry.unwrap();
         assert_eq!((ocr_done, embedded, stale), (2, 0, 0));
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ocr_profile_key_alias_normalization_sqlite_merge_and_error_surfacing() {
+        // 1. Provider alias normalization & parse_argv_keys --plan-token safety.
+        assert_eq!(normalize_ocr_provider("paddleocr_vl"), "paddleocr");
+        assert_eq!(normalize_ocr_provider("paddleocr-vl"), "paddleocr");
+        assert_eq!(normalize_ocr_provider("mineru-cloud"), "mineru");
+        assert_eq!(normalize_ocr_provider("native-pdf"), "native_pdf");
+        let parsed_keys = parse_argv_keys(&[
+            "ocr".into(),
+            "--stream".into(),
+            "--key".into(),
+            "PAPER01".into(),
+            "--plan-token".into(),
+            "tok_123456".into(),
+            "--scope".into(),
+            "papers".into(),
+        ]);
+        assert_eq!(parsed_keys, vec!["PAPER01".to_string()]);
+
+        // 2. NativeJobRoute::UpgradeHeal classifier.
+        assert_eq!(
+            classify_native_job_route(
+                Path::new("/tmp"),
+                "upgrade.heal",
+                &["upgrade".into(), "--heal".into(), "--json".into()],
+                false,
+                false,
+            ),
+            Some(NativeJobRoute::UpgradeHeal)
+        );
+
+        // 3. Vault setup with stale formal-library.json + newly synced paper ONLY in paperforge.db
+        //    + named ocr_profile secret in isolated test keyring.
+        let base = std::env::temp_dir().join(format!(
+            "pf_test_ocr_e2e_{}_{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let vault = base.join("vault");
+        let idx_dir = vault.join(".paperforge").join("indexes");
+        let pdf_dir = vault.join(".paperforge").join("fetched-pdfs");
+        fs::create_dir_all(&idx_dir).unwrap();
+        fs::create_dir_all(&pdf_dir).unwrap();
+        let old_pdf = pdf_dir.join("OLD1.pdf");
+        let new_pdf = pdf_dir.join("NEW973.pdf");
+        fs::write(&old_pdf, b"%PDF-1.4\n").unwrap();
+        fs::write(&new_pdf, b"%PDF-1.4\n").unwrap();
+
+        fs::write(
+            vault.join("paperforge.json"),
+            serde_json::to_string_pretty(&json!({
+                "schema_version": 2,
+                "vault_config": { "system_dir": ".paperforge" },
+                "ocr_provider": "paddleocr",
+                "ocr_profile": "custom_paddle"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            idx_dir.join("formal-library.json"),
+            serde_json::to_string_pretty(&json!({
+                "items": [{
+                    "zotero_key": "OLD1",
+                    "pdf_path": ".paperforge/fetched-pdfs/OLD1.pdf",
+                    "ocr_status": "done"
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        {
+            let conn = rusqlite::Connection::open(idx_dir.join("paperforge.db")).unwrap();
+            crate::index_ops::ensure_schema(&conn).unwrap();
+            conn.execute(
+                "INSERT INTO papers (zotero_key, title, pdf_path, ocr_status) VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![
+                    "NEW973",
+                    "Disrupting Biofilm Tolerance",
+                    ".paperforge/fetched-pdfs/NEW973.pdf",
+                    "pending"
+                ],
+            )
+            .unwrap();
+        }
+
+        let queue = collect_ocr_queue_items_filtered(
+            &vault,
+            &["NEW973".to_string()],
+            &OcrQueueFilter::default(),
+        );
+        assert_eq!(
+            queue.len(),
+            1,
+            "SQLite-only synced paper must be found even when formal-library.json is non-empty"
+        );
+        assert_eq!(queue[0].0, "NEW973");
+        assert!(Path::new(&queue[0].1).is_file());
+
+        // 4. Isolated keyring test for named ocr_profile ("custom_paddle", NOT "default").
+        let keyring_path = base.join("keyring.json");
+        fs::write(
+            &keyring_path,
+            serde_json::to_string(&json!({
+                "paperforge:ocr:custom_paddle": "tok_custom_profile_secret"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let prev_kr = env::var_os(crate::auth_ops::TEST_KEYRING_FILE_ENV);
+        let prev_p1 = env::var_os("PADDLEOCR_ACCESS_TOKEN");
+        let prev_p2 = env::var_os("PADDLEOCR_API_TOKEN");
+        let prev_p3 = env::var_os("PAPERFORGE_OCR_API_KEY");
+        env::set_var(crate::auth_ops::TEST_KEYRING_FILE_ENV, &keyring_path);
+        env::remove_var("PADDLEOCR_ACCESS_TOKEN");
+        env::remove_var("PADDLEOCR_API_TOKEN");
+        env::remove_var("PAPERFORGE_OCR_API_KEY");
+        let resolved_key =
+            NativeControlDaemon::resolve_ocr_api_key_for_vault(Some(&vault), "paddleocr");
+        assert_eq!(resolved_key.as_deref(), Some("tok_custom_profile_secret"));
+
+        // 5. Real error propagation from failing paperforge-ocr-rs mock binary (Unix shell script).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mock_bin = base.join("mock-paperforge-ocr-rs");
+            fs::write(
+                &mock_bin,
+                "#!/bin/sh\necho 'error: PaddleOCR upload rejected (401): invalid token' >&2\nexit 1\n",
+            )
+            .unwrap();
+            fs::set_permissions(&mock_bin, fs::Permissions::from_mode(0o755)).unwrap();
+            let prev_bin = env::var_os("PAPERFORGE_OCR_BIN");
+            env::set_var("PAPERFORGE_OCR_BIN", &mock_bin);
+
+            let cancel = AtomicBool::new(false);
+            let child_pid = AtomicU32::new(0);
+            let frames = std::sync::Mutex::new(Vec::<Value>::new());
+            let (rc, cancelled, err_msg) = run_native_ocr_queue(
+                &vault,
+                &[
+                    "ocr".into(),
+                    "--stream".into(),
+                    "--key".into(),
+                    "NEW973".into(),
+                ],
+                &cancel,
+                &child_pid,
+                &|_, _, _, _| {},
+                &|v| frames.lock().unwrap().push(v),
+            );
+            if let Some(v) = prev_bin {
+                env::set_var("PAPERFORGE_OCR_BIN", v);
+            } else {
+                env::remove_var("PAPERFORGE_OCR_BIN");
+            }
+            assert_eq!(rc, 1);
+            assert!(!cancelled);
+            assert!(
+                err_msg.contains("PaddleOCR upload rejected (401): invalid token"),
+                "err_msg must preserve exact OCR error: {err_msg}"
+            );
+            let evs = frames.lock().unwrap();
+            let item_res = evs
+                .iter()
+                .find(|e| e.get("event").and_then(Value::as_str) == Some("item_result"))
+                .expect("item_result frame emitted");
+            assert_eq!(item_res["item_id"], "NEW973");
+            assert_eq!(item_res["status"], "failed");
+            let term = evs
+                .iter()
+                .find(|e| e.get("event").and_then(Value::as_str) == Some("error"))
+                .expect("terminal error frame emitted");
+            assert!(
+                term["result"]["error"]["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("PaddleOCR upload rejected (401)"),
+                "terminal payload.error.message must carry real error: {term}"
+            );
+        }
+
+        if let Some(v) = prev_kr {
+            env::set_var(crate::auth_ops::TEST_KEYRING_FILE_ENV, v);
+        } else {
+            env::remove_var(crate::auth_ops::TEST_KEYRING_FILE_ENV);
+        }
+        if let Some(v) = prev_p1 {
+            env::set_var("PADDLEOCR_ACCESS_TOKEN", v);
+        }
+        if let Some(v) = prev_p2 {
+            env::set_var("PADDLEOCR_API_TOKEN", v);
+        }
+        if let Some(v) = prev_p3 {
+            env::set_var("PAPERFORGE_OCR_API_KEY", v);
+        }
         let _ = fs::remove_dir_all(&base);
     }
 }

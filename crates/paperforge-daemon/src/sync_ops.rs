@@ -628,7 +628,14 @@ pub(crate) fn ensure_canonical_v2_manifest_if_fresh(vault: &Path) -> Result<bool
     if manifest_path.exists() {
         return Ok(false);
     }
-    if has_legacy_v15_vault_dirs(vault) {
+    let has_canonical_v2_db = dot_pf.join("indexes").join("paperforge.db").is_file();
+    let has_active_legacy_engine = [
+        vault.join("System").join("PaperForge"),
+        vault.join("99_System").join("PaperForge"),
+    ]
+    .iter()
+    .any(|p| p.is_dir() && crate::query_ops::has_legacy_engine_artifacts(p));
+    if has_active_legacy_engine || (!has_canonical_v2_db && has_legacy_v15_vault_dirs(vault)) {
         return Ok(false);
     }
     if let Err(crate::config_ops::ConfigIssue::MigrationRequired(_)) = load_canonical_config(vault) {

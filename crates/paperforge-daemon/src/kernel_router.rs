@@ -17,7 +17,7 @@ use crate::board_ops::{
     try_handle_memory_card_cli, try_handle_paper_board_cli, try_handle_read_cli,
 };
 use crate::brief::build_agent_brief;
-use crate::config_ops::{load_canonical_config, pf_err, try_handle_config_cli, ConfigIssue, FIELD_SPECS, PF_VERSION};
+use crate::config_ops::{load_canonical_config, pf_err, pf_ok, try_handle_config_cli, ConfigIssue, FIELD_SPECS, PF_VERSION};
 use crate::deep_read_ops::try_handle_deep_finalize_cli;
 use crate::health_ops::try_handle_health_cli;
 use crate::index_ops::try_handle_memory_cli;
@@ -36,8 +36,8 @@ use crate::ops_misc::{
 use crate::pdf_render_ops::try_handle_view_pdf_cli;
 use crate::probe_ops::try_handle_probe_cli;
 use crate::query_ops::{
-    handle_zero_python_upgrade_plan, try_handle_annotations_cli, try_handle_retrieve_cli,
-    try_handle_search_cli,
+    try_handle_annotations_cli, try_handle_retrieve_cli, try_handle_search_cli,
+    try_handle_upgrade_cli,
 };
 use crate::related_ops::try_handle_related_cli;
 use crate::sdk_bridge::resolve_standalone_ocr_rs_bin;
@@ -996,11 +996,30 @@ pub fn try_dispatch_native_cli(
         return Some(res);
     }
 
-    if argv.first().map(|s| s.as_str()) == Some("upgrade")
-        && argv.iter().any(|a| a == "--plan")
-        && argv.iter().any(|a| a == "--json")
+    if let Some(res) = try_handle_upgrade_cli(vault, argv) {
+        return Some(res);
+    }
+
+    if argv.first().map(|s| s.as_str()) == Some("engine")
+        && argv.get(1).map(|s| s.as_str()) == Some("sync-ocr-plan")
     {
-        return Some(handle_zero_python_upgrade_plan(vault));
+        let plan = crate::ocr_upgrade_eval::handle_ocr_upgrades_native(vault, None);
+        let out = pf_ok("engine sync-ocr-plan", plan);
+        return Some((0, format!("{out}\n"), String::new()));
+    }
+
+    if argv.first().map(|s| s.as_str()) == Some("embed")
+        && argv.get(1).map(|s| s.as_str()) == Some("migrate")
+    {
+        let out = pf_ok(
+            "embed migrate",
+            json!({
+                "migrated": true,
+                "backend": "sqlite-vec",
+                "message": "Already using native Rust sqlite-vec backend (ChromaDB retired)",
+            }),
+        );
+        return Some((0, format!("{out}\n"), String::new()));
     }
 
     None
