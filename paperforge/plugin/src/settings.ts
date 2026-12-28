@@ -930,7 +930,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       brand.createSpan({ cls: "pf-set-brand-name", text: "PaperForge" });
       brand.createSpan({
         cls: "pf-set-brand-ver",
-        text: `v${this.plugin?.manifest?.version ?? "2.1.13"}`,
+        text: `v${this.plugin?.manifest?.version ?? "2.1.14"}`,
       });
       containerEl.createEl("p", {
         cls: "pf-set-note",
@@ -1011,7 +1011,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     );
     const v21Host: V21SettingsHost = {
       isZh,
-      version: this.plugin.manifest?.version ?? "2.1.13",
+      version: this.plugin.manifest?.version ?? "2.1.14",
       settings: this.plugin.settings,
       getClient: () => {
         try {
@@ -8764,7 +8764,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     if (!caps?.daemon?.available) return false;
     const isZh = getActiveLang(this.app) === "zh";
     const ver =
-      caps.daemon.version || this.plugin.manifest?.version || "2.1.13";
+      caps.daemon.version || this.plugin.manifest?.version || "2.1.14";
     const now = new Date().toISOString();
     const zoteroDir = (this.plugin.settings.zotero_data_dir || "").trim();
     const snapRows = (
@@ -11350,7 +11350,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     brandRow.createSpan({ cls: "pf-set-brand-name", text: "PaperForge" });
     brandRow.createSpan({
       cls: "pf-set-brand-ver",
-      text: `v${this.plugin?.manifest?.version ?? "2.1.13"}`,
+      text: `v${this.plugin?.manifest?.version ?? "2.1.14"}`,
     });
     headCopy.createDiv({
       cls: "pf-express-title",
