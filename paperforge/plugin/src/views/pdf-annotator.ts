@@ -3105,6 +3105,20 @@ export class PaperForgePdfView extends ItemView {
       this._showMarginRail = !this._showMarginRail;
       this._syncChromeState();
       this._refreshOverlays();
+      if (this._showMarginRail) {
+        const commentedCount = this._annotations.filter((a) =>
+          Boolean(a.comment?.trim())
+        ).length;
+        if (commentedCount === 0) {
+          const isZh = t("nav_close") === "关闭";
+          new Notice(
+            isZh
+              ? "已开启页边批注栏（当前文献暂无批注，划词高亮并添加评论后将显示在页边）"
+              : "Margin Notes enabled (no commented highlights yet — add a comment to any highlight to see it here)",
+            4200
+          );
+        }
+      }
     });
 
     const splitNoteBtn = createPfIconBtn(rightGroup, {
@@ -3533,6 +3547,9 @@ export class PaperForgePdfView extends ItemView {
         stage.style.transform = `translate3d(${dx.toFixed(1)}px, ${dy.toFixed(1)}px, 0) scale(${ratio.toFixed(4)})`;
       }
     }
+    if (this._liveTrans.getMode() === "side_by_side") {
+      this._liveTrans.previewSbsScale(ratio);
+    }
   }
 
   private _commitScaleAnchored(): void {
@@ -3553,57 +3570,67 @@ export class PaperForgePdfView extends ItemView {
       this._pagesStageEl.style.removeProperty("transform");
       this._pagesStageEl.style.removeProperty("transform-origin");
     }
+    this._liveTrans.previewSbsScale(1);
+    this._liveTrans.setZoomSyncLocked(true);
 
-    if (scrollEl && this._pageEls.size > 0) {
-      for (const [p, pageEl] of this._pageEls.entries()) {
-        const base = this._pageBaseSizes.get(p) ?? {
-          width: this._firstPageBaseWidth,
-          height: this._firstPageBaseHeight,
-        };
-        const targetW = `${Math.max(150, Math.round(base.width * this._scale))}px`;
-        const targetH = `${Math.max(200, Math.round(base.height * this._scale))}px`;
-        pageEl.style.width = targetW;
-        pageEl.style.height = targetH;
-        const oldCanvas = pageEl.querySelector(
-          ".pf-pdf-canvas"
-        ) as HTMLCanvasElement | null;
-        if (oldCanvas) {
-          oldCanvas.style.width = targetW;
-          oldCanvas.style.height = targetH;
-        }
-        const transCanvas = pageEl.querySelector(
-          ".pf-trans-pdf-canvas"
-        ) as HTMLCanvasElement | null;
-        if (transCanvas) {
-          transCanvas.style.removeProperty("width");
-          transCanvas.style.removeProperty("height");
-        }
-      }
-
-      if (anchor && anchor.cx > 0 && anchor.cy > 0) {
-        const newPr = anchor.pageEl.getBoundingClientRect();
-        if (newPr.width > 0 && newPr.height > 0) {
-          const deltaX = newPr.left + anchor.relX * newPr.width - anchor.cx;
-          const deltaY = newPr.top + anchor.relY * newPr.height - anchor.cy;
-          if (Math.abs(deltaX) > 0.5) {
-            scrollEl.scrollLeft = Math.max(0, scrollEl.scrollLeft + deltaX);
+    try {
+      if (scrollEl && this._pageEls.size > 0) {
+        for (const [p, pageEl] of this._pageEls.entries()) {
+          const base = this._pageBaseSizes.get(p) ?? {
+            width: this._firstPageBaseWidth,
+            height: this._firstPageBaseHeight,
+          };
+          const targetW = `${Math.max(150, Math.round(base.width * this._scale))}px`;
+          const targetH = `${Math.max(200, Math.round(base.height * this._scale))}px`;
+          pageEl.style.width = targetW;
+          pageEl.style.height = targetH;
+          const oldCanvas = pageEl.querySelector(
+            ".pf-pdf-canvas"
+          ) as HTMLCanvasElement | null;
+          if (oldCanvas) {
+            oldCanvas.style.width = targetW;
+            oldCanvas.style.height = targetH;
           }
-          if (Math.abs(deltaY) > 0.5) {
-            scrollEl.scrollTop = Math.max(0, scrollEl.scrollTop + deltaY);
+          const transCanvas = pageEl.querySelector(
+            ".pf-trans-pdf-canvas"
+          ) as HTMLCanvasElement | null;
+          if (transCanvas) {
+            transCanvas.style.removeProperty("width");
+            transCanvas.style.removeProperty("height");
           }
         }
-      } else if (anchor && anchor.prevRatio > 0 && scrollEl.scrollHeight > 0) {
-        scrollEl.scrollTop = Math.round(
-          anchor.prevRatio * scrollEl.scrollHeight
-        );
+
+        if (anchor && anchor.cx > 0 && anchor.cy > 0) {
+          const newPr = anchor.pageEl.getBoundingClientRect();
+          if (newPr.width > 0 && newPr.height > 0) {
+            const deltaX = newPr.left + anchor.relX * newPr.width - anchor.cx;
+            const deltaY = newPr.top + anchor.relY * newPr.height - anchor.cy;
+            if (Math.abs(deltaX) > 0.5) {
+              scrollEl.scrollLeft = Math.max(0, scrollEl.scrollLeft + deltaX);
+            }
+            if (Math.abs(deltaY) > 0.5) {
+              scrollEl.scrollTop = Math.max(0, scrollEl.scrollTop + deltaY);
+            }
+          }
+        } else if (
+          anchor &&
+          anchor.prevRatio > 0 &&
+          scrollEl.scrollHeight > 0
+        ) {
+          scrollEl.scrollTop = Math.round(
+            anchor.prevRatio * scrollEl.scrollHeight
+          );
+        }
+
+        this._suppressScrollUntilTs = performance.now() + 140;
+        this._lastScrollTop = scrollEl.scrollTop;
+        this._lastScrollTs = performance.now();
       }
 
-      this._suppressScrollUntilTs = performance.now() + 140;
-      this._lastScrollTop = scrollEl.scrollTop;
-      this._lastScrollTs = performance.now();
+      this._commitZoomCrispRerender();
+    } finally {
+      this._liveTrans.setZoomSyncLocked(false);
     }
-
-    this._commitZoomCrispRerender();
   }
 
   private _setScaleAnchored(
@@ -4621,6 +4648,15 @@ export class PaperForgePdfView extends ItemView {
     this._markupToggleBtn?.classList.toggle("is-active", this._markupOpen);
     this._aiToggleBtn?.classList.toggle("is-active", this._showAgentLayer);
     this._marginToggleBtn?.classList.toggle("is-active", this._showMarginRail);
+    if (this._marginToggleBtn) {
+      const baseLabel = t("pdf_margin_rail_toggle") || "Margin Notes";
+      const noteCnt = this._annotations.filter((a) =>
+        Boolean(a.comment?.trim())
+      ).length;
+      const tip = `${baseLabel} (${noteCnt})`;
+      this._marginToggleBtn.setAttribute("aria-label", tip);
+      this._marginToggleBtn.setAttribute("title", tip);
+    }
     this._pagesStageEl?.classList.toggle(
       "is-margin-rail-open",
       this._showMarginRail

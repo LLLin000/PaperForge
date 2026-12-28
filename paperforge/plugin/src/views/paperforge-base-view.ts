@@ -72,6 +72,14 @@ export interface PaperForgeBasesHost {
   ) => Promise<void>;
   setActiveOrgFolderId?: (folderId: string | null) => void;
   addZoteroCollectionToSyncScope?: (colName: string) => Promise<void> | void;
+  setLocalFetchTask?: (
+    task: {
+      current: number;
+      total: number;
+      phase?: string;
+      key?: string;
+    } | null
+  ) => void;
   _ocrProgress?: { current: number; total: number; key: string };
 }
 
@@ -875,7 +883,9 @@ export class PaperForgeBasesView extends RuntimeBasesView {
   private _renderedCardCount = 0;
   private _virtualActive = false;
   private _virtualRange = { start: -1, end: -1 };
+  private _virtualRowHeight = 32;
   private _virtualRafId: number | null = null;
+  private _pendingScrollReset = false;
   private _tableScrollHandler: (() => void) | null = null;
   private _kitFilterState = new FilterBarState();
   private _kitFilterHostEl: HTMLElement | null = null;
@@ -907,15 +917,25 @@ export class PaperForgeBasesView extends RuntimeBasesView {
   private _zcolPopoverEl: HTMLElement | null = null;
   private _zcolPopoverOutsideHandler: ((ev: MouseEvent) => void) | null = null;
   private _fillPdfBusy = false;
+  private _fillPdfProgress: { current: number; total: number } | null = null;
+  private _dragPaperKeys: string[] = [];
+  private _dragExpandTimer: ReturnType<typeof setTimeout> | null = null;
+  private _dragHoverFolderId: string | null = null;
   private _memoryCache = new Map<string, PaperMemoryCardDto | null>();
   private _abstractCache = new Map<string, string>();
 
   private _notifyToast(
     message: string,
-    tone: "info" | "success" | "warning" | "danger" = "info"
+    tone: "info" | "success" | "warning" | "danger" = "info",
+    opts?: { id?: string; durationMs?: number }
   ): void {
     if (this.plugin.toastQueue) {
-      this.plugin.toastQueue.push({ message, tone });
+      this.plugin.toastQueue.push({
+        message,
+        tone,
+        id: opts?.id,
+        durationMs: opts?.durationMs,
+      });
     } else {
       new Notice(message);
     }
@@ -1264,6 +1284,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     if (!next.orgFolderId) delete next.orgFolderId;
     if (!next.smartView || next.smartView === "all") delete next.smartView;
     this._localFilters = next;
+    this._pendingScrollReset = true;
     this.plugin.setBaseFilters?.(this._filterKey(), next);
     this.plugin.setActiveOrgFolderId?.(next.orgFolderId || null);
     this._syncKitFilterStateFromBase(next);
@@ -2876,6 +2897,148 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     this.render();
   }
 
+  private _clearDragState(): void {
+    this._dragPaperKeys = [];
+    this._dragHoverFolderId = null;
+    if (this._dragExpandTimer !== null) {
+      clearTimeout(this._dragExpandTimer);
+      this._dragExpandTimer = null;
+    }
+    this._sidebarEl?.classList.remove("is-paper-dragging");
+    this.containerEl
+      ?.querySelectorAll(".is-dragging, .is-drop-target")
+      .forEach((el) => {
+        el.classList.remove("is-dragging", "is-drop-target");
+      });
+  }
+
+  private _bindPaperDragSource(el: HTMLElement, row: BasePaperRowDto): void {
+    const mime = "application/x-paperforge-papers";
+    el.addEventListener("dragstart", (ev: DragEvent) => {
+      const target = ev.target as HTMLElement | null;
+      if (target?.closest("input, button, select, textarea")) {
+        ev.preventDefault();
+        return;
+      }
+      const keys =
+        this._selectedKeys.has(row.zotero_key) && this._selectedKeys.size > 1
+          ? Array.from(this._selectedKeys)
+          : [row.zotero_key];
+      this._dragPaperKeys = keys;
+      el.classList.add("is-dragging");
+      this._sidebarEl?.classList.add("is-paper-dragging");
+      if (this._sidebarCollapsed) {
+        this._setSidebarCollapsed(false);
+      }
+      if (ev.dataTransfer) {
+        ev.dataTransfer.effectAllowed = "copyMove";
+        try {
+          ev.dataTransfer.setData(mime, JSON.stringify(keys));
+          ev.dataTransfer.setData("text/plain", keys.join(","));
+        } catch {
+          // ignore restricted synthetic DataTransfer
+        }
+        const doc = el.ownerDocument || document;
+        const isZh = getActiveLang(this.app ?? this.plugin.app) === "zh";
+        const ghost = doc.createElement("div");
+        ghost.className = "pf-drag-ghost-pill";
+        const shortTitle = (row.title || row.zotero_key).slice(0, 26);
+        ghost.textContent =
+          keys.length > 1
+            ? isZh
+              ? `移入项目 · 已选 ${keys.length} 篇文献`
+              : `Move ${keys.length} papers to project`
+            : isZh
+              ? `移入项目 · ${shortTitle}`
+              : `Move: ${shortTitle}`;
+        doc.body.appendChild(ghost);
+        try {
+          ev.dataTransfer.setDragImage?.(ghost, 14, 14);
+        } catch {
+          // ignore
+        }
+        const raf = doc.defaultView?.requestAnimationFrame;
+        if (typeof raf === "function") {
+          raf(() => ghost.remove());
+        } else {
+          setTimeout(() => ghost.remove(), 0);
+        }
+      }
+    });
+    el.addEventListener("dragend", () => {
+      this._clearDragState();
+    });
+  }
+
+  private _bindFolderDropTarget(
+    rowEl: HTMLElement,
+    folder: OrgFolderDto,
+    hasKids: boolean,
+    collapsed: boolean
+  ): void {
+    const mime = "application/x-paperforge-papers";
+    const hasPaperPayload = (ev: DragEvent): boolean => {
+      if (this._dragPaperKeys.length > 0) return true;
+      const types = ev.dataTransfer?.types;
+      return Boolean(types && Array.from(types).includes(mime));
+    };
+    rowEl.addEventListener("dragenter", (ev: DragEvent) => {
+      if (!hasPaperPayload(ev)) return;
+      ev.preventDefault();
+      rowEl.classList.add("is-drop-target");
+      if (hasKids && collapsed && this._dragHoverFolderId !== folder.id) {
+        if (this._dragExpandTimer !== null) clearTimeout(this._dragExpandTimer);
+        this._dragHoverFolderId = folder.id;
+        this._dragExpandTimer = setTimeout(() => {
+          this._dragExpandTimer = null;
+          this._collapsedOrgFolders.delete(folder.id);
+          this._sidebarSig = "";
+          this._renderSidebar(this._lastRawItems, this._getFilters());
+        }, 480);
+      }
+    });
+    rowEl.addEventListener("dragover", (ev: DragEvent) => {
+      if (!hasPaperPayload(ev)) return;
+      ev.preventDefault();
+      if (ev.dataTransfer) ev.dataTransfer.dropEffect = "move";
+      rowEl.classList.add("is-drop-target");
+    });
+    rowEl.addEventListener("dragleave", (ev: DragEvent) => {
+      const related = ev.relatedTarget as Node | null;
+      if (related && rowEl.contains(related)) return;
+      rowEl.classList.remove("is-drop-target");
+      if (this._dragHoverFolderId === folder.id) {
+        this._dragHoverFolderId = null;
+        if (this._dragExpandTimer !== null) {
+          clearTimeout(this._dragExpandTimer);
+          this._dragExpandTimer = null;
+        }
+      }
+    });
+    rowEl.addEventListener("drop", (ev: DragEvent) => {
+      if (!hasPaperPayload(ev)) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      let keys = [...this._dragPaperKeys];
+      if (keys.length === 0) {
+        try {
+          const raw = ev.dataTransfer?.getData(mime);
+          if (raw) {
+            const parsed = JSON.parse(raw);
+            if (Array.isArray(parsed)) {
+              keys = parsed.map((k) => String(k || "").trim()).filter(Boolean);
+            }
+          }
+        } catch {
+          // ignore malformed drag payload
+        }
+      }
+      this._clearDragState();
+      if (keys.length === 0) return;
+      void this._assignPapersToFolder(folder.id, keys, []);
+    });
+  }
+
   private _openFolderMenu(ev: MouseEvent, folder: OrgFolderDto): void {
     const isZh = getActiveLang(this.app ?? this.plugin.app) === "zh";
     const MenuCtor = (obsidian as unknown as Record<string, unknown>).Menu as
@@ -3380,6 +3543,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
           rowEl.addEventListener("contextmenu", (e) =>
             this._openFolderMenu(e, f)
           );
+          this._bindFolderDropTarget(rowEl, f, hasKids, collapsed);
 
           if (!collapsed) {
             renderOrgNodes(f.id, depth + 1);
@@ -3758,17 +3922,51 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       );
       return;
     }
+    const toastId = "pf-fill-pdf-progress";
     this._fillPdfBusy = true;
+    this._fillPdfProgress = { current: 0, total: targets.length };
+    this._syncSelectionUi();
+    this.plugin.setLocalFetchTask?.({
+      current: 0,
+      total: targets.length,
+      phase: isZh
+        ? `准备补抓 ${targets.length} 篇缺失 PDF`
+        : `Preparing ${targets.length} missing PDFs`,
+    });
     this._notifyToast(
       isZh
-        ? `开始补抓 ${targets.length} 篇缺失 PDF…`
-        : `Fetching ${targets.length} missing PDFs…`,
-      "info"
+        ? `正在补抓 PDF (0/${targets.length})…`
+        : `Fetching PDFs (0/${targets.length})…`,
+      "info",
+      { id: toastId, durationMs: 60000 }
     );
     let okCount = 0;
     let localFallbackCount = 0;
     try {
-      for (const row of targets) {
+      for (let i = 0; i < targets.length; i += 1) {
+        const row = targets[i];
+        const step = i + 1;
+        const shortTitle = (row.title || row.doi || row.zotero_key || "").slice(
+          0,
+          28
+        );
+        this._fillPdfProgress = { current: step, total: targets.length };
+        this._syncSelectionUi();
+        this.plugin.setLocalFetchTask?.({
+          current: step,
+          total: targets.length,
+          key: row.zotero_key,
+          phase: isZh
+            ? `补抓第 ${step}/${targets.length} 篇 · ${shortTitle}`
+            : `Fetching ${step}/${targets.length} · ${shortTitle}`,
+        });
+        this._notifyToast(
+          isZh
+            ? `正在补抓 PDF (${step}/${targets.length})：${shortTitle}`
+            : `Fetching PDF (${step}/${targets.length}): ${shortTitle}`,
+          "info",
+          { id: toastId, durationMs: 60000 }
+        );
         const pmid = String((row as { pmid?: string }).pmid || "").trim();
         const query =
           (row.doi || "").trim() ||
@@ -3801,6 +3999,11 @@ export class PaperForgeBasesView extends RuntimeBasesView {
         }
       }
       if (okCount > 0 && typeof client.sync === "function") {
+        this.plugin.setLocalFetchTask?.({
+          current: targets.length,
+          total: targets.length,
+          phase: isZh ? "写回文献库与刷新索引…" : "Syncing fetched PDFs…",
+        });
         try {
           await client.sync();
         } catch {
@@ -3812,26 +4015,32 @@ export class PaperForgeBasesView extends RuntimeBasesView {
           isZh
             ? `已补抓 ${okCount}/${targets.length} 篇 PDF（Zotero 离线，已保存至本地库，Zotero 启动后可同步写回）`
             : `Fetched ${okCount}/${targets.length} PDFs (Zotero offline — saved to local vault fallback)`,
-          "warning"
+          "warning",
+          { id: toastId, durationMs: 7000 }
         );
       } else if (okCount > 0) {
         this._notifyToast(
           isZh
             ? `已成功补抓 ${okCount}/${targets.length} 篇 PDF`
             : `Fetched ${okCount}/${targets.length} missing PDFs`,
-          "success"
+          "success",
+          { id: toastId, durationMs: 5500 }
         );
       } else {
         this._notifyToast(
           isZh
             ? `未能自动获取这 ${targets.length} 篇 PDF（可能需要机构 VPN 或手动下载）`
             : `Could not auto-fetch ${targets.length} PDFs`,
-          "warning"
+          "warning",
+          { id: toastId, durationMs: 7000 }
         );
       }
       await this.plugin.refreshBaseSnapshot(targets.map((r) => r.zotero_key));
     } finally {
       this._fillPdfBusy = false;
+      this._fillPdfProgress = null;
+      this.plugin.setLocalFetchTask?.(null);
+      this._syncSelectionUi();
     }
   }
 
@@ -4030,10 +4239,15 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       parseBtn.textContent = parseLabel;
     }
 
-    if (missingPdfRows.length > 0) {
-      const fillLabel = isZh
-        ? `补抓 PDF (${missingPdfRows.length})`
-        : `Fill PDFs (${missingPdfRows.length})`;
+    if (missingPdfRows.length > 0 || this._fillPdfBusy) {
+      const prog = this._fillPdfProgress;
+      const fillLabel = this._fillPdfBusy
+        ? isZh
+          ? `正在补抓 (${prog?.current ?? 0}/${prog?.total ?? missingPdfRows.length})…`
+          : `Fetching (${prog?.current ?? 0}/${prog?.total ?? missingPdfRows.length})…`
+        : isZh
+          ? `补抓 PDF (${missingPdfRows.length})`
+          : `Fill PDFs (${missingPdfRows.length})`;
       if (!this._dockFillBtnEl || this._dockFillBtnEl.parentElement !== bar) {
         const fillDirectBtn = (bar.ownerDocument || document).createElement(
           "button"
@@ -4042,6 +4256,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
         fillDirectBtn.className = "pf-dock-btn is-amber";
         fillDirectBtn.setAttribute("data-pf-testid", "dock-fill-pdf-direct");
         fillDirectBtn.addEventListener("click", () => {
+          if (this._fillPdfBusy) return;
           const curMissing = this._dockSelectedItems
             .map((it) => it.row)
             .filter((r) => !r.has_pdf);
@@ -4050,6 +4265,8 @@ export class PaperForgeBasesView extends RuntimeBasesView {
         bar.insertBefore(fillDirectBtn, this._dockDiagBtnEl ?? parseBtn);
         this._dockFillBtnEl = fillDirectBtn;
       }
+      this._dockFillBtnEl.disabled = this._fillPdfBusy;
+      this._dockFillBtnEl.classList.toggle("is-busy", this._fillPdfBusy);
       if (this._dockFillBtnEl.textContent !== fillLabel) {
         this._dockFillBtnEl.textContent = fillLabel;
       }
@@ -5069,7 +5286,8 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     slot: RenderSlot,
     columns: ColumnSpec[],
     showCheckboxes: boolean,
-    totalColSpan: number
+    totalColSpan: number,
+    slotIdx?: number
   ): void {
     if (slot.kind === "group") {
       const isCollapsed = this._collapsedGroups.has(slot.label);
@@ -5079,6 +5297,9 @@ export class PaperForgeBasesView extends RuntimeBasesView {
           "data-pf-group": slot.label,
           "aria-expanded": String(!isCollapsed),
           title: t("base_group_toggle_tip"),
+          ...(slotIdx !== undefined
+            ? { "data-virtual-slot": String(slotIdx) }
+            : {}),
         },
       });
       gTr.addEventListener("click", () => {
@@ -5112,6 +5333,10 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       attr: {
         "data-paper-key": row.zotero_key,
         "data-flat-idx": String(flatIndex),
+        draggable: "true",
+        ...(slotIdx !== undefined
+          ? { "data-virtual-slot": String(slotIdx) }
+          : {}),
       },
     });
     tr.addEventListener("click", () => {
@@ -5119,6 +5344,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       this._syncFocusedRowUi(false);
     });
     tr.addEventListener("contextmenu", (e) => this._openRowContextMenu(e, row));
+    this._bindPaperDragSource(tr, row);
 
     if (showCheckboxes) {
       const checkTd = mkEl(tr, "td", { cls: "pf-base-cell-check" });
@@ -5162,73 +5388,179 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     }
   }
 
-  private _renderVirtualWindow(force = false): void {
+  private _renderVirtualWindow(
+    force = false,
+    explicitScrollTop?: number
+  ): void {
     const tbody = this._tbodyEl;
     const wrap = this._tableWrapEl;
     if (!tbody || !wrap || !this._virtualActive) return;
 
-    const VIRTUAL_EST_ROW_H = 34;
-    const VIRTUAL_OVERSCAN = 12;
     const total = this._currentSlots.length;
     if (total === 0) {
       tbody.textContent = "";
+      this._virtualRange = { start: -1, end: -1 };
       return;
     }
 
-    const viewportH = Math.max(320, wrap.clientHeight || 600);
-    const scrollTop = Math.max(0, wrap.scrollTop || 0);
-    const start = Math.max(
-      0,
-      Math.floor(scrollTop / VIRTUAL_EST_ROW_H) - VIRTUAL_OVERSCAN
-    );
-    const end = Math.min(
-      total,
-      Math.ceil((scrollTop + viewportH) / VIRTUAL_EST_ROW_H) + VIRTUAL_OVERSCAN
-    );
+    const sampleRow = tbody.querySelector<HTMLElement>("tr.pf-base-row");
+    if (sampleRow) {
+      const measured = sampleRow.offsetHeight;
+      if (measured >= 24 && measured <= 72) {
+        this._virtualRowHeight = measured;
+      }
+    }
+    const rowH = this._virtualRowHeight || 32;
+    const VIRTUAL_OVERSCAN = 30;
+    const VIRTUAL_HYSTERESIS = 12;
 
+    const viewportH = Math.max(320, wrap.clientHeight || 600);
+    const scrollTop = Math.max(
+      0,
+      explicitScrollTop !== undefined ? explicitScrollTop : wrap.scrollTop || 0
+    );
+    const visStart = Math.max(0, Math.floor(scrollTop / rowH));
+    const visEnd = Math.min(total, Math.ceil((scrollTop + viewportH) / rowH));
+
+    const prev = this._virtualRange;
     if (
       !force &&
-      start === this._virtualRange.start &&
-      end === this._virtualRange.end
+      prev.start >= 0 &&
+      prev.end > prev.start &&
+      (prev.start === 0 || visStart >= prev.start + VIRTUAL_HYSTERESIS) &&
+      (prev.end === total || visEnd <= prev.end - VIRTUAL_HYSTERESIS)
     ) {
+      return;
+    }
+
+    const start = Math.max(0, visStart - VIRTUAL_OVERSCAN);
+    const end = Math.min(total, visEnd + VIRTUAL_OVERSCAN);
+
+    if (!force && start === prev.start && end === prev.end) {
       return;
     }
     this._virtualRange = { start, end };
 
     const doc = tbody.ownerDocument || document;
-    const frag = doc.createDocumentFragment();
     const columns = this._currentColumns;
     const showCheckboxes = this.config?.get?.("show_checkboxes") !== false;
     const totalColSpan = columns.length + (showCheckboxes ? 1 : 0);
 
-    if (start > 0) {
-      const topSpacer = mkEl(frag, "tr", { cls: "pf-base-virtual-spacer" });
-      const topTd = mkEl(topSpacer, "td", {
-        attr: { colspan: String(totalColSpan) },
-      });
-      topTd.style.height = `${start * VIRTUAL_EST_ROW_H}px`;
+    // Collect existing rendered rows by slot index so visible rows are NEVER torn down on scroll
+    const existingBySlot = new Map<number, HTMLElement>();
+    if (!force && prev.start >= 0 && prev.end > prev.start) {
+      const children = Array.from(tbody.children) as HTMLElement[];
+      for (const ch of children) {
+        const slotAttr = ch.getAttribute("data-virtual-slot");
+        if (slotAttr !== null) {
+          const idx = Number(slotAttr);
+          if (idx >= start && idx < end) {
+            existingBySlot.set(idx, ch);
+          } else {
+            ch.remove();
+          }
+        }
+      }
+    } else {
+      tbody.textContent = "";
     }
 
-    for (let idx = start; idx < end; idx += 1) {
-      this._renderSlotIntoFragment(
-        frag,
-        this._currentSlots[idx],
-        columns,
-        showCheckboxes,
-        totalColSpan
+    const ensureSpacer = (
+      cls: "top" | "bottom",
+      heightPx: number
+    ): HTMLElement | null => {
+      let sp = tbody.querySelector<HTMLElement>(
+        `tr.pf-base-virtual-spacer[data-spacer="${cls}"]`
       );
+      if (heightPx <= 0) {
+        sp?.remove();
+        return null;
+      }
+      if (!sp) {
+        sp = doc.createElement("tr");
+        sp.className = "pf-base-virtual-spacer";
+        sp.setAttribute("data-spacer", cls);
+        const td = doc.createElement("td");
+        td.setAttribute("colspan", String(totalColSpan));
+        sp.appendChild(td);
+      }
+      const td = sp.firstElementChild as HTMLElement | null;
+      if (td) {
+        const hStr = `${Math.round(heightPx)}px`;
+        if (td.style.height !== hStr) td.style.height = hStr;
+      }
+      return sp;
+    };
+
+    const topSpacer = ensureSpacer("top", start * rowH);
+    const botSpacer = ensureSpacer("bottom", (total - end) * rowH);
+
+    if (existingBySlot.size === 0) {
+      // Full fresh window build (first render or huge jump beyond overlap)
+      const frag = doc.createDocumentFragment();
+      if (topSpacer) frag.appendChild(topSpacer);
+      for (let idx = start; idx < end; idx += 1) {
+        this._renderSlotIntoFragment(
+          frag,
+          this._currentSlots[idx],
+          columns,
+          showCheckboxes,
+          totalColSpan,
+          idx
+        );
+      }
+      if (botSpacer) frag.appendChild(botSpacer);
+      tbody.textContent = "";
+      tbody.appendChild(frag);
+      return;
     }
 
-    if (end < total) {
-      const botSpacer = mkEl(frag, "tr", { cls: "pf-base-virtual-spacer" });
-      const botTd = mkEl(botSpacer, "td", {
-        attr: { colspan: String(totalColSpan) },
-      });
-      botTd.style.height = `${(total - end) * VIRTUAL_EST_ROW_H}px`;
+    // Incremental patch: keep every overlapping visible TR untouched in DOM!
+    if (topSpacer && tbody.firstElementChild !== topSpacer) {
+      tbody.insertBefore(topSpacer, tbody.firstElementChild);
     }
 
-    tbody.textContent = "";
-    tbody.appendChild(frag);
+    // Prepend newly entered leading rows before the first surviving row
+    const firstSurvivingIdx = Math.min(...existingBySlot.keys());
+    const firstSurvivingEl = existingBySlot.get(firstSurvivingIdx) ?? null;
+    if (start < firstSurvivingIdx) {
+      const leadFrag = doc.createDocumentFragment();
+      for (let idx = start; idx < firstSurvivingIdx; idx += 1) {
+        this._renderSlotIntoFragment(
+          leadFrag,
+          this._currentSlots[idx],
+          columns,
+          showCheckboxes,
+          totalColSpan,
+          idx
+        );
+      }
+      tbody.insertBefore(leadFrag, firstSurvivingEl);
+    }
+
+    // Append newly entered trailing rows before the bottom spacer
+    const lastSurvivingIdx = Math.max(...existingBySlot.keys());
+    if (lastSurvivingIdx + 1 < end) {
+      const trailFrag = doc.createDocumentFragment();
+      for (let idx = lastSurvivingIdx + 1; idx < end; idx += 1) {
+        this._renderSlotIntoFragment(
+          trailFrag,
+          this._currentSlots[idx],
+          columns,
+          showCheckboxes,
+          totalColSpan,
+          idx
+        );
+      }
+      const existingBot = tbody.querySelector<HTMLElement>(
+        'tr.pf-base-virtual-spacer[data-spacer="bottom"]'
+      );
+      tbody.insertBefore(trailFrag, existingBot);
+    }
+
+    if (botSpacer && tbody.lastElementChild !== botSpacer) {
+      tbody.appendChild(botSpacer);
+    }
   }
 
   /** Append the next chunk of rows in a single DocumentFragment for silky 60fps scrolling. */
@@ -5429,11 +5761,13 @@ export class PaperForgeBasesView extends RuntimeBasesView {
         attr: {
           "data-paper-key": row.zotero_key,
           "data-pf-testid": "base-paper-card",
+          draggable: "true",
         },
       });
       card.addEventListener("contextmenu", (e) =>
         this._openRowContextMenu(e, row)
       );
+      this._bindPaperDragSource(card, row);
 
       const top = mkEl(card, "div", { cls: "pf-card-top" });
       const topLeft = mkEl(top, "div", { cls: "pf-card-top-left" });
@@ -6345,8 +6679,9 @@ export class PaperForgeBasesView extends RuntimeBasesView {
         (slotIdx < this._virtualRange.start ||
           slotIdx >= this._virtualRange.end)
       ) {
-        this._tableWrapEl.scrollTop = Math.max(0, slotIdx * 34);
-        this._renderVirtualWindow(true);
+        const nextTop = Math.max(0, slotIdx * (this._virtualRowHeight || 32));
+        this._tableWrapEl.scrollTop = nextTop;
+        this._renderVirtualWindow(true, nextTop);
       }
     } else if (
       this._focusedRowIdx >= this._renderedPaperCount &&
@@ -7142,6 +7477,13 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       }
     }
 
+    const resetScroll = this._pendingScrollReset;
+    this._pendingScrollReset = false;
+    const savedTableTop = resetScroll ? 0 : (this._tableWrapEl?.scrollTop ?? 0);
+    const savedTableLeft = resetScroll
+      ? 0
+      : (this._tableWrapEl?.scrollLeft ?? 0);
+
     this._currentSlots = slots;
     this._renderedSlotCount = 0;
     this._renderedPaperCount = 0;
@@ -7152,11 +7494,30 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     this._virtualActive = useVirtual;
     this._virtualRange = { start: -1, end: -1 };
     if (this._tbodyEl) {
-      this._tbodyEl.textContent = "";
       if (useVirtual) {
-        this._renderVirtualWindow(true);
+        this._renderVirtualWindow(true, savedTableTop);
       } else {
+        this._tbodyEl.textContent = "";
         this._appendNextChunk(INITIAL_CHUNK_SIZE);
+      }
+    }
+    if (this._tableWrapEl) {
+      if (resetScroll) {
+        this._tableWrapEl.scrollTop = 0;
+        this._tableWrapEl.scrollLeft = 0;
+      } else {
+        if (
+          savedTableTop > 0 &&
+          this._tableWrapEl.scrollTop !== savedTableTop
+        ) {
+          this._tableWrapEl.scrollTop = savedTableTop;
+        }
+        if (
+          savedTableLeft > 0 &&
+          this._tableWrapEl.scrollLeft !== savedTableLeft
+        ) {
+          this._tableWrapEl.scrollLeft = savedTableLeft;
+        }
       }
     }
     if (this._tfootEl) {

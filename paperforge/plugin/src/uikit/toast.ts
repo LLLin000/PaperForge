@@ -70,8 +70,13 @@ export class ToastQueue {
     if (existingIdx >= 0) {
       this._items[existingIdx] = item;
       this._clearTimer(id);
-      this._cardEls.get(id)?.remove();
-      this._cardEls.delete(id);
+      const existingCard = this._cardEls.get(id);
+      if (existingCard && !item.onUndo) {
+        this._patchCardInPlace(existingCard, item);
+      } else if (existingCard) {
+        existingCard.remove();
+        this._cardEls.delete(id);
+      }
     } else {
       this._items.push(item);
     }
@@ -135,6 +140,7 @@ export class ToastQueue {
     const card = this._cardEls.get(id);
     this._cardEls.delete(id);
     if (!card) return;
+    card.classList.remove("is-entering");
     card.dataset.state = "closed";
     const hasAnims =
       !immediate &&
@@ -147,27 +153,47 @@ export class ToastQueue {
     }
   }
 
+  private _iconForTone(tone: ToastTone): PfIconName {
+    return tone === "success"
+      ? "check-circle"
+      : tone === "warning"
+        ? "alert-triangle"
+        : tone === "danger"
+          ? "alert-circle"
+          : "info";
+  }
+
+  private _patchCardInPlace(card: HTMLElement, item: ToastItem): void {
+    const isEntering = card.classList.contains("is-entering");
+    card.className = `pf-kit-toast pf-kit-toast--${item.tone}${isEntering ? " is-entering" : ""}`;
+    card.dataset.state = "open";
+    const iconWrap = card.querySelector<HTMLElement>(".pf-kit-toast-icon");
+    if (iconWrap) {
+      iconWrap.textContent = "";
+      setPfIcon(iconWrap, this._iconForTone(item.tone), 15);
+    }
+    const msg = card.querySelector<HTMLElement>(".pf-kit-toast-msg");
+    if (msg && msg.textContent !== item.message) {
+      msg.textContent = item.message;
+    }
+  }
+
   private _createCard(doc: Document, item: ToastItem): HTMLElement {
     const card = doc.createElement("div");
-    card.className = `pf-kit-toast pf-kit-toast--${item.tone}`;
+    card.className = `pf-kit-toast pf-kit-toast--${item.tone} is-entering`;
     card.dataset.toastId = item.id;
     card.dataset.state = "open";
     applyElevation(card, "floating");
+    const clearEntering = () => card.classList.remove("is-entering");
+    card.addEventListener("animationend", clearEntering, { once: true });
+    setTimeout(clearEntering, 220);
 
     const mainWrap = doc.createElement("div");
     mainWrap.className = "pf-kit-toast-main";
 
     const iconWrap = doc.createElement("span");
     iconWrap.className = "pf-kit-toast-icon";
-    const iconName: PfIconName =
-      item.tone === "success"
-        ? "check-circle"
-        : item.tone === "warning"
-          ? "alert-triangle"
-          : item.tone === "danger"
-            ? "alert-circle"
-            : "info";
-    setPfIcon(iconWrap, iconName, 15);
+    setPfIcon(iconWrap, this._iconForTone(item.tone), 15);
     mainWrap.appendChild(iconWrap);
 
     const msg = doc.createElement("span");
@@ -254,7 +280,7 @@ export class ToastQueue {
       }
     }
 
-    // Reconcile existing cards + create new ones without tearing down siblings
+    // Reconcile existing cards + create new ones without re-appending stable DOM nodes
     const total = visible.length;
     visible.forEach((item, idx) => {
       const depth = total - 1 - idx; // 0 = frontmost newest, 1 = behind, 2 = back
@@ -263,8 +289,11 @@ export class ToastQueue {
         card = this._createCard(doc, item);
         this._cardEls.set(item.id, card);
         this._stackEl!.appendChild(card);
-      } else if (card.parentElement === this._stackEl) {
-        // Keep DOM order newest-last so depth 0 stacks above older cards
+      } else if (
+        card.parentElement !== this._stackEl ||
+        this._stackEl!.children[idx] !== card
+      ) {
+        // Only move in DOM when order actually changed so animations never replay
         this._stackEl!.appendChild(card);
       }
       card.dataset.depth = String(depth);

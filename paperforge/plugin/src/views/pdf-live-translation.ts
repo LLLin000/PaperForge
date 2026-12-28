@@ -496,6 +496,7 @@ export class PdfLiveTranslationController {
   private _srcS: HTMLElement | null = null;
   private _sbH: HTMLElement | null = null;
   private _sbS: HTMLElement | null = null;
+  private _sbStage: HTMLElement | null = null;
   private _sbW = new Map<number, HTMLElement>();
   private _pillEl: HTMLElement | null = null;
 
@@ -519,6 +520,7 @@ export class PdfLiveTranslationController {
   private _sH: (() => void) | null = null;
   private _bH: (() => void) | null = null;
   private _sync = false;
+  private _zoomLocked = false;
 
   private _onM?: (mode: LiveTransMode, prevMode: LiveTransMode) => void;
   private _onR?: (canvas: HTMLCanvasElement, pageNumber: number) => void;
@@ -602,12 +604,26 @@ export class PdfLiveTranslationController {
     void this._sbP(entry.doc, pages);
   }
 
+  setZoomSyncLocked(locked: boolean): void {
+    this._zoomLocked = locked;
+  }
+
+  previewSbsScale(ratio: number): void {
+    const stage = this._sbStage;
+    if (!stage || this._mode !== "side_by_side") return;
+    if (!Number.isFinite(ratio) || Math.abs(ratio - 1) < 0.001) {
+      stage.classList.remove("is-zoom-burst");
+      stage.style.removeProperty("transform");
+      return;
+    }
+    stage.classList.add("is-zoom-burst");
+    stage.style.transform = `scale(${ratio.toFixed(4)})`;
+  }
+
   private _sbFit(page?: TransPdfPageLike, pageNumber?: number): number {
     const baseW = page
       ? Math.max(1, page.getViewport({ scale: 1 }).width)
       : 595;
-    const paneW = this._sbS?.clientWidth || this._sbH?.clientWidth || 0;
-    const rightInner = paneW > 0 ? Math.max(200, paneW - 32) : 0;
     const lc =
       (pageNumber
         ? this._srcS?.querySelector<HTMLElement>(
@@ -617,11 +633,7 @@ export class PdfLiveTranslationController {
       this._srcS?.querySelector<HTMLElement>(".pf-pdf-canvas") ??
       this._srcS?.querySelector<HTMLElement>(".pf-pdf-page");
     const leftW = lc ? parseFloat(lc.style.width) || lc.clientWidth || 0 : 0;
-    if (leftW > 0 && rightInner > 0) {
-      return Math.min(leftW, rightInner) / baseW;
-    }
     if (leftW > 0) return leftW / baseW;
-    if (rightInner > 0) return Math.min(this._scale, rightInner / baseW);
     return this._scale;
   }
 
@@ -664,6 +676,7 @@ export class PdfLiveTranslationController {
     if (!Number.isFinite(scale) || scale <= 0) return;
     if (Math.abs(scale - this._scale) < 0.001) return;
     this._scale = scale;
+    this.previewSbsScale(1);
     if (this._mode === "original") {
       this._cAll();
       return;
@@ -678,15 +691,15 @@ export class PdfLiveTranslationController {
       this._cAll();
       void this._ovP(entry.doc, pages);
     } else if (this._mode === "side_by_side") {
-      // Do NOT cancel in-flight SBS renders unconditionally: _sbFit is capped by
-      // right-pane width, so _sb1 itself checks whether Math.round(sbsScale*1000)
-      // actually changed and reuses identical in-flight renders with zero duplicate work.
       this._cancelSbsLayoutRaf();
       if (this._nbT) {
         clearTimeout(this._nbT);
         this._nbT = null;
       }
       this._sbB(entry.doc);
+      if (this._srcS && this._sbS) {
+        this._sRat(this._srcS, this._sbS);
+      }
       void this._sbP(entry.doc, pages);
     }
   }
@@ -1291,10 +1304,7 @@ export class PdfLiveTranslationController {
       ? parseFloat(srcEl.style.height) || srcEl.clientHeight || 0
       : 0;
     if (sw > 40 && sh > 40) {
-      const paneW = this._sbS?.clientWidth || this._sbH?.clientWidth || 0;
-      const maxW = paneW > 0 ? Math.max(200, paneW - 32) : sw;
-      const ratio = sw > maxW ? maxW / sw : 1;
-      return { w: Math.round(sw * ratio), h: Math.round(sh * ratio) };
+      return { w: Math.round(sw), h: Math.round(sh) };
     }
     const fitScale = this._sbFit(undefined, pageNumber);
     return { w: Math.round(595 * fitScale), h: Math.round(842 * fitScale) };
@@ -1315,6 +1325,11 @@ export class PdfLiveTranslationController {
         const nextH = `${sz.h}px`;
         if (wrap.style.width !== nextW) wrap.style.width = nextW;
         if (wrap.style.height !== nextH) wrap.style.height = nextH;
+        const c = wrap.querySelector<HTMLCanvasElement>(".pf-trans-sbs-canvas");
+        if (c) {
+          if (c.style.width !== nextW) c.style.width = nextW;
+          if (c.style.height !== nextH) c.style.height = nextH;
+        }
       }
       return;
     }
@@ -1323,12 +1338,14 @@ export class PdfLiveTranslationController {
     host.innerHTML = "";
     this._sbW.clear();
     this._sb.clear();
+    this._sbStage = null;
     this._lastSbsScaleKey = "";
 
     const doc = host.ownerDocument;
     const scroller = createEl(doc, "div", "pf-trans-sbs-scroll");
     scroller.setAttribute("data-pf-testid", "pdf-trans-sbs-scroll");
     scroller.setAttribute("data-doc-key", expectedKey);
+    const stage = createEl(doc, "div", "pf-trans-sbs-stage");
 
     for (let p = 1; p <= pdfDoc.numPages; p++) {
       const wrap = createEl(doc, "div", "pf-trans-sbs-page-wrap");
@@ -1336,12 +1353,14 @@ export class PdfLiveTranslationController {
       const sz = this._sbPageSize(p);
       wrap.style.width = `${sz.w}px`;
       wrap.style.height = `${sz.h}px`;
-      scroller.appendChild(wrap);
+      stage.appendChild(wrap);
       this._sbW.set(p, wrap);
     }
 
+    scroller.appendChild(stage);
     host.appendChild(scroller);
     this._sbS = scroller;
+    this._sbStage = stage;
     this._bOn(pdfDoc);
   }
 
@@ -1751,6 +1770,15 @@ export class PdfLiveTranslationController {
     this._sync = true;
     try {
       to.scrollTop = targetTop;
+      const fmx = Math.max(0, from.scrollWidth - from.clientWidth);
+      const tmx = Math.max(0, to.scrollWidth - to.clientWidth);
+      if (fmx > 0 && tmx > 0) {
+        to.scrollLeft = Math.round(
+          Math.max(0, Math.min(1, from.scrollLeft / fmx)) * tmx
+        );
+      } else if (tmx === 0 && to.scrollLeft !== 0) {
+        to.scrollLeft = 0;
+      }
     } finally {
       this._sync = false;
     }
@@ -1762,7 +1790,13 @@ export class PdfLiveTranslationController {
     const src = this._srcS;
     if (!src) return;
     this._sH = () => {
-      if (this._sync || this._mode !== "side_by_side" || !this._sbS) return;
+      if (
+        this._sync ||
+        this._zoomLocked ||
+        this._mode !== "side_by_side" ||
+        !this._sbS
+      )
+        return;
       const srcPage = this._sRat(src, this._sbS);
       this._onSp?.(srcPage);
       const entry = this._dc.get(this._cacheKey());
@@ -1783,7 +1817,8 @@ export class PdfLiveTranslationController {
     const dst = this._sbS;
     if (!dst) return;
     this._bH = () => {
-      if (this._sync || this._mode !== "side_by_side") return;
+      if (this._sync || this._zoomLocked || this._mode !== "side_by_side")
+        return;
       if (this._srcS) {
         const srcPage = this._sRat(dst, this._srcS);
         this._onSp?.(srcPage);
@@ -1850,6 +1885,7 @@ export class PdfLiveTranslationController {
       this._sbH.innerHTML = "";
     }
     this._sbS = null;
+    this._sbStage = null;
     this._sbW.clear();
     this._sb.clear();
     this._sbInFlight.clear();

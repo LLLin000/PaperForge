@@ -11265,6 +11265,7 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
 
 .pf-base-table-wrap {
   overflow-x: auto;
+  overflow-anchor: none;
   padding-bottom: 76px;
   border: 1px solid var(--pf-border);
   border-radius: var(--pf-radius-panel, 10px);
@@ -11289,6 +11290,11 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
   border-spacing: 0;
   font-size: var(--pf-kit-font-sm, 12.5px);
   color: var(--pf-text);
+  overflow-anchor: none;
+}
+
+.pf-base-table tbody {
+  overflow-anchor: none;
 }
 
 .pf-base-table th.pf-base-th-title,
@@ -11391,7 +11397,8 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
 
 .pf-base-table th.is-num,
 .pf-base-table td.is-num {
-  text-align: right;
+  text-align: left;
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 
@@ -11559,8 +11566,9 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
   text-overflow: clip;
 }
 
-.pf-base-col-check input,
-.pf-base-cell-check input {
+.pf-base-view-root .pf-base-col-check input[type="checkbox"],
+.pf-base-view-root .pf-base-cell-check input[type="checkbox"],
+.pf-base-view-root .pf-card-top-left input[type="checkbox"] {
   appearance: none;
   -webkit-appearance: none;
   position: relative;
@@ -11569,10 +11577,16 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
   justify-content: center;
   width: 15px;
   height: 15px;
+  min-width: 15px;
+  min-height: 15px;
   margin: 0;
+  padding: 0;
   border-radius: 4px;
   border: 1.5px solid var(--pf-border-strong);
   background: var(--pf-surface);
+  background-image: none;
+  box-shadow: none;
+  filter: none;
   cursor: pointer;
   vertical-align: middle;
   transition:
@@ -11580,32 +11594,68 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
     border-color var(--pf-motion-micro, 100ms ease);
 }
 
-.pf-base-col-check input:checked,
-.pf-base-cell-check input:checked,
-.pf-base-col-check input:indeterminate,
-.pf-base-cell-check input:indeterminate {
-  background: var(--pf-accent);
-  border-color: var(--pf-accent);
+.pf-base-view-root .pf-base-col-check input[type="checkbox"]::before,
+.pf-base-view-root .pf-base-cell-check input[type="checkbox"]::before,
+.pf-base-view-root .pf-card-top-left input[type="checkbox"]::before {
+  content: none;
+  display: none;
 }
 
-.pf-base-col-check input:checked::after,
-.pf-base-cell-check input:checked::after {
+.pf-base-view-root .pf-base-col-check input[type="checkbox"]:checked,
+.pf-base-view-root .pf-base-cell-check input[type="checkbox"]:checked,
+.pf-base-view-root .pf-card-top-left input[type="checkbox"]:checked,
+.pf-base-view-root .pf-base-col-check input[type="checkbox"]:indeterminate,
+.pf-base-view-root .pf-base-cell-check input[type="checkbox"]:indeterminate {
+  background: var(--pf-accent);
+  background-color: var(--pf-accent);
+  background-image: none;
+  border-color: var(--pf-accent);
+  box-shadow: none;
+}
+
+.pf-base-view-root .pf-base-col-check input[type="checkbox"]:checked::after,
+.pf-base-view-root .pf-base-cell-check input[type="checkbox"]:checked::after,
+.pf-base-view-root .pf-card-top-left input[type="checkbox"]:checked::after {
   content: "";
   position: absolute;
+  inset: auto;
+  top: 50%;
+  left: 50%;
   width: 4px;
   height: 8px;
+  margin: 0;
+  padding: 0;
+  border: 0;
   border-right: 2px solid var(--pf-accent-fg);
   border-bottom: 2px solid var(--pf-accent-fg);
-  transform: translateY(-1px) rotate(42deg);
+  border-radius: 0;
+  background: transparent;
+  background-color: transparent;
+  background-image: none;
+  -webkit-mask-image: none;
+  mask-image: none;
+  transform: translate(-50%, -62%) rotate(42deg);
 }
 
-.pf-base-col-check input:indeterminate::after {
+.pf-base-view-root
+  .pf-base-col-check
+  input[type="checkbox"]:indeterminate::after {
   content: "";
   position: absolute;
+  inset: auto;
+  top: 50%;
+  left: 50%;
   width: 7px;
   height: 2px;
+  margin: 0;
+  padding: 0;
+  border: 0;
   border-radius: 1px;
   background: var(--pf-accent-fg);
+  background-image: none;
+  -webkit-mask-image: none;
+  mask-image: none;
+  transform: translate(-50%, -50%);
 }
 
 .pf-base-title-cell {
@@ -14062,17 +14112,18 @@ body.theme-dark.pf-theme-obsidian,
 .pf-kit-toast-stack {
   position: fixed;
   right: 20px;
-  bottom: 20px;
+  bottom: 72px;
   z-index: 90;
-  display: grid;
-  align-items: end;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
   width: 328px;
   max-width: calc(100vw - 32px);
   pointer-events: none;
 }
 
 .pf-kit-toast {
-  grid-area: 1 / 1;
   pointer-events: auto;
   display: flex;
   align-items: center;
@@ -14083,21 +14134,15 @@ body.theme-dark.pf-theme-obsidian,
   font-size: 12.5px;
   color: var(--pf-text);
   transform-origin: bottom center;
-  transform: translate3d(
-      var(--pf-toast-swipe-x, 0px),
-      calc(var(--pf-toast-depth, 0) * -10px),
-      0
-    )
-    scale(calc(1 - var(--pf-toast-depth, 0) * 0.05));
-  opacity: calc(1 - var(--pf-toast-depth, 0) * 0.14);
-  z-index: calc(10 - var(--pf-toast-depth, 0));
+  transform: translate3d(var(--pf-toast-swipe-x, 0px), 0, 0);
+  opacity: 1;
   transition:
     transform 180ms var(--pf-ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
     opacity 180ms var(--pf-ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
     box-shadow 180ms var(--pf-ease-out, cubic-bezier(0.22, 1, 0.36, 1));
 }
 
-.pf-kit-toast[data-state="open"] {
+.pf-kit-toast.is-entering {
   animation: pf-kit-toast-in 180ms
     var(--pf-ease-out, cubic-bezier(0.22, 1, 0.36, 1)) both;
 }
@@ -14109,19 +14154,6 @@ body.theme-dark.pf-theme-obsidian,
 
 .pf-kit-toast.is-swiping {
   transition: none;
-}
-
-.pf-kit-toast-stack:hover,
-.pf-kit-toast-stack:focus-within {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.pf-kit-toast-stack:hover .pf-kit-toast,
-.pf-kit-toast-stack:focus-within .pf-kit-toast {
-  transform: translate3d(var(--pf-toast-swipe-x, 0px), 0, 0) scale(1);
-  opacity: 1;
 }
 
 .pf-kit-toast--ok {
@@ -15226,6 +15258,10 @@ body.theme-dark.pf-theme-obsidian,
   padding: 0;
   border: none;
   background: transparent;
+  line-height: 0;
+  font-size: 0;
+  pointer-events: none;
+  overflow-anchor: none;
 }
 
 .pf-base-cell-editable {
@@ -24617,12 +24653,26 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   flex: 1 1 auto;
   box-sizing: border-box;
   overflow: auto;
+  overflow-anchor: none;
   padding: 12px 16px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  background: var(--pf-canvas, var(--background-primary));
+}
+
+.pf-trans-sbs-stage {
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 16px;
-  background: var(--pf-canvas, var(--background-primary));
+  min-width: 100%;
+  transform-origin: top center;
+  will-change: auto;
+}
+
+.pf-trans-sbs-stage.is-zoom-burst {
+  will-change: transform;
 }
 
 .pf-trans-sbs-page-wrap {
@@ -24630,8 +24680,7 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   contain: layout style;
   flex-shrink: 0;
   box-sizing: border-box;
-  max-width: 100%;
-  height: auto;
+  margin-inline: auto;
   background: #ffffff;
   border-radius: 2px;
   overflow: hidden;
@@ -24640,8 +24689,6 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
 
 .pf-trans-sbs-canvas {
   display: block;
-  max-width: 100%;
-  height: auto;
 }
 
 .pf-trans-status-pill {
@@ -28307,4 +28354,54 @@ button.pf-zcol-pill.is-out-of-scope:hover,
 
 .pf-act-feed-row.is-warn .pf-act-feed-dot {
   background: var(--pf-warn, #d97706);
+}
+
+/* Base Drag-and-Drop to Project Tree & Live Fetch Busy State */
+.pf-base-row[draggable="true"],
+.pf-paper-card[draggable="true"] {
+  cursor: grab;
+}
+
+.pf-base-row.is-dragging,
+.pf-paper-card.is-dragging {
+  opacity: 0.48;
+  cursor: grabbing;
+}
+
+.pf-org-sidebar.is-paper-dragging .pf-org-tree-card--projects {
+  border-color: var(--pf-accent);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--pf-accent) 28%, transparent);
+}
+
+.pf-org-tree-row.is-drop-target {
+  background: var(--pf-accent-soft);
+  color: var(--pf-accent);
+  outline: 1.5px solid var(--pf-accent);
+  outline-offset: -1.5px;
+}
+
+.pf-org-tree-row.is-drop-target .pf-org-tree-count {
+  color: var(--pf-accent);
+  font-weight: 600;
+}
+
+.pf-drag-ghost-pill {
+  position: fixed;
+  top: -9999px;
+  left: -9999px;
+  z-index: 9999;
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: var(--pf-accent, #7c3aed);
+  color: var(--pf-accent-fg, #ffffff);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.22);
+  pointer-events: none;
+}
+
+.pf-dock-btn.is-busy {
+  opacity: 0.74;
+  cursor: progress;
 }

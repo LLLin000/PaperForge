@@ -470,6 +470,13 @@ export default class PaperForgePlugin extends Plugin {
   private _lastSyncedZoteroSig: string | null = null;
   private _statusBarEl: HTMLElement | null = null;
   private _floatingOrb: PaperForgeFloatingOrb | null = null;
+  private _localFetchTask: {
+    current: number;
+    total: number;
+    phase?: string;
+    key?: string;
+    startedAt: number;
+  } | null = null;
   private _activeBaseOrgFolderId: string | null = null;
   private _cachedOrgFolders: OrgFolderDto[] = [];
   private _lastOrbPanelLeaf: WorkspaceLeaf | null = null;
@@ -4626,7 +4633,41 @@ export default class PaperForgePlugin extends Plugin {
         key: ep?.key || undefined,
       });
     }
+    if (this._localFetchTask) {
+      const ft = this._localFetchTask;
+      const isZh = t("nav_close") === "关闭";
+      tasks.push({
+        kind: "sync",
+        label: isZh ? "补抓 PDF" : "Fetching PDFs",
+        phase: ft.phase,
+        current: ft.current,
+        total: ft.total,
+        key: ft.key,
+        startedAt: ft.startedAt,
+        pausable: false,
+      });
+    }
     return tasks;
+  }
+
+  setLocalFetchTask(
+    task: {
+      current: number;
+      total: number;
+      phase?: string;
+      key?: string;
+    } | null
+  ): void {
+    if (!task) {
+      this._localFetchTask = null;
+    } else {
+      this._localFetchTask = {
+        ...task,
+        startedAt: this._localFetchTask?.startedAt ?? Date.now(),
+      };
+    }
+    this._syncFloatingOrb();
+    this._emitStateChanged([], false, true);
   }
 
   isOcrRunningForKey(key: string): boolean {
