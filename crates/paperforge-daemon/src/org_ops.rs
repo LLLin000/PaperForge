@@ -1117,41 +1117,62 @@ pub fn ensure_managed_inbox_base(
         clean_filter
     };
     let view_name = inbox_state.zotero_name.replace('"', "\\\"");
-    let content = format!(
-        "# paperforge-base-schema: 2\n\
-# paperforge-managed: {PF_INBOX_MANAGED_MARKER}\n\
-# paperforge-base-view: inbox\n\
-# paperforge-inbox-slot: {PF_INBOX_SLOT_KEY}\n\
-filters:\n  and:\n    - file.inFolder(\"{folder_filter}\")\n    - file.ext == \"md\"\n    - \"!zotero_key.isEmpty()\"\n\
-properties:\n\
-  zotero_key:\n    displayName: \"Zotero Key\"\n\
-  title:\n    displayName: \"标题\"\n\
-  year:\n    displayName: \"年份\"\n\
-  first_author:\n    displayName: \"第一作者\"\n\
-  journal:\n    displayName: \"期刊\"\n\
-  impact_factor:\n    displayName: \"IF\"\n\
-  projects:\n    displayName: \"项目归属\"\n\
-  domain:\n    displayName: \"领域\"\n\
-  has_pdf:\n    displayName: \"附件\"\n\
-  do_ocr:\n    displayName: \"OCR\"\n\
-  analyze:\n    displayName: \"精读\"\n\
-  ocr_status:\n    displayName: \"状态\"\n\
-  ocr_time:\n    displayName: \"解析时间\"\n\
-  deep_reading_status:\n    displayName: \"精读状态\"\n\
-  pdf_path:\n    displayName: \"PDF 路径\"\n\
-views:\n\
-# PAPERFORGE_VIEW: {view_name}\n\
-  - type: paperforge-table\n\
-    name: \"{view_name}\"\n\
-    order:\n\
-      - title\n\
-      - projects\n\
-      - first_author\n\
-      - year\n\
-      - journal\n\
-      - impact_factor\n\
-      - ocr_status\n"
-    );
+    let content = [
+        "# paperforge-base-schema: 2".to_string(),
+        format!("# paperforge-managed: {PF_INBOX_MANAGED_MARKER}"),
+        "# paperforge-base-view: inbox".to_string(),
+        format!("# paperforge-inbox-slot: {PF_INBOX_SLOT_KEY}"),
+        "filters:".to_string(),
+        "  and:".to_string(),
+        format!("    - file.inFolder(\"{folder_filter}\")"),
+        "    - file.ext == \"md\"".to_string(),
+        "    - \"!zotero_key.isEmpty()\"".to_string(),
+        "properties:".to_string(),
+        "  zotero_key:".to_string(),
+        "    displayName: \"Zotero Key\"".to_string(),
+        "  title:".to_string(),
+        "    displayName: \"标题\"".to_string(),
+        "  year:".to_string(),
+        "    displayName: \"年份\"".to_string(),
+        "  first_author:".to_string(),
+        "    displayName: \"第一作者\"".to_string(),
+        "  journal:".to_string(),
+        "    displayName: \"期刊\"".to_string(),
+        "  impact_factor:".to_string(),
+        "    displayName: \"IF\"".to_string(),
+        "  projects:".to_string(),
+        "    displayName: \"项目归属\"".to_string(),
+        "  domain:".to_string(),
+        "    displayName: \"领域\"".to_string(),
+        "  has_pdf:".to_string(),
+        "    displayName: \"附件\"".to_string(),
+        "  do_ocr:".to_string(),
+        "    displayName: \"OCR\"".to_string(),
+        "  analyze:".to_string(),
+        "    displayName: \"精读\"".to_string(),
+        "  ocr_status:".to_string(),
+        "    displayName: \"状态\"".to_string(),
+        "  ocr_time:".to_string(),
+        "    displayName: \"解析时间\"".to_string(),
+        "  deep_reading_status:".to_string(),
+        "    displayName: \"精读状态\"".to_string(),
+        "  pdf_path:".to_string(),
+        "    displayName: \"PDF 路径\"".to_string(),
+        "views:".to_string(),
+        format!("  # PAPERFORGE_VIEW: {view_name}"),
+        "  - type: paperforge-table".to_string(),
+        format!("    name: \"{view_name}\""),
+        "    order:".to_string(),
+        "      - title".to_string(),
+        "      - projects".to_string(),
+        "      - first_author".to_string(),
+        "      - year".to_string(),
+        "      - journal".to_string(),
+        "      - impact_factor".to_string(),
+        "      - ocr_status".to_string(),
+        String::new(),
+    ]
+    .join("\n");
     atomic_write_bytes(&inbox_path, content.as_bytes())
         .map_err(|e| format!("Failed to write managed inbox Base ({rel}): {e}"))?;
     Ok(true)

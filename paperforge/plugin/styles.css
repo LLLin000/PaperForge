@@ -27739,6 +27739,14 @@ body.theme-dark .pf-companion-fig-img:hover {
   .pf-base-table {
     min-width: 0;
     width: 100%;
+    table-layout: auto;
+  }
+  .pf-base-table
+    col:not(.pf-base-colgroup-check):not(.pf-base-colgroup-title):not(
+      .pf-base-colgroup-file-name
+    ):not(.pf-base-colgroup-ocr_status) {
+    display: none;
+    width: 0;
   }
   .pf-base-table
     th:not(.pf-base-col-check):not(.pf-base-th-title):not(
@@ -27749,6 +27757,13 @@ body.theme-dark .pf-companion-fig-img:hover {
       .pf-base-cell-file-name
     ):not(.pf-base-cell-ocr_status) {
     display: none;
+  }
+  .pf-base-table th.pf-base-th-title,
+  .pf-base-table th.pf-base-th-file-name,
+  .pf-base-table td.pf-base-cell-title,
+  .pf-base-table td.pf-base-cell-file-name {
+    min-width: 0;
+    width: auto;
   }
   .pf-base-table td.pf-base-cell-title,
   .pf-base-table td.pf-base-cell-file-name {

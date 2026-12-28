@@ -555,7 +555,12 @@ pub(crate) fn ensure_literature_hub_base(vault: &Path, lit_dir_rel: &str) -> Res
         .unwrap_or_else(|| vault.join("Bases"));
     let hub_path = base_dir.join("PaperForge Hub.base");
     if hub_path.exists() {
-        return Ok(false);
+        let broken_unindented = fs::read_to_string(&hub_path)
+            .ok()
+            .is_some_and(|s| s.contains("\n- type: paperforge-table\nname: "));
+        if !broken_unindented {
+            return Ok(false);
+        }
     }
     fs::create_dir_all(&base_dir)
         .map_err(|e| format!("Failed to create bases directory: {e}"))?;
@@ -570,39 +575,60 @@ pub(crate) fn ensure_literature_hub_base(vault: &Path, lit_dir_rel: &str) -> Res
     } else {
         clean_filter
     };
-    let content = format!(
-        "# paperforge-base-schema: 2\n\
-filters:\n  and:\n    - file.inFolder(\"{folder_filter}\")\n    - file.ext == \"md\"\n    - \"!zotero_key.isEmpty()\"\n\
-properties:\n\
-  zotero_key:\n    displayName: \"Zotero Key\"\n\
-  title:\n    displayName: \"标题\"\n\
-  year:\n    displayName: \"年份\"\n\
-  first_author:\n    displayName: \"第一作者\"\n\
-  journal:\n    displayName: \"期刊\"\n\
-  impact_factor:\n    displayName: \"IF\"\n\
-  projects:\n    displayName: \"项目归属\"\n\
-  domain:\n    displayName: \"领域\"\n\
-  has_pdf:\n    displayName: \"附件\"\n\
-  do_ocr:\n    displayName: \"OCR\"\n\
-  analyze:\n    displayName: \"精读\"\n\
-  ocr_status:\n    displayName: \"状态\"\n\
-  ocr_time:\n    displayName: \"解析时间\"\n\
-  deep_reading_status:\n    displayName: \"精读状态\"\n\
-  pdf_path:\n    displayName: \"PDF 路径\"\n\
-views:\n\
-# PAPERFORGE_VIEW: 文献库\n\
-  - type: paperforge-table\n\
-    name: \"文献库\"\n\
-    order:\n\
-      - title\n\
-      - first_author\n\
-      - year\n\
-      - journal\n\
-      - impact_factor\n\
-      - projects\n\
-      - domain\n\
-      - ocr_status\n"
-    );
+    let content = [
+        "# paperforge-base-schema: 2".to_string(),
+        "filters:".to_string(),
+        "  and:".to_string(),
+        format!("    - file.inFolder(\"{folder_filter}\")"),
+        "    - file.ext == \"md\"".to_string(),
+        "    - \"!zotero_key.isEmpty()\"".to_string(),
+        "properties:".to_string(),
+        "  zotero_key:".to_string(),
+        "    displayName: \"Zotero Key\"".to_string(),
+        "  title:".to_string(),
+        "    displayName: \"标题\"".to_string(),
+        "  year:".to_string(),
+        "    displayName: \"年份\"".to_string(),
+        "  first_author:".to_string(),
+        "    displayName: \"第一作者\"".to_string(),
+        "  journal:".to_string(),
+        "    displayName: \"期刊\"".to_string(),
+        "  impact_factor:".to_string(),
+        "    displayName: \"IF\"".to_string(),
+        "  projects:".to_string(),
+        "    displayName: \"项目归属\"".to_string(),
+        "  domain:".to_string(),
+        "    displayName: \"领域\"".to_string(),
+        "  has_pdf:".to_string(),
+        "    displayName: \"附件\"".to_string(),
+        "  do_ocr:".to_string(),
+        "    displayName: \"OCR\"".to_string(),
+        "  analyze:".to_string(),
+        "    displayName: \"精读\"".to_string(),
+        "  ocr_status:".to_string(),
+        "    displayName: \"状态\"".to_string(),
+        "  ocr_time:".to_string(),
+        "    displayName: \"解析时间\"".to_string(),
+        "  deep_reading_status:".to_string(),
+        "    displayName: \"精读状态\"".to_string(),
+        "  pdf_path:".to_string(),
+        "    displayName: \"PDF 路径\"".to_string(),
+        "views:".to_string(),
+        "  # PAPERFORGE_VIEW: 文献库".to_string(),
+        "  - type: paperforge-table".to_string(),
+        "    name: \"文献库\"".to_string(),
+        "    order:".to_string(),
+        "      - title".to_string(),
+        "      - first_author".to_string(),
+        "      - year".to_string(),
+        "      - journal".to_string(),
+        "      - impact_factor".to_string(),
+        "      - projects".to_string(),
+        "      - domain".to_string(),
+        "      - ocr_status".to_string(),
+        String::new(),
+    ]
+    .join("\n");
     atomic_write_bytes(&hub_path, content.as_bytes())
         .map_err(|e| format!("Failed to write PaperForge Hub.base: {e}"))?;
     Ok(true)
@@ -2631,8 +2657,8 @@ mod tests {
         let base_yaml = fs::read_to_string(&hub_path).unwrap();
         assert!(base_yaml.starts_with("# paperforge-base-schema: 2\n"));
         assert!(base_yaml.contains("file.inFolder(\"Resources/Literature\")"));
-        assert!(base_yaml.contains("type: paperforge-table"));
-        assert!(base_yaml.contains("name: \"文献库\""));
+        assert!(base_yaml.contains("\n  - type: paperforge-table\n    name: \"文献库\"\n    order:\n      - title\n"));
+        assert!(base_yaml.contains("\nproperties:\n  zotero_key:\n    displayName: \"Zotero Key\"\n"));
         for col in [
             "- title",
             "- first_author",

@@ -183,6 +183,13 @@ jobs:
             --daemon "$BIN" \
             --companions-home "$RUNNER_TEMP/pf-ci-companions" \
             --artifact-dir "$RUNNER_TEMP/l4-e2e-artifacts"
+      - name: L4b — Zero-Mock Real Production PaperForgeClient -> Real Daemon & Companions E2E
+        shell: bash
+        working-directory: paperforge/plugin
+        env:
+          PF_REQUIRE_REAL_CLIENT_E2E: "1"
+          PF_COMPANIONS_HOME: ${{ runner.temp }}/pf-ci-companions
+        run: npx vitest run tests/client/real-client-e2e.test.ts --reporter=junit --outputFile="$RUNNER_TEMP/paperforge-real-client-e2e.xml"
       - name: Upload compiled Linux daemon binary for L3.5 full-stack GUI smoke
         if: ${{ matrix.os == 'ubuntu-latest' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -197,6 +204,7 @@ jobs:
           name: ci-failure-rust-daemon-${{ matrix.os }}
           path: |
             ${{ runner.temp }}/paperforge-rust-daemon.xml
+            ${{ runner.temp }}/paperforge-real-client-e2e.xml
             ${{ runner.temp }}/l4-e2e-artifacts/
           if-no-files-found: warn
           retention-days: 14
