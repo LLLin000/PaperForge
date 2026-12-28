@@ -21530,15 +21530,17 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
 .pf-orb-chrome-status {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  font-size: 12px;
+  gap: 5px;
+  font-size: 11.5px;
+  white-space: nowrap;
+  flex-shrink: 0;
   color: var(--pf-text-muted, #525766);
 }
 
 .pf-orb-popover.pf-orb-fetch-popover {
-  right: 44px;
+  right: 48px;
   bottom: var(--pf-orb-cap-bottom, 52px);
-  width: min(440px, calc(100vw - 88px));
+  width: min(468px, calc(100vw - 96px));
   max-height: none;
   overflow: visible;
   background: transparent;
@@ -25074,7 +25076,8 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
 }
 
 .paperforge-paper-view.is-auto-yield .pf-companion-lens-body,
-.paperforge-paper-view.is-auto-yield .paperforge-status-strip {
+.paperforge-paper-view.is-auto-yield .paperforge-status-strip,
+.paperforge-paper-view.is-auto-yield .pf-sb-index-summary {
   display: none;
 }
 

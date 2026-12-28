@@ -5673,6 +5673,42 @@ export class PaperForgeBasesView extends RuntimeBasesView {
           kind: "papers",
           keys: [row.zotero_key],
         }),
+      onFetchPdf: () => {
+        const appRef = this.app ?? this.plugin.app;
+        let query = "";
+        if (row.main_note_path) {
+          try {
+            const f = appRef?.vault?.getAbstractFileByPath?.(
+              row.main_note_path
+            );
+            const fm = f
+              ? (
+                  appRef?.metadataCache as unknown as {
+                    getFileCache?: (
+                      file: unknown
+                    ) => { frontmatter?: Record<string, unknown> } | null;
+                  }
+                )?.getFileCache?.(f)?.frontmatter
+              : null;
+            const doi = String(fm?.doi ?? "").trim();
+            const pmid = String(fm?.pmid ?? "").trim();
+            if (doi) query = doi;
+            else if (pmid) query = `PMID:${pmid}`;
+          } catch {
+            // Fall back to row title
+          }
+        }
+        if (!query) query = (row.title || "").trim() || row.zotero_key;
+        const ws = appRef?.workspace as unknown as {
+          trigger?: (name: string, payload?: unknown) => void;
+        };
+        ws?.trigger?.("paperforge:open-orb-tool", {
+          tool: "fetch",
+          orgFolderId: this._getFilters().orgFolderId || null,
+          prefillQueries: [query],
+          autoSubmit: true,
+        });
+      },
       onOpenDiagnostic: () => this.plugin.openOcrDiagnostic(row.zotero_key),
     });
   }

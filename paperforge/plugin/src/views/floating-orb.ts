@@ -658,11 +658,18 @@ export function classifyFetchOutcome(
   }
 
   if (rawStatus === "RATE_LIMITED" || rawStatus === "TOO_MANY_REQUESTS") {
+    const isUpstreamOutage = Boolean(
+      diagOpt?.some((d) => /HTTP 50[234]/i.test(d))
+    );
     return {
       stage: "failed",
       source: failSource,
-      statusTextZh: "请求受限 · 请稍后重试",
-      statusTextEn: "Rate limited · Retry shortly",
+      statusTextZh: isUpstreamOutage
+        ? "出版商服务器临时故障 (502/503) · 请稍后重试"
+        : "请求受限 · 请稍后重试",
+      statusTextEn: isUpstreamOutage
+        ? "Publisher server unavailable (502/503) · Retry later"
+        : "Rate limited · Retry shortly",
       title,
       doi,
       agentHint,
@@ -1653,7 +1660,11 @@ export class PaperForgeFloatingOrb {
 
   openTool(
     tool: "fetch" | "queue" | "search",
-    opts?: { orgFolderId?: string | null }
+    opts?: {
+      orgFolderId?: string | null;
+      prefillQueries?: string[];
+      autoSubmit?: boolean;
+    }
   ): void {
     if (this._destroyed) return;
     if (tool === "search") {
@@ -1671,6 +1682,18 @@ export class PaperForgeFloatingOrb {
         this._fetchExplicitTargetSet = true;
       }
       this.openPopover("fetch");
+      const queries = (opts?.prefillQueries ?? [])
+        .map((q) => String(q || "").trim())
+        .filter(Boolean);
+      if (queries.length > 0 && this._fetchInputEl) {
+        this._fetchInputEl.value = queries.join("\n");
+        this._syncFetchBarActionLabel();
+        if (opts?.autoSubmit) {
+          void this._handleFetchBarSubmit();
+        } else {
+          this._fetchInputEl.focus();
+        }
+      }
       return;
     }
     this.openPopover("queue");
@@ -3107,8 +3130,12 @@ export class PaperForgeFloatingOrb {
           zh ? "失败详情" : "Details"
         );
         const list = this._el(det, "div", "pf-orb-fetch-diag-body");
+        const seenDiag = new Set<string>();
         for (const line of item.diagnostics ?? []) {
-          this._el(list, "div", "pf-orb-fetch-diag-line", line);
+          const clean = String(line || "").trim();
+          if (!clean || seenDiag.has(clean)) continue;
+          seenDiag.add(clean);
+          this._el(list, "div", "pf-orb-fetch-diag-line", clean);
         }
         if (item.agentHint) {
           this._el(list, "div", "pf-orb-fetch-diag-hint", item.agentHint);

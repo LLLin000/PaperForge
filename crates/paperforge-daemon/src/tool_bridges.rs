@@ -3658,6 +3658,13 @@ impl FetchBridge {
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
+        let sources = params
+            .get("sources")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("openalex,crossref,europepmc");
+
         let Some(bin) = resolve_fetch_binary() else {
             return pf_err(
                 "native.fetch.search",
@@ -3674,6 +3681,8 @@ impl FetchBridge {
             .arg(query)
             .arg("--limit")
             .arg(limit.to_string())
+            .arg("--sources")
+            .arg(sources)
             .arg("--json");
         if oa_only {
             cmd.arg("--oa");
@@ -6711,7 +6720,7 @@ mod tests {
         assert_eq!(ok_unlock["data"]["launched"], true);
 
         let logged = fs::read_to_string(&log_file).unwrap_or_default();
-        assert!(logged.contains("search Disrupting Biofilm Tolerance --limit 5 --json --oa"), "logged={logged}");
+        assert!(logged.contains("search Disrupting Biofilm Tolerance --limit 5 --sources openalex,crossref,europepmc --json --oa"), "logged={logged}");
         assert!(logged.contains("unlock --url https://onlinelibrary.wiley.com/doi/10.1002/adma.202501234 --doi 10.1002/adma.202501234"), "logged={logged}");
 
         if let Some(v) = old_fetch {

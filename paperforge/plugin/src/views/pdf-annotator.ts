@@ -3339,21 +3339,33 @@ export class PaperForgePdfView extends ItemView {
     }
     this._wheelContentHandler = (ev: WheelEvent) => {
       const target = ev.target as Node | null;
-      const inScroll =
+      const inLeft =
         !this._scrollEl ||
         !target ||
         this._scrollEl.contains(target) ||
         target === this._scrollEl;
+      const inRight =
+        Boolean(this._sideBySidePaneEl) &&
+        !this._sideBySidePaneEl!.classList.contains("pf-is-hidden") &&
+        Boolean(target) &&
+        (this._sideBySidePaneEl!.contains(target) ||
+          target === this._sideBySidePaneEl);
+      const inPdfSurface = inLeft || inRight;
 
       if (
         ev.shiftKey &&
         !ev.ctrlKey &&
         !ev.metaKey &&
-        inScroll &&
+        inPdfSurface &&
         this._scrollEl
       ) {
+        const activeScroller = inRight
+          ? ((this._sideBySidePaneEl?.querySelector(
+              ".pf-trans-sbs-scroll"
+            ) as HTMLElement | null) ?? this._scrollEl)
+          : this._scrollEl;
         if (
-          this._scrollEl.scrollWidth > this._scrollEl.clientWidth &&
+          activeScroller.scrollWidth > activeScroller.clientWidth &&
           ev.deltaX === 0 &&
           Number.isFinite(ev.deltaY) &&
           ev.deltaY !== 0
@@ -3362,9 +3374,9 @@ export class PaperForgePdfView extends ItemView {
           let dy = ev.deltaY;
           if (ev.deltaMode === 1) dy *= 16;
           else if (ev.deltaMode === 2) dy *= 100;
-          this._scrollEl.scrollLeft = Math.max(
+          activeScroller.scrollLeft = Math.max(
             0,
-            this._scrollEl.scrollLeft + dy
+            activeScroller.scrollLeft + dy
           );
         }
         return;
@@ -3374,7 +3386,7 @@ export class PaperForgePdfView extends ItemView {
       ev.preventDefault();
       ev.stopPropagation();
       ev.stopImmediatePropagation();
-      if (!inScroll) {
+      if (!inPdfSurface) {
         return;
       }
       if (!Number.isFinite(ev.deltaY) || ev.deltaY === 0) return;
@@ -3394,12 +3406,28 @@ export class PaperForgePdfView extends ItemView {
         this._columnZoomActive = false;
         this._fitWidthBtn?.toggleClass("is-active", false);
       }
-      this._setScaleAnchored(
-        this._scale * factor,
-        ev.clientX,
-        ev.clientY,
-        true
-      );
+      // When zooming over the right translated pane, mirror cursor coordinates
+      // onto the equivalent viewport fraction of the left pane so both panes
+      // scale around the exact same reading point in lockstep.
+      let anchorX = ev.clientX;
+      let anchorY = ev.clientY;
+      if (inRight && this._scrollEl && this._sideBySidePaneEl) {
+        const lr = this._scrollEl.getBoundingClientRect();
+        const rr = this._sideBySidePaneEl.getBoundingClientRect();
+        if (lr.width > 0 && lr.height > 0 && rr.width > 0 && rr.height > 0) {
+          const rx = Math.max(
+            0,
+            Math.min(1, (ev.clientX - rr.left) / rr.width)
+          );
+          const ry = Math.max(
+            0,
+            Math.min(1, (ev.clientY - rr.top) / rr.height)
+          );
+          anchorX = lr.left + rx * lr.width;
+          anchorY = lr.top + ry * lr.height;
+        }
+      }
+      this._setScaleAnchored(this._scale * factor, anchorX, anchorY, true);
     };
     this.contentEl.addEventListener("wheel", this._wheelContentHandler, {
       passive: false,
@@ -3546,6 +3574,8 @@ export class PaperForgePdfView extends ItemView {
     const ratio =
       this._committedScale > 0 ? this._scale / this._committedScale : 1;
     const anchor = this._zoomBurstAnchor;
+    let dx = 0;
+    let dy = 0;
     stage.style.transform = `scale(${ratio.toFixed(4)})`;
     // Pure O(1) scalar edge-clamp compensation ONLY when zooming out near bottom/right edge
     // — ZERO getBoundingClientRect() forced Blink layout flushes during wheel gestures!
@@ -3555,14 +3585,19 @@ export class PaperForgePdfView extends ItemView {
       scrollEl &&
       (anchor.scrollTop0 > 0 || anchor.scrollLeft0 > 0)
     ) {
-      const dx = scrollEl.scrollLeft - anchor.scrollLeft0;
-      const dy = scrollEl.scrollTop - anchor.scrollTop0;
+      dx = scrollEl.scrollLeft - anchor.scrollLeft0;
+      dy = scrollEl.scrollTop - anchor.scrollTop0;
       if (Math.abs(dx) > 0.5 || Math.abs(dy) > 0.5) {
         stage.style.transform = `translate3d(${dx.toFixed(1)}px, ${dy.toFixed(1)}px, 0) scale(${ratio.toFixed(4)})`;
       }
     }
     if (this._liveTrans.getMode() === "side_by_side") {
-      this._liveTrans.previewSbsScale(ratio);
+      this._liveTrans.previewSbsScale(ratio, {
+        x: anchor.stageOriginX,
+        y: anchor.stageOriginY,
+        dx,
+        dy,
+      });
     }
   }
 
@@ -3584,7 +3619,6 @@ export class PaperForgePdfView extends ItemView {
       this._pagesStageEl.style.removeProperty("transform");
       this._pagesStageEl.style.removeProperty("transform-origin");
     }
-    this._liveTrans.previewSbsScale(1);
     this._liveTrans.setZoomSyncLocked(true);
 
     try {
@@ -3641,6 +3675,8 @@ export class PaperForgePdfView extends ItemView {
         this._lastScrollTs = performance.now();
       }
 
+      this._liveTrans.previewSbsScale(1);
+      this._liveTrans.syncSbsLayoutAndScroll();
       this._commitZoomCrispRerender();
     } finally {
       this._liveTrans.setZoomSyncLocked(false);
@@ -4895,7 +4931,14 @@ export class PaperForgePdfView extends ItemView {
     const win = this._domWin();
     if (!scrollEl || !this.contentEl) return;
 
-    let pan: { x: number; y: number; sl: number; st: number } | null = null;
+    const sbsHost = this._sideBySidePaneEl;
+    let pan: {
+      el: HTMLElement;
+      x: number;
+      y: number;
+      sl: number;
+      st: number;
+    } | null = null;
     const isInput = (el: EventTarget | null): boolean => {
       const h = el as HTMLElement | null;
       const tag = h?.tagName?.toLowerCase();
@@ -4908,6 +4951,7 @@ export class PaperForgePdfView extends ItemView {
     };
     const endPan = () => {
       if (!pan) return;
+      pan.el.classList.remove("is-hand-panning");
       pan = null;
       scrollEl.classList.remove("is-hand-panning");
       if (this._scale >= 1.85) this._scheduleHiResTile(50);
@@ -4939,6 +4983,7 @@ export class PaperForgePdfView extends ItemView {
         this._spacePanHeld = true;
         this._spacePanDragged = false;
         scrollEl.classList.add("is-hand-ready");
+        sbsHost?.classList.add("is-hand-ready");
       }
     };
     const onKeyUp = (ev: KeyboardEvent) => {
@@ -4947,6 +4992,7 @@ export class PaperForgePdfView extends ItemView {
       this._spacePanHeld = false;
       this._spacePanDragged = false;
       scrollEl.classList.remove("is-hand-ready");
+      sbsHost?.classList.remove("is-hand-ready");
       endPan();
       if (!dragged && !isInput(ev.target)) {
         const delta = Math.round(scrollEl.clientHeight * 0.82);
@@ -4960,45 +5006,68 @@ export class PaperForgePdfView extends ItemView {
       this._spacePanHeld = false;
       this._spacePanDragged = false;
       scrollEl.classList.remove("is-hand-ready");
+      sbsHost?.classList.remove("is-hand-ready");
       endPan();
     };
-    const onMouseDown = (ev: MouseEvent) => {
+    const startPanOn = (el: HTMLElement) => (ev: MouseEvent) => {
       const isMiddle = ev.button === 1;
       const isSpaceLeft = ev.button === 0 && this._spacePanHeld;
       if (!isMiddle && !isSpaceLeft) return;
       ev.preventDefault();
       ev.stopPropagation();
       this._spacePanDragged = true;
+      const scroller =
+        el === sbsHost
+          ? ((sbsHost.querySelector(
+              ".pf-trans-sbs-scroll"
+            ) as HTMLElement | null) ?? scrollEl)
+          : el;
       pan = {
+        el: scroller,
         x: ev.clientX,
         y: ev.clientY,
-        sl: scrollEl.scrollLeft,
-        st: scrollEl.scrollTop,
+        sl: scroller.scrollLeft,
+        st: scroller.scrollTop,
       };
-      scrollEl.classList.add("is-hand-panning");
+      scroller.classList.add("is-hand-panning");
     };
+    const onMouseDownLeft = startPanOn(scrollEl);
+    const onMouseDownRight = sbsHost ? startPanOn(sbsHost) : null;
     const onMouseMove = (ev: MouseEvent) => {
       if (!pan) return;
       ev.preventDefault();
-      scrollEl.scrollLeft = Math.max(0, pan.sl - (ev.clientX - pan.x));
-      scrollEl.scrollTop = Math.max(0, pan.st - (ev.clientY - pan.y));
+      pan.el.scrollLeft = Math.max(0, pan.sl - (ev.clientX - pan.x));
+      pan.el.scrollTop = Math.max(0, pan.st - (ev.clientY - pan.y));
     };
     const onMouseUp = () => endPan();
 
     win.addEventListener("keydown", onKeyDown);
     win.addEventListener("keyup", onKeyUp);
     win.addEventListener("blur", onBlur);
-    scrollEl.addEventListener("mousedown", onMouseDown, { capture: true });
+    scrollEl.addEventListener("mousedown", onMouseDownLeft, { capture: true });
+    if (sbsHost && onMouseDownRight) {
+      sbsHost.addEventListener("mousedown", onMouseDownRight, {
+        capture: true,
+      });
+    }
     win.addEventListener("mousemove", onMouseMove);
     win.addEventListener("mouseup", onMouseUp);
     this._handPanCleanup = () => {
       win.removeEventListener("keydown", onKeyDown);
       win.removeEventListener("keyup", onKeyUp);
       win.removeEventListener("blur", onBlur);
-      scrollEl.removeEventListener("mousedown", onMouseDown, { capture: true });
+      scrollEl.removeEventListener("mousedown", onMouseDownLeft, {
+        capture: true,
+      });
+      if (sbsHost && onMouseDownRight) {
+        sbsHost.removeEventListener("mousedown", onMouseDownRight, {
+          capture: true,
+        });
+      }
       win.removeEventListener("mousemove", onMouseMove);
       win.removeEventListener("mouseup", onMouseUp);
       scrollEl.classList.remove("is-hand-ready", "is-hand-panning");
+      sbsHost?.classList.remove("is-hand-ready", "is-hand-panning");
     };
   }
 

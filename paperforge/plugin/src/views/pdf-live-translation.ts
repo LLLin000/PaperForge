@@ -608,16 +608,45 @@ export class PdfLiveTranslationController {
     this._zoomLocked = locked;
   }
 
-  previewSbsScale(ratio: number): void {
+  previewSbsScale(
+    ratio: number,
+    origin?: { x?: number; y?: number; dx?: number; dy?: number }
+  ): void {
     const stage = this._sbStage;
     if (!stage || this._mode !== "side_by_side") return;
     if (!Number.isFinite(ratio) || Math.abs(ratio - 1) < 0.001) {
       stage.classList.remove("is-zoom-burst");
       stage.style.removeProperty("transform");
+      stage.style.removeProperty("transform-origin");
       return;
     }
     stage.classList.add("is-zoom-burst");
-    stage.style.transform = `scale(${ratio.toFixed(4)})`;
+    if (
+      origin &&
+      typeof origin.x === "number" &&
+      Number.isFinite(origin.x) &&
+      typeof origin.y === "number" &&
+      Number.isFinite(origin.y)
+    ) {
+      stage.style.transformOrigin = `${Math.round(origin.x)}px ${Math.round(origin.y)}px`;
+    }
+    const dx = origin?.dx ?? 0;
+    const dy = origin?.dy ?? 0;
+    stage.style.transform =
+      Math.abs(dx) > 0.5 || Math.abs(dy) > 0.5
+        ? `translate3d(${dx.toFixed(1)}px, ${dy.toFixed(1)}px, 0) scale(${ratio.toFixed(4)})`
+        : `scale(${ratio.toFixed(4)})`;
+  }
+
+  /** Synchronously resize right-pane page slots + lock Darkline-style page/frac scroll before crisp rerender. */
+  syncSbsLayoutAndScroll(): void {
+    if (this._mode !== "side_by_side") return;
+    const entry = this._dc.get(this._cacheKey());
+    if (!entry) return;
+    this._sbB(entry.doc);
+    if (this._srcS && this._sbS) {
+      this._sRat(this._srcS, this._sbS);
+    }
   }
 
   private _sbFit(page?: TransPdfPageLike, pageNumber?: number): number {

@@ -119,7 +119,9 @@ fn file_mtime_len(p: &Path) -> (u64, u64) {
 }
 
 /// WAL-aware metadata fingerprint used to invalidate the daemon's in-memory `base-snapshot` cache.
-pub fn base_snapshot_fingerprint(vault: &Path) -> (i64, u64, u64, u64, u64, u64, u64, u64, u64) {
+pub type BaseSnapshotFingerprint = (i64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64);
+
+pub fn base_snapshot_fingerprint(vault: &Path) -> BaseSnapshotFingerprint {
     let engine = resolve_engine_dir(vault);
     let (seq, _) = read_state_seq(vault);
     let idx = engine.join("indexes");
@@ -127,7 +129,20 @@ pub fn base_snapshot_fingerprint(vault: &Path) -> (i64, u64, u64, u64, u64, u64,
     let (wal_mtime, wal_len) = file_mtime_len(&idx.join("paperforge.db-wal"));
     let (json_mtime, json_len) = file_mtime_len(&idx.join("formal-library.json"));
     let (emb_mtime, emb_len) = file_mtime_len(&idx.join("embed.db"));
-    (seq, db_mtime, db_len, wal_mtime, wal_len, json_mtime, json_len, emb_mtime, emb_len)
+    let (emb_wal_mtime, emb_wal_len) = file_mtime_len(&idx.join("embed.db-wal"));
+    (
+        seq,
+        db_mtime,
+        db_len,
+        wal_mtime,
+        wal_len,
+        json_mtime,
+        json_len,
+        emb_mtime,
+        emb_len,
+        emb_wal_mtime,
+        emb_wal_len,
+    )
 }
 
 /// Native `< 2ms` implementation of `paperforge memory-card base-snapshot --json`.

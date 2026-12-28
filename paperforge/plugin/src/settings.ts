@@ -7273,6 +7273,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   }
 
   private _scheduleOcrProgressRefresh(): void {
+    if (process.env.PF_INCLUDE_GALLERY === "0") return;
     const now = Date.now();
     if (now - this._lastOcrProgressRefreshAt >= 200) {
       this._lastOcrProgressRefreshAt = now;
@@ -7296,6 +7297,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   }
 
   private _isOcrBlockedByActiveOp(): string | null {
+    if (process.env.PF_INCLUDE_GALLERY === "0") return null;
     const client = this.getClient();
     const activeOp =
       typeof client?.activeOperationId === "string"

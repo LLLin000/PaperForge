@@ -545,7 +545,7 @@ pub type PushSink = Arc<dyn Fn(Value) + Send + Sync>;
 #[derive(Clone)]
 struct CachedBaseSnapshot {
     vault_key: String,
-    fingerprint: (i64, u64, u64, u64, u64, u64, u64, u64, u64),
+    fingerprint: crate::query_ops::BaseSnapshotFingerprint,
     verify_epoch: u64,
     payload: (i32, String, String),
     last_access: Instant,
@@ -2616,6 +2616,7 @@ impl NativeControlDaemon {
                                 "operation": "embed",
                                 "result": {"ok": true, "command": "embed", "data": res},
                             }));
+                            sup.invalidate_vault(Some(&vault_owned));
                             let _ = crate::mcp::bump_vault_state_seq(&vault_owned, "embed", &[]);
                             (0, false, String::new())
                         }
@@ -4271,10 +4272,14 @@ impl NativeControlDaemon {
             .get("vector_db_provider_type")
             .and_then(|v| v.as_str())
             .unwrap_or("openai_sdk");
-        if !enabled || ptype != "onnx_local" {
+        let cloud_cfg = crate::embed_bridge::resolve_vault_embed_runtime_config(vault);
+        let cloud_ready = cloud_cfg.is_cloud_openai
+            && (cloud_cfg.api_key.is_some() || cloud_cfg.is_keyless_local_http);
+        let local_ready_cfg = enabled && ptype == "onnx_local";
+        if !cloud_ready && !local_ready_cfg {
             return;
         }
-        if self.is_auto_embed_paused(vault) {
+        if !cloud_ready && self.is_auto_embed_paused(vault) {
             return;
         }
         if self.has_exclusive_barrier(vault).is_some() {
@@ -4327,10 +4332,12 @@ impl NativeControlDaemon {
         }
 
         let spec = Self::resolve_local_model_spec(Some(vault));
-        let (files_ready, _) = spec.files_ready_and_bytes();
-        if !files_ready {
-            let _ = self.submit_job(vault, "embed.model_install", None, None, false);
-            return;
+        if !cloud_ready {
+            let (files_ready, _) = spec.files_ready_and_bytes();
+            if !files_ready {
+                let _ = self.submit_job(vault, "embed.model_install", None, None, false);
+                return;
+            }
         }
 
         let db_path = resolve_engine_dir(vault)
@@ -4357,7 +4364,15 @@ impl NativeControlDaemon {
         // When standalone embed.db is populated, legacy Python build_state.vector_provider_endpoint
         // must not trigger a false cross-model switch loop.
         let is_model_switch =
-            !embed_snap.has_vectors() && !ep_clean.is_empty() && ep_clean != spec.endpoint;
+            !cloud_ready && !embed_snap.has_vectors() && !ep_clean.is_empty() && ep_clean != spec.endpoint;
+        let effective_endpoint = if cloud_ready {
+            cloud_cfg
+                .base_url
+                .clone()
+                .unwrap_or_else(|| "openai".to_string())
+        } else {
+            spec.endpoint.clone()
+        };
         let live_status = conn
             .query_row::<String, _, _>(
                 "SELECT value FROM build_state WHERE key='status'",
@@ -4392,14 +4407,14 @@ impl NativeControlDaemon {
                     ocr_done,
                     embedded_papers,
                     stale_papers,
-                    spec.endpoint.clone(),
+                    effective_endpoint,
                 ))
             {
                 return;
             }
         }
         let pending_papers = (ocr_done - embedded_papers).max(0) + stale_papers;
-        let auto_embed_max: i64 = if spec.is_fast { 500 } else { 20 };
+        let auto_embed_max: i64 = if cloud_ready || spec.is_fast { 500 } else { 20 };
         let needs_incremental_embed =
             !is_model_switch && pending_papers > 0 && pending_papers <= auto_embed_max;
         if needs_incremental_embed {

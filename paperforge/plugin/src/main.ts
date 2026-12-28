@@ -2089,27 +2089,13 @@ export default class PaperForgePlugin extends Plugin {
         planInfo && planInfo.needs_ocr_keys.length > 0
           ? planInfo.needs_ocr_keys
           : cleanKeys;
-      this._ocrRunning = true;
-      this._indexRunLocal = true;
-      this._ocrProgress = {
-        current: 0,
-        total: Math.max(1, targetKeys.length),
-        key: targetKeys[0] || "",
-        progressPct: 5,
-      };
-      this._refreshSettingTabIfOpen();
-      this._emitStateChanged();
-      void (async () => {
-        // When all selected papers already have OCR artifacts, explicitly submit a
-        // real daemon `embed` job for these keys (works for BOTH local ONNX and
-        // cloud OpenAI-compatible embedding, bypassing auto-embed cooldowns/caps,
-        // and driving BOTH the floating orb and right sidebar from one live job).
-        if (planInfo && planInfo.needs_ocr_keys.length === 0) {
+      if (planInfo && planInfo.needs_ocr_keys.length === 0) {
+        void (async () => {
           const embedKeys =
             planInfo.skip_ocr_keys.length > 0
               ? planInfo.skip_ocr_keys
               : cleanKeys;
-          const embedArgv = ["build"];
+          const embedArgv = ["embed", "build"];
           for (const k of embedKeys) {
             if (k && k.trim()) embedArgv.push("--keys", k.trim());
           }
@@ -2144,8 +2130,6 @@ export default class PaperForgePlugin extends Plugin {
               .catch(() => false);
             submitted = Boolean(ok);
           }
-          this._ocrRunning = false;
-          this._indexRunLocal = false;
           this._emitStateChanged(embedKeys);
           this._refreshSettingTabIfOpen();
           if (!submitted) {
@@ -2157,8 +2141,20 @@ export default class PaperForgePlugin extends Plugin {
               7000
             );
           }
-          return;
-        }
+        })();
+        return;
+      }
+      this._ocrRunning = true;
+      this._indexRunLocal = true;
+      this._ocrProgress = {
+        current: 0,
+        total: Math.max(1, targetKeys.length),
+        key: targetKeys[0] || "",
+        progressPct: 5,
+      };
+      this._refreshSettingTabIfOpen();
+      this._emitStateChanged();
+      void (async () => {
         const dispatchScope: ActionScope =
           targetKeys.length > 0
             ? { kind: "papers", keys: targetKeys }
@@ -2443,6 +2439,7 @@ export default class PaperForgePlugin extends Plugin {
                   missingPdf?: boolean;
                   orgFolderId?: string;
                   prefillQueries?: string[];
+                  autoSubmit?: boolean;
                 })
               : {};
           const tool = payload.tool ?? "fetch";
@@ -2462,6 +2459,7 @@ export default class PaperForgePlugin extends Plugin {
                   opts?: {
                     orgFolderId?: string | null;
                     prefillQueries?: string[];
+                    autoSubmit?: boolean;
                   }
                 ) => void;
               })
@@ -2470,13 +2468,14 @@ export default class PaperForgePlugin extends Plugin {
           if (tool === "fetch") {
             const targetFolder =
               payload.orgFolderId ?? this._activeBaseOrgFolderId;
-            if (typeof orb.openFetchForProject === "function") {
-              orb.openFetchForProject(targetFolder, payload.prefillQueries);
-            } else if (typeof orb.openTool === "function") {
+            if (typeof orb.openTool === "function") {
               orb.openTool("fetch", {
                 orgFolderId: targetFolder,
                 prefillQueries: payload.prefillQueries,
+                autoSubmit: payload.autoSubmit,
               });
+            } else if (typeof orb.openFetchForProject === "function") {
+              orb.openFetchForProject(targetFolder, payload.prefillQueries);
             } else {
               orb.openPopover("fetch");
             }
@@ -4385,6 +4384,8 @@ export default class PaperForgePlugin extends Plugin {
       }
     } finally {
       this._ocrAutoUpgradeInFlight = false;
+      this._ocrProgress = { current: 0, total: 0, key: "" };
+      this._emitStateChanged?.();
       this._settingTab?.refreshIfOpen();
     }
     return this._ocrUpgradesReport;
@@ -5134,17 +5135,42 @@ export default class PaperForgePlugin extends Plugin {
         ? Math.max(1, Number(ocrEnv.action?.primary?.scope_count ?? 1))
         : 0;
     const rustOcrReport = this._ocrUpgradesReport ?? null;
+    const snapRowsArr = this._baseSnapshotCache?.rows
+      ? Object.values(this._baseSnapshotCache.rows)
+      : null;
+    let snapWithPdf = 0;
+    let snapNoPdf = 0;
+    let snapOcrDone = 0;
+    let snapIndexed = 0;
+    let snapPendingVec = 0;
+    if (snapRowsArr && snapRowsArr.length > 0) {
+      for (const r of snapRowsArr) {
+        const hasPdf = Boolean(r.has_pdf);
+        const ocrDone = r.ocr_status === "done";
+        const hasVec =
+          (r.valid_vector_count ?? 0) > 0 || r.index_status === "indexed";
+        if (hasPdf || ocrDone) snapWithPdf += 1;
+        else snapNoPdf += 1;
+        if (ocrDone) {
+          snapOcrDone += 1;
+          if (hasVec) snapIndexed += 1;
+          else snapPendingVec += 1;
+        }
+      }
+    }
     const ocrOnCur = Number(ocrEnv?.pipeline_version_summary?.on_current ?? 0);
     const ocrTot =
-      counts?.with_pdf ??
-      Math.max(
-        Number(
-          ocrEnv?.asset_refresh?.total_papers ??
-            ocrEnv?.pipeline_version_summary?.total ??
-            0
-        ),
-        Number(rustOcrReport?.ocr_atoms?.total ?? 0)
-      );
+      snapRowsArr && snapRowsArr.length > 0
+        ? snapWithPdf
+        : (counts?.with_pdf ??
+          Math.max(
+            Number(
+              ocrEnv?.asset_refresh?.total_papers ??
+                ocrEnv?.pipeline_version_summary?.total ??
+                0
+            ),
+            Number(rustOcrReport?.ocr_atoms?.total ?? 0)
+          ));
     // Summary must match the executable plan: with a complete Rust plan the
     // exact derived_only_keys list is the only upgradable count; an
     // incomplete plan's partial count must not be presented as actionable.
@@ -5164,14 +5190,17 @@ export default class PaperForgePlugin extends Plugin {
               Number(rustOcrReport?.derived_only_count ?? 0)
             ));
     const ocrHistDone = Number(ocrEnv?.historical_activity?.current ?? 0);
-    const ocrParsedTotal = counts
-      ? counts.parsed
-      : ocrTot > 0
-        ? Math.min(
-            ocrTot,
-            Math.max(ocrOnCur + ocrLocalUp, ocrHistDone, ocrOnCur)
-          )
-        : Math.max(ocrOnCur + ocrLocalUp, ocrHistDone, ocrOnCur);
+    const ocrParsedTotal =
+      snapRowsArr && snapRowsArr.length > 0
+        ? snapOcrDone
+        : counts
+          ? counts.parsed
+          : ocrTot > 0
+            ? Math.min(
+                ocrTot,
+                Math.max(ocrOnCur + ocrLocalUp, ocrHistDone, ocrOnCur)
+              )
+            : Math.max(ocrOnCur + ocrLocalUp, ocrHistDone, ocrOnCur);
     const ocrReason = String(ocrEnv?.reason?.code ?? "");
     let ocrStatusText: string | null = null;
     let ocrStatusTone: "idle" | "warn" = "idle";
@@ -5193,10 +5222,12 @@ export default class PaperForgePlugin extends Plugin {
         : `${ocrParsedTotal}/${ocrTot} parsed${ocrLocalUp > 0 ? ` · ${ocrLocalUp} upgradable` : ""}`;
     }
 
-    if (!migrating && counts?.no_pdf) {
+    const effNoPdf =
+      snapRowsArr && snapRowsArr.length > 0 ? snapNoPdf : (counts?.no_pdf ?? 0);
+    if (!migrating && effNoPdf > 0) {
       ocrStatusText = [
         ocrStatusText,
-        isZh ? `${counts.no_pdf} 篇无 PDF` : `${counts.no_pdf} without PDF`,
+        isZh ? `${effNoPdf} 篇无 PDF` : `${effNoPdf} without PDF`,
       ]
         .filter(Boolean)
         .join(" · ");
@@ -5273,6 +5304,15 @@ export default class PaperForgePlugin extends Plugin {
         ? "模型已变更 · 待重建"
         : "Model changed · Rebuild needed";
       embedStatusTone = "warn";
+    } else if (snapRowsArr && snapOcrDone > 0) {
+      embedStatusText =
+        snapPendingVec > 0
+          ? isZh
+            ? `已索引 ${snapIndexed}/${snapOcrDone} 篇 · ${snapPendingVec} 篇待补`
+            : `${snapIndexed}/${snapOcrDone} indexed · ${snapPendingVec} pending`
+          : isZh
+            ? `已索引 ${snapIndexed} 篇`
+            : `${snapIndexed} indexed`;
     } else if (
       memStatus === "completed" &&
       typeof memBuild?.total === "number" &&

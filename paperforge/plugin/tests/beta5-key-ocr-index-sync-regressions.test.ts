@@ -89,8 +89,9 @@ describe("v2.1.14-beta.5 key persistence, OCR progress, direct indexing & sideba
     await new Promise((r) => setTimeout(r, 20));
 
     expect(modalSpy).not.toHaveBeenCalled();
+    expect(plugin._ocrRunning).toBe(false);
     expect(daemonSubmitJob).toHaveBeenCalledWith("embed", {
-      argv: ["build", "--keys", "K_DONE"],
+      argv: ["embed", "build", "--keys", "K_DONE"],
       priorityKey: "K_DONE",
     });
     expect(daemonTriggerAutoEmbed).not.toHaveBeenCalled();
@@ -123,5 +124,117 @@ describe("v2.1.14-beta.5 key persistence, OCR progress, direct indexing & sideba
     expect(pctEl?.classList.contains("is-visible")).toBe(true);
     orb.destroy();
     host.remove();
+  });
+
+  it("FloatingOrb popover counts derive from live _baseSnapshotCache SSOT (never stale 0/943 or bogus 973 indexed)", async () => {
+    const main = await import("../src/main");
+    const PaperForgePlugin = (main as unknown as { default: any }).default;
+    const plugin = Object.create(PaperForgePlugin.prototype);
+    plugin._daemonJobs = new Map();
+    plugin._daemonNotices = [];
+    plugin._ocrRunning = false;
+    plugin._ocrAutoUpgradeInFlight = false;
+    plugin._ocrProgress = { current: 0, total: 0, key: "" };
+    plugin.getActiveBackgroundTasks = () => [];
+    plugin.settings = {
+      vector_db_provider_type: "openai_sdk",
+      local_embedding_enabled: false,
+      capabilityState: {
+        ocr: {
+          pipeline_version_summary: { on_current: 0, total: 943 },
+        },
+        memory: {
+          details: {
+            build_state: { status: "completed", current: 973, total: 973 },
+          },
+        },
+      },
+    };
+    plugin._baseSnapshotCache = {
+      rows: {
+        P1: {
+          zotero_key: "P1",
+          has_pdf: true,
+          ocr_status: "done",
+          valid_vector_count: 12,
+          index_status: "indexed",
+        },
+        P2: {
+          zotero_key: "P2",
+          has_pdf: true,
+          ocr_status: "done",
+          valid_vector_count: 0,
+          index_status: "indexed_text_only",
+        },
+        P3: {
+          zotero_key: "P3",
+          has_pdf: false,
+          ocr_status: "pending",
+          valid_vector_count: 0,
+          index_status: "no_pdf",
+        },
+      },
+    };
+    const props = plugin._buildActivityPopoverProps();
+    expect(props.ocrStatusText).toContain("2/2");
+    expect(props.ocrStatusText).toContain("1");
+    expect(props.embedStatusText).toContain("1/2");
+  });
+
+  it("no-PDF right-click context menu offers Fetch PDF and hides Run OCR; PDF row offers Run OCR", async () => {
+    const { openUnifiedPaperContextMenu } =
+      await import("../src/views/paper-interactions");
+    const { t } = await import("../src/i18n");
+    const obsidian = await import("obsidian");
+    const items: string[] = [];
+    const prevCreateDiv = (globalThis as Record<string, unknown>).createDiv;
+    (globalThis as Record<string, unknown>).createDiv = () =>
+      document.createElement("div");
+    const addItemSpy = vi
+      .spyOn(obsidian.Menu.prototype, "addItem")
+      .mockImplementation(function (this: unknown, cb: (item: any) => void) {
+        cb({
+          setTitle: (s: string) => items.push(s),
+          setIcon: () => {},
+          onClick: () => {},
+        });
+        return this as any;
+      });
+    const showSpy = vi
+      .spyOn(obsidian.Menu.prototype, "showAtMouseEvent")
+      .mockImplementation(() => undefined as any);
+    try {
+      const ev = new MouseEvent("contextmenu");
+      openUnifiedPaperContextMenu(ev, {
+        key: "NOPDF1",
+        hasPdf: false,
+        notePath: "Resources/Literature/NOPDF1.md",
+        onOpenNote: () => {},
+        onRunOcr: () => {},
+        onFetchPdf: () => {},
+      });
+      expect(items.some((s) => /抓取原文 PDF|Fetch PDF/.test(s))).toBe(true);
+      expect(items.includes(t("base_run_selected_ocr"))).toBe(false);
+
+      items.length = 0;
+      openUnifiedPaperContextMenu(ev, {
+        key: "HASPDF1",
+        hasPdf: true,
+        notePath: "Resources/Literature/HASPDF1.md",
+        onOpenNote: () => {},
+        onRunOcr: () => {},
+        onFetchPdf: () => {},
+      });
+      expect(items.some((s) => /抓取原文 PDF|Fetch PDF/.test(s))).toBe(false);
+      expect(items.includes(t("base_run_selected_ocr"))).toBe(true);
+    } finally {
+      addItemSpy.mockRestore();
+      showSpy.mockRestore();
+      if (prevCreateDiv === undefined) {
+        delete (globalThis as Record<string, unknown>).createDiv;
+      } else {
+        (globalThis as Record<string, unknown>).createDiv = prevCreateDiv;
+      }
+    }
   });
 });

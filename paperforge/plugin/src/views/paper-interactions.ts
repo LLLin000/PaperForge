@@ -145,6 +145,7 @@ export interface UnifiedPaperMenuOptions {
   onOpenPdf?: () => void;
   onOpenSplit?: () => void;
   onRunOcr?: () => void;
+  onFetchPdf?: () => void;
   onOpenDiagnostic?: () => void;
 }
 
@@ -223,6 +224,14 @@ export function openUnifiedPaperContextMenu(
       item.onClick(() => opts.onOpenSplit?.());
     });
   }
+  if (!opts.hasPdf && opts.onFetchPdf) {
+    const isZh = t("nav_close") === "关闭";
+    menu.addItem((item) => {
+      item.setTitle(isZh ? "抓取原文 PDF" : "Fetch PDF");
+      item.setIcon?.("download");
+      item.onClick(() => opts.onFetchPdf?.());
+    });
+  }
   if (opts.key) {
     menu.addSeparator?.();
     menu.addItem((item) => {
@@ -240,7 +249,7 @@ export function openUnifiedPaperContextMenu(
       });
     });
   }
-  if (opts.onRunOcr) {
+  if (opts.hasPdf && opts.onRunOcr) {
     menu.addItem((item) => {
       item.setTitle(t("base_run_selected_ocr"));
       item.setIcon?.("play");
