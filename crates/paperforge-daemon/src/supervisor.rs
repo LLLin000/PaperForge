@@ -2481,19 +2481,27 @@ impl NativeControlDaemon {
 
             let (rc, cancelled, err_msg) = match route {
                 NativeJobRoute::Sync => {
-                    update_progress(0, 1, "sync", "");
+                    update_progress(0, 5, "read_zotero", "");
                     let mut sync_argv = argv_owned.clone();
                     if !sync_argv.iter().any(|a| a == "--json") {
                         sync_argv.push("--json".to_string());
                     }
-                    match crate::sync_ops::try_handle_sync_cli(&vault_owned, &sync_argv, false) {
+                    let mut forward_progress = |cur: usize, tot: usize, phase: &str, item: &str| {
+                        update_progress(cur as i64, tot as i64, phase, item);
+                    };
+                    match crate::sync_ops::try_handle_sync_cli_with_progress(
+                        &vault_owned,
+                        &sync_argv,
+                        false,
+                        &mut forward_progress,
+                    ) {
                         Some((code, stdout, stderr)) => {
                             let parsed = serde_json::from_str::<Value>(stdout.trim())
                                 .unwrap_or_else(
                                     |_| json!({"ok": code == 0, "stdout": stdout.trim()}),
                                 );
                             if code == 0 {
-                                update_progress(1, 1, "sync", "");
+                                update_progress(5, 5, "done", "");
                                 emit_ndjson(json!({
                                     "schema_version": 1,
                                     "event": "result",

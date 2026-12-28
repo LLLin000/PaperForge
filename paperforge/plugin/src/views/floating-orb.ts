@@ -180,6 +180,22 @@ export interface OrbHaloGeometry {
   showTip: boolean;
 }
 
+export interface OrbFetchCandidateHit {
+  doi?: string;
+  pmid?: string;
+  pmcid?: string;
+  arxiv_id?: string;
+  title: string;
+  authors?: string[];
+  year?: number;
+  journal?: string;
+  venue?: string;
+  is_oa?: boolean;
+  availability?: string;
+  landing_url?: string;
+  oa_pdf_url?: string;
+}
+
 export interface OrbFetchQueueItem {
   id: string;
   query: string;
@@ -190,6 +206,9 @@ export interface OrbFetchQueueItem {
   statusText?: string;
   zoteroCollection?: string;
   error?: string;
+  doi?: string;
+  agentHint?: string;
+  diagnostics?: string[];
   manualUrl?: string;
   localPdfPath?: string;
 }
@@ -367,12 +386,36 @@ export function parseFetchInputEntries(raw: string): string[] {
     if (out.length > 0) return out;
   }
 
-  // Multi-line plain text (DOIs, PMIDs, URLs, titles)
-  for (const line of text.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (trimmed) push(trimmed);
+  // Multi-line plain text: keep multi-line DOI/PMID/URL lists separate,
+  // but join PDF line-wrapped single titles into one clean query.
+  const lines = text
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (
+    lines.length >= 2 &&
+    lines.length <= 4 &&
+    !text.includes("\n\n") &&
+    !lines.some((l) => isDirectFetchIdentifier(l)) &&
+    !lines.some((l) => /^(?:\d+[.)]|[-*•])\s+/.test(l))
+  ) {
+    push(lines.join(" ").replace(/\s+/g, " "));
+    return out;
+  }
+  for (const trimmed of lines) {
+    push(trimmed);
   }
   return out;
+}
+
+export function isDirectFetchIdentifier(raw: string): boolean {
+  const s = String(raw ?? "").trim();
+  if (!s) return false;
+  return (
+    /^(?:https?:\/\/|doi:\s*10\.\d{4,9}\/|10\.\d{4,9}\/\S+|pmid:\s*\d{4,12}$|pmc\d{4,}$|arxiv:\s*\S+|\d{4}\.\d{4,5}(?:v\d+)?$|\d{7,9}$)/i.test(
+      s
+    ) || /(?:doi\.org\/10\.\d{4,9}\/|pubmed\.ncbi\.nlm\.nih\.gov\/\d+)/i.test(s)
+  );
 }
 
 function summarizeActiveProgress(tasks: ActivityTaskEntry[]): {
@@ -434,13 +477,16 @@ export function classifyFetchOutcome(
   statusTextZh: string;
   statusTextEn: string;
   title?: string;
+  doi?: string;
+  agentHint?: string;
+  diagnostics?: string[];
   manualUrl?: string;
   localPdfPath?: string;
 } {
   if (!res) {
     return {
       stage: "failed",
-      source: "Chrome",
+      source: "",
       statusTextZh: "未连接到抓取服务",
       statusTextEn: "Fetch service unavailable",
     };
@@ -454,11 +500,20 @@ export function classifyFetchOutcome(
   const rawSource = String(
     fetchObj.source ?? fetchObj.provider ?? fetchObj.channel ?? ""
   ).trim();
-  const sourceLabel =
+  const successSource =
     rawSource || (rawStatus.includes("CHROME") ? "Chrome 机构" : "PMC OA");
+  const failSource = rawSource;
   const title =
     typeof fetchObj.title === "string" && fetchObj.title.trim()
       ? fetchObj.title.trim()
+      : undefined;
+  const doi =
+    typeof fetchObj.doi === "string" && fetchObj.doi.trim()
+      ? fetchObj.doi.trim()
+      : undefined;
+  const agentHint =
+    typeof fetchObj.agent_hint === "string" && fetchObj.agent_hint.trim()
+      ? fetchObj.agent_hint.trim()
       : undefined;
   const errText =
     typeof fetchObj.error === "string" && fetchObj.error.trim()
@@ -466,6 +521,35 @@ export function classifyFetchOutcome(
       : typeof fetchObj.message === "string" && fetchObj.message.trim()
         ? fetchObj.message.trim()
         : "";
+
+  const diagnostics: string[] = [];
+  const rawFailures = Array.isArray(fetchObj.source_failures)
+    ? fetchObj.source_failures
+    : [];
+  for (const sf of rawFailures) {
+    if (!sf || typeof sf !== "object") continue;
+    const rec = sf as Record<string, unknown>;
+    const prov = String(rec.provider ?? rec.source ?? "").trim();
+    const code = rec.http_status ? `HTTP ${rec.http_status}` : "";
+    const reason = String(rec.reason ?? rec.error_type ?? "").trim();
+    const parts = [prov, code, reason].filter(Boolean);
+    if (parts.length) diagnostics.push(parts.join(" · "));
+  }
+  if (!diagnostics.length && Array.isArray(fetchObj.attempts)) {
+    for (const att of fetchObj.attempts) {
+      if (!att || typeof att !== "object") continue;
+      const rec = att as Record<string, unknown>;
+      const prov = String(rec.provider ?? rec.stage ?? "").trim();
+      const detail = String(rec.detail ?? rec.error ?? rec.status ?? "").trim();
+      const parts = [prov, detail].filter(Boolean);
+      if (parts.length) diagnostics.push(parts.join(": "));
+    }
+  }
+  if (!diagnostics.length && errText) {
+    diagnostics.push(errText);
+  }
+  const diagOpt = diagnostics.length ? diagnostics.slice(0, 6) : undefined;
+
   const manualDl =
     fetchObj.manual_download && typeof fetchObj.manual_download === "object"
       ? (fetchObj.manual_download as Record<string, unknown>)
@@ -492,6 +576,9 @@ export function classifyFetchOutcome(
       statusTextZh: "WebVPN 已过期 · 请重新登录",
       statusTextEn: "WebVPN expired · Sign in again",
       title,
+      doi,
+      agentHint,
+      diagnostics: diagOpt,
       manualUrl,
     };
   }
@@ -503,6 +590,9 @@ export function classifyFetchOutcome(
       statusTextZh: "目标站点拦截 · 请在 Chrome 打开",
       statusTextEn: "Blocked by host · Open in Chrome",
       title,
+      doi,
+      agentHint,
+      diagnostics: diagOpt,
       manualUrl,
     };
   }
@@ -514,6 +604,9 @@ export function classifyFetchOutcome(
       statusTextZh: "需手动下载 · 打开 Chrome",
       statusTextEn: "Manual download · Open Chrome",
       title,
+      doi,
+      agentHint,
+      diagnostics: diagOpt,
       manualUrl,
     };
   }
@@ -531,6 +624,9 @@ export function classifyFetchOutcome(
       statusTextZh: "需登录 → 打开 Chrome",
       statusTextEn: "Sign in → Open Chrome",
       title,
+      doi,
+      agentHint,
+      diagnostics: diagOpt,
       manualUrl,
     };
   }
@@ -542,10 +638,13 @@ export function classifyFetchOutcome(
   ) {
     return {
       stage: "failed",
-      source: sourceLabel,
+      source: failSource,
       statusTextZh: "无机构订阅权限 / 付费墙",
       statusTextEn: "Not entitled / Paywalled",
       title,
+      doi,
+      agentHint,
+      diagnostics: diagOpt,
       manualUrl,
     };
   }
@@ -553,10 +652,13 @@ export function classifyFetchOutcome(
   if (rawStatus === "RATE_LIMITED" || rawStatus === "TOO_MANY_REQUESTS") {
     return {
       stage: "failed",
-      source: sourceLabel,
+      source: failSource,
       statusTextZh: "请求受限 · 请稍后重试",
       statusTextEn: "Rate limited · Retry shortly",
       title,
+      doi,
+      agentHint,
+      diagnostics: diagOpt,
       manualUrl,
     };
   }
@@ -568,10 +670,27 @@ export function classifyFetchOutcome(
   ) {
     return {
       stage: "failed",
-      source: sourceLabel,
+      source: failSource,
       statusTextZh: "未找到可下载全文",
       statusTextEn: "Full text not found",
       title,
+      doi,
+      agentHint,
+      diagnostics: diagOpt,
+      manualUrl,
+    };
+  }
+
+  if (rawStatus === "UNSUPPORTED") {
+    return {
+      stage: "failed",
+      source: failSource,
+      statusTextZh: "未识别的文献标识 · 建议改词搜索",
+      statusTextEn: "Unrecognized input · Try title search",
+      title,
+      doi,
+      agentHint,
+      diagnostics: diagOpt,
       manualUrl,
     };
   }
@@ -596,11 +715,14 @@ export function classifyFetchOutcome(
               : "抓取未通过";
     return {
       stage: "failed",
-      source: sourceLabel,
+      source: failSource,
       statusTextZh: zhFallback,
       statusTextEn:
         errText || (rawStatus ? `Fetch failed (${rawStatus})` : "Fetch failed"),
       title,
+      doi,
+      agentHint,
+      diagnostics: diagOpt,
       manualUrl,
     };
   }
@@ -617,6 +739,7 @@ export function classifyFetchOutcome(
       : typeof fetchObj.pdf_path === "string" && fetchObj.pdf_path.trim()
         ? fetchObj.pdf_path.trim()
         : undefined;
+  const sourceLabel = successSource;
 
   if (res.local_pdf_archived === true) {
     return {
@@ -729,10 +852,20 @@ export class PaperForgeFloatingOrb {
   private _webvpnFocusHandler: (() => void) | null = null;
   private _fetchStatusEventHandler: (() => void) | null = null;
   private _fetchInputEl: HTMLTextAreaElement | null = null;
+  private _fetchSubmitBtnEl: HTMLButtonElement | null = null;
+  private _fetchDetailsBtnEl: HTMLButtonElement | null = null;
+  private _fetchCandidatesEl: HTMLElement | null = null;
+  private _fetchDetailsEl: HTMLElement | null = null;
   private _fetchProjectSelectEl: HTMLSelectElement | null = null;
   private _fetchBatchBarEl: HTMLElement | null = null;
   private _fetchQueueEl: HTMLElement | null = null;
   private _fetchChromeMetaEl: HTMLElement | null = null;
+  private _fetchDetailsOpen = false;
+  private _fetchCandidates: OrbFetchCandidateHit[] = [];
+  private _fetchSearchQuery = "";
+  private _fetchSearchLoading = false;
+  private _fetchSearchError: string | null = null;
+  private _fetchSearchSeq = 0;
   private _fetchRunningCount = 0;
   private _fetchCancelled = false;
   private _fetchBatchTotal = 0;
@@ -1578,6 +1711,7 @@ export class PaperForgeFloatingOrb {
       id === "paper_ai" ||
       id === "insert_cite";
     this._popoverEl.classList.toggle("pf-orb-capsule-popover", isCapsule);
+    this._popoverEl.classList.toggle("pf-orb-fetch-popover", id === "fetch");
     this._popoverEl.classList.toggle(
       "pf-orb-trans-popover",
       id === "translate"
@@ -1595,8 +1729,8 @@ export class PaperForgeFloatingOrb {
     this._syncPeekVisibility();
     this.update();
 
-    // Anchor 34px capsule directly on the clicked tool circle's vertical axis
-    if (isCapsule) {
+    // Anchor capsule & Fetch horizontal bar directly on the clicked tool circle's vertical axis
+    if (isCapsule || id === "fetch") {
       const idx = this._fanoutButtons.findIndex((b) => b.id === id);
       const bottomPx = 52 + Math.max(0, idx) * 42;
       this._popoverEl.style.setProperty("--pf-orb-cap-bottom", `${bottomPx}px`);
@@ -1640,6 +1774,10 @@ export class PaperForgeFloatingOrb {
     this._transPendingMode = null;
     this._rootEl.classList.remove("has-popover");
     this._fetchInputEl = null;
+    this._fetchSubmitBtnEl = null;
+    this._fetchDetailsBtnEl = null;
+    this._fetchCandidatesEl = null;
+    this._fetchDetailsEl = null;
     this._fetchProjectSelectEl = null;
     this._fetchBatchBarEl = null;
     this._fetchQueueEl = null;
@@ -2237,6 +2375,51 @@ export class PaperForgeFloatingOrb {
     }
   }
 
+  private _setFetchDetailsOpen(open: boolean): void {
+    this._fetchDetailsOpen = open;
+    if (this._fetchDetailsEl) {
+      this._fetchDetailsEl.hidden = !open;
+    }
+    if (this._fetchDetailsBtnEl) {
+      this._fetchDetailsBtnEl.classList.toggle("is-active", open);
+      this._fetchDetailsBtnEl.setAttribute("aria-expanded", String(open));
+    }
+  }
+
+  private _syncFetchBarActionLabel(): void {
+    const btn = this._fetchSubmitBtnEl;
+    const input = this._fetchInputEl;
+    if (!btn || !input) return;
+    const zh = this._isZh();
+    const raw = input.value.trim();
+    const entries = raw ? parseFetchInputEntries(raw) : [];
+    const willSearch =
+      entries.length === 1 && !isDirectFetchIdentifier(entries[0]);
+    btn.textContent = willSearch
+      ? zh
+        ? "搜索"
+        : "Search"
+      : tr("orb_fetch_submit", zh ? "抓取" : "Fetch");
+  }
+
+  private _syncFetchDetailsButton(): void {
+    const btn = this._fetchDetailsBtnEl;
+    if (!btn) return;
+    const zh = this._isZh();
+    const n = this._fetchQueue.length;
+    const active = this._fetchRunningCount > 0;
+    const failed = this._fetchQueue.some(
+      (it) => it.stage === "failed" || it.stage === "needs_login"
+    );
+    btn.classList.toggle("has-active", active);
+    btn.classList.toggle(
+      "has-alert",
+      !active && (failed || this._webvpnExpired)
+    );
+    btn.textContent =
+      n > 0 ? `${zh ? "详情" : "Details"} ${n}` : zh ? "详情" : "Details";
+  }
+
   private _renderFetchPopover(): void {
     const zh = this._isZh();
     this._popoverEl.textContent = "";
@@ -2245,94 +2428,83 @@ export class PaperForgeFloatingOrb {
       "floating-orb-fetch-popover"
     );
 
-    const card = this._el(
-      this._popoverEl,
-      "div",
-      "pf-orb-drawer pf-orb-fetch-drawer"
-    );
-    const header = this._el(card, "div", "pf-orb-drawer-header");
-    this._el(
-      header,
-      "span",
-      "pf-orb-drawer-title",
-      tr("orb_fetch_title", zh ? "抓文献" : "Fetch Papers")
-    );
-    this._fetchChromeMetaEl = this._el(
-      header,
-      "span",
-      "pf-orb-chrome-status",
-      undefined,
-      "floating-orb-chrome-status"
-    );
+    const shell = this._el(this._popoverEl, "div", "pf-orb-fetch-shell");
 
-    const inputWrap = this._el(card, "div", "pf-orb-fetch-input-row");
+    // 1. Sleek horizontal search/fetch bar (always visible, anchored to Fetch orb button)
+    const bar = this._el(shell, "div", "pf-orb-fetch-bar");
+    setPfIcon(this._el(bar, "span", "pf-orb-fetch-bar-icon"), "search", 14);
+
     const input = this._el(
-      inputWrap,
+      bar,
       "textarea",
       "pf-orb-fetch-input",
       undefined,
       "floating-orb-fetch-input"
     );
-    input.rows = 2;
-    input.placeholder = tr(
-      "orb_fetch_placeholder",
-      zh
-        ? "粘贴 DOI、PMID、标题、链接或拖入 .bib…"
-        : "Paste DOI, PMID, title, URL, or drop .bib…"
-    );
+    input.rows = 1;
+    input.setAttribute("autocomplete", "off");
+    input.setAttribute("spellcheck", "false");
+    input.placeholder = zh
+      ? "输入 DOI、PMID、链接、论文标题或拖入 .bib…"
+      : "DOI, PMID, URL, title, or drop .bib…";
     this._fetchInputEl = input;
 
     const submitBtn = this._el(
-      inputWrap,
+      bar,
       "button",
       "pf-orb-fetch-submit",
       tr("orb_fetch_submit", zh ? "抓取" : "Fetch"),
       "floating-orb-fetch-submit"
     );
     submitBtn.type = "button";
+    this._fetchSubmitBtnEl = submitBtn;
 
-    const triggerSubmit = () => {
-      const entries = parseFetchInputEntries(input.value);
-      if (!entries.length) return;
-      input.value = "";
-      void this._dispatchFetchEntries(entries);
-    };
-
-    submitBtn.addEventListener("click", triggerSubmit);
-    input.addEventListener("keydown", (ev) => {
-      if (ev.key === "Enter" && !ev.shiftKey) {
-        ev.preventDefault();
-        triggerSubmit();
-      }
-    });
-    inputWrap.addEventListener("dragover", (ev) => {
-      ev.preventDefault();
-      inputWrap.classList.add("is-dragover");
-    });
-    inputWrap.addEventListener("dragleave", () =>
-      inputWrap.classList.remove("is-dragover")
+    const detailsBtn = this._el(
+      bar,
+      "button",
+      "pf-orb-fetch-details-btn",
+      zh ? "详情" : "Details",
+      "floating-orb-fetch-details-toggle"
     );
-    inputWrap.addEventListener("drop", (ev) => {
-      ev.preventDefault();
-      inputWrap.classList.remove("is-dragover");
-      const file = ev.dataTransfer?.files?.[0];
-      if (file && typeof file.text === "function") {
-        void file.text().then((content) => {
-          const entries = parseFetchInputEntries(content);
-          if (entries.length) void this._dispatchFetchEntries(entries);
-        });
-      }
+    detailsBtn.type = "button";
+    detailsBtn.setAttribute("aria-expanded", String(this._fetchDetailsOpen));
+    detailsBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      this._setFetchDetailsOpen(!this._fetchDetailsOpen);
     });
+    this._fetchDetailsBtnEl = detailsBtn;
 
-    const colRow = this._el(card, "div", "pf-orb-fetch-col-row");
+    // 2. Candidate dropdown (expands upward above bar on fuzzy title search; 1.B single-click fetch)
+    const candEl = this._el(
+      shell,
+      "div",
+      "pf-orb-fetch-candidates",
+      undefined,
+      "floating-orb-fetch-candidates"
+    );
+    candEl.hidden = true;
+    candEl.setAttribute("role", "listbox");
+    this._fetchCandidatesEl = candEl;
+
+    // 3. Collapsible details drawer (project assignment, WebVPN status, batch bar, queue + diagnostics)
+    const details = this._el(
+      shell,
+      "div",
+      "pf-orb-drawer pf-orb-fetch-drawer pf-orb-fetch-details",
+      undefined,
+      "floating-orb-fetch-details"
+    );
+    this._fetchDetailsEl = details;
+
+    const metaRow = this._el(details, "div", "pf-orb-fetch-col-row");
     this._el(
-      colRow,
+      metaRow,
       "label",
       "pf-orb-fetch-col-label",
-      tr("orb_fetch_project_label", zh ? "归入项目" : "Assign to Project")
+      tr("orb_fetch_project_label", zh ? "归入项目" : "Project")
     );
     const projSelect = this._el(
-      colRow,
+      metaRow,
       "select",
       "pf-orb-fetch-col-select",
       undefined,
@@ -2343,19 +2515,27 @@ export class PaperForgeFloatingOrb {
     });
     this._fetchProjectSelectEl = projSelect;
 
+    this._fetchChromeMetaEl = this._el(
+      metaRow,
+      "span",
+      "pf-orb-chrome-status",
+      undefined,
+      "floating-orb-chrome-status"
+    );
+
     const inboxName = this._resolveInboxCollectionName();
     this._el(
-      card,
+      details,
       "div",
       "pf-orb-fetch-hint",
       zh
-        ? `默认写回 Zotero「${inboxName}」收件夹（与项目树解耦）`
-        : `Writes to Zotero "${inboxName}" inbox (decoupled from project tree)`,
+        ? `写回 Zotero「${inboxName}」· 与项目树解耦`
+        : `Zotero "${inboxName}" · decoupled from projects`,
       "floating-orb-fetch-hint"
     );
 
     this._fetchBatchBarEl = this._el(
-      card,
+      details,
       "div",
       "pf-orb-fetch-batch-bar",
       undefined,
@@ -2364,15 +2544,291 @@ export class PaperForgeFloatingOrb {
     this._fetchBatchBarEl.hidden = true;
 
     this._fetchQueueEl = this._el(
-      card,
+      details,
       "div",
       "pf-orb-fetch-queue",
       undefined,
       "floating-orb-fetch-queue"
     );
 
+    const triggerSubmit = () => {
+      void this._handleFetchBarSubmit();
+    };
+    submitBtn.addEventListener("click", triggerSubmit);
+    input.addEventListener("input", () => {
+      this._syncFetchBarActionLabel();
+      if (!input.value.trim()) {
+        this._fetchCandidates = [];
+        this._fetchSearchError = null;
+        this._fetchSearchLoading = false;
+        this._renderFetchCandidates();
+      }
+    });
+    input.addEventListener("keydown", (ev) => {
+      if (ev.isComposing || ev.keyCode === 229) return;
+      if (ev.key === "Enter" && !ev.shiftKey) {
+        ev.preventDefault();
+        triggerSubmit();
+      } else if (
+        ev.key === "Escape" &&
+        (this._fetchCandidates.length || this._fetchSearchLoading)
+      ) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        this._fetchCandidates = [];
+        this._fetchSearchLoading = false;
+        this._fetchSearchError = null;
+        this._renderFetchCandidates();
+      }
+    });
+    bar.addEventListener("dragover", (ev) => {
+      ev.preventDefault();
+      bar.classList.add("is-dragover");
+    });
+    bar.addEventListener("dragleave", () =>
+      bar.classList.remove("is-dragover")
+    );
+    bar.addEventListener("drop", (ev) => {
+      ev.preventDefault();
+      bar.classList.remove("is-dragover");
+      const file = ev.dataTransfer?.files?.[0];
+      if (file && typeof file.text === "function") {
+        void file.text().then((content) => {
+          const entries = parseFetchInputEntries(content);
+          if (entries.length) {
+            this._setFetchDetailsOpen(true);
+            void this._dispatchFetchEntries(entries);
+          }
+        });
+      }
+    });
+
+    // Auto-open details only if queue already has items; keep idle bar ultra-clean
+    const shouldOpen = this._fetchDetailsOpen || this._fetchQueue.length > 0;
+    this._setFetchDetailsOpen(shouldOpen);
+    this._syncFetchBarActionLabel();
     this._syncFetchMetaDom();
+    this._renderFetchCandidates();
     this._renderFetchQueueRows();
+  }
+
+  private async _handleFetchBarSubmit(): Promise<void> {
+    const input = this._fetchInputEl;
+    if (!input) return;
+    const entries = parseFetchInputEntries(input.value);
+    if (!entries.length) return;
+
+    const client = this._opts.getClient?.();
+    const canSearch = typeof client?.nativeFetchSearch === "function";
+
+    // Free-form single title/keyword -> 6-source fuzzy search + single-click confirmation (1.B)
+    if (
+      entries.length === 1 &&
+      !isDirectFetchIdentifier(entries[0]) &&
+      canSearch
+    ) {
+      await this._runFetchCandidateSearch(entries[0]);
+      return;
+    }
+
+    // Direct DOI / PMID / PMCID / arXiv / URL or batch list -> fetch immediately
+    this._fetchCandidates = [];
+    this._fetchSearchError = null;
+    this._renderFetchCandidates();
+    input.value = "";
+    this._syncFetchBarActionLabel();
+    this._setFetchDetailsOpen(true);
+    await this._dispatchFetchEntries(entries);
+  }
+
+  private async _runFetchCandidateSearch(query: string): Promise<void> {
+    const q = query.trim();
+    if (!q) return;
+    const seq = ++this._fetchSearchSeq;
+    this._fetchSearchQuery = q;
+    this._fetchSearchLoading = true;
+    this._fetchSearchError = null;
+    this._fetchCandidates = [];
+    this._renderFetchCandidates();
+
+    const client = this._opts.getClient?.();
+    try {
+      const res = await client?.nativeFetchSearch?.(q, { limit: 5 });
+      if (this._destroyed || seq !== this._fetchSearchSeq) return;
+      this._fetchSearchLoading = false;
+      if (!res) {
+        this._fetchSearchError = this._isZh()
+          ? "检索服务暂不可用，可直接尝试抓取"
+          : "Search unavailable — try direct fetch";
+      } else {
+        this._fetchCandidates = res.hits.slice(0, 5);
+      }
+      this._renderFetchCandidates();
+    } catch (err) {
+      if (this._destroyed || seq !== this._fetchSearchSeq) return;
+      this._fetchSearchLoading = false;
+      this._fetchSearchError = err instanceof Error ? err.message : String(err);
+      this._renderFetchCandidates();
+    }
+  }
+
+  private _candidateQueryToken(hit: OrbFetchCandidateHit): string {
+    if (hit.doi?.trim()) return hit.doi.trim();
+    if (hit.pmid?.trim()) return `PMID:${hit.pmid.trim()}`;
+    if (hit.pmcid?.trim()) return hit.pmcid.trim();
+    if (hit.arxiv_id?.trim()) return `arXiv:${hit.arxiv_id.trim()}`;
+    if (hit.landing_url?.trim()) return hit.landing_url.trim();
+    return hit.title.trim();
+  }
+
+  private _renderFetchCandidates(): void {
+    const el = this._fetchCandidatesEl;
+    if (!el) return;
+    const zh = this._isZh();
+    el.textContent = "";
+
+    const visible =
+      this._fetchSearchLoading ||
+      this._fetchCandidates.length > 0 ||
+      Boolean(this._fetchSearchError) ||
+      Boolean(
+        this._fetchSearchQuery &&
+        !this._fetchSearchLoading &&
+        this._fetchCandidates.length === 0
+      );
+
+    if (!visible) {
+      el.hidden = true;
+      return;
+    }
+    el.hidden = false;
+
+    if (this._fetchSearchLoading) {
+      this._el(
+        el,
+        "div",
+        "pf-orb-fetch-cand-status",
+        zh ? "正在多源检索匹配文献…" : "Searching federated sources…"
+      );
+      return;
+    }
+
+    if (this._fetchSearchError || this._fetchCandidates.length === 0) {
+      const box = this._el(el, "div", "pf-orb-fetch-cand-empty");
+      this._el(
+        box,
+        "span",
+        "",
+        this._fetchSearchError ||
+          (zh ? "未找到候选文献" : "No matching papers found")
+      );
+      const rawBtn = this._el(
+        box,
+        "button",
+        "pf-orb-inline-link",
+        zh ? "仍直接抓取" : "Try direct fetch",
+        "floating-orb-fetch-direct-fallback"
+      );
+      rawBtn.type = "button";
+      rawBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        const q = this._fetchSearchQuery;
+        this._fetchSearchQuery = "";
+        this._fetchSearchError = null;
+        this._renderFetchCandidates();
+        if (this._fetchInputEl) this._fetchInputEl.value = "";
+        this._syncFetchBarActionLabel();
+        this._setFetchDetailsOpen(true);
+        if (q) void this._dispatchFetchEntries([q]);
+      });
+      return;
+    }
+
+    const head = this._el(el, "div", "pf-orb-fetch-cand-head");
+    this._el(
+      head,
+      "span",
+      "",
+      zh
+        ? `点击候选立即抓取 (${this._fetchCandidates.length})`
+        : `Click a paper to fetch (${this._fetchCandidates.length})`
+    );
+    const closeCand = this._el(head, "button", "pf-orb-inline-link", "×");
+    closeCand.type = "button";
+    closeCand.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      this._fetchCandidates = [];
+      this._fetchSearchQuery = "";
+      this._renderFetchCandidates();
+    });
+
+    const availMap: Record<string, [string, string]> = {
+      oa_pdf: ["OA", "OA"],
+      pmc_xml: ["PMC", "PMC"],
+      preprint: ["预印本", "Preprint"],
+      institutional_likely: ["机构", "Inst"],
+    };
+
+    for (const hit of this._fetchCandidates) {
+      const btn = this._el(
+        el,
+        "button",
+        "pf-orb-fetch-cand-item",
+        undefined,
+        "floating-orb-fetch-candidate"
+      );
+      btn.type = "button";
+      btn.setAttribute("role", "option");
+
+      const top = this._el(btn, "div", "pf-orb-fetch-cand-top");
+      this._el(
+        top,
+        "span",
+        "pf-orb-fetch-cand-title",
+        hit.title || this._candidateQueryToken(hit)
+      );
+
+      const availKey = String(hit.availability ?? "").toLowerCase();
+      const badgePair = availMap[availKey] ?? (hit.is_oa ? ["OA", "OA"] : null);
+      if (badgePair) {
+        this._el(
+          top,
+          "span",
+          `pf-orb-fetch-cand-badge${hit.is_oa || availKey === "oa_pdf" || availKey === "pmc_xml" ? " is-oa" : ""}`,
+          zh ? badgePair[0] : badgePair[1]
+        );
+      }
+
+      const metaParts = [
+        hit.authors?.[0] || "",
+        hit.journal || hit.venue || "",
+        hit.year ? String(hit.year) : "",
+        hit.doi ||
+          (hit.pmid
+            ? `PMID:${hit.pmid}`
+            : hit.arxiv_id
+              ? `arXiv:${hit.arxiv_id}`
+              : ""),
+      ].filter(Boolean);
+      if (metaParts.length) {
+        this._el(btn, "div", "pf-orb-fetch-cand-meta", metaParts.join(" · "));
+      }
+
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        const token = this._candidateQueryToken(hit);
+        this._fetchCandidates = [];
+        this._fetchSearchQuery = "";
+        this._fetchSearchError = null;
+        this._renderFetchCandidates();
+        if (this._fetchInputEl) this._fetchInputEl.value = "";
+        this._syncFetchBarActionLabel();
+        this._setFetchDetailsOpen(true);
+        void this._dispatchFetchEntries([token], {
+          [token]: hit.title || token,
+        });
+      });
+    }
   }
 
   private _renderFetchBatchBar(): void {
@@ -2423,7 +2879,9 @@ export class PaperForgeFloatingOrb {
       return;
     }
 
-    const failedItems = this._fetchQueue.filter((it) => it.stage === "failed");
+    const failedItems = this._fetchQueue.filter(
+      (it) => it.stage === "failed" || it.stage === "needs_login"
+    );
     const doneItems = this._fetchQueue.filter((it) => it.stage === "done");
     if (failedItems.length === 0 && doneItems.length === 0) {
       bar.hidden = true;
@@ -2445,9 +2903,7 @@ export class PaperForgeFloatingOrb {
         actions,
         "button",
         "pf-orb-inline-link",
-        zh
-          ? `重试失败项 (${failedItems.length})`
-          : `Retry failed (${failedItems.length})`,
+        zh ? `重试 (${failedItems.length})` : `Retry (${failedItems.length})`,
         "floating-orb-fetch-retry-failed"
       );
       retryBtn.type = "button";
@@ -2459,6 +2915,22 @@ export class PaperForgeFloatingOrb {
           (it) => !failedIds.has(it.id)
         );
         void this._dispatchFetchEntries(queries);
+      });
+
+      const clearFailedBtn = this._el(
+        actions,
+        "button",
+        "pf-orb-inline-link",
+        zh ? "清空失败" : "Clear failed",
+        "floating-orb-fetch-clear-failed"
+      );
+      clearFailedBtn.type = "button";
+      clearFailedBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        this._fetchQueue = this._fetchQueue.filter(
+          (it) => it.stage !== "failed" && it.stage !== "needs_login"
+        );
+        this._renderFetchQueueRows();
       });
     }
     if (doneItems.length > 0) {
@@ -2479,6 +2951,7 @@ export class PaperForgeFloatingOrb {
   }
 
   private _renderFetchQueueRows(): void {
+    this._syncFetchDetailsButton();
     this._renderFetchBatchBar();
     const queueEl = this._fetchQueueEl;
     if (!queueEl) return;
@@ -2486,14 +2959,11 @@ export class PaperForgeFloatingOrb {
     queueEl.textContent = "";
 
     if (!this._fetchQueue.length) {
-      const inboxName = this._resolveInboxCollectionName();
       this._el(
         queueEl,
         "div",
         "pf-orb-empty",
-        zh
-          ? `输入 DOI / PMID / 标题即可通过 Chrome 抓取至 Zotero「${inboxName}」`
-          : `Enter DOI, PMID, or title to fetch via Chrome into Zotero "${inboxName}"`
+        zh ? "暂无抓取任务" : "No fetch tasks yet"
       );
       return;
     }
@@ -2509,6 +2979,8 @@ export class PaperForgeFloatingOrb {
       failed: ["error", "抓取失败", "Failed"],
     };
 
+    const client = this._opts.getClient?.();
+
     for (const item of this._fetchQueue) {
       const [tone, lz, le] = stageLabels[item.stage];
       const row = this._el(queueEl, "div", "pf-orb-fetch-row");
@@ -2517,7 +2989,9 @@ export class PaperForgeFloatingOrb {
       const line1 = this._el(row, "div", "pf-orb-fetch-row-top");
       this._el(line1, "span", "pf-orb-fetch-row-title", item.title).title =
         item.query;
-      this._el(line1, "span", "pf-orb-fetch-row-source", item.source);
+      if (item.source) {
+        this._el(line1, "span", "pf-orb-fetch-row-source", item.source);
+      }
 
       const line2 = this._el(row, "div", "pf-orb-fetch-row-meta");
       this._el(line2, "span", "pf-orb-row-dot").setAttribute("data-tone", tone);
@@ -2529,13 +3003,18 @@ export class PaperForgeFloatingOrb {
       );
       if (item.localPdfPath) stageEl.title = item.localPdfPath;
 
+      const rowActions = this._el(line2, "span", "pf-orb-fetch-row-actions");
+
+      const canUnlock =
+        item.stage === "needs_login" ||
+        (item.stage === "failed" && Boolean(item.manualUrl || item.doi));
       if (
-        (item.stage === "needs_login" ||
-          (item.stage === "failed" && Boolean(item.manualUrl))) &&
-        this._opts.onOpenChrome
+        canUnlock &&
+        (this._opts.onOpenChrome ||
+          typeof client?.nativeFetchUnlock === "function")
       ) {
-        const chromeBtn = this._el(
-          line2,
+        const unlockBtn = this._el(
+          rowActions,
           "button",
           "pf-orb-inline-link",
           item.manualUrl
@@ -2544,11 +3023,22 @@ export class PaperForgeFloatingOrb {
               : "Open paper"
             : zh
               ? "打开 Chrome"
-              : "Open Chrome"
+              : "Open Chrome",
+          "floating-orb-fetch-row-unlock"
         );
-        chromeBtn.type = "button";
-        if (item.manualUrl) chromeBtn.title = item.manualUrl;
-        chromeBtn.addEventListener("click", () => {
+        unlockBtn.type = "button";
+        if (item.manualUrl) unlockBtn.title = item.manualUrl;
+        unlockBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          if (
+            typeof client?.nativeFetchUnlock === "function" &&
+            (item.manualUrl || item.doi)
+          ) {
+            void client.nativeFetchUnlock({
+              url: item.manualUrl,
+              doi: item.doi,
+            });
+          }
           if (item.manualUrl) {
             this._opts.onOpenChrome?.(item.manualUrl);
           } else {
@@ -2556,10 +3046,73 @@ export class PaperForgeFloatingOrb {
           }
         });
       }
+
+      if (
+        (item.stage === "failed" || item.stage === "needs_login") &&
+        typeof client?.nativeFetchSearch === "function"
+      ) {
+        const researchBtn = this._el(
+          rowActions,
+          "button",
+          "pf-orb-inline-link",
+          zh ? "改词重搜" : "Re-search",
+          "floating-orb-fetch-row-research"
+        );
+        researchBtn.type = "button";
+        researchBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          if (this._fetchInputEl) {
+            this._fetchInputEl.value = item.title || item.query;
+            this._syncFetchBarActionLabel();
+            this._fetchInputEl.focus();
+          }
+          void this._runFetchCandidateSearch(item.title || item.query);
+        });
+      }
+
+      if (item.stage !== "searching" && item.stage !== "downloading") {
+        const delBtn = this._el(
+          rowActions,
+          "button",
+          "pf-orb-fetch-row-del",
+          "×",
+          "floating-orb-fetch-row-delete"
+        );
+        delBtn.type = "button";
+        delBtn.setAttribute("aria-label", zh ? "删除该项" : "Remove item");
+        delBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          this._fetchQueue = this._fetchQueue.filter((q) => q.id !== item.id);
+          this._renderFetchQueueRows();
+        });
+      }
+
+      if (
+        (item.stage === "failed" || item.stage === "needs_login") &&
+        ((item.diagnostics && item.diagnostics.length > 0) || item.agentHint)
+      ) {
+        const det = this._el(row, "details", "pf-orb-fetch-diag");
+        this._el(
+          det,
+          "summary",
+          "pf-orb-fetch-diag-sum",
+          zh ? "失败详情" : "Details"
+        );
+        const list = this._el(det, "div", "pf-orb-fetch-diag-body");
+        for (const line of item.diagnostics ?? []) {
+          this._el(list, "div", "pf-orb-fetch-diag-line", line);
+        }
+        if (item.agentHint) {
+          this._el(list, "div", "pf-orb-fetch-diag-hint", item.agentHint);
+        }
+      }
     }
   }
 
-  private async _dispatchFetchEntries(entries: string[]): Promise<void> {
+  private async _dispatchFetchEntries(
+    entries: string[],
+    titleHints?: Record<string, string>
+  ): Promise<void> {
     const zh = this._isZh();
     const inboxCollection = this._resolveInboxCollectionName();
     const rawTargetProject =
@@ -2570,8 +3123,8 @@ export class PaperForgeFloatingOrb {
     const items: OrbFetchQueueItem[] = entries.map((q, idx) => ({
       id: `fetch-${Date.now()}-${idx}`,
       query: q,
-      title: q,
-      source: "Chrome",
+      title: titleHints?.[q] || q,
+      source: "",
       stage: "searching",
       statusText: zh ? "检索中…" : "Searching…",
       zoteroCollection: inboxCollection,
@@ -2582,6 +3135,7 @@ export class PaperForgeFloatingOrb {
     this._fetchBatchDone = 0;
     this._fetchQueue = [...items, ...this._fetchQueue].slice(0, 20);
     this._fetchRunningCount += items.length;
+    this._setFetchDetailsOpen(true);
     this._renderFetchQueueRows();
     this.update();
 
@@ -2621,6 +3175,9 @@ export class PaperForgeFloatingOrb {
       const classified = classifyFetchOutcome(res);
       item.stage = classified.stage;
       item.source = classified.source;
+      item.doi = classified.doi;
+      item.agentHint = classified.agentHint;
+      item.diagnostics = classified.diagnostics;
       item.manualUrl = classified.manualUrl;
       item.localPdfPath = classified.localPdfPath;
       if (classified.title) item.title = classified.title;

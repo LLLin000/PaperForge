@@ -404,6 +404,18 @@ pub const KERNEL_ROUTES: &[KernelRoute] = &[
         description: "Launch detached interactive Chrome login for university WebVPN or publisher session cookies.",
     },
     KernelRoute {
+        command: "native.fetch.search",
+        tier: "companion",
+        requires_vault: false,
+        description: "Federated 6-source paper title/keyword search with availability prediction via `paperforge-fetch search --json`.",
+    },
+    KernelRoute {
+        command: "native.fetch.unlock",
+        tier: "companion",
+        requires_vault: false,
+        description: "Launch detached interactive Chrome publisher unlock via `paperforge-fetch unlock`.",
+    },
+    KernelRoute {
         command: "native.provider.models",
         tier: "native",
         requires_vault: false,

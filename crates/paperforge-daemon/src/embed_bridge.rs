@@ -12,7 +12,7 @@ use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -885,10 +885,19 @@ struct PaperMetaRow {
 
 const EMBED_BATCH_SIZE: usize = 256;
 
+fn embed_rpc_timeout() -> std::time::Duration {
+    let ms = std::env::var("PF_EMBED_RPC_TIMEOUT_MS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(30_000);
+    std::time::Duration::from_millis(ms)
+}
+
 struct WarmEmbedProcess {
     child: Child,
     stdin: ChildStdin,
-    reader: BufReader<ChildStdout>,
+    line_rx: std::sync::mpsc::Receiver<Result<String, String>>,
     program: PathBuf,
     extra_args: Vec<String>,
     pid: u32,
@@ -917,10 +926,32 @@ impl WarmEmbedProcess {
             .stdout
             .take()
             .ok_or_else(|| "Failed to capture stdout for paperforge-embed".to_string())?;
+        let (tx, rx) = std::sync::mpsc::channel::<Result<String, String>>();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) => {
+                        let _ = tx.send(Err("embed stdio closed (EOF)".to_string()));
+                        break;
+                    }
+                    Ok(_) => {
+                        if tx.send(Ok(line)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(format!("embed stdio read failed: {e}")));
+                        break;
+                    }
+                }
+            }
+        });
         Ok(Self {
             child,
             stdin,
-            reader: BufReader::new(stdout),
+            line_rx: rx,
             program: program.to_path_buf(),
             extra_args: extra_args.to_vec(),
             pid,
@@ -940,14 +971,21 @@ impl WarmEmbedProcess {
             .and_then(|()| self.stdin.flush())
             .map_err(|e| format!("embed stdio write failed: {e}"))?;
 
-        let mut resp_line = String::new();
-        let n = self
-            .reader
-            .read_line(&mut resp_line)
-            .map_err(|e| format!("embed stdio read failed: {e}"))?;
-        if n == 0 {
-            return Err("embed stdio closed (EOF)".to_string());
-        }
+        let timeout = embed_rpc_timeout();
+        let resp_line = match self.line_rx.recv_timeout(timeout) {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => return Err(e),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                kill_process_tree(&mut self.child);
+                return Err(format!(
+                    "embed stdio timed out after {}ms",
+                    timeout.as_millis()
+                ));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("embed stdio closed (EOF)".to_string());
+            }
+        };
         serde_json::from_str::<Value>(resp_line.trim())
             .map_err(|e| format!("Invalid embed NDJSON response: {e}"))
     }
@@ -1966,6 +2004,112 @@ pub fn sync_embed_metadata_abstracts_local_fail_soft(
     res
 }
 
+static BG_META_EMBED_RUNNING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Non-blocking Day-1 local ONNX `:meta_abstract` embed trigger for interactive `sync`.
+///
+/// Evaluates cheap preconditions synchronously (`not_onnx_local`, missing binary/model)
+/// and spawns a single-flight background thread to embed pending abstracts without
+/// blocking `sync` completion or the daemon IPC loop.
+pub fn spawn_background_metadata_embed_fail_soft(
+    vault: &Path,
+    cfg_doc: &Value,
+    items: Vec<Value>,
+) -> Value {
+    let provider_type = std::env::var("VECTOR_DB_PROVIDER_TYPE")
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            cfg_doc
+                .get("vector_db_provider_type")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_default();
+    if provider_type != "onnx_local" {
+        return json!({
+            "skipped": true,
+            "reason": "not_onnx_local",
+            "embedded": 0,
+            "reused": 0,
+            "skipped_ocr": 0,
+        });
+    }
+    if items.is_empty() {
+        return json!({
+            "skipped": true,
+            "reason": "no_items",
+            "embedded": 0,
+            "reused": 0,
+            "skipped_ocr": 0,
+        });
+    }
+    let probe_bridge = EmbedBridge::new_managed();
+    if probe_bridge.resolve_command().is_none() {
+        return json!({
+            "skipped": true,
+            "reason": "embed_binary_missing",
+            "embedded": 0,
+            "reused": 0,
+            "skipped_ocr": 0,
+        });
+    }
+    let model_dir_opt = resolve_default_model_dir();
+    if model_dir_opt.is_none() || resolve_default_embed_provider(model_dir_opt.as_deref()).is_none() {
+        return json!({
+            "skipped": true,
+            "reason": "local_model_missing",
+            "embedded": 0,
+            "reused": 0,
+            "skipped_ocr": 0,
+        });
+    }
+
+    if BG_META_EMBED_RUNNING
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        )
+        .is_err()
+    {
+        return json!({
+            "skipped": false,
+            "deferred": true,
+            "reason": "background_already_running",
+            "embedded": 0,
+            "reused": 0,
+            "skipped_ocr": 0,
+        });
+    }
+
+    let vault_owned = vault.to_path_buf();
+    let cfg_owned = cfg_doc.clone();
+    std::thread::spawn(move || {
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                BG_META_EMBED_RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let _guard = ResetGuard;
+        let _ = sync_embed_metadata_abstracts_local_fail_soft(&vault_owned, &cfg_owned, &items);
+    });
+
+    json!({
+        "skipped": false,
+        "deferred": true,
+        "reason": "background_async",
+        "embedded": 0,
+        "reused": 0,
+        "skipped_ocr": 0,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2980,6 +3124,42 @@ for line in sys.stdin:
         assert_eq!(ident, "local-potion");
         assert_eq!(derived, "rid_v1");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn warm_embed_process_send_and_recv_enforces_hard_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _g = crate::platform::env_test_lock();
+        let old_timeout = std::env::var_os("PF_EMBED_RPC_TIMEOUT_MS");
+        std::env::set_var("PF_EMBED_RPC_TIMEOUT_MS", "250");
+
+        let dir = make_temp_dir("stalled_embed");
+        let fake_embed = dir.join("paperforge-embed");
+        fs::write(&fake_embed, "#!/bin/sh\nsleep 30\n").unwrap();
+        let mut perms = fs::metadata(&fake_embed).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_embed, perms).unwrap();
+
+        let mut proc = WarmEmbedProcess::spawn(&fake_embed, &[]).expect("spawn stalled embed");
+        let started = std::time::Instant::now();
+        let err = proc
+            .send_and_recv(&json!({"id": "1", "op": "health"}))
+            .expect_err("stalled embed must time out cleanly");
+        let elapsed = started.elapsed();
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+        assert!(
+            elapsed < std::time::Duration::from_secs(3),
+            "embed read did not respect timeout: elapsed={elapsed:?}"
+        );
+
+        if let Some(v) = old_timeout {
+            std::env::set_var("PF_EMBED_RPC_TIMEOUT_MS", v);
+        } else {
+            std::env::remove_var("PF_EMBED_RPC_TIMEOUT_MS");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

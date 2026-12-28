@@ -5,6 +5,12 @@ import { describe, expect, it, vi } from "vitest";
 import { ToastQueue } from "../src/uikit/toast";
 import { PdfLiveTranslationController } from "../src/views/pdf-live-translation";
 import { PaperForgeBasesView } from "../src/views/paperforge-base-view";
+import {
+  PaperForgeFloatingOrb,
+  classifyFetchOutcome,
+  isDirectFetchIdentifier,
+  parseFetchInputEntries,
+} from "../src/views/floating-orb";
 
 const STYLES_CSS = fs.readFileSync(
   path.resolve(__dirname, "../styles.css"),
@@ -372,5 +378,167 @@ describe("v2.1.14 Real-Machine Windows Obsidian UX Regressions", () => {
     );
     expect(STYLES_CSS).toContain("overflow-anchor: none;");
     expect(STYLES_CSS).toContain(".pf-org-tree-row.is-drop-target");
+  });
+
+  it("8. Wrapped PDF single-title joins cleanly while multi-line DOIs remain separate entries", () => {
+    const wrappedTitle =
+      "Disrupting Biofilm Tolerance by Ionic\n Microbubble-Mediated Copper Ion Surge for Infection Clearance";
+    expect(parseFetchInputEntries(wrappedTitle)).toEqual([
+      "Disrupting Biofilm Tolerance by Ionic Microbubble-Mediated Copper Ion Surge for Infection Clearance",
+    ]);
+    expect(isDirectFetchIdentifier(wrappedTitle)).toBe(false);
+    expect(isDirectFetchIdentifier("10.1002/adma.202501234")).toBe(true);
+    expect(isDirectFetchIdentifier("PMID:12345678")).toBe(true);
+    expect(parseFetchInputEntries("10.1000/first\n10.1000/second")).toEqual([
+      "10.1000/first",
+      "10.1000/second",
+    ]);
+  });
+
+  it("9. Streamlined Fetch bar runs 6-source candidate search (1.B single-click fetch) and renders honest failure diagnostics without fake PMC OA", async () => {
+    const failOutcome = classifyFetchOutcome({
+      query: "Disrupting Biofilm Tolerance",
+      auto_sync: false,
+      synced: false,
+      fetch: {
+        status: "UNSUPPORTED",
+        message: "Not a direct identifier",
+        agent_hint: "Search by title to resolve DOI first",
+        source_failures: [
+          {
+            provider: "unpaywall",
+            http_status: 404,
+            reason: "no open access copy",
+          },
+          {
+            provider: "webvpn",
+            reason: "session expired",
+          },
+        ],
+      },
+    });
+    expect(failOutcome.stage).toBe("failed");
+    expect(failOutcome.source).toBe(""); // NEVER fake PMC OA on failure!
+    expect(failOutcome.diagnostics).toEqual([
+      "unpaywall · HTTP 404 · no open access copy",
+      "webvpn · session expired",
+    ]);
+    expect(failOutcome.agentHint).toContain("resolve DOI");
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const nativeFetchSearch = vi.fn(async () => ({
+      query: "Disrupting Biofilm Tolerance",
+      count: 1,
+      elapsed_ms: 42,
+      hits: [
+        {
+          doi: "10.1002/adma.202501234",
+          title:
+            "Disrupting Biofilm Tolerance by Ionic Microbubble-Mediated Copper Ion Surge",
+          authors: ["Zhang Y"],
+          year: 2025,
+          journal: "Advanced Materials",
+          is_oa: true,
+          availability: "oa_pdf",
+        },
+      ],
+    }));
+    const nativeFetchRun = vi.fn().mockResolvedValueOnce({
+      query: "10.1002/adma.202501234",
+      auto_sync: false,
+      synced: false,
+      fetch: {
+        status: "NOT_FOUND",
+        doi: "10.1002/adma.202501234",
+        title:
+          "Disrupting Biofilm Tolerance by Ionic Microbubble-Mediated Copper Ion Surge",
+        agent_hint: "Try institutional WebVPN login",
+        source_failures: [{ provider: "openalex", reason: "no oa pdf" }],
+      },
+    });
+    const nativeFetchUnlock = vi.fn(async () => ({ launched: true }));
+
+    const orb = new PaperForgeFloatingOrb({
+      container: host,
+      isZh: () => true,
+      getClient: () =>
+        ({
+          nativeFetchStatus: vi.fn(async () => ({
+            available: true,
+            chrome_session_ready: true,
+          })),
+          nativeFetchDiagnostics: vi.fn(async () => ({
+            available: true,
+            chrome_ready: true,
+            webvpn_state: "unconfigured",
+          })),
+          nativeFetchSearch,
+          nativeFetchRun,
+          nativeFetchUnlock,
+        }) as any,
+      getOrgTree: async () => ({ folders: [] }),
+    });
+
+    orb.togglePopover("fetch");
+    const root = orb.getElement();
+
+    // Starts collapsed to just the sleek horizontal bar
+    const detailsEl = root.querySelector<HTMLElement>(
+      '[data-pf-testid="floating-orb-fetch-details"]'
+    )!;
+    expect(detailsEl.hidden).toBe(true);
+
+    const input = root.querySelector<HTMLTextAreaElement>(
+      '[data-pf-testid="floating-orb-fetch-input"]'
+    )!;
+    const submit = root.querySelector<HTMLButtonElement>(
+      '[data-pf-testid="floating-orb-fetch-submit"]'
+    )!;
+    input.value =
+      "Disrupting Biofilm Tolerance by Ionic\n Microbubble-Mediated Copper Ion Surge";
+    input.dispatchEvent(new Event("input"));
+    expect(submit.textContent).toBe("搜索");
+
+    // Submit free-form title -> expands candidates (1.B) instead of blindly sending raw fragments
+    submit.click();
+    await vi.waitFor(() => {
+      expect(nativeFetchSearch).toHaveBeenCalledTimes(1);
+    });
+    expect(nativeFetchRun).not.toHaveBeenCalled();
+
+    const candBtn = root.querySelector<HTMLButtonElement>(
+      '[data-pf-testid="floating-orb-fetch-candidate"]'
+    )!;
+    expect(candBtn).not.toBeNull();
+    expect(candBtn.textContent).toContain("Advanced Materials");
+
+    // Single-click candidate -> fetches verified DOI & opens details drawer
+    candBtn.click();
+    await vi.waitFor(() => {
+      expect(nativeFetchRun).toHaveBeenCalledWith(
+        "10.1002/adma.202501234",
+        expect.any(Object)
+      );
+    });
+    expect(detailsEl.hidden).toBe(false);
+
+    // Failed row: zero fake PMC OA, has expandable diagnostics + unlock + re-search + clear failed
+    const queueEl = root.querySelector<HTMLElement>(
+      '[data-pf-testid="floating-orb-fetch-queue"]'
+    )!;
+    expect(queueEl.textContent).not.toContain("PMC OA");
+    expect(queueEl.textContent).toContain("openalex · no oa pdf");
+    expect(queueEl.textContent).toContain("Try institutional WebVPN login");
+
+    const clearFailed = root.querySelector<HTMLButtonElement>(
+      '[data-pf-testid="floating-orb-fetch-clear-failed"]'
+    )!;
+    expect(clearFailed).not.toBeNull();
+    clearFailed.click();
+    expect(queueEl.textContent).toContain("暂无抓取任务");
+
+    orb.destroy();
+    host.remove();
   });
 });

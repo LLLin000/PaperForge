@@ -1156,6 +1156,17 @@ pub fn try_handle_sync_cli(
     argv: &[String],
     python_available: bool,
 ) -> Option<(i32, String, String)> {
+    let mut noop = |_cur: usize, _tot: usize, _phase: &str, _item: &str| {};
+    try_handle_sync_cli_with_progress(vault, argv, python_available, &mut noop)
+}
+
+/// Progress-reporting native SQLite sync used by background `NativeJobRoute::Sync`.
+pub fn try_handle_sync_cli_with_progress(
+    vault: &Path,
+    argv: &[String],
+    python_available: bool,
+    on_progress: &mut dyn FnMut(usize, usize, &str, &str),
+) -> Option<(i32, String, String)> {
     let flags = parse_sync_argv(argv)?;
 
     if flags.dry_run {
@@ -1178,6 +1189,8 @@ pub fn try_handle_sync_cli(
             String::new(),
         ));
     }
+
+    on_progress(1, 5, "read_zotero", "");
 
     let cfg = match load_canonical_config(vault) {
         Ok(c) => c,
@@ -1237,7 +1250,22 @@ pub fn try_handle_sync_cli(
     } else {
         parse_selected_collections_from_doc(&cfg.doc)
     };
-    let live_zotero_cols = crate::org_ops::live_zotero_cols_from_dir(&zotero_dir);
+    let mut zotero_session = crate::native_engines::ZoteroSyncSession::new(&zotero_dir);
+    let live_zotero_cols = zotero_session
+        .list_collections(None)
+        .ok()
+        .filter(|listing| listing.found)
+        .map(|listing| {
+            listing
+                .collections
+                .into_iter()
+                .map(|c| crate::org_ops::LiveZoteroCol {
+                    key: c.key,
+                    name: c.name,
+                    path: c.path,
+                })
+                .collect::<Vec<_>>()
+        });
     let inbox_state =
         crate::org_ops::reconcile_inbox_state(vault, &cfg.doc, live_zotero_cols.as_deref());
     let effective_selected_cols = if selected_cols.is_empty() {
@@ -1280,7 +1308,7 @@ pub fn try_handle_sync_cli(
         ..LibraryOptions::default()
     };
 
-    let library = match crate::native_engines::read_library_lock_free(&zotero_dir, &opts) {
+    let library = match zotero_session.read_library(&opts) {
         Ok(lib) => lib,
         Err(e) => {
             if python_available {
@@ -1296,6 +1324,7 @@ pub fn try_handle_sync_cli(
             return Some((1, format!("{err}\n"), String::new()));
         }
     };
+    on_progress(2, 5, "sync_notes", "");
 
     let base_att_dir = read_zotero_base_attachment_path(Some(&zotero_dir));
     let idx_dir = engine.join("indexes");
@@ -1462,7 +1491,7 @@ pub fn try_handle_sync_cli(
                     scope: ScopeMode::AllowAll,
                     ..LibraryOptions::default()
                 };
-                match crate::native_engines::read_library_lock_free(&zotero_dir, &full_opts) {
+                match zotero_session.read_library(&full_opts) {
                     Ok(full_lib) => {
                         let full_by_key: HashMap<&str, &ZoteroItem> = full_lib
                             .items
@@ -1563,6 +1592,7 @@ pub fn try_handle_sync_cli(
     });
     let prune_missing = effective_selected_cols.is_empty() || pruned_deleted_in_scoped;
     if !flags.selection_only && (!flags.index_only || flags.rebuild_index) {
+        on_progress(3, 5, "build_index", "");
         match finish_post_upgrade_sync(
             vault,
             &engine,
@@ -1604,20 +1634,23 @@ pub fn try_handle_sync_cli(
         }
 
         // Day-1 fail-soft local ONNX `:meta_abstract` embedding hook (ADR-021 / D-6):
-        // skips cleanly on cloud providers or missing local model/binary; never fails sync.
-        metadata_embed = crate::embed_bridge::sync_embed_metadata_abstracts_local_fail_soft(
+        // evaluates cheap preconditions synchronously and runs pending local ONNX
+        // embedding in a background thread so `sync` never blocks on model load/CPU inference.
+        metadata_embed = crate::embed_bridge::spawn_background_metadata_embed_fail_soft(
             vault,
             &cfg_val,
-            &synced_items,
+            synced_items.clone(),
         );
     }
 
+    on_progress(4, 5, "reconcile", "");
     let lit_dir_rel = resolve_lit_dir_rel(vault);
     let _ = ensure_literature_hub_base(vault, &lit_dir_rel);
     let _ = ensure_canonical_v2_manifest_if_fresh(vault);
 
     let key_refs: Vec<&str> = changed_keys.iter().map(String::as_str).collect();
     bump_vault_state_seq(vault, "sync.sqlite", &key_refs);
+    on_progress(5, 5, "done", "");
 
     let data = json!({
         "synced": added + updated,
@@ -2908,6 +2941,161 @@ mod tests {
         let hub_txt = fs::read_to_string(vault2.join("Bases/PaperForge Hub.base")).unwrap();
         assert!(!hub_txt.contains("\n  - injected"));
         assert!(hub_txt.contains("file.inFolder(\"Resources/Lit  - injected\")"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_handles_wal_mode_new_paper_emits_5_phases_and_bounds_locked_backup_timeout() {
+        let _env_lock = crate::platform::env_test_lock();
+        let root = std::env::temp_dir().join(format!(
+            "pf_sync_wal_lock_test_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let vault = root.join("vault");
+        let zdir = root.join("zotero");
+        fs::create_dir_all(&vault).unwrap();
+        fs::create_dir_all(&zdir).unwrap();
+
+        let zdb = zdir.join("zotero.sqlite");
+        {
+            let conn = Connection::open(&zdb).unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 CREATE TABLE libraries (libraryID INTEGER PRIMARY KEY, type TEXT NOT NULL);
+                 CREATE TABLE itemTypes (itemTypeID INTEGER PRIMARY KEY, typeName TEXT NOT NULL);
+                 CREATE TABLE items (itemID INTEGER PRIMARY KEY, itemTypeID INTEGER NOT NULL, key TEXT NOT NULL, libraryID INTEGER NOT NULL);
+                 CREATE TABLE deletedItems (itemID INTEGER PRIMARY KEY);
+                 CREATE TABLE fields (fieldID INTEGER PRIMARY KEY, fieldName TEXT NOT NULL);
+                 CREATE TABLE itemDataValues (valueID INTEGER PRIMARY KEY, value TEXT);
+                 CREATE TABLE itemData (itemID INTEGER NOT NULL, fieldID INTEGER NOT NULL, valueID INTEGER NOT NULL);
+                 CREATE TABLE collections (collectionID INTEGER PRIMARY KEY, collectionName TEXT NOT NULL, parentCollectionID INTEGER, key TEXT NOT NULL, libraryID INTEGER NOT NULL);
+                 CREATE TABLE collectionItems (collectionID INTEGER NOT NULL, itemID INTEGER NOT NULL);
+                 CREATE TABLE creators (creatorID INTEGER PRIMARY KEY, firstName TEXT, lastName TEXT, fieldMode INTEGER DEFAULT 0);
+                 CREATE TABLE creatorTypes (creatorTypeID INTEGER PRIMARY KEY, creatorType TEXT);
+                 CREATE TABLE itemCreators (itemID INTEGER NOT NULL, creatorID INTEGER NOT NULL, creatorTypeID INTEGER NOT NULL, orderIndex INTEGER NOT NULL);
+                 CREATE TABLE itemAttachments (itemID INTEGER PRIMARY KEY, parentItemID INTEGER, linkMode INTEGER, contentType TEXT, path TEXT);
+                 CREATE TABLE tags (tagID INTEGER PRIMARY KEY, name TEXT NOT NULL);
+                 CREATE TABLE itemTags (itemID INTEGER NOT NULL, tagID INTEGER NOT NULL);
+                 INSERT INTO libraries VALUES (1, 'user');
+                 INSERT INTO itemTypes VALUES (1, 'journalArticle');
+                 INSERT INTO items VALUES (10, 1, 'SYNCWAL1', 1);
+                 INSERT INTO fields VALUES (1, 'title');
+                 INSERT INTO itemDataValues VALUES (1, 'Initial WAL Paper');
+                 INSERT INTO itemData VALUES (10, 1, 1);",
+            )
+            .unwrap();
+        }
+        fs::write(
+            vault.join("paperforge.json"),
+            serde_json::to_string_pretty(&json!({
+                "schema_version": 2,
+                "vault_config": { "system_dir": ".paperforge" },
+                "zotero_source_mode": "sqlite",
+                "zotero_data_dir": zdir.to_string_lossy()
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 1. Initial sync emits all 5 localized progress phases in order
+        let mut phases: Vec<String> = Vec::new();
+        let (rc1, out1, err1) = try_handle_sync_cli_with_progress(
+            &vault,
+            &["sync".into(), "--json".into()],
+            false,
+            &mut |_cur, _tot, phase, _item| phases.push(phase.to_string()),
+        )
+        .expect("sync handled");
+        assert_eq!(rc1, 0, "stderr={err1} stdout={out1}");
+        assert_eq!(
+            phases,
+            vec!["read_zotero", "sync_notes", "build_index", "reconcile", "done"]
+        );
+        let parsed1: Value = serde_json::from_str(out1.trim()).unwrap();
+        assert_eq!(parsed1["data"]["total_papers"], 1);
+
+        // 2a. WAL-mode concurrent writer: capture_zotero_backup_snapshot succeeds cleanly without hanging
+        {
+            let wal_writer = Connection::open(&zdb).unwrap();
+            wal_writer
+                .execute_batch(
+                    "BEGIN IMMEDIATE;
+                     INSERT INTO items VALUES (20, 1, 'SYNCWAL2', 1);
+                     INSERT INTO itemDataValues VALUES (2, 'Newly Added Zotero Paper');
+                     INSERT INTO itemData VALUES (20, 1, 2);",
+                )
+                .unwrap();
+            let started = std::time::Instant::now();
+            let snap = crate::native_engines::capture_zotero_backup_snapshot(&zdir)
+                .expect("WAL concurrent reader backup must succeed without blocking");
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(3),
+                "WAL backup took too long: {:?}",
+                started.elapsed()
+            );
+            drop(snap);
+            wal_writer.execute_batch("COMMIT;").unwrap();
+        }
+
+        // 2b. Exclusive OS lock (simulated rollback-journal/Windows lock): bounded timeout must NEVER loop forever
+        let locked_dir = root.join("zotero_locked");
+        fs::create_dir_all(&locked_dir).unwrap();
+        let locked_db = locked_dir.join("zotero.sqlite");
+        let old_timeout = std::env::var_os("PF_ZOTERO_BACKUP_TIMEOUT_MS");
+        std::env::set_var("PF_ZOTERO_BACKUP_TIMEOUT_MS", "250");
+        {
+            let lock_conn = Connection::open(&locked_db).unwrap();
+            lock_conn
+                .execute_batch(
+                    "PRAGMA journal_mode=DELETE;
+                     PRAGMA locking_mode=EXCLUSIVE;
+                     CREATE TABLE t (id INTEGER PRIMARY KEY);
+                     BEGIN EXCLUSIVE;
+                     INSERT INTO t VALUES (1);",
+                )
+                .unwrap();
+            let started = std::time::Instant::now();
+            let res = crate::native_engines::capture_zotero_backup_snapshot(&locked_dir);
+            let elapsed = started.elapsed();
+            assert!(res.is_err(), "exclusive lock must fail cleanly with bounded timeout");
+            assert!(
+                elapsed < std::time::Duration::from_secs(3),
+                "backup snapshot hung instead of timing out cleanly: elapsed={elapsed:?}"
+            );
+            let _ = lock_conn.execute_batch("COMMIT;");
+        }
+        if let Some(v) = old_timeout {
+            std::env::set_var("PF_ZOTERO_BACKUP_TIMEOUT_MS", v);
+        } else {
+            std::env::remove_var("PF_ZOTERO_BACKUP_TIMEOUT_MS");
+        }
+
+        // 3. After Zotero commits the new paper, sync picks it up immediately & projects into DB
+        let (rc2, out2, err2) = try_handle_sync_cli(
+            &vault,
+            &["sync".into(), "--json".into()],
+            false,
+        )
+        .expect("second sync handled");
+        assert_eq!(rc2, 0, "stderr={err2} stdout={out2}");
+        let parsed2: Value = serde_json::from_str(out2.trim()).unwrap();
+        assert_eq!(parsed2["data"]["added"], 1);
+        assert_eq!(parsed2["data"]["total_papers"], 2);
+
+        let conn = Connection::open(vault.join(".paperforge/indexes/paperforge.db")).unwrap();
+        let title2: String = conn
+            .query_row(
+                "SELECT title FROM papers WHERE zotero_key = 'SYNCWAL2'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("newly added Zotero paper must be in paperforge.db");
+        assert_eq!(title2, "Newly Added Zotero Paper");
 
         let _ = fs::remove_dir_all(&root);
     }

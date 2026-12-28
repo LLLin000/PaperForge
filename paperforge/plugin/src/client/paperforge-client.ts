@@ -4405,7 +4405,40 @@ export class PaperForgeClient {
     const argv = ["sync", "--json"];
     if (dryRun) argv.push("--dry-run");
     try {
-      return await this._executePfResult(argv, { timeoutMs: 300_000 }, false);
+      if (
+        !dryRun &&
+        typeof this._transport.getDaemonStderrTail === "function"
+      ) {
+        const handle = this.streamOperation("sync", argv);
+        let timedOut = false;
+        const timer = setTimeout(() => {
+          timedOut = true;
+          handle.stop();
+        }, 120_000);
+        const outcome = await handle.outcome.finally(() => clearTimeout(timer));
+        const term = outcome.events.find((ev) =>
+          ["result", "error", "cancelled"].includes(ev.event)
+        );
+        const payload =
+          (term?.result as Record<string, unknown> | null) ?? null;
+        if (timedOut) {
+          throw new Error("Sync timed out after 120s");
+        }
+        if (outcome.cancelled) {
+          throw new Error("Sync cancelled");
+        }
+        if (!outcome.ok) {
+          const errObj = payload?.error as
+            { message?: string; code?: string } | undefined;
+          throw new Error(
+            errObj?.message ||
+              outcome.protocolFailure ||
+              `Sync failed (exit ${outcome.exitCode ?? 1})`
+          );
+        }
+        return payload ?? { ok: true };
+      }
+      return await this._executePfResult(argv, { timeoutMs: 120_000 }, false);
     } finally {
       if (!dryRun) {
         this.invalidateTags([
@@ -6892,6 +6925,98 @@ export class PaperForgeClient {
     return {
       launched: d.launched,
       kind: typeof d.kind === "string" ? d.kind : kind,
+      ...(typeof d.error === "string" && d.error.trim()
+        ? { error: d.error.trim() }
+        : {}),
+    };
+  }
+
+  /** Federated 6-source fuzzy paper search (`native.fetch.search`) via standalone paperforge-fetch. */
+  async nativeFetchSearch(
+    query: string,
+    opts?: {
+      limit?: number;
+      oaOnly?: boolean;
+      sort?: string;
+      timeoutMs?: number;
+    }
+  ): Promise<{
+    query: string;
+    count: number;
+    elapsed_ms: number;
+    hits: Array<{
+      doi?: string;
+      pmid?: string;
+      pmcid?: string;
+      arxiv_id?: string;
+      title: string;
+      authors?: string[];
+      year?: number;
+      journal?: string;
+      venue?: string;
+      is_oa?: boolean;
+      availability?: string;
+      landing_url?: string;
+      oa_pdf_url?: string;
+      sources?: string[];
+    }>;
+  } | null> {
+    const q = String(query ?? "").trim();
+    if (!q) return null;
+    const payload: Record<string, unknown> = {
+      query: q,
+      limit: opts?.limit ?? 6,
+    };
+    const v = this._orgVaultParam();
+    if (v) payload.vault = v;
+    if (opts?.oaOnly) payload.oa_only = true;
+    if (opts?.sort) payload.sort = opts.sort;
+    const d = await this._rpcData(
+      "native.fetch.search",
+      payload,
+      opts?.timeoutMs ?? 20000
+    );
+    if (!d || !Array.isArray(d.hits)) return null;
+    return {
+      query: typeof d.query === "string" ? d.query : q,
+      count: Number(d.count ?? d.hits.length),
+      elapsed_ms: Number(d.elapsed_ms ?? 0),
+      hits: d.hits as Array<{
+        doi?: string;
+        pmid?: string;
+        pmcid?: string;
+        arxiv_id?: string;
+        title: string;
+        authors?: string[];
+        year?: number;
+        journal?: string;
+        venue?: string;
+        is_oa?: boolean;
+        availability?: string;
+        landing_url?: string;
+        oa_pdf_url?: string;
+        sources?: string[];
+      }>,
+    };
+  }
+
+  /** Launch detached Chrome one-shot publisher unlock (`native.fetch.unlock`). */
+  async nativeFetchUnlock(opts: {
+    url?: string;
+    doi?: string;
+    actionId?: string;
+    channel?: string;
+  }): Promise<{ launched: boolean; error?: string } | null> {
+    const payload: Record<string, unknown> = {};
+    if (opts.url?.trim()) payload.url = opts.url.trim();
+    if (opts.doi?.trim()) payload.doi = opts.doi.trim();
+    if (opts.actionId?.trim()) payload.action_id = opts.actionId.trim();
+    if (opts.channel?.trim()) payload.channel = opts.channel.trim();
+    if (Object.keys(payload).length === 0) return null;
+    const d = await this._rpcData("native.fetch.unlock", payload, 10000);
+    if (!d || typeof d.launched !== "boolean") return null;
+    return {
+      launched: d.launched,
       ...(typeof d.error === "string" && d.error.trim()
         ? { error: d.error.trim() }
         : {}),

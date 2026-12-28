@@ -134,6 +134,7 @@ struct GuardState {
     last_request_mono_s: Option<f64>,
     batch_queried: HashSet<String>,
     batch_capped: HashSet<String>,
+    batch_deadline: Option<Instant>,
     consecutive_errors: usize,
     breaker_tripped: bool,
     breaker_reason: String,
@@ -350,6 +351,13 @@ pub fn resolve_journal_metrics_mode(cfg_doc: &Value) -> String {
         .unwrap_or_else(|| "auto".to_string())
 }
 
+fn easyscholar_sync_time_budget_ms() -> u64 {
+    env::var("PAPERFORGE_EASYSCHOLAR_SYNC_BUDGET_MS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(4_000)
+}
+
 /// Reset per-sync EasyScholar lookup budget & batch breaker state.
 /// When `clear_cooldown` is `false` (default for production syncs), an active
 /// 429/403 cooldown timestamp is preserved across back-to-back syncs.
@@ -357,6 +365,7 @@ pub fn reset_easyscholar_sync_budget(clear_cooldown: bool) {
     let mut g = guard_lock().lock_recover();
     g.batch_queried.clear();
     g.batch_capped.clear();
+    g.batch_deadline = None;
     g.consecutive_errors = 0;
     g.breaker_tripped = false;
     g.breaker_reason.clear();
@@ -394,11 +403,24 @@ fn get_easyscholar_guard_stats_at(now_wall: f64) -> EasyScholarGuardStats {
     }
 }
 
-/// RAII scope guard that resets per-sync budget (preserving active cooldowns) on enter.
+/// RAII scope guard that resets per-sync budget (preserving active cooldowns) on enter
+/// and caps total EasyScholar live network time per sync batch.
 pub struct EasyScholarSyncBatchGuard;
+
+impl Drop for EasyScholarSyncBatchGuard {
+    fn drop(&mut self) {
+        let mut g = guard_lock().lock_recover();
+        g.batch_deadline = None;
+    }
+}
 
 pub fn begin_easyscholar_sync_batch() -> EasyScholarSyncBatchGuard {
     reset_easyscholar_sync_budget(false);
+    let budget_ms = easyscholar_sync_time_budget_ms();
+    if budget_ms > 0 {
+        let mut g = guard_lock().lock_recover();
+        g.batch_deadline = Some(Instant::now() + Duration::from_millis(budget_ms));
+    }
     EasyScholarSyncBatchGuard
 }
 
@@ -949,6 +971,9 @@ fn fetch_easyscholar_once_with(
     {
         let g = guard_lock().lock_recover();
         if is_breaker_open_locked(&g, hooks.now_wall_secs()) {
+            return (None, FetchStatus::BreakerOpen);
+        }
+        if g.batch_deadline.is_some_and(|dl| Instant::now() >= dl) {
             return (None, FetchStatus::BreakerOpen);
         }
     }

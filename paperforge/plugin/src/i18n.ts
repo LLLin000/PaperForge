@@ -366,8 +366,6 @@ const LANG: Record<string, Record<string, string>> = {
     activity_resume_failed:
       "No new build started. Check the current task in Settings.",
     activity_interrupted: "Interrupted · Check index status in Settings",
-    legacy_conflict_notice:
-      "Existing OCR folders were kept. Earlier versions are preserved in .paperforge/backups/legacy-conflicts/ for review.",
     activity_embed_failed: "Vector build failed",
     activity_embed_recovered: "Vector indexing completed on retry.",
     activity_jump: "Open",
@@ -1452,7 +1450,6 @@ const LANG: Record<string, Record<string, string>> = {
     uikit_filter_clear: "Clear filters",
     uikit_toast_undo: "Undo",
     uikit_toast_close: "Dismiss notification",
-    uikit_sidepeek_close_scrim: "Close detail drawer",
     uikit_sidepeek_close_panel: "Close side panel",
     uikit_hold_confirmed: "Confirmed",
     orb_status_ready: "Ready",
@@ -1671,8 +1668,6 @@ const LANG: Record<string, Record<string, string>> = {
     activity_pause_failed: "未能暂停，请在活动中心检查任务后重试。",
     activity_resume_failed: "未启动新任务，请在设置中查看当前构建状态。",
     activity_interrupted: "构建中断，请在设置中检查索引状态",
-    legacy_conflict_notice:
-      "已保留现有 OCR 目录。旧版同名内容已另存至 .paperforge/backups/legacy-conflicts/，可在该目录核对。",
     activity_embed_failed: "向量索引构建失败",
     activity_embed_recovered: "重试后，向量索引已完成。",
     activity_jump: "查看",
@@ -2794,7 +2789,6 @@ const LANG: Record<string, Record<string, string>> = {
     uikit_filter_clear: "清空筛选",
     uikit_toast_undo: "撤销",
     uikit_toast_close: "关闭提示",
-    uikit_sidepeek_close_scrim: "关闭侧滑详情",
     uikit_sidepeek_close_panel: "关闭侧滑面板",
     uikit_hold_confirmed: "已确认",
     orb_status_ready: "就绪",
@@ -2834,8 +2828,6 @@ if (typeof process !== "undefined" && process.env.PF_INCLUDE_GALLERY !== "0") {
     section_config: "Current Configuration",
     tab_overview: "Overview",
     tab_modules: "Modules",
-    tab_storage: "Storage",
-    tab_appearance: "Appearance",
     tab_help: "Help",
     tab_maintenance: "Maintenance",
     local_embed_title: "Enable Local Semantic Embedding (Free & Offline)",
@@ -2910,12 +2902,8 @@ if (typeof process !== "undefined" && process.env.PF_INCLUDE_GALLERY !== "0") {
     module_detail_open_library: "Open Library",
     module_detail_open_ocr: "Open OCR",
     module_detail_open_memory: "Open Smart Retrieval",
-    update_python_manual:
-      "The local engine component requires a manual update from the PaperForge release page.",
     update_failed: "Update failed",
     md_unavailable_module: "Not available yet",
-    dash_unknown: "Unknown",
-    dash_fulltext_missing: "Fulltext file not found",
     cc_summary_connect_library: "One step left: connect your library",
     help_section_guide: "Guide",
     help_section_faq: "FAQ",
@@ -2971,44 +2959,16 @@ if (typeof process !== "undefined" && process.env.PF_INCLUDE_GALLERY !== "0") {
     setup_foundation_title: "Step 1: Foundation",
     setup_foundation_desc:
       "One-click setup for PaperForge's AI & OCR engine inside Obsidian — no coding or terminal required.",
-    runtime_status_checking: "Checking…",
-    runtime_status_needs_attention: "Needs attention",
     runtime_status_not_installed: "Not installed",
-    runtime_vector_ready: "Vector dependencies ready",
     setup_runtime_checking: "Checking the PaperForge compute engine…",
     setup_runtime_ready:
       "PaperForge Core is ready. Next: connect your library.",
-    setup_runtime_attention:
-      "PaperForge Core needs an update. Press the button below to update or repair it automatically.",
     setup_runtime_missing:
       "PaperForge Core is not installed yet. Press “Install PaperForge runtime” below for automatic setup.",
     setup_runtime_refresh: "Refresh runtime status",
-    runtime_status_timeout:
-      "Runtime check timed out. Click Refresh status or click Repair to retry automatically.",
     runtime_installing:
       "Installing automatically… this can take a few minutes. Keep Obsidian open; this panel updates by itself.",
-    runtime_stop_watching_msg:
-      "Stopped watching. Installation continues in the background — reopen this page to reattach; no need to install again.",
-    runtime_cancel_rejected:
-      "Could not cancel installation ({reason}). Installation is still running.",
-    runtime_cancelling: "Cancelling installation…",
-    runtime_cancel_pending:
-      "Cancellation requested — still confirming with the local service. Do not assume it has stopped yet.",
-    runtime_install_cancelled: "Installation cancelled.",
-    runtime_daemon_swapping_resume:
-      "Updating local background service — installation and library import will continue automatically…",
     runtime_reinstall_btn: "Reinstall PaperForge runtime",
-    runtime_update_btn: "Update PaperForge runtime",
-    runtime_repair_btn: "Repair PaperForge runtime",
-    runtime_installer_hint:
-      "Downloads and configures everything automatically in the background — zero code or terminal commands needed.",
-    runtime_manual_summary:
-      "Advanced troubleshooting commands (usually unnecessary)",
-    runtime_installer_opened:
-      "Automatic setup started in the background. You can keep reading; this panel will update automatically.",
-    runtime_install_step_failed: "Runtime setup did not complete: {error}",
-    runtime_update_already_running:
-      "The compute engine is already updating in the background — syncing live progress…",
     setup_ready: "Foundation is ready.",
     setup_library_title: "Step 2: Connect Library",
     setup_library_desc:
@@ -3031,8 +2991,6 @@ if (typeof process !== "undefined" && process.env.PF_INCLUDE_GALLERY !== "0") {
     folder_help_notes: "The literature notes it writes.",
     folder_help_base: "The paper table (Obsidian Bases).",
     setup_library_continue_hint: "Finish steps 1-3 to continue.",
-    setup_library_configured:
-      "Library configuration saved. Checking the connection.",
     setup_optionals_title: "Step 3: Optional Capabilities",
     setup_optionals_desc:
       "Choose only what you need. Skipped capabilities can be enabled later.",
@@ -3056,7 +3014,6 @@ if (typeof process !== "undefined" && process.env.PF_INCLUDE_GALLERY !== "0") {
     setup_nav_continue: "Continue",
     setup_nav_back: "Back",
     setup_nav_complete: "Complete Setup",
-    foundation_python_packages: "Runtime Dependencies",
     foundation_paddle_key: "PaddleOCR API Key",
     foundation_openai_key: "OpenAI API Key",
     foundation_python: "Native Compute Engine",
@@ -3108,20 +3065,6 @@ if (typeof process !== "undefined" && process.env.PF_INCLUDE_GALLERY !== "0") {
       "Upgrade legacy vault before changing Zotero settings",
     library_veteran_upgrade_desc:
       "To keep your existing notes, OCR outputs, and PDF annotations intact, confirm directory cutover and Zotero migration in the unified Upgrade modal.",
-    base_filter_all_domains: "All Topics",
-    base_filter_all_collections: "All Collections",
-    base_filter_status_all: "All",
-    base_filter_status_pending: "Pending",
-    base_filter_if_any: "Any IF",
-    base_count_total: "{n} papers",
-    base_count_filtered: "{shown} / {total}",
-    dash_health_pdf: "PDF File",
-    dash_health_ocr: "Fulltext Parse",
-    dash_health_note: "Paper Note",
-    dash_health_asset: "Linked Assets",
-    dash_health_ok: "{label}: Healthy",
-    dash_health_warn: "{label}: Needs attention",
-    dash_health_fail: "{label}: Issue",
     settings_provider_preset: "Provider Preset",
     settings_test_embed_btn: "Test Connection & Match Dimension",
     settings_probing: "Probing…",
@@ -3129,8 +3072,6 @@ if (typeof process !== "undefined" && process.env.PF_INCLUDE_GALLERY !== "0") {
     settings_embed_connected: "Connected · {model} ({dim}d · {ms}ms)",
     settings_adv_api_mode:
       "Advanced API Mode (usually no change needed; automatic fallback enabled)",
-    settings_changelog_heading: "Version Changelog",
-    settings_manual_heading: "User Manual",
     settings_trace_cleared: "Trace cleared.",
     settings_zotero_papers_count: " ({count} papers)",
     settings_zotero_mode_flat: "Store all papers in one folder",
@@ -3151,8 +3092,6 @@ if (typeof process !== "undefined" && process.env.PF_INCLUDE_GALLERY !== "0") {
     settings_embed_adv_custom:
       "Advanced: custom model, endpoint URL & client mode (optional when using presets)",
     settings_embed_save_test_btn: "Save & Probe Dimension",
-    main_runtime_autoupdate_started:
-      "Updating PaperForge compute engine to v{version} in the background…",
     agent_active_sessions_title: "Active MCP Sessions",
     agent_onboarding_preview_hint:
       "Send the message below to Claude Code / Cursor / OpenCode / Codex — PaperForge will detect the connection automatically:",
@@ -3177,7 +3116,6 @@ if (typeof process !== "undefined" && process.env.PF_INCLUDE_GALLERY !== "0") {
     setup_data_open_first_pdf: "Open the first PDF",
     uikit_scrub_aria_hint:
       "{label}: drag horizontally to adjust (Shift for fine, Ctrl for fast), click to enter exact value",
-    orb_tool_bilingual: "Bilingual",
   });
   Object.assign(LANG.zh, {
     api_key_missing: "未配置",
@@ -3204,8 +3142,6 @@ if (typeof process !== "undefined" && process.env.PF_INCLUDE_GALLERY !== "0") {
     section_config: "当前配置",
     tab_overview: "概览",
     tab_modules: "模块配置",
-    tab_storage: "存储空间",
-    tab_appearance: "外观",
     tab_help: "帮助",
     tab_maintenance: "维护",
     md_select_installation: "基础环境",
@@ -3218,11 +3154,8 @@ if (typeof process !== "undefined" && process.env.PF_INCLUDE_GALLERY !== "0") {
     module_detail_open_library: "打开文献库",
     module_detail_open_ocr: "打开 OCR",
     module_detail_open_memory: "打开智能检索",
-    update_python_manual: "本地引擎组件需要前往 PaperForge 发布页手动更新。",
     update_failed: "更新失败",
     md_unavailable_module: "暂不可用",
-    dash_unknown: "未知",
-    dash_fulltext_missing: "未找到全文文件",
     local_embed_title: "启用本地语义向量检索（免费离线 · 推荐）",
     local_embed_desc_size:
       "首次开启会联网下载约 270 MB 的多语言模型（potion-multilingual-128M）。之后在本机生成向量，无需 API Key。耗时取决于文献数量和电脑性能。",
@@ -3331,40 +3264,15 @@ if (typeof process !== "undefined" && process.env.PF_INCLUDE_GALLERY !== "0") {
     setup_foundation_title: "第 1 步：基础环境",
     setup_foundation_desc:
       "一键在后台自动配置 OCR 与 Zotero 计算组件，全程图形界面操作，无需打开命令行或编写任何代码。",
-    runtime_status_checking: "检查中…",
-    runtime_status_needs_attention: "需要处理",
     runtime_status_not_installed: "未安装",
-    runtime_vector_ready: "运行时依赖已就绪",
     setup_runtime_checking: "正在检查 PaperForge 计算引擎…",
     setup_runtime_ready: "PaperForge Core 已就绪。下一步：连接文献库。",
-    setup_runtime_attention:
-      "PaperForge Core 需要更新。点下面的按钮即可自动更新或修复。",
     setup_runtime_missing:
       "PaperForge Core 尚未安装。点击下面的一键安装按钮即可全自动完成配置。",
     setup_runtime_refresh: "刷新运行环境状态",
-    runtime_status_timeout:
-      "运行环境检查超时。可点击“刷新状态”重试，或再次点击修复/安装按钮。",
     runtime_installing:
       "正在自动下载并配置运行环境…首次可能需要几分钟。保持 Obsidian 打开即可，此面板会自动刷新状态。",
-    runtime_stop_watching_msg:
-      "已停止等待，安装仍在后台继续。重新打开此页面即可继续查看，无需重复安装。",
-    runtime_cancel_rejected: "无法取消安装（{reason}），安装仍在继续。",
-    runtime_cancelling: "正在取消安装…",
-    runtime_cancel_pending:
-      "已请求取消 — 正在等待本地服务确认，尚未确认已停止。",
-    runtime_install_cancelled: "安装已取消。",
-    runtime_daemon_swapping_resume:
-      "正在切换至新版后台服务，完成后将自动继续安装引擎并导入文献…",
     runtime_reinstall_btn: "重新安装 PaperForge 运行环境",
-    runtime_update_btn: "更新 PaperForge 运行环境",
-    runtime_repair_btn: "修复 PaperForge 运行环境",
-    runtime_installer_hint:
-      "点击后由后台引擎全自动完成下载与配置——无需手动操作、无需敲任何代码或命令。",
-    runtime_manual_summary: "高级排障命令（普通用户无需操作）",
-    runtime_installer_opened:
-      "已在后台启动全自动配置，无需等待——你可以继续浏览文献，完成后此面板会自动更新。",
-    runtime_install_step_failed: "运行环境安装未完成：{error}",
-    runtime_update_already_running: "后台已在自动更新计算引擎，正在同步进度…",
     setup_ready: "基础环境已就绪。",
     setup_library_title: "第 2 步：连接文献库",
     setup_library_desc: "连接 Zotero，让 PaperForge 可以同步文献。",
@@ -3386,7 +3294,6 @@ if (typeof process !== "undefined" && process.env.PF_INCLUDE_GALLERY !== "0") {
     folder_help_notes: "它生成的文献笔记。",
     folder_help_base: "文献表格（Obsidian Bases 视图）。",
     setup_library_continue_hint: "完成第 1-3 步后即可继续。",
-    setup_library_configured: "文献库配置已保存，正在检查连接。",
     setup_optionals_title: "第 3 步：可选功能",
     setup_optionals_desc: "只选择需要的功能；跳过后仍可随时启用。",
     setup_optional_needs_key: "需要填写 API 密钥",
@@ -3412,7 +3319,6 @@ if (typeof process !== "undefined" && process.env.PF_INCLUDE_GALLERY !== "0") {
     help_section_faq: "常见问题",
     help_section_support: "支持",
     retrieval_stop: "停止",
-    foundation_python_packages: "运行时依赖",
     foundation_paddle_key: "PaddleOCR API 密钥",
     foundation_openai_key: "OpenAI API 密钥",
     foundation_python: "本地计算引擎",
@@ -3460,28 +3366,12 @@ if (typeof process !== "undefined" && process.env.PF_INCLUDE_GALLERY !== "0") {
     library_veteran_upgrade_title: "请先完成旧版文献库无损升级，再修改同步配置",
     library_veteran_upgrade_desc:
       "为保护已有笔记、OCR 与 PDF 批注不被重复建库或误全库导入，请点击下方按钮在统一的「无损升级」弹窗中核对目录切流与 Zotero 分组。",
-    base_filter_all_domains: "全部专题",
-    base_filter_all_collections: "全部子分类",
-    base_filter_status_all: "全部",
-    base_filter_status_pending: "待解析",
-    base_filter_if_any: "IF 不限",
-    base_count_total: "共 {n} 篇",
-    base_count_filtered: "匹配 {shown} / {total}",
-    dash_health_pdf: "PDF 文件",
-    dash_health_ocr: "全文解析",
-    dash_health_note: "文献笔记",
-    dash_health_asset: "关联素材",
-    dash_health_ok: "{label}：正常",
-    dash_health_warn: "{label}：需关注",
-    dash_health_fail: "{label}：异常",
     settings_provider_preset: "服务商预设",
     settings_test_embed_btn: "测试连接并自动匹配维度",
     settings_probing: "探测中…",
     settings_testing: "测试中…",
     settings_embed_connected: "已连通 · {model} ({dim} 维 · {ms}ms)",
     settings_adv_api_mode: "高级接口模式（一般无需修改，系统已自动容错）",
-    settings_changelog_heading: "版本更新记录",
-    settings_manual_heading: "使用手册",
     settings_trace_cleared: "诊断追踪已清空。",
     settings_zotero_papers_count: " ({count} 篇)",
     settings_zotero_mode_flat: "全部文献统一汇总",
@@ -3500,8 +3390,6 @@ if (typeof process !== "undefined" && process.env.PF_INCLUDE_GALLERY !== "0") {
     settings_embed_adv_custom:
       "高级：自定义模型名称、端点地址与兼容模式（选上方预设可免填）",
     settings_embed_save_test_btn: "保存并测通维度",
-    main_runtime_autoupdate_started:
-      "正在后台自动更新 PaperForge 计算引擎至 v{version}，完成后会通知你。",
     agent_active_sessions_title: "实时在线 Agent 会话",
     agent_onboarding_preview_hint:
       "把下面这段话发给 Claude Code / Cursor / OpenCode / Codex，发完我会自动检测接入：",
@@ -3526,7 +3414,6 @@ if (typeof process !== "undefined" && process.env.PF_INCLUDE_GALLERY !== "0") {
     setup_data_open_first_pdf: "打开第一篇 PDF",
     uikit_scrub_aria_hint:
       "{label}: 拖拽横向微调数值（Shift 精细 / Ctrl 快速），点击精确输入",
-    orb_tool_bilingual: "双语切换",
   });
 }
 

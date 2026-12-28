@@ -6974,6 +6974,11 @@ export default class PaperForgePlugin extends Plugin {
       new Notice(t("library_apply_before_sync"));
       return;
     }
+    if (this._autoSyncRunning) {
+      new Notice(t("activity_syncing") || "正在同步文献库，请稍候…", 3000);
+      this._updateStatusBar();
+      return;
+    }
     const vaultPath = (
       this.app.vault.adapter as unknown as { basePath?: string }
     )?.basePath;

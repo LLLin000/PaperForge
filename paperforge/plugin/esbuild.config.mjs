@@ -62,6 +62,7 @@ await esbuild.build({
   logLevel: "info",
   sourcemap: prod ? false : "inline",
   treeShaking: true,
+  legalComments: prod ? "none" : "eof",
   outfile: "main.js",
   minify: prod,
 });

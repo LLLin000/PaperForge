@@ -68,6 +68,7 @@ use supervisor::{NativeControlDaemon, PushSink};
 
 enum DispatchOutcome {
     Immediate(Value, bool),
+    Deferred,
 }
 
 /// Guard `dispatch_request` with `catch_unwind` so a panic in any native RPC
@@ -992,14 +993,91 @@ fn dispatch_request_inner(
             return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
         }
         "native.fetch.run" => {
+            if let Some(sink) = frame_sink {
+                let req_owned = req.clone();
+                let vp_owned = vault_path.clone();
+                thread::spawn(move || {
+                    let resp = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        tool_bridges::FetchBridge::handle_run(vp_owned.as_deref(), &req_owned)
+                    })) {
+                        Ok(payload) => native_rpc_resp(id, payload),
+                        Err(p) => json_err_resp(
+                            id,
+                            &format!("Internal daemon panic: {}", panic_payload_message(p)),
+                            1,
+                        ),
+                    };
+                    sink(resp);
+                });
+                return DispatchOutcome::Deferred;
+            }
             let payload = tool_bridges::FetchBridge::handle_run(vault_path.as_deref(), req);
             return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
         }
+        "native.fetch.search" => {
+            if let Some(sink) = frame_sink {
+                let req_owned = req.clone();
+                let vp_owned = vault_path.clone();
+                thread::spawn(move || {
+                    let resp = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        tool_bridges::FetchBridge::handle_search(vp_owned.as_deref(), &req_owned)
+                    })) {
+                        Ok(payload) => native_rpc_resp(id, payload),
+                        Err(p) => json_err_resp(
+                            id,
+                            &format!("Internal daemon panic: {}", panic_payload_message(p)),
+                            1,
+                        ),
+                    };
+                    sink(resp);
+                });
+                return DispatchOutcome::Deferred;
+            }
+            let payload = tool_bridges::FetchBridge::handle_search(vault_path.as_deref(), req);
+            return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
+        }
+        "native.fetch.unlock" => {
+            let payload = tool_bridges::FetchBridge::handle_unlock(req);
+            return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
+        }
         "native.fetch.schools" => {
+            if let Some(sink) = frame_sink {
+                let req_owned = req.clone();
+                thread::spawn(move || {
+                    let resp = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        tool_bridges::FetchBridge::handle_schools(&req_owned)
+                    })) {
+                        Ok(payload) => native_rpc_resp(id, payload),
+                        Err(p) => json_err_resp(
+                            id,
+                            &format!("Internal daemon panic: {}", panic_payload_message(p)),
+                            1,
+                        ),
+                    };
+                    sink(resp);
+                });
+                return DispatchOutcome::Deferred;
+            }
             let payload = tool_bridges::FetchBridge::handle_schools(req);
             return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
         }
         "native.fetch.diagnostics" => {
+            if let Some(sink) = frame_sink {
+                thread::spawn(move || {
+                    let resp = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        tool_bridges::FetchBridge::handle_diagnostics()
+                    })) {
+                        Ok(payload) => native_rpc_resp(id, payload),
+                        Err(p) => json_err_resp(
+                            id,
+                            &format!("Internal daemon panic: {}", panic_payload_message(p)),
+                            1,
+                        ),
+                    };
+                    sink(resp);
+                });
+                return DispatchOutcome::Deferred;
+            }
             let payload = tool_bridges::FetchBridge::handle_diagnostics();
             return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
         }
@@ -1274,6 +1352,7 @@ fn dispatch_request_inner(
 fn execute_request(daemon: &NativeControlDaemon, req: &Value) -> (Value, bool) {
     match dispatch_request(daemon, req, None) {
         DispatchOutcome::Immediate(resp, shutdown) => (resp, shutdown),
+        DispatchOutcome::Deferred => panic!("execute_request does not expect Deferred when push_sink is None"),
     }
 }
 
@@ -1777,6 +1856,10 @@ fn main() {
                 if should_shutdown {
                     break;
                 }
+            }
+            DispatchOutcome::Deferred => {
+                last_activity_ms
+                    .store(start_instant.elapsed().as_millis() as u64, Ordering::Relaxed);
             }
         }
     }
@@ -4336,7 +4419,9 @@ mod tests {
             "vault": vault.to_string_lossy(),
             "relaunch_exe": outside.to_string_lossy(),
         });
-        let DispatchOutcome::Immediate(resp, _) = dispatch_request(&daemon, &req_bad, None);
+        let DispatchOutcome::Immediate(resp, _) = dispatch_request(&daemon, &req_bad, None) else {
+            panic!("expected Immediate");
+        };
         assert_eq!(resp["ok"], false);
 
         // Heavy legacy directory threshold check (>= 50 top-level dirs under legacy ocr/)

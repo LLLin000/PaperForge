@@ -37,7 +37,7 @@ pub(crate) fn env_or_auto_detect_zotero_data_dir() -> Option<PathBuf> {
     auto_detect_zotero_data_dir()
 }
 
-struct ZoteroBackupSnapshot {
+pub(crate) struct ZoteroBackupSnapshot {
     dir: PathBuf,
 }
 
@@ -47,10 +47,21 @@ impl Drop for ZoteroBackupSnapshot {
     }
 }
 
+fn zotero_backup_timeout() -> Duration {
+    let ms = std::env::var("PF_ZOTERO_BACKUP_TIMEOUT_MS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(8_000);
+    Duration::from_millis(ms)
+}
+
 /// Capture a lock-free Zotero SQLite snapshot via SQLite's online backup API.
 /// Never copies `-shm`, avoiding Windows `ERROR_LOCK_VIOLATION` (os error 33)
 /// when Zotero holds an active WAL write transaction.
-fn capture_zotero_backup_snapshot(zotero_dir: &Path) -> Result<ZoteroBackupSnapshot, String> {
+/// Bounded by `PF_ZOTERO_BACKUP_TIMEOUT_MS` (default 8s) so an active write lock
+/// never causes an infinite `SQLITE_BUSY` retry loop.
+pub(crate) fn capture_zotero_backup_snapshot(zotero_dir: &Path) -> Result<ZoteroBackupSnapshot, String> {
     let src_db = zotero_dir.join("zotero.sqlite");
     if !src_db.is_file() {
         return Err(format!("zotero.sqlite not found in {}", zotero_dir.display()));
@@ -74,7 +85,9 @@ fn capture_zotero_backup_snapshot(zotero_dir: &Path) -> Result<ZoteroBackupSnaps
         let _ = fs::remove_dir_all(&snap_dir);
         format!("open source zotero.sqlite read-only: {e}")
     })?;
-    let _ = src.busy_timeout(Duration::from_millis(2000));
+    let timeout = zotero_backup_timeout();
+    let busy_slice = timeout.min(Duration::from_millis(500));
+    let _ = src.busy_timeout(busy_slice);
 
     let mut dst = Connection::open(&dst_db).map_err(|e| {
         let _ = fs::remove_dir_all(&snap_dir);
@@ -85,16 +98,136 @@ fn capture_zotero_backup_snapshot(zotero_dir: &Path) -> Result<ZoteroBackupSnaps
             let _ = fs::remove_dir_all(&snap_dir);
             format!("init sqlite backup: {e}")
         })?;
-        backup
-            .run_to_completion(100, Duration::from_millis(10), None)
-            .map_err(|e| {
-                let _ = fs::remove_dir_all(&snap_dir);
-                format!("run sqlite backup: {e}")
-            })?;
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match backup.step(100) {
+                Ok(rusqlite::backup::StepResult::Done) => break,
+                Ok(rusqlite::backup::StepResult::More) => {
+                    if std::time::Instant::now() >= deadline {
+                        let _ = fs::remove_dir_all(&snap_dir);
+                        return Err(format!(
+                            "Zotero database backup timed out after {}ms (WAL write in progress; retry shortly)",
+                            timeout.as_millis()
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok(rusqlite::backup::StepResult::Busy)
+                | Ok(rusqlite::backup::StepResult::Locked) => {
+                    if std::time::Instant::now() >= deadline {
+                        let _ = fs::remove_dir_all(&snap_dir);
+                        return Err(format!(
+                            "Zotero database is busy/locked after {}ms (WAL write in progress; retry shortly)",
+                            timeout.as_millis()
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Ok(_) => {
+                    if std::time::Instant::now() >= deadline {
+                        let _ = fs::remove_dir_all(&snap_dir);
+                        return Err(format!(
+                            "Zotero database backup timed out after {}ms",
+                            timeout.as_millis()
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(rusqlite::Error::SqliteFailure(err, _))
+                    if matches!(
+                        err.code,
+                        rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                    ) =>
+                {
+                    if std::time::Instant::now() >= deadline {
+                        let _ = fs::remove_dir_all(&snap_dir);
+                        return Err(format!(
+                            "Zotero database is busy/locked after {}ms (WAL write in progress; retry shortly)",
+                            timeout.as_millis()
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(e) => {
+                    let _ = fs::remove_dir_all(&snap_dir);
+                    return Err(format!("run sqlite backup: {e}"));
+                }
+            }
+        }
     }
     drop(dst);
     drop(src);
     Ok(ZoteroBackupSnapshot { dir: snap_dir })
+}
+
+/// Reusable Zotero SQLite read session for a single `sync` pass.
+/// Captures at most ONE bounded online backup snapshot if Zotero holds a WAL lock,
+/// then reuses that snapshot across collection listing, scoped read, and full-library check.
+pub(crate) struct ZoteroSyncSession {
+    orig_dir: PathBuf,
+    snapshot: Option<ZoteroBackupSnapshot>,
+}
+
+impl ZoteroSyncSession {
+    pub(crate) fn new(orig_dir: &Path) -> Self {
+        Self {
+            orig_dir: orig_dir.to_path_buf(),
+            snapshot: None,
+        }
+    }
+
+    fn effective_dir(&self) -> &Path {
+        self.snapshot
+            .as_ref()
+            .map(|s| s.dir.as_path())
+            .unwrap_or(self.orig_dir.as_path())
+    }
+
+    fn ensure_snapshot(&mut self) -> Result<&Path, String> {
+        if self.snapshot.is_none() {
+            let snap = capture_zotero_backup_snapshot(&self.orig_dir)?;
+            self.snapshot = Some(snap);
+        }
+        Ok(self.effective_dir())
+    }
+
+    pub(crate) fn list_collections(
+        &mut self,
+        library_ids: Option<&[i64]>,
+    ) -> Result<sqlite::CollectionListing, String> {
+        match sqlite::list_collections(self.effective_dir(), library_ids) {
+            Ok(listing) => Ok(listing),
+            Err(first_err) => {
+                if self.snapshot.is_some() || !self.orig_dir.join("zotero.sqlite").is_file() {
+                    return Err(first_err.to_string());
+                }
+                let snap_dir = self
+                    .ensure_snapshot()
+                    .map_err(|backup_err| format!("{first_err}; backup fallback failed: {backup_err}"))?
+                    .to_path_buf();
+                sqlite::list_collections(&snap_dir, library_ids).map_err(|e| e.to_string())
+            }
+        }
+    }
+
+    pub(crate) fn read_library(
+        &mut self,
+        opts: &paperforge_zotero::LibraryOptions,
+    ) -> Result<paperforge_zotero::ZoteroLibrary, String> {
+        match sqlite::read_library(self.effective_dir(), opts) {
+            Ok(lib) => Ok(lib),
+            Err(first_err) => {
+                if self.snapshot.is_some() || !self.orig_dir.join("zotero.sqlite").is_file() {
+                    return Err(first_err.to_string());
+                }
+                let snap_dir = self
+                    .ensure_snapshot()
+                    .map_err(|backup_err| format!("{first_err}; backup fallback failed: {backup_err}"))?
+                    .to_path_buf();
+                sqlite::read_library(&snap_dir, opts).map_err(|e| e.to_string())
+            }
+        }
+    }
 }
 
 pub(crate) fn list_collections_lock_free(

@@ -3621,6 +3621,239 @@ impl FetchBridge {
             ),
         }
     }
+
+    /// Handle `native.fetch.search`:
+    /// `{ vault?, query, limit?: 8, oa_only?: false, year_from?, year_to?, sort? }`
+    /// Delegates directly to standalone `paperforge-fetch search --json` (6-source federated
+    /// search + availability prediction) so PaperForge stays 100% parity with standalone fetch.
+    pub fn handle_search(vault: Option<&Path>, params: &Value) -> Value {
+        let query = params
+            .get("query")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if query.is_empty() {
+            return pf_err(
+                "native.fetch.search",
+                "VALIDATION_ERROR",
+                "native.fetch.search requires non-empty 'query'",
+                json!({}),
+                &[],
+            );
+        }
+        let limit = params
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(8)
+            .clamp(1, 25);
+        let oa_only = params
+            .get("oa_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let year_from = params.get("year_from").and_then(Value::as_u64);
+        let year_to = params.get("year_to").and_then(Value::as_u64);
+        let sort = params
+            .get("sort")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let Some(bin) = resolve_fetch_binary() else {
+            return pf_err(
+                "native.fetch.search",
+                "FETCH_UNAVAILABLE",
+                "paperforge-fetch binary not found",
+                json!({ "available": false, "query": query }),
+                &["Install paperforge-fetch or set PAPERFORGE_FETCH_BIN."],
+            );
+        };
+
+        let unpaywall_email = resolve_canonical_string(vault, "fetch_unpaywall_email", "");
+        let mut cmd = Command::new(&bin);
+        cmd.arg("search")
+            .arg(query)
+            .arg("--limit")
+            .arg(limit.to_string())
+            .arg("--json");
+        if oa_only {
+            cmd.arg("--oa");
+        }
+        if let Some(yf) = year_from {
+            cmd.arg("--year-from").arg(yf.to_string());
+        }
+        if let Some(yt) = year_to {
+            cmd.arg("--year-to").arg(yt.to_string());
+        }
+        if let Some(s) = sort {
+            cmd.arg("--sort").arg(s);
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if !unpaywall_email.trim().is_empty() {
+            cmd.env("UNPAYWALL_EMAIL", unpaywall_email.trim());
+        }
+        configure_worker_command(&mut cmd);
+
+        let output = match cmd.output() {
+            Ok(out) => out,
+            Err(e) => {
+                return pf_err(
+                    "native.fetch.search",
+                    "FETCH_SEARCH_SPAWN_FAILED",
+                    &format!("failed to invoke paperforge-fetch search: {e}"),
+                    json!({ "query": query }),
+                    &[],
+                );
+            }
+        };
+
+        let parsed = parse_json_stdout(&output.stdout)
+            .or_else(|| parse_last_jsonl_object(&output.stdout));
+        if !output.status.success() && parsed.is_none() {
+            let rc = output.status.code().unwrap_or(1);
+            let reason = summarize_stderr(&output.stderr, rc);
+            return pf_err(
+                "native.fetch.search",
+                "FETCH_SEARCH_FAILED",
+                &reason,
+                json!({ "exit_code": rc, "query": query }),
+                &[],
+            );
+        }
+
+        let resp = parsed.unwrap_or_else(|| json!({ "hits": [] }));
+        let hits = resp
+            .get("hits")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let total_estimated = resp
+            .get("total_estimated")
+            .and_then(Value::as_u64)
+            .unwrap_or(hits.len() as u64);
+        let elapsed_ms = resp
+            .get("elapsed_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let source_stats = resp
+            .get("source_stats")
+            .cloned()
+            .unwrap_or_else(|| json!([]));
+
+        pf_ok(
+            "native.fetch.search",
+            json!({
+                "query": query,
+                "count": hits.len(),
+                "total_estimated": total_estimated,
+                "elapsed_ms": elapsed_ms,
+                "hits": hits,
+                "source_stats": source_stats,
+            }),
+        )
+    }
+
+    /// Handle `native.fetch.unlock`:
+    /// `{ url?, doi?, action_id?, channel? }`
+    /// Spawns standalone `paperforge-fetch unlock` detached so interactive browser verification
+    /// saves publisher cookies back into the vault without blocking the daemon.
+    pub fn handle_unlock(params: &Value) -> Value {
+        let url = params
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let doi = params
+            .get("doi")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let action_id = params
+            .get("action_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let channel = params
+            .get("channel")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        if url.is_none() && doi.is_none() && action_id.is_none() && channel.is_none() {
+            return pf_err(
+                "native.fetch.unlock",
+                "VALIDATION_ERROR",
+                "native.fetch.unlock requires at least one of 'url', 'doi', 'action_id', or 'channel'",
+                json!({}),
+                &[],
+            );
+        }
+        if let Some(u) = url {
+            if !validate_http_url_basic(u) {
+                return pf_err(
+                    "native.fetch.unlock",
+                    "VALIDATION_ERROR",
+                    "unlock url must be a valid http(s) URL",
+                    json!({}),
+                    &[],
+                );
+            }
+        }
+
+        let Some(bin) = resolve_fetch_binary() else {
+            return pf_err(
+                "native.fetch.unlock",
+                "FETCH_UNAVAILABLE",
+                "paperforge-fetch binary not found",
+                json!({ "available": false }),
+                &["Install paperforge-fetch or set PAPERFORGE_FETCH_BIN."],
+            );
+        };
+
+        let mut args = vec!["unlock".to_string()];
+        if let Some(u) = url {
+            args.push("--url".to_string());
+            args.push(u.to_string());
+        }
+        if let Some(d) = doi {
+            args.push("--doi".to_string());
+            args.push(d.to_string());
+        }
+        if let Some(aid) = action_id {
+            args.push("--action-id".to_string());
+            args.push(aid.to_string());
+        }
+        if let Some(ch) = channel {
+            args.push("--channel".to_string());
+            args.push(ch.to_string());
+        }
+
+        match spawn_detached_fetch_login(&bin, &args) {
+            Ok(DetachedLoginOutcome::Launched(pid)) => pf_ok(
+                "native.fetch.unlock",
+                json!({
+                    "launched": true,
+                    "pid": pid,
+                }),
+            ),
+            Ok(DetachedLoginOutcome::FailedEarly { exit_code, stderr }) => pf_ok(
+                "native.fetch.unlock",
+                json!({
+                    "launched": false,
+                    "exit_code": exit_code,
+                    "error": stderr,
+                }),
+            ),
+            Err(e) => pf_err(
+                "native.fetch.unlock",
+                "FETCH_UNLOCK_SPAWN_FAILED",
+                &format!("failed to launch unlock browser: {e}"),
+                json!({}),
+                &[],
+            ),
+        }
+    }
 }
 
 const EMBED_INCLUDE_KEYWORDS: &[&str] = &[
@@ -6420,5 +6653,72 @@ mod tests {
         } else {
             env::remove_var("USERPROFILE");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fetch_search_and_unlock_bridges_delegate_to_standalone_cli_and_validate_inputs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _g = crate::platform::env_test_lock();
+        let old_fetch = env::var_os("PAPERFORGE_FETCH_BIN");
+
+        let root = env::temp_dir().join(format!(
+            "pf_fetch_search_unlock_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let fake_bin = root.join("paperforge-fetch");
+        let log_file = root.join("args.log");
+        fs::write(
+            &fake_bin,
+            format!(
+                "#!/bin/sh\necho \"$@\" >> \"{}\"\nif [ \"$1\" = \"search\" ]; then\n  cat <<'EOF'\n{{\"hits\":[{{\"doi\":\"10.1002/adma.202501234\",\"title\":\"Disrupting Biofilm Tolerance by Ionic Microbubble-Mediated Copper Ion Surge\",\"authors\":[\"Zhang Y\"],\"year\":2025,\"journal\":\"Advanced Materials\",\"is_oa\":true,\"availability\":\"oa_pdf\"}}],\"total_estimated\":1,\"elapsed_ms\":42,\"source_stats\":[]}}\nEOF\n  exit 0\nfi\nif [ \"$1\" = \"unlock\" ]; then\n  sleep 0.5\n  exit 0\nfi\nexit 1\n",
+                log_file.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&fake_bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_bin, perms).unwrap();
+        env::set_var("PAPERFORGE_FETCH_BIN", &fake_bin);
+
+        // 1. handle_search rejects empty query
+        let bad_search = FetchBridge::handle_search(None, &json!({ "query": "  " }));
+        assert_eq!(bad_search["ok"], false);
+
+        // 2. handle_search delegates to `paperforge-fetch search <q> --limit 5 --json`
+        let res = FetchBridge::handle_search(
+            None,
+            &json!({ "query": "Disrupting Biofilm Tolerance", "limit": 5, "oa_only": true }),
+        );
+        assert_eq!(res["ok"], true, "res={res}");
+        assert_eq!(res["data"]["count"], 1);
+        assert_eq!(res["data"]["hits"][0]["doi"], "10.1002/adma.202501234");
+        assert_eq!(res["data"]["hits"][0]["availability"], "oa_pdf");
+
+        // 3. handle_unlock validates http(s) URL and launches detached unlock
+        let bad_unlock = FetchBridge::handle_unlock(&json!({ "url": "javascript:alert(1)" }));
+        assert_eq!(bad_unlock["ok"], false);
+
+        let ok_unlock = FetchBridge::handle_unlock(&json!({
+            "url": "https://onlinelibrary.wiley.com/doi/10.1002/adma.202501234",
+            "doi": "10.1002/adma.202501234"
+        }));
+        assert_eq!(ok_unlock["ok"], true, "ok_unlock={ok_unlock}");
+        assert_eq!(ok_unlock["data"]["launched"], true);
+
+        let logged = fs::read_to_string(&log_file).unwrap_or_default();
+        assert!(logged.contains("search Disrupting Biofilm Tolerance --limit 5 --json --oa"), "logged={logged}");
+        assert!(logged.contains("unlock --url https://onlinelibrary.wiley.com/doi/10.1002/adma.202501234 --doi 10.1002/adma.202501234"), "logged={logged}");
+
+        if let Some(v) = old_fetch {
+            env::set_var("PAPERFORGE_FETCH_BIN", v);
+        } else {
+            env::remove_var("PAPERFORGE_FETCH_BIN");
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 }
