@@ -1404,6 +1404,7 @@ export interface DaemonJobDto {
     | string;
   current: number;
   total: number;
+  progress_pct?: number | null;
   phase: string;
   item_id: string;
   priority_key?: string | null;
@@ -3460,7 +3461,7 @@ export class PaperForgeClient {
   /** Credential presence from the authority (`auth status`), never from
    * SecretStorage or settings flags (#173/C1). */
   async credentialAvailable(
-    service: "embedding" | "ocr" | "easyscholar"
+    service: "embedding" | "ocr" | "easyscholar" | "trans"
   ): Promise<boolean> {
     return this._cachedRead(
       `auth-status:${service}`,
@@ -3475,6 +3476,27 @@ export class PaperForgeClient {
     );
   }
 
+  /** Fetch OS keyring presence for all 4 credential kinds (`ocr`, `embedding`, `easyscholar`, `trans`). */
+  async authStatusAll(): Promise<Record<string, boolean>> {
+    return this._cachedRead(
+      "auth-status:all",
+      15000,
+      async () => {
+        const data = await this._executePfResult<{
+          credentials?: Array<{ kind?: string; state?: string }>;
+        }>(["auth", "status", "--json"]);
+        const out: Record<string, boolean> = {};
+        for (const c of data.credentials ?? []) {
+          if (typeof c?.kind === "string" && c.kind) {
+            out[c.kind] = c.state === "available";
+          }
+        }
+        return out;
+      },
+      ["auth"]
+    );
+  }
+
   /** #173/C1: `paperforge auth set <kind> --stdin` — the secret travels
    * only via child stdin, never argv, env, files, or settings; the
    * NodeProcessTransport owns the sanitized env. Mutation: bumps the
@@ -3484,7 +3506,7 @@ export class PaperForgeClient {
    * migration passes `{replace: false}` so a stale host copy can never
    * overwrite a live keyring value. */
   async authSetSecret(
-    kind: "ocr" | "embedding" | "easyscholar",
+    kind: "ocr" | "embedding" | "easyscholar" | "trans",
     secret: string,
     options?: { replace?: boolean }
   ): Promise<boolean> {

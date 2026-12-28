@@ -4390,7 +4390,7 @@ impl ProviderBridge {
                 let api_key = if explicit_empty_key {
                     None
                 } else {
-                    override_key.or_else(|| auth_ops::read_secret("ocr", Some(&ocr_profile)))
+                    override_key.or_else(|| auth_ops::read_secret_with_fallback("ocr", Some(&ocr_profile)))
                 };
                 let Some(token) = api_key else {
                     return pf_ok(

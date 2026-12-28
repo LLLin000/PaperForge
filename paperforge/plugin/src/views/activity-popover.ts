@@ -33,6 +33,7 @@ export interface ActivityTaskEntry {
   phase?: string;
   current?: number;
   total?: number;
+  progressPct?: number;
   startedAt?: number;
   key?: string;
   jobId?: string;

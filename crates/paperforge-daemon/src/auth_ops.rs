@@ -369,13 +369,13 @@ mod os_keyring {
     }
 
     pub fn get_password(service: &str, username: &str) -> Result<Option<String>, CredentialError> {
-        if let Some(c) = read_target(service)? {
+        let compound = compound_name(username, service);
+        if let Some(c) = read_target(&compound)? {
             if c.user_name == username {
                 return Ok(Some(c.secret));
             }
         }
-        let compound = compound_name(username, service);
-        if let Some(c) = read_target(&compound)? {
+        if let Some(c) = read_target(service)? {
             if c.user_name == username {
                 return Ok(Some(c.secret));
             }
@@ -384,17 +384,14 @@ mod os_keyring {
     }
 
     pub fn set_password(service: &str, username: &str, secret: &str) -> Result<(), CredentialError> {
-        if let Some(existing) = read_target(service)? {
-            if existing.user_name != username {
-                let target = compound_name(&existing.user_name, service);
-                write_target(&target, &existing.user_name, &existing.secret)?;
-            }
-        }
-        write_target(service, username, secret)?;
+        // Store each `<kind>:<profile>` under its own dedicated compound target
+        // (`<username>@paperforge`) so writing one API key NEVER moves or touches
+        // another service's key in Windows Credential Manager.
         let compound = compound_name(username, service);
-        if let Some(dup) = read_target(&compound)? {
+        write_target(&compound, username, secret)?;
+        if let Some(dup) = read_target(service)? {
             if dup.user_name == username {
-                let _ = delete_target(&compound);
+                let _ = delete_target(service);
             }
         }
         Ok(())
@@ -823,6 +820,22 @@ pub fn read_secret(kind: &str, profile: Option<&str>) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Read a credential secret for `profile`, falling back to `"default"` when
+/// `profile` is custom/non-default so keys saved via the default UI slot remain
+/// resolvable even if a vault config specifies a named profile.
+pub fn read_secret_with_fallback(kind: &str, profile: Option<&str>) -> Option<String> {
+    if let Some(p) = profile.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(v) = read_secret(kind, Some(p)) {
+            return Some(v);
+        }
+        if p != DEFAULT_PROFILE {
+            return read_secret(kind, Some(DEFAULT_PROFILE));
+        }
+        return None;
+    }
+    read_secret(kind, Some(DEFAULT_PROFILE))
+}
+
 /// Build the `auth.status` entry object without ever returning the secret value.
 pub fn credential_status_json(kind: &str, profile: Option<&str>) -> Value {
     let prof = profile.unwrap_or(DEFAULT_PROFILE);
@@ -986,6 +999,7 @@ pub fn try_handle_auth_cli(
                     credential_status_json("ocr", Some(DEFAULT_PROFILE)),
                     credential_status_json("embedding", Some(DEFAULT_PROFILE)),
                     credential_status_json("easyscholar", Some(DEFAULT_PROFILE)),
+                    credential_status_json("trans", Some(DEFAULT_PROFILE)),
                 ]
             };
             let out = pf_ok(
@@ -1246,7 +1260,7 @@ mod tests {
             assert_eq!(st["state"], "available");
             assert_eq!(st["source"], "environment");
 
-            // Default `auth status --json` includes ocr, embedding, and easyscholar
+            // Default `auth status --json` includes ocr, embedding, easyscholar, and trans
             let (rc_all, out_all, _) = try_handle_auth_cli(
                 vault,
                 &["auth".into(), "status".into(), "--json".into()],
@@ -1261,7 +1275,11 @@ mod tests {
                 .iter()
                 .filter_map(|c| c["kind"].as_str())
                 .collect();
-            assert_eq!(kinds, vec!["ocr", "embedding", "easyscholar"]);
+            assert_eq!(kinds, vec!["ocr", "embedding", "easyscholar", "trans"]);
+            assert_eq!(
+                read_secret_with_fallback("embedding", Some("custom_profile")).as_deref(),
+                Some("env_key_xyz")
+            );
 
             let (rc, out, _) = try_handle_auth_cli(
                 vault,

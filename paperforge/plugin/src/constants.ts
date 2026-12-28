@@ -160,6 +160,19 @@ export interface PaperForgeSettings {
   zotero_selected_collections?: string[];
   journal_metrics_mode?: "auto" | "easyscholar" | "local_only";
   _easyscholar_configured?: boolean;
+  _trans_configured?: boolean;
+  ocr_provider?: string;
+  mineru_ocr_mode?: string;
+  trans_provider?: string;
+  trans_base_url?: string;
+  trans_model?: string;
+  trans_font_preset?: string;
+  trans_target_lang?: string;
+  pdf_dark_mode_default?: boolean;
+  pdf_default_highlight_color?: string;
+  engine_download_consented?: boolean;
+  _setup_journey_started?: boolean;
+  _navMemory?: Record<string, unknown>;
   _baseFilters?: Record<
     string,
     {
@@ -198,6 +211,8 @@ export const DEFAULT_SETTINGS: PaperForgeSettings = {
   paddleocr_api_key: "",
   paddleocr_job_url: "https://paddleocr.aistudio-app.com/api/v2/ocr/jobs",
   paddleocr_model: "PaddleOCR-VL-1.6",
+  ocr_provider: "paddleocr",
+  mineru_ocr_mode: "vlm",
   zotero_data_dir: "",
   agent_platform: "opencode",
   features: {
@@ -215,6 +230,17 @@ export const DEFAULT_SETTINGS: PaperForgeSettings = {
   zotero_selected_collections: [],
   journal_metrics_mode: "auto",
   _easyscholar_configured: false,
+  _trans_configured: false,
+  trans_provider: "deepseek",
+  trans_base_url: "",
+  trans_model: "",
+  trans_font_preset: "medium_serif",
+  trans_target_lang: "zh",
+  pdf_dark_mode_default: false,
+  pdf_default_highlight_color: "yellow",
+  engine_download_consented: false,
+  _setup_journey_started: false,
+  _navMemory: {},
   _baseFilters: {},
   system_dir: "",
   resources_dir: "",
@@ -229,6 +255,7 @@ export const DEFAULT_SETTINGS: PaperForgeSettings = {
   _paddleocr_configured: false,
   _vector_db_configured: false,
   _setup_complete: false,
+  debug_trace: false,
   ui_theme_mode: "obsidian",
   ui_density: "default",
   ui_liquid_glass: false,
@@ -254,12 +281,7 @@ export const SCHEMA_VERSION = 2;
 declare function __omp_shell(expr: string): boolean;
 
 export type CapabilityModule =
-  | "installation"
-  | "help"
-  | "library"
-  | "ocr"
-  | "memory"
-  | "maintenance";
+  "installation" | "help" | "library" | "ocr" | "memory" | "maintenance";
 
 export const CAPABILITY_MODULES: readonly CapabilityModule[] = [
   "installation",

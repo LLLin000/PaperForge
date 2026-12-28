@@ -578,19 +578,129 @@ fn is_missing_or_empty_str(v: Option<&Value>) -> bool {
     }
 }
 
-fn inject_default_db_and_model(body: &mut Map<String, Value>, params: &Value, inject_model: bool) {
+#[derive(Debug, Clone, Default)]
+pub struct VaultEmbedRuntimeConfig {
+    pub is_cloud_openai: bool,
+    pub base_url: Option<String>,
+    pub model: Option<String>,
+    pub api_key: Option<String>,
+    pub is_keyless_local_http: bool,
+}
+
+fn is_loopback_http_url(url: &str) -> bool {
+    let low = url.trim().to_ascii_lowercase();
+    low.contains("://127.0.0.1") || low.contains("://localhost") || low.contains("://[::1]")
+}
+
+/// Resolve whether `vault` is configured for cloud OpenAI-compatible embedding
+/// (`vector_db_provider_type == "openai_sdk"` with a non-local `vector_db_api_base`)
+/// or local offline `model2vec`.
+pub fn resolve_vault_embed_runtime_config(vault: &Path) -> VaultEmbedRuntimeConfig {
+    let Ok(cfg) = crate::config_ops::load_canonical_config(vault) else {
+        return VaultEmbedRuntimeConfig::default();
+    };
+    let doc = &cfg.doc;
+    let ptype = doc
+        .get("vector_db_provider_type")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let local_enabled = doc
+        .get("local_embedding_enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let api_base = doc
+        .get("vector_db_api_base")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let api_model = doc
+        .get("vector_db_api_model")
+        .or_else(|| doc.get("vector_db_model"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let emb_profile = doc
+        .get("embedding_profile")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default");
+
+    let explicit_local = ptype == "onnx_local"
+        || local_enabled
+        || api_base
+            .as_deref()
+            .is_some_and(|b| b.to_ascii_lowercase().starts_with("local://"));
+    if explicit_local {
+        return VaultEmbedRuntimeConfig::default();
+    }
+
+    let api_key = crate::auth_ops::read_secret_with_fallback("embedding", Some(emb_profile))
+        .or_else(|| {
+            std::env::var("PAPERFORGE_EMBED_API_KEY")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+    let is_keyless_local_http = api_base.as_deref().is_some_and(is_loopback_http_url);
+    let wants_cloud = ptype == "openai_sdk"
+        && (api_base.is_some() || api_key.is_some());
+    if !wants_cloud {
+        return VaultEmbedRuntimeConfig::default();
+    }
+
+    VaultEmbedRuntimeConfig {
+        is_cloud_openai: true,
+        base_url: api_base,
+        model: api_model,
+        api_key,
+        is_keyless_local_http,
+    }
+}
+
+fn inject_default_db_and_model(
+    body: &mut Map<String, Value>,
+    params: &Value,
+    inject_model: bool,
+) -> Option<String> {
+    let vault_path_opt = params
+        .get("vault")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
     if is_missing_or_empty_str(body.get("db")) {
-        if let Some(vault_str) = params
-            .get("vault")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let db_path = resolve_embed_db_path(Path::new(vault_str));
+        if let Some(ref vp) = vault_path_opt {
+            let db_path = resolve_embed_db_path(vp);
             body.insert(
                 "db".to_string(),
                 Value::String(db_path.to_string_lossy().into_owned()),
             );
+        }
+    }
+    let mut resolved_api_key: Option<String> = None;
+    if inject_model {
+        if let Some(ref vp) = vault_path_opt {
+            let cloud_cfg = resolve_vault_embed_runtime_config(vp);
+            if cloud_cfg.is_cloud_openai && is_missing_or_empty_str(body.get("provider")) {
+                body.insert("provider".to_string(), Value::String("openai".to_string()));
+                if is_missing_or_empty_str(body.get("base_url")) {
+                    if let Some(ref bu) = cloud_cfg.base_url {
+                        body.insert("base_url".to_string(), Value::String(bu.clone()));
+                    }
+                }
+                if is_missing_or_empty_str(body.get("model")) {
+                    if let Some(ref m) = cloud_cfg.model {
+                        body.insert("model".to_string(), Value::String(m.clone()));
+                    }
+                }
+                resolved_api_key = cloud_cfg.api_key;
+                return resolved_api_key;
+            }
         }
     }
     if inject_model && is_missing_or_empty_str(body.get("model_dir")) {
@@ -612,6 +722,7 @@ fn inject_default_db_and_model(body: &mut Map<String, Value>, params: &Value, in
             body.insert("provider".to_string(), Value::String(provider.to_string()));
         }
     }
+    resolved_api_key
 }
 
 /// Query `paper_id`s whose `lineage(layer='vector').derived_from` lags behind
@@ -900,17 +1011,25 @@ struct WarmEmbedProcess {
     line_rx: std::sync::mpsc::Receiver<Result<String, String>>,
     program: PathBuf,
     extra_args: Vec<String>,
+    api_key: Option<String>,
     pid: u32,
 }
 
 impl WarmEmbedProcess {
-    fn spawn(program: &Path, extra_args: &[String]) -> Result<Self, String> {
+    fn spawn(
+        program: &Path,
+        extra_args: &[String],
+        api_key: Option<&str>,
+    ) -> Result<Self, String> {
         let mut cmd = Command::new(program);
         cmd.args(extra_args)
             .args(["serve", "--stdio"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        if let Some(k) = api_key.map(str::trim).filter(|s| !s.is_empty()) {
+            cmd.env("PAPERFORGE_EMBED_API_KEY", k);
+        }
         configure_worker_command(&mut cmd);
 
         let mut child = cmd
@@ -954,6 +1073,10 @@ impl WarmEmbedProcess {
             line_rx: rx,
             program: program.to_path_buf(),
             extra_args: extra_args.to_vec(),
+            api_key: api_key
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
             pid,
         })
     }
@@ -1098,7 +1221,16 @@ impl EmbedBridge {
 
     /// Forward an NDJSON request to the warm `paperforge-embed serve --stdio` child.
     /// Automatically respawns once if the child crashed or returned EOF.
-    pub fn call(&self, op: &str, mut body: Map<String, Value>) -> Value {
+    pub fn call(&self, op: &str, body: Map<String, Value>) -> Value {
+        self.call_with_api_key(op, body, None)
+    }
+
+    pub fn call_with_api_key(
+        &self,
+        op: &str,
+        mut body: Map<String, Value>,
+        api_key: Option<&str>,
+    ) -> Value {
         let cmd_name = format!("native.embed.{op}");
         let Some((program, extra_args)) = self.resolve_command() else {
             return pf_err(
@@ -1114,17 +1246,23 @@ impl EmbedBridge {
         body.insert("id".to_string(), Value::String(req_id));
         body.insert("op".to_string(), Value::String(op.to_string()));
         let req_val = Value::Object(body);
+        let norm_key = api_key.map(str::trim).filter(|s| !s.is_empty());
 
         let mut last_err = String::new();
         for attempt in 0..2 {
             let mut g = self.proc.lock_recover();
             let needs_spawn = match g.as_mut() {
-                Some(p) => !p.is_alive() || p.program != program || p.extra_args != extra_args,
+                Some(p) => {
+                    !p.is_alive()
+                        || p.program != program
+                        || p.extra_args != extra_args
+                        || (norm_key.is_some() && p.api_key.as_deref() != norm_key)
+                }
                 None => true,
             };
             if needs_spawn {
                 *g = None;
-                match WarmEmbedProcess::spawn(&program, &extra_args) {
+                match WarmEmbedProcess::spawn(&program, &extra_args, norm_key) {
                     Ok(p) => *g = Some(p),
                     Err(e) => {
                         return pf_err(
@@ -1223,8 +1361,8 @@ impl EmbedBridge {
         {
             body.insert("limit".to_string(), limit.clone());
         }
-        inject_default_db_and_model(&mut body, params, true);
-        self.call("search", body)
+        let api_key = inject_default_db_and_model(&mut body, params, true);
+        self.call_with_api_key("search", body, api_key.as_deref())
     }
 
     /// Handle `native.embed.index`.
@@ -1251,8 +1389,8 @@ impl EmbedBridge {
         {
             body.insert("input".to_string(), input.clone());
         }
-        inject_default_db_and_model(&mut body, params, true);
-        self.call("index", body)
+        let api_key = inject_default_db_and_model(&mut body, params, true);
+        self.call_with_api_key("index", body, api_key.as_deref())
     }
 
     /// Handle `native.embed.relations`.
@@ -1270,7 +1408,7 @@ impl EmbedBridge {
         {
             body.insert("limit".to_string(), limit.clone());
         }
-        inject_default_db_and_model(&mut body, params, false);
+        let _ = inject_default_db_and_model(&mut body, params, false);
         self.call("relations", body)
     }
 
@@ -1316,8 +1454,26 @@ impl EmbedBridge {
             let _ = std::fs::create_dir_all(parent);
         }
         let embed_db_str = embed_db.to_string_lossy().into_owned();
-        let model_dir_opt = resolve_default_model_dir();
-        let resolved_provider = resolve_default_embed_provider(model_dir_opt.as_deref());
+        let cloud_cfg = resolve_vault_embed_runtime_config(vault);
+        if cloud_cfg.is_cloud_openai
+            && !cloud_cfg.is_keyless_local_http
+            && cloud_cfg.api_key.is_none()
+        {
+            return Err(
+                "Cloud embedding API key not configured. Configure it in Settings → Smart Retrieval or enable Local Offline Embedding."
+                    .to_string(),
+            );
+        }
+        let model_dir_opt = if cloud_cfg.is_cloud_openai {
+            None
+        } else {
+            resolve_default_model_dir()
+        };
+        let resolved_provider = if cloud_cfg.is_cloud_openai {
+            Some("openai")
+        } else {
+            resolve_default_embed_provider(model_dir_opt.as_deref())
+        };
 
         let (raw_existing_ids, existing_provider) = if force_rebuild {
             (HashSet::new(), String::new())
@@ -1539,15 +1695,29 @@ impl EmbedBridge {
             let count = batch_buf.len();
             let mut req = Map::new();
             req.insert("db".to_string(), Value::String(embed_db_str.clone()));
+            req.insert(
+                "vault".to_string(),
+                Value::String(vault.to_string_lossy().into_owned()),
+            );
             req.insert("units".to_string(), Value::Array(std::mem::take(batch_buf)));
-            if let Some(ref md) = model_dir_opt {
-                req.insert(
-                    "model_dir".to_string(),
-                    Value::String(md.to_string_lossy().into_owned()),
-                );
-            }
-            if let Some(p) = resolved_provider {
-                req.insert("provider".to_string(), Value::String(p.to_string()));
+            if cloud_cfg.is_cloud_openai {
+                req.insert("provider".to_string(), Value::String("openai".to_string()));
+                if let Some(ref bu) = cloud_cfg.base_url {
+                    req.insert("base_url".to_string(), Value::String(bu.clone()));
+                }
+                if let Some(ref m) = cloud_cfg.model {
+                    req.insert("model".to_string(), Value::String(m.clone()));
+                }
+            } else {
+                if let Some(ref md) = model_dir_opt {
+                    req.insert(
+                        "model_dir".to_string(),
+                        Value::String(md.to_string_lossy().into_owned()),
+                    );
+                }
+                if let Some(p) = resolved_provider {
+                    req.insert("provider".to_string(), Value::String(p.to_string()));
+                }
             }
             let resp = self.handle_index(&Value::Object(req));
             if resp.get("ok").and_then(Value::as_bool) != Some(true) {
@@ -3143,7 +3313,8 @@ for line in sys.stdin:
         perms.set_mode(0o755);
         fs::set_permissions(&fake_embed, perms).unwrap();
 
-        let mut proc = WarmEmbedProcess::spawn(&fake_embed, &[]).expect("spawn stalled embed");
+        let mut proc =
+            WarmEmbedProcess::spawn(&fake_embed, &[], None).expect("spawn stalled embed");
         let started = std::time::Instant::now();
         let err = proc
             .send_and_recv(&json!({"id": "1", "op": "health"}))

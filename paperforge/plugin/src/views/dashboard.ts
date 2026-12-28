@@ -2726,21 +2726,30 @@ export class PaperForgeStatusView extends ItemView {
       buildVecBtn.createEl("span", {
         text: t("dash_build_vectors_btn") || "补全向量",
       });
+      this._syncSidebarVectorsRow(hintRow);
       buildVecBtn.addEventListener("click", () => {
         buildVecBtn.disabled = true;
-        statusText.setText(
-          t("dash_vectors_building") || "正在后台补全语义向量…"
-        );
-        buildVecBtn.classList.add("pf-is-hidden");
         const pfPlugin = this._pf();
         if (typeof pfPlugin?.requestIndexRun === "function") {
-          void pfPlugin.requestIndexRun({ kind: "papers", keys: [key!] });
+          void pfPlugin
+            .requestIndexRun({ kind: "papers", keys: [key!] })
+            .finally(() => {
+              if (hintRow.isConnected) {
+                this._syncSidebarVectorsRow(hintRow);
+              }
+            });
         } else {
           const client = this._getClient() as {
             embedBuild?: (opts?: { keys?: string[] }) => Promise<unknown>;
           } | null;
           if (typeof client?.embedBuild === "function") {
-            void client.embedBuild({ keys: [key!] });
+            void client.embedBuild({ keys: [key!] }).finally(() => {
+              if (hintRow.isConnected) {
+                this._syncSidebarVectorsRow(hintRow);
+              }
+            });
+          } else {
+            buildVecBtn.disabled = false;
           }
         }
       });
@@ -2750,23 +2759,77 @@ export class PaperForgeStatusView extends ItemView {
           .getLocalEmbedStatus()
           .then((st) => {
             if (!hintRow.isConnected) return;
-            if (
+            const externalActive =
               st?.active_job_kind === "embed" ||
               st?.active_job_kind === "embed.model_install" ||
-              Number(st?.external_build_pid) > 0
-            ) {
-              statusText.setText(
-                t("dash_vectors_building") || "正在后台补全语义向量…"
-              );
-              buildVecBtn.classList.add("pf-is-hidden");
-            }
+              Number(st?.external_build_pid) > 0;
+            this._syncSidebarVectorsRow(hintRow, externalActive);
           })
           .catch(() => {
-            // Non-fatal: keep manual trigger button visible
+            // Non-fatal: keep manual trigger button synced with orb state
           });
       }
     }
     this._renderPaperPulseAndLenses(view, key, entry);
+  }
+
+  private _syncSidebarVectorsRow(
+    rowEl?: HTMLElement | null,
+    externalActive = false
+  ): void {
+    const row =
+      rowEl ??
+      (this._contentEl?.querySelector(
+        '[data-pf-testid="sidebar-vectors-pending-row"]'
+      ) as HTMLElement | null);
+    if (!row || !row.isConnected) return;
+    const statusText = row.querySelector<HTMLElement>(".pf-sb-vectors-status");
+    const buildVecBtn = row.querySelector<HTMLButtonElement>(
+      '[data-pf-testid="sidebar-build-vectors"]'
+    );
+    if (!statusText || !buildVecBtn) return;
+
+    const pfPlugin = this._pf();
+    const tasks = (pfPlugin?.getActiveBackgroundTasks?.() ?? []) as Array<{
+      kind?: string;
+      progressPct?: number;
+      current?: number;
+      total?: number;
+    }>;
+    const activeVecTask = tasks.find(
+      (tk) => tk.kind === "embed" || tk.kind === "index"
+    );
+    if (activeVecTask || externalActive) {
+      let pctSuffix = "";
+      if (
+        typeof activeVecTask?.progressPct === "number" &&
+        Number.isFinite(activeVecTask.progressPct)
+      ) {
+        pctSuffix = ` ${Math.max(0, Math.min(100, Math.round(activeVecTask.progressPct)))}%`;
+      } else if (
+        activeVecTask?.total &&
+        activeVecTask.total > 0 &&
+        typeof activeVecTask.current === "number"
+      ) {
+        const p = Math.max(
+          0,
+          Math.min(
+            100,
+            Math.round((activeVecTask.current / activeVecTask.total) * 100)
+          )
+        );
+        pctSuffix = ` ${p}%`;
+      }
+      statusText.setText(
+        `${t("dash_vectors_building") || "正在后台补全语义向量…"}${pctSuffix}`
+      );
+      buildVecBtn.disabled = true;
+      buildVecBtn.classList.add("pf-is-hidden");
+    } else {
+      statusText.setText(t("dash_vectors_pending") || "待补全语义向量");
+      buildVecBtn.disabled = false;
+      buildVecBtn.classList.remove("pf-is-hidden");
+    }
   }
 
   private _setCompanionLens(
@@ -8877,6 +8940,7 @@ export class PaperForgeStatusView extends ItemView {
     )?.on?.("paperforge:state-changed", (payload?: unknown) => {
       if (!this.containerEl?.isConnected) return;
       this._renderGlobalActivityStrip();
+      this._syncSidebarVectorsRow();
       const state = payload as
         | {
             changedKeys?: string[];

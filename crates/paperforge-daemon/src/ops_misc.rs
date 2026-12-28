@@ -1700,7 +1700,7 @@ fn resolve_ocr_plan_provider(vault: &Path) -> (String, String, bool, bool) {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
-    let cred_ok = crate::auth_ops::read_secret("ocr", ocr_profile.as_deref()).is_some();
+    let cred_ok = crate::auth_ops::read_secret_with_fallback("ocr", ocr_profile.as_deref()).is_some();
     let env_key_ok = [
         "PAPERFORGE_OCR_API_KEY",
         "PADDLEOCR_ACCESS_TOKEN",
@@ -1743,7 +1743,7 @@ fn resolve_embed_plan_provider(vault: &Path) -> (bool, bool, String) {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
-    let cred_ok = crate::auth_ops::read_secret("embedding", emb_profile.as_deref()).is_some();
+    let cred_ok = crate::auth_ops::read_secret_with_fallback("embedding", emb_profile.as_deref()).is_some();
     let base_url = cfg_doc
         .as_ref()
         .and_then(|d| d.get("vector_db_api_base"))

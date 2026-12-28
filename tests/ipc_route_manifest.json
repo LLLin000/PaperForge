@@ -132,6 +132,7 @@
     "upgrade.finalize_on_parent_exit": { "probe_params": {} }
   },
   "job_kinds": {
+    "embed": { "probe_params": { "argv": ["build", "--keys", "NONEXISTENT_PROBE_KEY"] } },
     "upgrade.heal": { "probe_params": { "backfill_ocr": false } }
   }
 }

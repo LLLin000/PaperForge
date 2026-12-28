@@ -455,6 +455,7 @@ pub struct JobRecord {
     pub status: JobStatus,
     pub current: i64,
     pub total: i64,
+    pub progress_pct: Option<f64>,
     pub phase: String,
     pub item_id: String,
     pub priority_key: Option<String>,
@@ -524,6 +525,7 @@ impl JobRecord {
             "status": self.status.as_str(),
             "current": self.current,
             "total": self.total,
+            "progress_pct": self.progress_pct,
             "phase": self.phase,
             "item_id": self.item_id,
             "priority_key": self.priority_key,
@@ -1254,6 +1256,7 @@ impl NativeControlDaemon {
                 status: JobStatus::Queued,
                 current: 0,
                 total: 1,
+                progress_pct: None,
                 phase: "rebuild".to_string(),
                 item_id: clean_key.to_string(),
                 priority_key: Some(clean_key.to_string()),
@@ -1512,6 +1515,7 @@ impl NativeControlDaemon {
                 status: JobStatus::Queued,
                 current: 0,
                 total: 100,
+                progress_pct: None,
                 phase: "queued".to_string(),
                 item_id: params.paper_key.clone(),
                 priority_key: Some(params.paper_key.clone()),
@@ -2416,6 +2420,7 @@ impl NativeControlDaemon {
                 status: JobStatus::Queued,
                 current: 0,
                 total: 0,
+                progress_pct: None,
                 phase: eff_kind.to_string(),
                 item_id: String::new(),
                 priority_key,
@@ -2477,31 +2482,47 @@ impl NativeControlDaemon {
                     }
                 }
             };
-            let update_progress = |cur: i64, tot: i64, phase: &str, item_id: &str| {
-                let snap_ev = {
-                    let mut j = job_out.lock_recover();
-                    j.current = cur;
-                    j.total = tot;
-                    j.phase = phase.to_string();
-                    j.item_id = item_id.to_string();
-                    j.to_json()
+            let update_progress_pct =
+                |cur: i64, tot: i64, pct: Option<f64>, phase: &str, item_id: &str| {
+                    let eff_pct = pct.map(|p| p.clamp(0.0, 100.0)).or_else(|| {
+                        if tot > 0 {
+                            Some(((cur.max(0) as f64 / tot as f64) * 100.0).clamp(0.0, 100.0))
+                        } else {
+                            None
+                        }
+                    });
+                    let snap_ev = {
+                        let mut j = job_out.lock_recover();
+                        j.current = cur;
+                        j.total = tot;
+                        j.progress_pct = eff_pct;
+                        j.phase = phase.to_string();
+                        j.item_id = item_id.to_string();
+                        j.to_json()
+                    };
+                    sup.activity_runtime.update_external_progress(
+                        &jid_owned,
+                        cur.max(0) as u64,
+                        tot.max(0) as u64,
+                        item_id,
+                    );
+                    sup.emit_push("task.updated", Some(&vkey_owned), snap_ev);
+                    let mut frame = json!({
+                        "schema_version": 1,
+                        "event": "progress",
+                        "operation": kind_owned,
+                        "current": cur,
+                        "total": tot,
+                        "phase": phase,
+                        "item_id": item_id,
+                    });
+                    if let Some(p) = eff_pct {
+                        frame["progress_pct"] = json!(p.round() as i64);
+                    }
+                    emit_ndjson(frame);
                 };
-                sup.activity_runtime.update_external_progress(
-                    &jid_owned,
-                    cur.max(0) as u64,
-                    tot.max(0) as u64,
-                    item_id,
-                );
-                sup.emit_push("task.updated", Some(&vkey_owned), snap_ev);
-                emit_ndjson(json!({
-                    "schema_version": 1,
-                    "event": "progress",
-                    "operation": kind_owned,
-                    "current": cur,
-                    "total": tot,
-                    "phase": phase,
-                    "item_id": item_id,
-                }));
+            let update_progress = |cur: i64, tot: i64, phase: &str, item_id: &str| {
+                update_progress_pct(cur, tot, None, phase, item_id);
             };
 
             let (rc, cancelled, err_msg) = match route {
@@ -2613,7 +2634,7 @@ impl NativeControlDaemon {
                     &argv_owned,
                     &cancel_flag,
                     &runtime_child_pid,
-                    &update_progress,
+                    &update_progress_pct,
                     &emit_ndjson,
                 ),
                 NativeJobRoute::EmbedModelInstall => {
@@ -2761,7 +2782,13 @@ impl NativeControlDaemon {
                 }
                 if matches!(
                     kind_owned.as_str(),
-                    "ocr" | "ocr.rebuild_structure" | "sync" | "embed.model_install"
+                    "ocr" | "ocr.rebuild_structure"
+                ) {
+                    let ocr_keys = parse_argv_keys(&argv_owned);
+                    sup.trigger_post_ocr_embed(&vault_owned, &ocr_keys);
+                } else if matches!(
+                    kind_owned.as_str(),
+                    "sync" | "embed.model_install"
                 ) {
                     sup.maybe_trigger_auto_embed(&vault_owned);
                 }
@@ -4379,6 +4406,81 @@ impl NativeControlDaemon {
         }
     }
 
+    /// Directly submit incremental vector indexing right after OCR completes so
+    /// newly parsed papers transition automatically from "已 OCR" -> "已索引"
+    /// for BOTH Local ONNX and Cloud OpenAI-compatible embedding providers.
+    pub fn trigger_post_ocr_embed(&self, vault: &Path, keys: &[String]) {
+        if self.is_auto_embed_paused(vault) || self.has_exclusive_barrier(vault).is_some() {
+            return;
+        }
+        let Ok(cfg) = crate::config_ops::load_canonical_config(vault) else {
+            return;
+        };
+        let local_enabled = cfg
+            .doc
+            .get("local_embedding_enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let ptype = cfg
+            .doc
+            .get("vector_db_provider_type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("openai_sdk")
+            .trim()
+            .to_ascii_lowercase();
+        let cloud_cfg = crate::embed_bridge::resolve_vault_embed_runtime_config(vault);
+        let cloud_ready = cloud_cfg.is_cloud_openai
+            && (cloud_cfg.api_key.is_some() || cloud_cfg.is_keyless_local_http);
+
+        let build_argv = || -> Vec<String> {
+            let mut argv = vec!["build".to_string()];
+            for k in keys {
+                let clean = k.trim();
+                if !clean.is_empty() {
+                    argv.push("--keys".to_string());
+                    argv.push(clean.to_string());
+                }
+            }
+            argv
+        };
+
+        let priority_key = keys
+            .iter()
+            .map(|k| k.trim())
+            .find(|k| !k.is_empty())
+            .map(ToOwned::to_owned);
+
+        if cloud_ready {
+            let argv = build_argv();
+            let _ = self.submit_job(vault, "embed", Some(argv), priority_key, false);
+            return;
+        }
+
+        if local_enabled && ptype == "onnx_local" {
+            let spec = Self::resolve_local_model_spec(Some(vault));
+            let (files_ready, _) = spec.files_ready_and_bytes();
+            if !files_ready {
+                let _ = self.submit_job(vault, "embed.model_install", None, None, false);
+                return;
+            }
+            let argv = build_argv();
+            let _ = self.submit_job(vault, "embed", Some(argv), priority_key, false);
+            return;
+        }
+
+        // Fallback when local model files are already installed on disk even if
+        // legacy config did not toggle `local_embedding_enabled`.
+        let local_model_present = crate::embed_bridge::resolve_default_model_dir().is_some()
+            && crate::embed_bridge::resolve_embed_binary().is_some();
+        if local_model_present && !cloud_cfg.is_cloud_openai {
+            let argv = build_argv();
+            let _ = self.submit_job(vault, "embed", Some(argv), priority_key, false);
+            return;
+        }
+
+        self.maybe_trigger_auto_embed(vault);
+    }
+
     pub(crate) fn record_auto_embed_settled(&self, vault: &Path) {
         let db_path = resolve_engine_dir(vault)
             .join("indexes")
@@ -5062,13 +5164,33 @@ fn summarize_ocr_error(stderr_text: &str, stdout_tail: &str, code: i32) -> Strin
     format!("paperforge-ocr-rs exited with code {code}")
 }
 
+fn ocr_stage_fraction(stage: &str, status: &str) -> f64 {
+    let s = stage.trim().to_ascii_lowercase();
+    let st = status.trim().to_ascii_lowercase();
+    match (s.as_str(), st.as_str()) {
+        ("l1_provider", "started") => 0.15,
+        ("l1_provider", _) => 0.58,
+        ("l2_evidence", _) => 0.70,
+        ("l3_semantics_layout", _) => 0.82,
+        ("l4_assoc" | "l4_arbiter_assoc", _) => 0.90,
+        ("l5_export", _) => 0.94,
+        ("memory_index", _) => 0.97,
+        _ => 0.25,
+    }
+}
+
+fn compute_ocr_progress_pct(idx: usize, total: i64, item_frac: f64) -> f64 {
+    let denom = total.max(1) as f64;
+    (((idx as f64) + item_frac.clamp(0.0, 1.0)) / denom * 100.0).clamp(1.0, 99.0)
+}
+
 fn run_native_ocr_queue(
     vault: &Path,
     argv: &[String],
     cancel_flag: &AtomicBool,
     runtime_child_pid: &AtomicU32,
-    update_progress: &dyn Fn(i64, i64, &str, &str),
-    emit_ndjson: &dyn Fn(Value),
+    update_progress: &(dyn Fn(i64, i64, Option<f64>, &str, &str) + Sync),
+    emit_ndjson: &(dyn Fn(Value) + Sync),
 ) -> (i32, bool, String) {
     let Some(ocr_rs_bin) = crate::sdk_bridge::resolve_standalone_ocr_rs_bin() else {
         let msg = "Standalone paperforge-ocr-rs binary not found.".to_string();
@@ -5167,7 +5289,13 @@ fn run_native_ocr_queue(
             emit_cancelled(idx as i64, &key, &succeeded, &failed);
             return (130, true, String::new());
         }
-        update_progress(idx as i64, total, "ocr", &key);
+        update_progress(
+            idx as i64,
+            total,
+            Some(compute_ocr_progress_pct(idx, total, 0.06)),
+            "ocr",
+            &key,
+        );
         if !Path::new(&pdf_path).is_file() {
             let err = format!("PDF file not found: {pdf_path}");
             failed.push(json!({"key": key, "exit_code": 1, "error": err}));
@@ -5231,6 +5359,9 @@ fn run_native_ocr_queue(
                 let child_stdout = child.stdout.take();
                 let child_stderr = child.stderr.take();
                 let child_done = AtomicBool::new(false);
+                let l1_done = AtomicBool::new(false);
+                let item_permille = AtomicU32::new(60);
+                let key_ref = key.as_str();
 
                 let (wait_res, stderr_text, stdout_err_hint) = thread::scope(|scope| {
                     let stderr_handle = child_stderr.map(|pipe| {
@@ -5254,6 +5385,45 @@ fn run_native_ocr_queue(
                             thread::sleep(Duration::from_millis(40));
                         }
                         drop(sin_opt);
+                    });
+
+                    // Monotonic heartbeat during cloud OCR wait (L1_provider) so the floating
+                    // orb advances smoothly from ~15% toward ~52% instead of stalling at 0%.
+                    let heartbeat_handle = scope.spawn(|| {
+                        let started = Instant::now();
+                        let mut next_tick = Duration::from_millis(1200);
+                        while !child_done.load(Ordering::Acquire)
+                            && !l1_done.load(Ordering::Acquire)
+                        {
+                            thread::sleep(Duration::from_millis(120));
+                            if child_done.load(Ordering::Acquire)
+                                || l1_done.load(Ordering::Acquire)
+                                || cancel_flag.load(Ordering::Relaxed)
+                            {
+                                break;
+                            }
+                            let elapsed = started.elapsed();
+                            if elapsed >= next_tick {
+                                next_tick = elapsed + Duration::from_millis(1500);
+                                let secs = elapsed.as_secs_f64();
+                                let target_frac = 0.14 + 0.38 * (1.0 - (-secs / 16.0).exp());
+                                let target_pm = (target_frac * 1000.0).round() as u32;
+                                let prev = item_permille.fetch_max(target_pm, Ordering::AcqRel);
+                                if target_pm > prev {
+                                    update_progress(
+                                        idx as i64,
+                                        total,
+                                        Some(compute_ocr_progress_pct(
+                                            idx,
+                                            total,
+                                            (target_pm as f64) / 1000.0,
+                                        )),
+                                        "ocr:L1_provider",
+                                        key_ref,
+                                    );
+                                }
+                            }
+                        }
                     });
 
                     let mut stdout_err_lines: Vec<String> = Vec::new();
@@ -5284,9 +5454,28 @@ fn run_native_ocr_queue(
                                             .and_then(Value::as_str)
                                             .filter(|s| !s.trim().is_empty())
                                         {
+                                            let st = ev
+                                                .get("status")
+                                                .and_then(Value::as_str)
+                                                .unwrap_or("");
+                                            if stage.eq_ignore_ascii_case("L1_provider")
+                                                && st.eq_ignore_ascii_case("done")
+                                            {
+                                                l1_done.store(true, Ordering::Release);
+                                            }
+                                            let stage_frac = ocr_stage_fraction(stage, st);
+                                            let stage_pm = (stage_frac * 1000.0).round() as u32;
+                                            let cur_pm = item_permille
+                                                .fetch_max(stage_pm, Ordering::AcqRel)
+                                                .max(stage_pm);
                                             update_progress(
                                                 idx as i64,
                                                 total,
+                                                Some(compute_ocr_progress_pct(
+                                                    idx,
+                                                    total,
+                                                    (cur_pm as f64) / 1000.0,
+                                                )),
                                                 &format!("ocr:{stage}"),
                                                 &key,
                                             );
@@ -5326,6 +5515,7 @@ fn run_native_ocr_queue(
                     let status_res = child.wait();
                     child_done.store(true, Ordering::Release);
                     let _ = cancel_handle.join();
+                    let _ = heartbeat_handle.join();
                     let err_out = stderr_handle
                         .and_then(|h| h.join().ok())
                         .unwrap_or_default();
@@ -5363,12 +5553,25 @@ fn run_native_ocr_queue(
                                 let _ = atomic_write_bytes(&meta_path, &bytes);
                             }
                         }
+                        update_progress(
+                            idx as i64,
+                            total,
+                            Some(compute_ocr_progress_pct(idx, total, 0.96)),
+                            "ocr:memory_index",
+                            &key,
+                        );
                         let _ = crate::index_ops::build_memory_db(
                             vault,
                             Some(std::slice::from_ref(&key)),
                         );
                         let _ = crate::mcp::bump_vault_state_seq(vault, "ocr", &[&key]);
-                        update_progress((idx + 1) as i64, total, "ocr", &key);
+                        update_progress(
+                            (idx + 1) as i64,
+                            total,
+                            Some((((idx + 1) as f64 / (total.max(1) as f64)) * 100.0).clamp(0.0, 100.0)),
+                            "ocr",
+                            &key,
+                        );
                         emit_ndjson(json!({
                             "schema_version": 1,
                             "event": "item_result",
@@ -5436,7 +5639,7 @@ fn run_native_ocr_queue(
         }
     }
 
-    update_progress(total, total, "ocr", "");
+    update_progress(total, total, Some(100.0), "ocr", "");
     let ok = failed.is_empty();
     let first_err = failed
         .first()
@@ -5891,6 +6094,7 @@ mod tests {
             status,
             current: 0,
             total: 0,
+            progress_pct: None,
             phase: String::new(),
             item_id: String::new(),
             priority_key: None,
@@ -6853,6 +7057,7 @@ mod tests {
                     status: JobStatus::Running,
                     current: 1,
                     total: 5,
+                    progress_pct: None,
                     phase: "ocr".to_string(),
                     item_id: "K1".to_string(),
                     priority_key: None,
@@ -8140,7 +8345,7 @@ for line in sys.stdin:
             &["ocr".into(), "CAN001".into()],
             &cancel_flag,
             &rpid,
-            &move |_cur, _tot, phase, _item| {
+            &move |_cur, _tot, _pct, phase, _item| {
                 if phase == "ocr:extract" {
                     cf_trigger.store(true, Ordering::SeqCst);
                 }
@@ -8524,7 +8729,7 @@ for line in sys.stdin:
                 ],
                 &cancel,
                 &child_pid,
-                &|_, _, _, _| {},
+                &|_, _, _, _, _| {},
                 &|v| frames.lock().unwrap().push(v),
             );
             if let Some(v) = prev_bin {

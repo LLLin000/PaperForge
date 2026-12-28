@@ -427,17 +427,25 @@ function summarizeActiveProgress(tasks: ActivityTaskEntry[]): {
   if (!tasks.length) {
     return { activeCount: 0, pct: 0, hasProgress: false, primary: null };
   }
-  let completed = 0;
-  let total = 0;
+  let pctSum = 0;
+  let pctCount = 0;
   for (const task of tasks) {
-    if (task.total && task.total > 0) {
-      total += task.total;
-      completed += Math.min(task.total, Math.max(0, task.current ?? 0));
+    if (
+      typeof task.progressPct === "number" &&
+      Number.isFinite(task.progressPct)
+    ) {
+      pctSum += Math.max(0, Math.min(100, task.progressPct));
+      pctCount += 1;
+    } else if (task.total && task.total > 0) {
+      const ratio =
+        Math.min(task.total, Math.max(0, task.current ?? 0)) / task.total;
+      pctSum += Math.max(0, Math.min(100, ratio * 100));
+      pctCount += 1;
     }
   }
-  const hasProgress = total > 0;
+  const hasProgress = pctCount > 0;
   const pct = hasProgress
-    ? Math.max(0, Math.min(100, Math.round((completed / total) * 100)))
+    ? Math.max(0, Math.min(100, Math.round(pctSum / pctCount)))
     : 0;
   return {
     activeCount: tasks.length,

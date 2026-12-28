@@ -943,6 +943,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       if (this._initialDisplay) {
         this._restoreNavMemory();
         this._initialDisplay = false;
+        this._hydrateAllCredentialFlags();
       }
       this._initCapabilityState();
     } catch {
@@ -13574,6 +13575,21 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     }
   }
 
+  private _hydrateAllCredentialFlags(): void {
+    const fn = (
+      this.plugin as unknown as {
+        syncCredentialFlagsFromKeyring?: () => Promise<boolean>;
+      }
+    )?.syncCredentialFlagsFromKeyring;
+    if (typeof fn !== "function") return;
+    void fn
+      .call(this.plugin)
+      .then((changed) => {
+        if (changed) this.refreshIfOpen();
+      })
+      .catch(() => undefined);
+  }
+
   private _refreshVectorDbCredentialStatus(): void {
     // #173/C1: presence comes from the credential authority (`auth status`),
     // never from SecretStorage or settings flags.
@@ -13710,10 +13726,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     // passes it through ExecuteOptions.stdin; never argv, env, files, or
     // settings. The transport owns the sanitized env.
     try {
-      const ok = await this.getClient().authSetSecret(
-        kind as "ocr" | "embedding" | "easyscholar",
-        value
-      );
+      const ok = await this.getClient().authSetSecret(kind, value);
       if (ok) {
         const ws = this.app?.workspace as unknown as {
           trigger?: (name: string, payload?: unknown) => void;

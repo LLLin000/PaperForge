@@ -2162,6 +2162,7 @@ mod tests {
             status: JobStatus::Queued,
             current: 0,
             total: 0,
+            progress_pct: None,
             phase: String::new(),
             item_id: String::new(),
             priority_key: None,

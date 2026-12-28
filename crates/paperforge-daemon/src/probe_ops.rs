@@ -894,7 +894,7 @@ fn handle_ocr_test_connection(vault: &Path) -> (i32, String, String) {
                     .map(|v| v.trim().to_string())
                     .filter(|v| !v.is_empty())
             })
-            .or_else(|| auth_ops::read_secret("ocr", Some(&ocr_profile)));
+            .or_else(|| auth_ops::read_secret_with_fallback("ocr", Some(&ocr_profile)));
         let Some(token) = token else {
             let diag = json!({
                 "level": 1,
@@ -1087,7 +1087,7 @@ fn handle_ocr_test_connection(vault: &Path) -> (i32, String, String) {
         };
     }
 
-    let Some(token) = auth_ops::read_secret("ocr", Some(&ocr_profile)) else {
+    let Some(token) = auth_ops::read_secret_with_fallback("ocr", Some(&ocr_profile)) else {
         let diag = json!({
             "level": 1,
             "passed": false,
@@ -1537,7 +1537,7 @@ fn handle_embed_test_connection(vault: &Path) -> (i32, String, String) {
         format!("{effective_base}/embeddings")
     };
 
-    let api_key = auth_ops::read_secret("embedding", Some(&emb_profile));
+    let api_key = auth_ops::read_secret_with_fallback("embedding", Some(&emb_profile));
     let body = json!({
         "model": model,
         "input": "paperforge connection probe",
@@ -2127,7 +2127,7 @@ fn probe_ocr_native(vault: &Path) -> Value {
     let is_local_native_pdf = ocr_provider == "native_pdf";
     let ocr_rs_bin = crate::tool_bridges::resolve_sibling_ocr_rs_bin(None);
     let ocr_profile = cfg_str(&cfg.doc, "ocr_profile");
-    let has_key = auth_ops::read_secret("ocr", Some(&ocr_profile)).is_some();
+    let has_key = auth_ops::read_secret_with_fallback("ocr", Some(&ocr_profile)).is_some();
 
     let rows = collect_ocr_rows(vault, None);
     let mut total_rows = 0usize;
@@ -2297,7 +2297,7 @@ fn probe_memory_native(vault: &Path) -> Value {
     };
 
     let emb_profile = cfg_str(&cfg.doc, "embedding_profile");
-    let api_key_configured = auth_ops::read_secret("embedding", Some(&emb_profile)).is_some();
+    let api_key_configured = auth_ops::read_secret_with_fallback("embedding", Some(&emb_profile)).is_some();
     let provider_type = cfg_str(&cfg.doc, "vector_db_provider_type");
     let api_base = cfg_str(&cfg.doc, "vector_db_api_base");
     let local_enabled = cfg_bool(&cfg.doc, "local_embedding_enabled");
