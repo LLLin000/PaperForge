@@ -1721,7 +1721,28 @@ export class PdfLiveTranslationController {
     const toPages = fromIsSrc ? this._sbW : this._pageEls;
     const maxToPage = toPages.size > 0 ? Math.max(...toPages.keys()) : 1;
     let resolvedSrcPage = 1;
-    if (!fm || !tm) return resolvedSrcPage;
+    const fmx = Math.max(0, from.scrollWidth - from.clientWidth);
+    const tmx = Math.max(0, to.scrollWidth - to.clientWidth);
+    const syncX = () => {
+      if (fmx > 0 && tmx > 0) {
+        to.scrollLeft = Math.round(
+          Math.max(0, Math.min(1, from.scrollLeft / fmx)) * tmx
+        );
+      } else if (tmx === 0 && to.scrollLeft !== 0) {
+        to.scrollLeft = 0;
+      }
+    };
+    if (!fm || !tm) {
+      if (fmx > 0 || tmx > 0) {
+        this._sync = true;
+        try {
+          syncX();
+        } finally {
+          this._sync = false;
+        }
+      }
+      return resolvedSrcPage;
+    }
 
     let targetTop: number | null = null;
     if (fromPages.size > 0 && toPages.size > 0) {
@@ -1799,15 +1820,7 @@ export class PdfLiveTranslationController {
     this._sync = true;
     try {
       to.scrollTop = targetTop;
-      const fmx = Math.max(0, from.scrollWidth - from.clientWidth);
-      const tmx = Math.max(0, to.scrollWidth - to.clientWidth);
-      if (fmx > 0 && tmx > 0) {
-        to.scrollLeft = Math.round(
-          Math.max(0, Math.min(1, from.scrollLeft / fmx)) * tmx
-        );
-      } else if (tmx === 0 && to.scrollLeft !== 0) {
-        to.scrollLeft = 0;
-      }
+      syncX();
     } finally {
       this._sync = false;
     }

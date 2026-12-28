@@ -7,7 +7,9 @@
 //! respawns cleanly on EOF/crash, and terminates cleanly on shutdown/drop.
 
 use crate::config_ops::{pf_err, pf_ok};
-use crate::platform::{attach_child_to_job, configure_worker_command, kill_process_tree, MutexRecoverExt};
+use crate::platform::{
+    attach_child_to_job, configure_worker_command, kill_process_tree, MutexRecoverExt,
+};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
@@ -99,8 +101,11 @@ pub struct EmbedDbSnapshot {
     pub body_units: i64,
     /// Valid object units (`lower(kind) == 'object'`).
     pub object_units: i64,
-    /// Distinct `doc_id`s with at least one valid embedded unit.
+    /// Distinct `doc_id`s with at least one valid embedded unit (including Day-1 meta_abstract).
     pub doc_ids: HashSet<String>,
+    /// Distinct `doc_id`s with at least one real OCR full-text/object vector unit
+    /// (`unit_id` not ending in `:meta_abstract`).
+    pub ocr_doc_ids: HashSet<String>,
     /// Per-`doc_id` valid body unit counts.
     pub body_counts_by_doc: HashMap<String, i64>,
     /// Per-`doc_id` valid object unit counts.
@@ -126,7 +131,11 @@ impl EmbedDbSnapshot {
     /// Combined `(body + object)` valid unit count for a single paper.
     pub fn paper_unit_count(&self, paper_id: &str) -> i64 {
         self.body_counts_by_doc.get(paper_id).copied().unwrap_or(0)
-            + self.object_counts_by_doc.get(paper_id).copied().unwrap_or(0)
+            + self
+                .object_counts_by_doc
+                .get(paper_id)
+                .copied()
+                .unwrap_or(0)
     }
 }
 
@@ -174,7 +183,9 @@ pub fn read_embed_db_coverage_from_path(embed_db_path: &Path) -> EmbedDbSnapshot
         return snap;
     }
     snap.present = true;
-    let sql = "SELECT doc_id, lower(COALESCE(kind, 'body')), COUNT(DISTINCT unit_id) \
+    let sql = "SELECT doc_id, lower(COALESCE(kind, 'body')), \
+                      COUNT(DISTINCT unit_id), \
+                      COUNT(DISTINCT CASE WHEN unit_id NOT LIKE '%:meta_abstract' THEN unit_id END) \
                FROM units \
                WHERE unit_id <> '' AND doc_id <> '' AND vector IS NOT NULL AND dim > 0 \
                GROUP BY doc_id, lower(COALESCE(kind, 'body'))";
@@ -184,13 +195,17 @@ pub fn read_embed_db_coverage_from_path(embed_db_path: &Path) -> EmbedDbSnapshot
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1).unwrap_or_default(),
                 r.get::<_, i64>(2).unwrap_or(0),
+                r.get::<_, i64>(3).unwrap_or(0),
             ))
         }) {
-            for (doc_id, kind, cnt) in rows.flatten() {
+            for (doc_id, kind, cnt, ocr_cnt) in rows.flatten() {
                 if cnt <= 0 || doc_id.trim().is_empty() {
                     continue;
                 }
                 snap.doc_ids.insert(doc_id.clone());
+                if ocr_cnt > 0 {
+                    snap.ocr_doc_ids.insert(doc_id.clone());
+                }
                 snap.total_units += cnt;
                 if kind == "object" {
                     snap.object_units += cnt;
@@ -263,9 +278,9 @@ pub fn load_existing_embed_unit_ids(embed_db_path: &Path) -> (HashSet<String>, S
     if !crate::query_ops::table_exists(&conn, "units") {
         return (ids, provider);
     }
-    if let Ok(mut st) = conn.prepare(
-        "SELECT unit_id FROM units WHERE unit_id <> '' AND vector IS NOT NULL AND dim > 0",
-    ) {
+    if let Ok(mut st) = conn
+        .prepare("SELECT unit_id FROM units WHERE unit_id <> '' AND vector IS NOT NULL AND dim > 0")
+    {
         if let Ok(rows) = st.query_map([], |r| r.get::<_, String>(0)) {
             for uid in rows.flatten() {
                 if !uid.is_empty() {
@@ -341,7 +356,12 @@ pub fn format_metadata_abstract_text(entry: &Value) -> String {
         }
     }
     if !authors.is_empty() {
-        let joined = authors.iter().take(8).cloned().collect::<Vec<_>>().join(", ");
+        let joined = authors
+            .iter()
+            .take(8)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
         parts.push(format!("Authors: {joined}"));
     }
 
@@ -546,11 +566,7 @@ pub fn resolve_default_model_dir() -> Option<PathBuf> {
     let env_embed = std::env::var("PAPERFORGE_EMBED_MODEL_DIR").ok();
     let env_fast = std::env::var("PAPERFORGE_FAST_EMBED_DIR").ok();
     let root = default_models_dir();
-    resolve_default_model_dir_with(
-        env_embed.as_deref(),
-        env_fast.as_deref(),
-        root.as_deref(),
-    )
+    resolve_default_model_dir_with(env_embed.as_deref(), env_fast.as_deref(), root.as_deref())
 }
 
 /// Resolve the default `paperforge-embed` provider string for a given `model_dir`.
@@ -647,8 +663,7 @@ pub fn resolve_vault_embed_runtime_config(vault: &Path) -> VaultEmbedRuntimeConf
                 .filter(|s| !s.is_empty())
         });
     let is_keyless_local_http = api_base.as_deref().is_some_and(is_loopback_http_url);
-    let wants_cloud = ptype == "openai_sdk"
-        && (api_base.is_some() || api_key.is_some());
+    let wants_cloud = ptype == "openai_sdk" && (api_base.is_some() || api_key.is_some());
     if !wants_cloud {
         return VaultEmbedRuntimeConfig::default();
     }
@@ -781,12 +796,18 @@ pub fn sync_paperforge_embed_state_after_run(
     if !pf_db.is_file() {
         return Ok(0);
     }
-    let mut conn = rusqlite::Connection::open(&pf_db)
-        .map_err(|e| format!("Failed to open {} for lineage writeback: {e}", pf_db.display()))?;
+    let mut conn = rusqlite::Connection::open(&pf_db).map_err(|e| {
+        format!(
+            "Failed to open {} for lineage writeback: {e}",
+            pf_db.display()
+        )
+    })?;
     let _ = conn.busy_timeout(std::time::Duration::from_millis(5000));
 
     let now_iso: String = conn
-        .query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now')", [], |r| r.get(0))
+        .query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now')", [], |r| {
+            r.get(0)
+        })
         .unwrap_or_default();
 
     let mut updated_lineage = 0usize;
@@ -812,9 +833,9 @@ pub fn sync_paperforge_embed_state_after_run(
                    AND json_extract(value, '$.retrieval_identity') IS NOT NULL
                    AND json_extract(value, '$.retrieval_identity') <> ''",
             ) {
-                if let Ok(rows) = stmt.query_map([], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                }) {
+                if let Ok(rows) =
+                    stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                {
                     for (pid, rid) in rows.flatten() {
                         if embed_snap.doc_ids.contains(&pid) && !rid.trim().is_empty() {
                             manifests.push((pid, rid));
@@ -1025,11 +1046,7 @@ struct WarmEmbedProcess {
 }
 
 impl WarmEmbedProcess {
-    fn spawn(
-        program: &Path,
-        extra_args: &[String],
-        api_key: Option<&str>,
-    ) -> Result<Self, String> {
+    fn spawn(program: &Path, extra_args: &[String], api_key: Option<&str>) -> Result<Self, String> {
         let mut cmd = Command::new(program);
         cmd.args(extra_args)
             .args(["serve", "--stdio"])
@@ -1125,7 +1142,9 @@ impl WarmEmbedProcess {
     }
 
     fn terminate(&mut self) {
-        let _ = self.stdin.write_all(b"{\"id\":\"shutdown\",\"op\":\"shutdown\"}\n");
+        let _ = self
+            .stdin
+            .write_all(b"{\"id\":\"shutdown\",\"op\":\"shutdown\"}\n");
         let _ = self.stdin.flush();
         for _ in 0..10 {
             if matches!(self.child.try_wait(), Ok(Some(_)) | Err(_)) {
@@ -1659,21 +1678,35 @@ impl EmbedBridge {
         let mut papers_meta: HashMap<String, PaperMetaRow> = HashMap::new();
         if has_papers {
             let mut stmt = conn
-                .prepare("SELECT zotero_key, title, year, first_author, journal, domain FROM papers")
+                .prepare(
+                    "SELECT zotero_key, title, year, first_author, journal, domain FROM papers",
+                )
                 .map_err(|e| format!("Failed to prepare papers query: {e}"))?;
             let rows = stmt
                 .query_map([], |r| {
                     Ok((
                         r.get::<_, String>(0).unwrap_or_default(),
                         PaperMetaRow {
-                            title: r.get::<_, Option<String>>(1).unwrap_or(None).unwrap_or_default(),
-                            year: r.get::<_, Option<String>>(2).unwrap_or(None).unwrap_or_default(),
+                            title: r
+                                .get::<_, Option<String>>(1)
+                                .unwrap_or(None)
+                                .unwrap_or_default(),
+                            year: r
+                                .get::<_, Option<String>>(2)
+                                .unwrap_or(None)
+                                .unwrap_or_default(),
                             first_author: r
                                 .get::<_, Option<String>>(3)
                                 .unwrap_or(None)
                                 .unwrap_or_default(),
-                            journal: r.get::<_, Option<String>>(4).unwrap_or(None).unwrap_or_default(),
-                            domain: r.get::<_, Option<String>>(5).unwrap_or(None).unwrap_or_default(),
+                            journal: r
+                                .get::<_, Option<String>>(4)
+                                .unwrap_or(None)
+                                .unwrap_or_default(),
+                            domain: r
+                                .get::<_, Option<String>>(5)
+                                .unwrap_or(None)
+                                .unwrap_or_default(),
                         },
                     ))
                 })
@@ -1753,7 +1786,11 @@ impl EmbedBridge {
                 }
             }
             *indexed_units_ref = indexed_units_ref.saturating_add(count);
-            cb(*indexed_units_ref, total_units.max(*indexed_units_ref), item_id);
+            cb(
+                *indexed_units_ref,
+                total_units.max(*indexed_units_ref),
+                item_id,
+            );
             Ok(())
         };
 
@@ -1884,7 +1921,8 @@ impl EmbedBridge {
                 {
                     continue;
                 }
-                let mut text = if !object_label.trim().is_empty() && !caption_text.trim().is_empty() {
+                let mut text = if !object_label.trim().is_empty() && !caption_text.trim().is_empty()
+                {
                     format!("{}: {}", object_label.trim(), caption_text.trim())
                 } else if !caption_text.trim().is_empty() {
                     caption_text.trim().to_string()
@@ -2136,7 +2174,10 @@ impl EmbedBridge {
             let mut req = Map::new();
             req.insert("db".to_string(), Value::String(embed_db_str.clone()));
             req.insert("units".to_string(), Value::Array(chunk.to_vec()));
-            req.insert("model_dir".to_string(), Value::String(model_dir_str.clone()));
+            req.insert(
+                "model_dir".to_string(),
+                Value::String(model_dir_str.clone()),
+            );
             req.insert(
                 "provider".to_string(),
                 Value::String(embed_provider.to_string()),
@@ -2239,7 +2280,8 @@ pub fn spawn_background_metadata_embed_fail_soft(
         });
     }
     let model_dir_opt = resolve_default_model_dir();
-    if model_dir_opt.is_none() || resolve_default_embed_provider(model_dir_opt.as_deref()).is_none() {
+    if model_dir_opt.is_none() || resolve_default_embed_provider(model_dir_opt.as_deref()).is_none()
+    {
         return json!({
             "skipped": true,
             "reason": "local_model_missing",
@@ -2526,9 +2568,14 @@ for line in sys.stdin:
         let dir = make_temp_dir("dbpath");
         let p = resolve_embed_db_path(&dir);
         assert_eq!(p.file_name().and_then(|s| s.to_str()), Some("embed.db"));
-        assert_ne!(p.file_name().and_then(|s| s.to_str()), Some("paperforge.db"));
+        assert_ne!(
+            p.file_name().and_then(|s| s.to_str()),
+            Some("paperforge.db")
+        );
         assert_eq!(
-            p.parent().and_then(|d| d.file_name()).and_then(|s| s.to_str()),
+            p.parent()
+                .and_then(|d| d.file_name())
+                .and_then(|s| s.to_str()),
             Some("indexes")
         );
         let _ = fs::remove_dir_all(&dir);
@@ -2866,7 +2913,10 @@ for line in sys.stdin:
         assert_eq!(r2["skipped_units"], 2);
         assert_eq!(r2["pending_units"], 0);
         assert_eq!(r2["provider"], "potion");
-        assert!(!log_path.exists(), "should not invoke embed batch when 0 pending");
+        assert!(
+            !log_path.exists(),
+            "should not invoke embed batch when 0 pending"
+        );
 
         // 3. Explicit force_rebuild=true sends ALL indexable units again.
         let r3 = bridge
@@ -2898,7 +2948,10 @@ for line in sys.stdin:
         fs::create_dir_all(&mdir).unwrap();
         assert_eq!(resolve_default_embed_provider(Some(&mdir)), None);
         fs::write(mdir.join("embeddings.fp16.npy"), b"ok").unwrap();
-        assert_eq!(resolve_default_embed_provider(Some(&mdir)), Some("model2vec"));
+        assert_eq!(
+            resolve_default_embed_provider(Some(&mdir)),
+            Some("model2vec")
+        );
 
         let indexes = dir.join(".paperforge").join("indexes");
         fs::create_dir_all(&indexes).unwrap();
@@ -2983,7 +3036,10 @@ for line in sys.stdin:
         assert_eq!(r2["auto_upgraded_from_hash"], false, "r2={r2}");
         assert_eq!(r2["indexed_units"], 0, "r2={r2}");
         assert_eq!(r2["skipped_units"], 1, "r2={r2}");
-        assert!(!seen_provider.exists(), "must not re-invoke embed after upgrade");
+        assert!(
+            !seen_provider.exists(),
+            "must not re-invoke embed after upgrade"
+        );
 
         bridge.shutdown();
         if let Some(v) = old_md {
@@ -3010,7 +3066,10 @@ for line in sys.stdin:
              Journal: Bioactive Materials (2025)\n\
              Abstract: Pulsed electrical stimulation enhances chondrogenesis."
         );
-        assert_eq!(metadata_abstract_unit_id("KEY00001"), "KEY00001:meta_abstract");
+        assert_eq!(
+            metadata_abstract_unit_id("KEY00001"),
+            "KEY00001:meta_abstract"
+        );
         assert!(is_metadata_abstract_unit_id("KEY00001:meta_abstract"));
         assert!(!is_metadata_abstract_unit_id("KEY00001:b0"));
     }
@@ -3195,7 +3254,10 @@ for line in sys.stdin:
         assert_eq!(r2["embedded"], 0, "r2={r2}");
         assert_eq!(r2["reused"], 2, "r2={r2}");
         assert_eq!(r2["skipped_ocr"], 1, "r2={r2}");
-        assert!(!sent_log.exists(), "repeat sync must not re-embed unchanged meta_abstract");
+        assert!(
+            !sent_log.exists(),
+            "repeat sync must not re-embed unchanged meta_abstract"
+        );
 
         // 3. Now OCR completes for P_NEW: add real body_units to paperforge.db and run full OCR embed!
         {
@@ -3215,13 +3277,18 @@ for line in sys.stdin:
         // while P_KEEP:meta_abstract (still awaiting OCR) survives!
         let embed_db = resolve_embed_db_path(&dir);
         let econn = rusqlite::Connection::open(&embed_db).unwrap();
-        let mut stmt = econn.prepare("SELECT unit_id FROM units ORDER BY unit_id").unwrap();
+        let mut stmt = econn
+            .prepare("SELECT unit_id FROM units ORDER BY unit_id")
+            .unwrap();
         let unit_ids: Vec<String> = stmt
             .query_map([], |r| r.get(0))
             .unwrap()
             .flatten()
             .collect();
-        assert!(unit_ids.contains(&"P_NEW:b0".to_string()), "unit_ids={unit_ids:?}");
+        assert!(
+            unit_ids.contains(&"P_NEW:b0".to_string()),
+            "unit_ids={unit_ids:?}"
+        );
         assert!(
             !unit_ids.contains(&"P_NEW:meta_abstract".to_string()),
             "P_NEW:meta_abstract must be replaced when OCR chunks arrive: {unit_ids:?}"

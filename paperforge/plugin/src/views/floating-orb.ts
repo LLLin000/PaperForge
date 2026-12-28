@@ -2811,13 +2811,18 @@ export class PaperForgeFloatingOrb {
       btn.type = "button";
       btn.setAttribute("role", "option");
 
+      const rawTitle = hit.title || this._candidateQueryToken(hit);
+      const cleanTitle = rawTitle
+        .replace(/&lt;/g, "<")
+        .replace(/&gt;/g, ">")
+        .replace(/&amp;/g, "&")
+        .replace(/&quot;/g, '"')
+        .replace(/&#39;/g, "'")
+        .replace(/<\/?[a-z][^>]*>/gi, "")
+        .replace(/\s+/g, " ")
+        .trim();
       const top = this._el(btn, "div", "pf-orb-fetch-cand-top");
-      this._el(
-        top,
-        "span",
-        "pf-orb-fetch-cand-title",
-        hit.title || this._candidateQueryToken(hit)
-      );
+      this._el(top, "span", "pf-orb-fetch-cand-title", cleanTitle);
 
       const availKey = String(hit.availability ?? "").toLowerCase();
       const badgePair = availMap[availKey] ?? (hit.is_oa ? ["OA", "OA"] : null);

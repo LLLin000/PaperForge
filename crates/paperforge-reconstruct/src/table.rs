@@ -634,18 +634,32 @@ impl TranslationLookup {
                     if !nk.is_empty() {
                         out.by_norm_text.insert(nk, tgt.to_string());
                     }
-                }
-                if let Some(bids) = u.get("block_ids").and_then(Value::as_array) {
-                    // Index the unit's first block_id (and full joined key) so multi-block
-                    // stitched paragraphs hit 100% cleanly.
-                    let ids: Vec<&str> = bids.iter().filter_map(Value::as_str).collect();
-                    if let Some(&first) = ids.first() {
-                        out.by_block_id
-                            .entry(first.to_string())
+                    let stripped_src = clean_cached_markup(src);
+                    let nk_clean = normalize_lookup_key(&stripped_src);
+                    if !nk_clean.is_empty() {
+                        out.by_norm_text
+                            .entry(nk_clean)
                             .or_insert_with(|| tgt.to_string());
                     }
+                }
+                if let Some(bids) = u.get("block_ids").and_then(Value::as_array) {
+                    // Index every constituent block_id (qualified + bare) AND full joined key
+                    // so both single-block and multi-block stitched paragraphs hit 100% cleanly.
+                    let ids: Vec<&str> = bids.iter().filter_map(Value::as_str).collect();
                     if ids.len() > 1 {
                         out.by_block_id.insert(ids.join("+"), tgt.to_string());
+                    }
+                    for &id in &ids {
+                        out.by_block_id
+                            .entry(id.to_string())
+                            .or_insert_with(|| tgt.to_string());
+                        if let Some((_, bare)) = id.split_once(':') {
+                            if !bare.is_empty() {
+                                out.by_block_id
+                                    .entry(bare.to_string())
+                                    .or_insert_with(|| tgt.to_string());
+                            }
+                        }
                     }
                 }
             }
@@ -666,12 +680,29 @@ impl TranslationLookup {
                 return Some(clean_cached_markup(hit));
             }
         }
+        let mut parts: Vec<String> = Vec::new();
         for bid in block_ids {
-            if let Some(hit) = self.by_block_id.get(bid) {
-                return Some(clean_cached_markup(hit));
+            let hit = self.by_block_id.get(bid).or_else(|| {
+                bid.split_once(':')
+                    .and_then(|(_, bare)| self.by_block_id.get(bare))
+            });
+            if let Some(raw) = hit {
+                let cleaned = clean_cached_markup(raw);
+                if !cleaned.is_empty() && !parts.iter().any(|p| p == &cleaned) {
+                    parts.push(cleaned);
+                }
             }
         }
-        None
+        if parts.is_empty() {
+            None
+        } else if parts.len() == 1 {
+            parts.into_iter().next()
+        } else {
+            let has_cjk = parts
+                .iter()
+                .any(|p| p.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)));
+            Some(parts.join(if has_cjk { "" } else { " " }))
+        }
     }
 
     /// Merge another cache/translation JSON (e.g. sibling `translation.json`) into this lookup.

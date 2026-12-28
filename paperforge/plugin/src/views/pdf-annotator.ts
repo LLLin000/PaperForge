@@ -1155,6 +1155,7 @@ export class PaperForgePdfView extends ItemView {
         this._suppressSurfaceEmit = false;
       }
     }
+    this._txHide();
     this._scrollEl?.addClass("pf-is-hidden");
     this._sideBySidePaneEl?.addClass("pf-is-hidden");
     this._reconstructHostEl?.removeClass("pf-is-hidden");
@@ -4275,6 +4276,7 @@ export class PaperForgePdfView extends ItemView {
       if (st.status === "done") {
         if (tx.p && !tx.re) {
           const dest = tx.p;
+          this._reconstructReader.unmount();
           this._txHide();
           this._liveTrans.setMode(dest);
           void this._loadLiveTransPdf();

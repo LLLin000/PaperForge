@@ -86,7 +86,7 @@ pub fn resolve_companion_binary_with(
     None
 }
 
-fn resolve_trans_binary() -> Option<PathBuf> {
+pub(crate) fn resolve_trans_binary() -> Option<PathBuf> {
     let env_bin = env::var("PAPERFORGE_TRANS_BIN").ok();
     let cur = env::current_exe().ok();
     let path_env = env::var_os("PATH");
