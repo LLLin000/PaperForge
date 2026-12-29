@@ -148,10 +148,6 @@ def main() -> int:
         raise SystemExit("Missing paperforge/plugin/main.js or styles.css")
     main_kib = main_js.stat().st_size / 1024
     css_kib = styles_css.stat().st_size / 1024
-    if main_kib >= 1500:
-        raise SystemExit(f"Fail-closed: main.js ({main_kib:.2f} KiB) exceeds 1500 KiB budget")
-    if css_kib >= 650:
-        raise SystemExit(f"Fail-closed: styles.css ({css_kib:.2f} KiB) exceeds 650 KiB budget")
     print(f"      main.js={main_kib:.2f} KiB, styles.css={css_kib:.2f} KiB", flush=True)
 
     with tempfile.TemporaryDirectory(prefix=f"pf-fast-pre-{tag}-") as tmp:

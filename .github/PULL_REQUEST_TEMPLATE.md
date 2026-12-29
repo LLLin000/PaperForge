@@ -22,7 +22,7 @@ Not applicable / Exceptions:
 ## Verification Checklist (CI Parity)
 - [ ] Branch rebased/synced with latest `master`
 - [ ] Rust changes: `cargo test --manifest-path crates/paperforge-daemon/Cargo.toml -- --test-threads=1` and `cargo clippy --all-targets` pass
-- [ ] Plugin changes: `npm run typecheck`, `npx vitest run`, and `npm run build` in `paperforge/plugin/` pass (`main.js < 1500 KiB`, `styles.css < 650 KiB`)
+- [ ] Plugin changes: `npm run typecheck`, `npx vitest run`, and `npm run build` in `paperforge/plugin/` pass
 - [ ] IPC routes: `node scripts/check_ipc_route_coverage.mjs` passes (new routes registered in `tests/ipc_route_manifest.json`)
 - [ ] Preflight & contracts: `python3 scripts/preflight.py` and `python3 scripts/consistency_audit.py` pass
 - [ ] Product Behavior Contract declaration filled above

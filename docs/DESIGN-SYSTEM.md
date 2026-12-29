@@ -188,7 +188,7 @@
 
 每次改动 UI、交互、CSS 或状态逻辑，合并前必须全绿通过：
 
-1. **体积极限**：`paperforge/plugin/main.js < 1,500 KB`、`paperforge/plugin/styles.css < 650 KB`。
+1. **构建完整性**：`paperforge/plugin/main.js` 与 `paperforge/plugin/styles.css` 正常产出非空产物（不再设死 `main.js`/`styles.css` 体积上限，优先保证功能与 UX 完整，同时保持无重复死代码）。
 2. **CSS 与组件卫生**：`0 !important`、`0 bare *`、`0 transition: all`、`0` 非三档圆角（`5/7/8/9px`）、`0` 界面 Emoji、`0` 原始日志前缀。
 3. **自动化测试**：Rust Daemon `cargo test` + Plugin `npm run typecheck && npm run build && npm test -- --run` + `check_ipc_route_coverage.mjs` + `verify_obsidian_review.mjs`。
 4. **实机 / 真实浏览器像素验真**：运行 `python3 scripts/dev/run_all_ui_chaos.py`，并在真实 Obsidian / Chromium 中截取 Light + Dark + 窄分栏（`260px` 侧栏 / `540px` Base / `680px` PDF）截图肉眼复核。

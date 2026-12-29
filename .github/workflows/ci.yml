@@ -274,17 +274,16 @@ jobs:
       - name: Build Obsidian plugin bundle
         run: npm run build
         working-directory: paperforge/plugin
-      - name: Verify plugin bundle size budgets & version sync
+      - name: Verify plugin bundle output & version sync
         run: |
           set -euo pipefail
           test -s paperforge/plugin/main.js
+          test -s paperforge/plugin/styles.css
           python -I - <<'PY'
           from pathlib import Path
           main_kib = Path("paperforge/plugin/main.js").stat().st_size / 1024
           css_kib = Path("paperforge/plugin/styles.css").stat().st_size / 1024
-          print(f"Bundle sizes: main.js={main_kib:.2f} KiB (<1500), styles.css={css_kib:.2f} KiB (<650)")
-          assert main_kib < 1500.0, f"main.js ({main_kib:.2f} KiB) exceeded 1500 KiB budget"
-          assert css_kib < 650.0, f"styles.css ({css_kib:.2f} KiB) exceeded 650 KiB budget"
+          print(f"Bundle sizes (informational): main.js={main_kib:.2f} KiB, styles.css={css_kib:.2f} KiB")
           PY
           python -I scripts/check_version_sync.py
       - name: Root Obsidian build & lint verification

@@ -68,7 +68,6 @@ During every design and implementation decision, explicitly weigh **disk storage
 3. **Obsidian Plugin (`paperforge/plugin/`)**:
    - `npm run build && npm run typecheck && npm run gallery && env -u PF_PYTHON -u PAPERFORGE_PYTHON_EXE npm run test && npm run bench`
    - From repo root: `npm run lint:css && npm run lint:obsidian-review`
-   - Keep `main.js < 1,500 KB` and `styles.css < 650 KB`.
 4. **Chromium UI Chaos** (when touching UI/reader/CSS/Base/Settings):
    - `python3 scripts/dev/run_all_ui_chaos.py`
 
