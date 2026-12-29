@@ -107,6 +107,7 @@ The packaged `paperforge/skills/` directory is the source of the PaperForge skil
 | Getting started                  | `docs/getting-started.md`                 |
 | Command docs                     | `docs/COMMANDS.md`                        |
 | User manual                      | `docs/user-manual.md`                     |
-| UI & Base Design                 | `docs/OBSIDIAN-UI-AND-BASE-DESIGN.md`     |
+| UI & UX Design System (SSOT)     | `docs/DESIGN-SYSTEM.md`                   |
+| Component UX Audit Matrix        | `docs/DESIGN-AUDIT-MATRIX.md`             |
 | Install & Update                 | `docs/INSTALL-AND-UPDATE-ARCHITECTURE.md` |
 | Migration guide                  | `docs/MIGRATION-v1.2.md`                  |
