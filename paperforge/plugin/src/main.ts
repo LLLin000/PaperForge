@@ -1951,12 +1951,28 @@ export default class PaperForgePlugin extends Plugin {
             }
           },
         });
+        const ocrData = (
+          result.payload as { data?: Record<string, unknown> } | null
+        )?.data;
+        const payloadKeysRaw =
+          ocrData && typeof ocrData === "object"
+            ? Array.isArray(ocrData.changed_keys)
+              ? ocrData.changed_keys
+              : Array.isArray(ocrData.succeeded)
+                ? ocrData.succeeded
+                : []
+            : [];
+        const payloadKeys = payloadKeysRaw
+          .map((k) => (typeof k === "string" ? k.trim() : ""))
+          .filter(Boolean);
         const embedTargets = result.ok
           ? succeededKeys.length > 0
             ? [...new Set(succeededKeys)]
-            : snapshot.kind === "papers"
-              ? (snapshot.keys ?? [])
-              : []
+            : payloadKeys.length > 0
+              ? [...new Set(payloadKeys)]
+              : snapshot.kind === "papers"
+                ? (snapshot.keys ?? [])
+                : []
           : [];
         if (result.ok) {
           if (embedTargets.length === 0) {
@@ -1999,6 +2015,10 @@ export default class PaperForgePlugin extends Plugin {
         this._refreshSettingTabIfOpen();
         if (embedTargets.length > 0) {
           void this._chainEmbedAfterOcr(embedTargets);
+        } else if (result.ok) {
+          void this.getClient()
+            .daemonTriggerAutoEmbed?.()
+            .catch(() => false);
         }
         const vaultPath = (this.app.vault.adapter as any).basePath as string;
         this._autoSync(vaultPath);

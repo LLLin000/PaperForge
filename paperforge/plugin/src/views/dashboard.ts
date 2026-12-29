@@ -3828,8 +3828,29 @@ export class PaperForgeStatusView extends ItemView {
 
     const applyZoom = (next: number) => {
       zoom = Math.max(0.5, Math.min(3.0, Math.round(next * 100) / 100));
-      img.style.transform = zoom === 1 ? "" : `scale(${zoom})`;
-      img.classList.toggle("is-zoomed", zoom > 1);
+      const zoomedIn = zoom > 1;
+      imgWrap.classList.toggle("is-zoomed", zoomedIn);
+      img.classList.toggle("is-zoomed", zoomedIn);
+      if (zoomedIn) {
+        if (img.naturalWidth > 0) {
+          const baseW = Math.min(
+            img.naturalWidth,
+            Math.max(240, (imgWrap.clientWidth || 800) - 40)
+          );
+          img.style.setProperty("width", `${Math.round(baseW * zoom)}px`);
+          img.style.removeProperty("transform");
+        } else {
+          img.style.removeProperty("width");
+          img.style.setProperty("transform", `scale(${zoom})`);
+        }
+      } else {
+        img.style.removeProperty("width");
+        if (zoom === 1) {
+          img.style.removeProperty("transform");
+        } else {
+          img.style.setProperty("transform", `scale(${zoom})`);
+        }
+      }
       zoomLabel.textContent = `${Math.round(zoom * 100)}%`;
     };
 

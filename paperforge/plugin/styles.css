@@ -27876,7 +27876,7 @@ button.pf-card-status.is-clickable:focus-visible {
   .pf-base-table {
     min-width: 0;
     width: 100%;
-    table-layout: auto;
+    table-layout: fixed;
   }
   .pf-base-table
     col:not(.pf-base-colgroup-check):not(.pf-base-colgroup-title):not(
@@ -27884,6 +27884,16 @@ button.pf-card-status.is-clickable:focus-visible {
     ):not(.pf-base-colgroup-ocr_status) {
     display: none;
     width: 0;
+  }
+  .pf-base-table col.pf-base-colgroup-check {
+    width: 30px;
+  }
+  .pf-base-table col.pf-base-colgroup-title,
+  .pf-base-table col.pf-base-colgroup-file-name {
+    width: auto;
+  }
+  .pf-base-table col.pf-base-colgroup-ocr_status {
+    width: 96px;
   }
   .pf-base-table
     th:not(.pf-base-col-check):not(.pf-base-th-title):not(
@@ -27901,16 +27911,28 @@ button.pf-card-status.is-clickable:focus-visible {
   .pf-base-table td.pf-base-cell-file-name {
     min-width: 0;
     width: auto;
+    max-width: 0;
   }
   .pf-base-table td.pf-base-cell-title,
   .pf-base-table td.pf-base-cell-file-name {
     height: auto;
-    padding: 7px 8px;
+    padding: 7px 6px;
     white-space: normal;
+    overflow: hidden;
+  }
+  .pf-base-table .pf-base-title-cell,
+  .pf-base-table .pf-base-title-row,
+  .pf-base-table .pf-base-title-link,
+  .pf-base-compact-sub {
+    min-width: 0;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .pf-base-compact-sub {
     display: block;
     margin-top: 2px;
+    white-space: nowrap;
   }
   .pf-base-table-wrap {
     overflow-x: hidden;
@@ -29289,4 +29311,10 @@ button.pf-dock-btn:disabled {
     pointer-events: auto;
     flex-wrap: wrap;
   }
+}
+
+/* Canonical global hidden utility — kept at stylesheet tail so component display rules never override .pf-is-hidden */
+.pf-is-hidden.pf-is-hidden.pf-is-hidden.pf-is-hidden,
+[class*="pf-"].pf-is-hidden.pf-is-hidden.pf-is-hidden.pf-is-hidden {
+  display: none;
 }
