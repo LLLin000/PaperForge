@@ -408,6 +408,8 @@ export interface KernelStateDto {
     };
     embed: {
       available: boolean;
+      binary_available?: boolean;
+      model_ready?: boolean;
       running?: boolean;
       program?: string | null;
       model_dir?: string | null;

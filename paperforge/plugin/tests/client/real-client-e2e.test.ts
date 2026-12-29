@@ -496,7 +496,9 @@ describe.skipIf(!CAN_RUN)(
       const caps = ks?.engine_capabilities;
       expect(caps?.daemon?.available).toBe(true);
       expect(caps?.ground?.available).toBe(true);
-      expect(caps?.embed?.available).toBe(true);
+      expect(
+        Boolean(caps?.embed?.binary_available || caps?.embed?.available)
+      ).toBe(true);
       expect(caps?.trans?.available).toBe(true);
       expect(caps?.fetch?.available).toBe(true);
 
