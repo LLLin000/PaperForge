@@ -34,7 +34,12 @@
 
 | Spec ID | 标题 | 类型 | 级别 | 当前状态 | 目标版本 | 文档链接 |
 | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
-| `PF-20261229-fs-ocr-embed-status-convergence` | OCR 解析 → 自动建向量 → 五表面状态单一真源闭环 | `fullstack` | `T3` | `in_progress` | `2.1.14` | [查看文档](PF-20261229-fs-ocr-embed-status-convergence.md) |
-| `PF-20261229-fs-fetch-webvpn-closed-loop` | 文献抓取（Fetch）× 校园网 WebVPN 登录墙、模糊校对与单篇重试闭环 | `fullstack` | `T3` | `in_progress` | `2.1.14` | [查看文档](PF-20261229-fs-fetch-webvpn-closed-loop.md) |
-| `PF-20261229-fe-pdf-reader-translation-viewport` | PDF 原文 / 实时并排翻译 / 重构阅读器视口缩放、工具栏与暗色护图闭环 | `frontend` | `T2` | `in_progress` | `2.1.14` | [查看文档](PF-20261229-fe-pdf-reader-translation-viewport.md) |
-| `PF-20261229-fs-base-organizer-zotero-sync` | PaperForge Hub（Base 表格/卡片）× 项目文件树 × Zotero 只读同步与 PF-INBOX 闭环 | `fullstack` | `T3` | `in_progress` | `2.1.14` | [查看文档](PF-20261229-fs-base-organizer-zotero-sync.md) |
+| `PF-20261229-fs-ocr-embed-status-convergence` | OCR 解析 → 自动建向量 → 五表面状态单一真源闭环 | `fullstack` | `T3` | `verifying` | `2.1.14` | [查看文档](PF-20261229-fs-ocr-embed-status-convergence.md) |
+| `PF-20261229-fs-fetch-webvpn-closed-loop` | 文献抓取（Fetch）× 校园网 WebVPN 登录墙、模糊校对与单篇重试闭环 | `fullstack` | `T3` | `verifying` | `2.1.14` | [查看文档](PF-20261229-fs-fetch-webvpn-closed-loop.md) |
+| `PF-20261229-fe-pdf-reader-translation-viewport` | PDF 原文 / 实时并排翻译 / 重构阅读器视口缩放、工具栏与暗色护图闭环 | `frontend` | `T2` | `verifying` | `2.1.14` | [查看文档](PF-20261229-fe-pdf-reader-translation-viewport.md) |
+| `PF-20261229-fs-base-organizer-zotero-sync` | PaperForge Hub（Base 表格/卡片）× 项目文件树 × Zotero 只读同步与 PF-INBOX 闭环 | `fullstack` | `T3` | `verifying` | `2.1.14` | [查看文档](PF-20261229-fs-base-organizer-zotero-sync.md) |
+| `PF-20261229-fs-settings-onboarding-credentials-runtime` | 设置中心 V2.1（六标签）、首次极速引导、凭据持久化与伴随热更新闭环 | `fullstack` | `T3` | `in_progress` | `2.1.14` | [查看文档](PF-20261229-fs-settings-onboarding-credentials-runtime.md) |
+| `PF-20261229-fs-search-related-evidence-citations` | 混合检索（FTS5 + ONNX）、Spotlight / 关联文献星图、证据对比与引用插入闭环 | `fullstack` | `T3` | `in_progress` | `2.1.14` | [查看文档](PF-20261229-fs-search-related-evidence-citations.md) |
+| `PF-20261229-fs-annotations-living-memory-versions` | 无损 PDF 批注（Sidecar JSONL）、Living Memory Card、研究记录与版本恢复闭环 | `fullstack` | `T3` | `in_progress` | `2.1.14` | [查看文档](PF-20261229-fs-annotations-living-memory-versions.md) |
+| `PF-20261229-fs-vault-upgrade-storage-maintenance` | Vault 升级迁移、孤儿文献清理、存储空间浏览器与诊断维修闭环 | `fullstack` | `T3` | `in_progress` | `2.1.14` | [查看文档](PF-20261229-fs-vault-upgrade-storage-maintenance.md) |
+| `PF-20261229-be-mcp-skills-cli-protocol` | Rust MCP 服务、零依赖 Skills Hub 与 Daemon IPC/CLI 传输协议闭环 | `backend` | `T2` | `in_progress` | `2.1.14` | [查看文档](PF-20261229-be-mcp-skills-cli-protocol.md) |
