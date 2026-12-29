@@ -56,6 +56,7 @@ def build_gates(*, full: bool = False) -> list[GateSpec]:
         GateSpec("no_evidence", (py, "-I", "scripts/check_no_evidence_tracking.py")),
         GateSpec("module_graph", (py, "-I", "scripts/check_module_graph.py", "--check")),
         GateSpec("contracts_lint", (py, "-I", "scripts/contracts_lint.py")),
+        GateSpec("closed_loop", (py, "-I", "scripts/check_closed_loop_hygiene.py")),
         GateSpec("eslint", (npm, "run", "lint")),
         GateSpec("css_lint", (npm, "run", "lint:css")),
         GateSpec("obsidian_review", (npm, "run", "lint:obsidian-review")),

@@ -50,6 +50,11 @@ During every design and implementation decision, explicitly weigh **disk storage
 - Never commit machine-identifying paths or secrets into tracked files (`python3 -I scripts/check_machine_paths.py`, `python3 -I scripts/check_no_evidence_tracking.py`). Always use generic placeholders (`<vault>`, `<workspace>/PaperForge`, `~/.paperforge/`).
 - Follow patch-only default bumps (`X.Y.Z -> X.Y.(Z+1)`) across `PaperForge` and companion repos unless explicitly instructed otherwise.
 
+### 6. Enterprise Closed-Loop Development & Living Spec Gate
+
+- **Tiered Spec-First Gate (`docs/DEVELOPMENT-WORKFLOW.md`)**: Every non-trivial change must be triaged (`T0`–`T3`) before writing production code. `T2` (Frontend / Backend) and `T3` (Fullstack) requirements MUST freeze their Outer Loop in a dedicated living spec under `docs/specs/PF-YYYYMMDD-<slug>.md` using the matching template (`frontend-spec.md`, `backend-spec.md`, or `fullstack-spec.md`); `T1` defects use `hotfix-card.md` (or append a PDCA Revision to the feature's existing spec).
+- **Live Middle/Inner Loop Synchronization**: Update Middle Loop source anchors and Inner Loop verification evidence in the spec during implementation — never treat specs as after-the-fact paperwork. Any bug or v2 iteration on a shipped feature MUST start from its archived spec and complete the 4-step PDCA loop (root-cause fix → horizontal sibling sweep → automated regression test → spec/lint feedback).
+
 ---
 
 ## Execution Rules
@@ -61,6 +66,7 @@ During every design and implementation decision, explicitly weigh **disk storage
    - `python3 -I scripts/check_machine_paths.py`
    - `python3 -I scripts/check_no_evidence_tracking.py`
    - `python3 -I scripts/contracts_lint.py`
+   - `python3 -I scripts/check_closed_loop_hygiene.py`
    - `python3 -I scripts/check_module_graph.py --check`
    - `python3 -I paperforge/skills/paperforge/scripts/pf_deep.py --help`
 2. **Rust Core (`crates/paperforge-daemon` & `crates/paperforge-reconstruct`)**:
@@ -98,6 +104,8 @@ The packaged `paperforge/skills/` directory is the source of the PaperForge skil
 
 | Topic                            | Location                                  |
 | -------------------------------- | ----------------------------------------- |
+| Closed-loop dev workflow (SSOT)  | `docs/DEVELOPMENT-WORKFLOW.md`            |
+| Living specs registry & templates| `docs/specs/README.md`                    |
 | Cloud dev handoff & decision log | `docs/HANDOFF.md`                         |
 | Technical reference (compiled)   | `docs/PAPERFORGE-TECHNICAL-REFERENCE.md`  |
 | Subsystem handbook (14 chapters) | `docs/handbook/`                          |
