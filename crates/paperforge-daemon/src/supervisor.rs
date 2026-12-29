@@ -633,6 +633,18 @@ impl LocalModelSpec {
     }
 }
 
+/// RAII guard that releases a vault's exclusive upgrade/rollback barrier on drop (even on panic).
+pub struct ExclusiveBarrierGuard {
+    daemon: NativeControlDaemon,
+    vault: PathBuf,
+}
+
+impl Drop for ExclusiveBarrierGuard {
+    fn drop(&mut self) {
+        self.daemon.release_exclusive_barrier(&self.vault);
+    }
+}
+
 #[derive(Clone)]
 pub struct NativeControlDaemon {
     inner: Arc<Mutex<InnerState>>,
@@ -1104,8 +1116,42 @@ impl NativeControlDaemon {
                 })
                 .collect()
         };
-        for jid in to_cancel {
-            let _ = self.cancel_job(&jid, 1500, true);
+        let storage_status = self.vault_world.op_status(vault);
+        if storage_status.get("active").and_then(Value::as_bool) == Some(true) {
+            if let Some(op_id) = storage_status
+                .get("op")
+                .and_then(|o| o.get("id").or_else(|| o.get("activity_id")).or_else(|| o.get("job_id")))
+                .and_then(Value::as_str)
+            {
+                let _ = self.vault_world.op_cancel(vault, op_id);
+            }
+        }
+        self.write_heartbeat(vault);
+        if to_cancel.len() <= 1 {
+            for jid in to_cancel {
+                let _ = self.cancel_job(&jid, 1500, true);
+            }
+        } else {
+            let handles: Vec<_> = to_cancel
+                .into_iter()
+                .map(|jid| {
+                    let sup = self.clone();
+                    thread::spawn(move || {
+                        let _ = sup.cancel_job(&jid, 1500, true);
+                    })
+                })
+                .collect();
+            for h in handles {
+                let _ = h.join();
+            }
+        }
+    }
+
+    pub fn acquire_exclusive_barrier_guard(&self, vault: &Path, reason: &str) -> ExclusiveBarrierGuard {
+        self.acquire_exclusive_barrier(vault, reason);
+        ExclusiveBarrierGuard {
+            daemon: self.clone(),
+            vault: vault.to_path_buf(),
         }
     }
 
@@ -2373,11 +2419,15 @@ impl NativeControlDaemon {
         plan_token_digest: Option<String>,
         on_frame: Option<PushSink>,
     ) -> Option<Value> {
+        let emb_st = self.embed_bridge().status(None);
+        let embed_bin_ok = emb_st["data"]["binary_available"]
+            .as_bool()
+            .unwrap_or_else(|| emb_st["data"]["available"].as_bool() == Some(true));
         let route = classify_native_job_route(
             vault,
             kind,
             resolved_argv,
-            self.embed_bridge().status(None)["data"]["available"].as_bool() == Some(true),
+            embed_bin_ok,
             crate::sdk_bridge::resolve_standalone_ocr_rs_bin().is_some(),
         )?;
 
@@ -3085,6 +3135,12 @@ impl NativeControlDaemon {
                 },
             );
 
+            // Persist interrupted pause BEFORE emitting stream.end so any UI or test
+            // reading pause state on stream termination observes the final truth.
+            if final_status == JobStatus::Cancelled && kind_owned == "embed" {
+                sup.mark_auto_embed_interrupted(&vault_owned);
+            }
+
             if let (Some(ref sink), Some(ref sid)) = (&on_frame, &sid_owned) {
                 sink(json!({
                     "event": "stream.end",
@@ -3151,8 +3207,6 @@ impl NativeControlDaemon {
                         sup.maybe_trigger_auto_embed(&vault_owned);
                     }
                 }
-            } else if final_status == JobStatus::Cancelled && kind_owned == "embed" {
-                sup.mark_auto_embed_interrupted(&vault_owned);
             }
 
             // GAP-OCR-02: Converge all succeeded OCR keys into post-OCR embed even when
@@ -3265,6 +3319,8 @@ impl NativeControlDaemon {
         }
         self.emit_push("task.updated", Some(&vault_str), snap);
 
+        let escalate_sup = self.clone();
+        let escalate_jid = resolved_id.clone();
         let escalate = move || {
             let effective_grace_ms = if grace_ms == 0 {
                 3000
@@ -3297,23 +3353,74 @@ impl NativeControlDaemon {
                 }
                 thread::sleep(Duration::from_millis(30));
             }
-            let mut j = job_arc.lock_recover();
-            if is_runtime_job {
-                if supports_graceful_child_cancel {
-                    if let Some(ref rpid) = j.runtime_child_pid {
-                        let p = rpid.load(Ordering::SeqCst);
-                        if p != 0 {
-                            kill_pid_tree(p);
+            let (final_snap, sid_opt, tid_str, vkey_str, vault_path_opt) = {
+                let mut j = job_arc.lock_recover();
+                if is_runtime_job {
+                    if supports_graceful_child_cancel {
+                        if let Some(ref rpid) = j.runtime_child_pid {
+                            let p = rpid.load(Ordering::SeqCst);
+                            if p != 0 {
+                                kill_pid_tree(p);
+                            }
                         }
                     }
+                } else if let Some(ref mut c) = j.child {
+                    kill_process_tree(c);
                 }
-                if !j.status.is_terminal() {
+                let was_terminal = j.status.is_terminal();
+                if !was_terminal {
                     let _ = j.transition(JobStatus::Cancelled);
                     j.finished_at = Some(now_unix_secs());
                     j.exit_code = Some(130);
                 }
-            } else if let Some(ref mut c) = j.child {
-                kill_process_tree(c);
+                (
+                    j.to_json(),
+                    j.stream_id.clone(),
+                    j.trace_id.clone(),
+                    j.vault.clone(),
+                    if j.vault.is_empty() {
+                        None
+                    } else {
+                        Some(PathBuf::from(j.vault.clone()))
+                    },
+                )
+            };
+            // Always remove timed-out job from active_jobs so has_active_jobs() never stays stuck.
+            let removed = {
+                let mut g = escalate_sup.inner.lock_recover();
+                let had = g.active_jobs.remove(&escalate_jid).is_some();
+                if had {
+                    if g.recent_jobs.len() >= MAX_RECENT_JOBS {
+                        g.recent_jobs.pop_front();
+                    }
+                    g.recent_jobs.push_back(final_snap.clone());
+                }
+                had
+            };
+            if removed {
+                let _ = escalate_sup.activity_runtime.finish_external_activity(
+                    &escalate_jid,
+                    crate::activity_runtime::ActivityStatus::Cancelled,
+                    Some("cancelled_after_grace_timeout"),
+                );
+                if let (Some(ref sink), Some(ref sid)) = (
+                    escalate_sup.inner.lock_recover().push_sink.clone(),
+                    &sid_opt,
+                ) {
+                    sink(json!({
+                        "event": "stream.end",
+                        "stream_id": sid,
+                        "job_id": escalate_jid,
+                        "trace_id": tid_str,
+                        "exit_code": 130,
+                        "cancelled": true,
+                        "stderr": "cancelled_after_grace_timeout",
+                    }));
+                }
+                escalate_sup.emit_push("task.updated", Some(&vkey_str), final_snap);
+                if let Some(ref vp) = vault_path_opt {
+                    escalate_sup.write_heartbeat(vp);
+                }
             }
         };
 
@@ -3332,8 +3439,24 @@ impl NativeControlDaemon {
             let g = self.inner.lock_recover();
             g.active_jobs.keys().cloned().collect()
         };
-        for jid in ids {
-            let _ = self.cancel_job(&jid, grace_ms, true);
+        if ids.len() <= 1 {
+            for jid in ids {
+                let _ = self.cancel_job(&jid, grace_ms, true);
+            }
+            return;
+        }
+        // Broadcast cancellation concurrently and wait against a shared grace window.
+        let handles: Vec<_> = ids
+            .into_iter()
+            .map(|jid| {
+                let sup = self.clone();
+                thread::spawn(move || {
+                    let _ = sup.cancel_job(&jid, grace_ms, true);
+                })
+            })
+            .collect();
+        for h in handles {
+            let _ = h.join();
         }
     }
 
@@ -10073,6 +10196,37 @@ for line in sys.stdin:
         assert_eq!(sup.auto_embed_pause_reason(&vault), "interrupted");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn exclusive_barrier_guard_releases_on_drop_and_panic() {
+        let vault = env::temp_dir().join(format!("pf-barrier-raii-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&vault);
+        fs::create_dir_all(&vault).unwrap();
+        let daemon = NativeControlDaemon::new(None, None);
+
+        {
+            let _g = daemon.acquire_exclusive_barrier_guard(&vault, "upgrade_apply");
+            assert_eq!(
+                daemon.has_exclusive_barrier(&vault).as_deref(),
+                Some("upgrade_apply")
+            );
+        }
+        assert!(daemon.has_exclusive_barrier(&vault).is_none());
+
+        let d_panic = daemon.clone();
+        let v_panic = vault.clone();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _g = d_panic.acquire_exclusive_barrier_guard(&v_panic, "upgrade_rollback");
+            assert!(d_panic.has_exclusive_barrier(&v_panic).is_some());
+            panic!("simulated upgrade panic");
+        }));
+        assert!(res.is_err());
+        assert!(
+            daemon.has_exclusive_barrier(&vault).is_none(),
+            "RAII guard must release barrier even on panic"
+        );
+        let _ = fs::remove_dir_all(&vault);
     }
 }
 

@@ -277,7 +277,7 @@ export function mountStorageExplorer(
   const dockTop = transferDock.createDiv({ cls: "pf-storage-progress-top" });
   const dockText = dockTop.createSpan({ cls: "pf-storage-progress-text" });
   const dockCancelBtn = dockTop.createEl("button", {
-    cls: "pf-kit-btn pf-kit-btn--ghost pf-storage-dock-cancel is-hidden",
+    cls: "pf-kit-btn pf-kit-btn--ghost pf-storage-dock-cancel pf-is-hidden",
     text: t("storage_cancel"),
     attr: { type: "button", "data-pf-testid": "storage-op-cancel-btn" },
   });
@@ -325,7 +325,7 @@ export function mountStorageExplorer(
     },
   });
   if (typeof api.storageBrowse !== "function") {
-    browserTabBtn.classList.add("is-hidden");
+    browserTabBtn.classList.add("pf-is-hidden");
   }
 
   const statusLine = root.createEl("p", {
@@ -368,7 +368,7 @@ export function mountStorageExplorer(
       id: "overview" | "browser";
       el: HTMLButtonElement;
     }> = [{ id: "overview", el: overviewTabBtn }];
-    if (!browserTabBtn.classList.contains("is-hidden")) {
+    if (!browserTabBtn.classList.contains("pf-is-hidden")) {
       visibleTabs.push({ id: "browser", el: browserTabBtn });
     }
     if (visibleTabs.length < 2) return;
@@ -533,7 +533,7 @@ export function mountStorageExplorer(
     activeOpJobId = "";
     deps.onActiveOpChange?.(null);
     transferDock.classList.add("is-hidden");
-    dockCancelBtn.classList.add("is-hidden");
+    dockCancelBtn.classList.add("pf-is-hidden");
 
     if (summary.status === "cancelled") {
       new Notice(
@@ -591,6 +591,7 @@ export function mountStorageExplorer(
       return null;
     }
     if (nativeParams && isNativeCapable()) {
+      const canCancel = nativeParams.op !== "db_compact";
       opBusy = true;
       setWriteControlsDisabled(true);
       const startedAt = Date.now();
@@ -600,22 +601,34 @@ export function mountStorageExplorer(
       dockSub.textContent = "";
       dockFill.style.width = `${4}%`;
       dockFill.classList.remove("is-indeterminate");
-      dockCancelBtn.classList.remove("is-hidden");
+      dockCancelBtn.classList.toggle("pf-is-hidden", !canCancel);
       dockCancelBtn.disabled = false;
       dockCancelBtn.textContent = t("storage_cancel");
+      let accepted = false;
       try {
         const res = await api.storageOpStart!(nativeParams);
-        if (typeof res.job_id === "string") {
-          activeOpJobId = res.job_id;
+        const rec = res as Record<string, unknown> | null | undefined;
+        if (!rec || rec.ok === false || typeof rec.job_id !== "string") {
+          const msg = String(
+            rec?.error ??
+              rec?.message ??
+              L("操作未能启动，请重试。", "Operation could not be started.")
+          );
+          new Notice(msg, 6000);
+          return rec ?? null;
         }
-        return res;
-      } catch (err) {
-        opBusy = false;
-        setWriteControlsDisabled(false);
-        activeOpJobId = "";
-        deps.onActiveOpChange?.(null);
-        transferDock.classList.add("is-hidden");
-        throw err;
+        activeOpJobId = rec.job_id;
+        accepted = true;
+        return rec;
+      } finally {
+        if (!accepted) {
+          opBusy = false;
+          setWriteControlsDisabled(false);
+          activeOpJobId = "";
+          deps.onActiveOpChange?.(null);
+          transferDock.classList.add("is-hidden");
+          dockCancelBtn.classList.add("pf-is-hidden");
+        }
       }
     }
 
@@ -625,7 +638,7 @@ export function mountStorageExplorer(
     const t0 = Date.now();
     deps.onActiveOpChange?.({ label, startedAt: t0 });
     transferDock.classList.remove("is-hidden");
-    dockCancelBtn.classList.add("is-hidden");
+    dockCancelBtn.classList.add("pf-is-hidden");
     dockFill.style.width = `${100}%`;
     dockFill.classList.add("is-indeterminate");
     dockSub.textContent = "";
@@ -663,6 +676,7 @@ export function mountStorageExplorer(
     const etaSec = Number(prog.eta_sec ?? 0);
     const curPath = String(prog.current_path ?? "");
     const opName = String(prog.op ?? "");
+    const canCancel = prog.cancellable !== false && opName !== "db_compact";
 
     const opTitles: Record<string, string> = {
       cache_quarantine: L(
@@ -689,7 +703,7 @@ export function mountStorageExplorer(
 
     opBusy = true;
     transferDock.classList.remove("is-hidden");
-    dockCancelBtn.classList.remove("is-hidden");
+    dockCancelBtn.classList.toggle("pf-is-hidden", !canCancel);
     const pct =
       totalBytes > 0
         ? Math.min(100, Math.round((doneBytes / totalBytes) * 100))
@@ -808,8 +822,15 @@ export function mountStorageExplorer(
   const browserListHost = browserCard.createDiv({
     cls: "pf-storage-browser-list",
   });
-  const browserEmptyHost = browserCard.createDiv({ cls: "is-hidden" });
+  const browserEmptyHost = browserCard.createDiv({
+    cls: "pf-storage-browser-empty pf-is-hidden",
+  });
   let browserVList: VirtualList<Record<string, unknown>> | null = null;
+  let browserMaxBytes = 1;
+  const trashDrillVLists = new Map<
+    string,
+    VirtualList<Record<string, unknown>>
+  >();
 
   const updateBatchBar = () => {
     if (selectedBrowsePaths.size === 0) {
@@ -1068,8 +1089,8 @@ export function mountStorageExplorer(
     const totalBytes = Number(browseData?.total_bytes ?? 0);
 
     if (entries.length === 0) {
-      browserListHost.classList.add("is-hidden");
-      browserEmptyHost.classList.remove("is-hidden");
+      browserListHost.classList.add("pf-is-hidden");
+      browserEmptyHost.classList.remove("pf-is-hidden");
       browserEmptyHost.empty();
       renderEmptyState(browserEmptyHost, {
         icon: "folder",
@@ -1081,16 +1102,16 @@ export function mountStorageExplorer(
       return;
     }
 
-    browserEmptyHost.classList.add("is-hidden");
-    browserListHost.classList.remove("is-hidden");
-    const maxBytes = Math.max(1, totalBytes, Number(entries[0]?.bytes ?? 0));
+    browserEmptyHost.classList.add("pf-is-hidden");
+    browserListHost.classList.remove("pf-is-hidden");
+    browserMaxBytes = Math.max(1, totalBytes, Number(entries[0]?.bytes ?? 0));
 
     if (!browserVList) {
       browserListHost.empty();
       browserVList = new VirtualList<Record<string, unknown>>(browserListHost, {
         rowHeight: 54,
         maxHeightPx: 420,
-        renderRow: (row, ent) => renderBrowserRow(row, ent, maxBytes),
+        renderRow: (row, ent) => renderBrowserRow(row, ent, browserMaxBytes),
       });
     }
 
@@ -1120,8 +1141,8 @@ export function mountStorageExplorer(
     browsePath = targetPath;
     if (typeof api.storageBrowse !== "function") return;
     const reqSeq = ++browseReqSeq;
-    browserListHost.classList.add("is-hidden");
-    browserEmptyHost.classList.remove("is-hidden");
+    browserListHost.classList.add("pf-is-hidden");
+    browserEmptyHost.classList.remove("pf-is-hidden");
     browserEmptyHost.empty();
     const loadingEl = browserEmptyHost.createDiv({
       cls: "pf-storage-inline-state",
@@ -1145,8 +1166,8 @@ export function mountStorageExplorer(
       renderBrowserEntries();
     } catch (err) {
       if (destroyed || reqSeq !== browseReqSeq) return;
-      browserListHost.classList.add("is-hidden");
-      browserEmptyHost.classList.remove("is-hidden");
+      browserListHost.classList.add("pf-is-hidden");
+      browserEmptyHost.classList.remove("pf-is-hidden");
       browserEmptyHost.empty();
       const errBox = browserEmptyHost.createDiv({
         cls: "pf-storage-inline-state is-error",
@@ -1490,6 +1511,7 @@ export function mountStorageExplorer(
                   });
                   return;
                 }
+                trashDrillVLists.get(gid)?.destroy?.();
                 const vl = new VirtualList<Record<string, unknown>>(drillHost, {
                   rowHeight: 34,
                   maxHeightPx: 240,
@@ -1510,6 +1532,7 @@ export function mountStorageExplorer(
                     rEl.appendChild(sz);
                   },
                 });
+                trashDrillVLists.set(gid, vl);
                 vl.setRemoteSource(tot, 0, rows, async (offset, limit) => {
                   const p = await api.storageTrashItems!({
                     groupId: gid,
@@ -1782,8 +1805,21 @@ export function mountStorageExplorer(
     currentRep = rep;
     store.applySnapshot(rep);
     root.setAttribute("data-pf-storage-ready", "1");
-    statusLine.classList.add("is-hidden");
-    statusLine.textContent = "";
+    const barrierActive = rep.barrier_active === true;
+    root.setAttribute("data-pf-barrier-active", barrierActive ? "1" : "0");
+    if (barrierActive) {
+      setWriteControlsDisabled(true);
+      statusLine.classList.remove("is-hidden");
+      statusLine.className = "setting-item-description pf-storage-status-line";
+      statusLine.textContent = L(
+        "正在进行库结构迁移，存储维护已暂时锁定为只读。",
+        "Vault migration is in progress; storage maintenance is temporarily read-only."
+      );
+    } else {
+      if (!opBusy) setWriteControlsDisabled(false);
+      statusLine.classList.add("is-hidden");
+      statusLine.textContent = "";
+    }
 
     const totalBytes = Number(rep.total_bytes ?? 0);
     totalBadge.textContent = fmtBytes(totalBytes);
@@ -1888,14 +1924,18 @@ export function mountStorageExplorer(
       const bytes = bucketTotals[b.id];
       const pct = totalBytes > 0 ? (bytes / totalBytes) * 100 : 0;
       if (pct >= 0.4) {
+        const segLabel = `${b.label}: ${fmtBytes(bytes)} (${pct.toFixed(1)}%)`;
         const seg = bar.createDiv({
           cls: `pf-storage-seg ${b.colorClass}`,
           attr: {
-            title: `${b.label}: ${fmtBytes(bytes)} (${pct.toFixed(1)}%)`,
+            role: "button",
+            tabindex: "0",
+            "aria-label": segLabel,
+            title: segLabel,
           },
         });
         seg.style.width = `${pct.toFixed(2)}%`;
-        seg.addEventListener("click", () => {
+        const activateSeg = () => {
           if (typeof api.storageBrowse === "function") {
             browseSafety = b.targetSafety;
             safetyBar
@@ -1908,6 +1948,13 @@ export function mountStorageExplorer(
               });
             switchTab("browser");
             void loadBrowse(b.targetPath);
+          }
+        };
+        seg.addEventListener("click", activateSeg);
+        seg.addEventListener("keydown", (ev: KeyboardEvent) => {
+          if (ev.key === "Enter" || ev.key === " ") {
+            ev.preventDefault();
+            activateSeg();
           }
         });
       }
@@ -2141,10 +2188,14 @@ export function mountStorageExplorer(
 
     // DB Optimize
     const db = (rep.database as Record<string, unknown> | undefined) ?? {};
-    const dbBytes = Number(db.size_bytes ?? 0);
+    const dbBytes = Number(db.size_bytes ?? db.file_bytes ?? 0);
     const dbReclaim = Number(db.reclaimable_bytes ?? 0);
-    const dbPct = Number(db.pct_reclaimable ?? 0);
-    const dbWorthIt = dbReclaim > 10 * 1024 * 1024;
+    const dbPct = Number(
+      db.pct_reclaimable ??
+        db.reclaimable_pct ??
+        (dbBytes > 0 ? (dbReclaim / dbBytes) * 100 : 0)
+    );
+    const dbWorthIt = dbReclaim >= 8 * 1024 * 1024 && dbPct >= 3;
     const dbRow = actionsWrap.createDiv({ cls: "pf-storage-opt-row" });
     const dbInfo = dbRow.createDiv({ cls: "pf-storage-opt-info" });
     dbInfo.createEl("div", {
@@ -2381,7 +2432,7 @@ export function mountStorageExplorer(
       paintRunningProgress(activeOp);
     } else if (!opBusy) {
       transferDock.classList.add("is-hidden");
-      dockCancelBtn.classList.add("is-hidden");
+      dockCancelBtn.classList.add("pf-is-hidden");
     }
 
     if (currentTab === "browser") {
@@ -2461,8 +2512,18 @@ export function mountStorageExplorer(
   if (typeof ws?.on === "function") {
     eventRefs.push(
       ws.on("paperforge:storage-updated", (data) => {
-        if (data && typeof data === "object") {
-          applySnapshot(data as Record<string, unknown>);
+        if (!data || typeof data !== "object") return;
+        const rec = data as Record<string, unknown>;
+        const isFullSnapshot =
+          typeof rec.total_bytes === "number" ||
+          Array.isArray(rec.components) ||
+          (rec.buckets !== null &&
+            typeof rec.buckets === "object" &&
+            !Array.isArray(rec.buckets));
+        if (isFullSnapshot) {
+          applySnapshot(rec);
+        } else {
+          void loadAndRender(true);
         }
       })
     );
@@ -2501,6 +2562,14 @@ export function mountStorageExplorer(
         window.clearTimeout(searchTimer);
         searchTimer = null;
       }
+      if (browserVList) {
+        browserVList.destroy?.();
+        browserVList = null;
+      }
+      for (const vl of trashDrillVLists.values()) {
+        vl.destroy?.();
+      }
+      trashDrillVLists.clear();
       if (typeof ws?.offref === "function") {
         for (const r of eventRefs) ws.offref(r);
       }

@@ -2331,6 +2331,9 @@ pub fn build_memory_db(vault: &Path, keys: Option<&[String]>) -> (i32, Value) {
         Err(err_resp) => return err_resp,
     };
 
+    let (ann_reingested, mem_reingested, rlog_reingested, plog_reingested) =
+        reingest_sidecars_into_db(&conn, vault, &engine, &target_items, effective_full_build);
+
     let key_refs: Vec<&str> = successful_keys.iter().map(String::as_str).collect();
     bump_vault_state_seq(vault, "memory.build", &key_refs);
 
@@ -2343,6 +2346,10 @@ pub fn build_memory_db(vault: &Path, keys: Option<&[String]>) -> (i32, Value) {
         "body_units_built": body_units_indexed,
         "object_units_built": object_units_built,
         "ocr_catalog_indexed": ocr_catalog_indexed,
+        "annotations_reingested": ann_reingested,
+        "memory_facets_reingested": mem_reingested,
+        "reading_log_reingested": rlog_reingested,
+        "project_log_reingested": plog_reingested,
         "schema_version": CURRENT_SCHEMA_VERSION.to_string(),
         "hash_match": true,
         "successful_keys": successful_keys,
@@ -2359,6 +2366,282 @@ pub fn build_memory_db(vault: &Path, keys: Option<&[String]>) -> (i32, Value) {
         }
     }
     (0, pf_ok("memory build", data))
+}
+
+fn reingest_sidecars_into_db(
+    conn: &Connection,
+    vault: &Path,
+    engine: &Path,
+    items: &[Value],
+    full_build: bool,
+) -> (usize, usize, usize, usize) {
+    let mut ann_cnt = 0usize;
+    let mut mem_cnt = 0usize;
+    let mut rlog_cnt = 0usize;
+    let mut plog_cnt = 0usize;
+
+    let has_ann = table_exists(conn, "paper_annotations");
+    let has_mem = table_exists(conn, "paper_memory_cards");
+    let has_mem_hist = table_exists(conn, "paper_memory_history");
+    let has_rlog = table_exists(conn, "reading_log");
+    let has_plog = table_exists(conn, "project_log");
+
+    for entry in items {
+        let key = str_field(entry, "zotero_key");
+        if key.is_empty() {
+            continue;
+        }
+        let paper_root_rel = str_field(entry, "paper_root");
+        let ws_dir = if !paper_root_rel.is_empty() {
+            let p = Path::new(&paper_root_rel);
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                vault.join(paper_root_rel.replace('\\', "/"))
+            }
+        } else {
+            continue;
+        };
+        if !ws_dir.is_dir() {
+            continue;
+        }
+
+        // 1. Re-ingest <ws>/annotations.jsonl
+        if has_ann && ws_dir.join("annotations.jsonl").is_file() {
+            let active = crate::query_ops::replay_active_annotations(&ws_dir, "");
+            if !active.is_empty() {
+                let _ = conn.execute("DELETE FROM paper_annotations WHERE paper_id = ?1", [&key]);
+                for rec in active {
+                    let ann_id = rec.get("ann_id").and_then(Value::as_str).unwrap_or("");
+                    if ann_id.is_empty() {
+                        continue;
+                    }
+                    let rects_json = serde_json::to_string(rec.get("rects").unwrap_or(&json!([])))
+                        .unwrap_or_else(|_| "[]".to_string());
+                    let tags_json = serde_json::to_string(rec.get("tags").unwrap_or(&json!([])))
+                        .unwrap_or_else(|_| "[]".to_string());
+                    let style_json = serde_json::to_string(rec.get("style").unwrap_or(&json!({})))
+                        .unwrap_or_else(|_| "{}".to_string());
+                    if conn
+                        .execute(
+                            "INSERT OR REPLACE INTO paper_annotations (
+                                ann_id, paper_id, page, kind, color, intent, author, lens,
+                                grounding_tier, exact_text, comment, section_path, block_id,
+                                figure_id, rects_json, crop_asset_rel, embed_wikilink,
+                                tags_json, style_json, pdf_sha256, created_at, updated_at
+                            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
+                            params![
+                                ann_id,
+                                key,
+                                rec.get("page").and_then(Value::as_i64).unwrap_or(1),
+                                rec.get("kind").and_then(Value::as_str).unwrap_or("highlight"),
+                                rec.get("color").and_then(Value::as_str).unwrap_or("yellow"),
+                                rec.get("intent").and_then(Value::as_str).unwrap_or("general"),
+                                rec.get("author").and_then(Value::as_str).unwrap_or("user"),
+                                rec.get("lens").and_then(Value::as_str).unwrap_or(""),
+                                rec.get("grounding_tier").and_then(Value::as_str).unwrap_or("manual"),
+                                rec.get("exact_text").and_then(Value::as_str).unwrap_or(""),
+                                rec.get("comment").and_then(Value::as_str).unwrap_or(""),
+                                rec.get("section_path").and_then(Value::as_str).unwrap_or(""),
+                                rec.get("block_id").and_then(Value::as_str).unwrap_or(""),
+                                rec.get("figure_id").and_then(Value::as_str).unwrap_or(""),
+                                rects_json,
+                                rec.get("crop_asset_rel").and_then(Value::as_str).unwrap_or(""),
+                                rec.get("embed_wikilink").and_then(Value::as_str).unwrap_or(""),
+                                tags_json,
+                                style_json,
+                                rec.get("pdf_sha256").and_then(Value::as_str).unwrap_or(""),
+                                rec.get("created_at").and_then(Value::as_str).unwrap_or(""),
+                                rec.get("updated_at").and_then(Value::as_str).unwrap_or(""),
+                            ],
+                        )
+                        .is_ok()
+                    {
+                        ann_cnt += 1;
+                    }
+                }
+            }
+        }
+
+        // 2. Re-ingest <ws>/ai/memory-card.json
+        let card_path = ws_dir.join("ai").join("memory-card.json");
+        if has_mem && card_path.is_file() {
+            if let Ok(bytes) = fs::read(&card_path) {
+                if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+                    let facets: Vec<Value> = match val.get("facets") {
+                        Some(Value::Array(arr)) => arr.clone(),
+                        Some(Value::Object(obj)) => obj.values().cloned().collect(),
+                        _ => Vec::new(),
+                    };
+                    for f in facets {
+                        let slug = f.get("facet").and_then(Value::as_str).unwrap_or("").trim();
+                        let content = f.get("content").and_then(Value::as_str).unwrap_or("").trim();
+                        if slug.is_empty() || content.is_empty() {
+                            continue;
+                        }
+                        let rev = f.get("revision").and_then(Value::as_i64).unwrap_or(1);
+                        let upd = f.get("updated_at").and_then(Value::as_str).unwrap_or("");
+                        if conn
+                            .execute(
+                                "INSERT OR REPLACE INTO paper_memory_cards (zotero_key, facet, content, revision, updated_at) \
+                                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                                params![key, slug, content, rev, upd],
+                            )
+                            .is_ok()
+                        {
+                            mem_cnt += 1;
+                        }
+                    }
+                    if has_mem_hist {
+                        let existing_hist: i64 = conn
+                            .query_row(
+                                "SELECT COUNT(*) FROM paper_memory_history WHERE zotero_key = ?1",
+                                [&key],
+                                |r| r.get(0),
+                            )
+                            .unwrap_or(0);
+                        if existing_hist == 0 {
+                            if let Some(arr) = val.get("history").and_then(Value::as_array) {
+                                for h in arr {
+                                    let slug = h.get("facet").and_then(Value::as_str).unwrap_or("").trim();
+                                    let content = h.get("content").and_then(Value::as_str).unwrap_or("").trim();
+                                    if slug.is_empty() || content.is_empty() {
+                                        continue;
+                                    }
+                                    let rev = h.get("revision").and_then(Value::as_i64).unwrap_or(1);
+                                    let created = h
+                                        .get("created_at")
+                                        .or_else(|| h.get("updated_at"))
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("");
+                                    let _ = conn.execute(
+                                        "INSERT INTO paper_memory_history (zotero_key, facet, content, revision, created_at) \
+                                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                                        params![key, slug, content, rev, created],
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Re-ingest <engine>/logs/reading-log.jsonl and project-log.jsonl on full rebuild
+    if full_build {
+        let rlog_path = engine.join("logs").join("reading-log.jsonl");
+        if has_rlog && rlog_path.is_file() {
+            if let Ok(bytes) = fs::read(&rlog_path) {
+                let raw = String::from_utf8_lossy(&bytes);
+                for line in raw.lines() {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let Ok(rec) = serde_json::from_str::<Value>(trimmed) else {
+                        continue;
+                    };
+                    let id = rec.get("id").and_then(Value::as_str).unwrap_or("");
+                    let pid = rec.get("paper_id").and_then(Value::as_str).unwrap_or("");
+                    if id.is_empty() || pid.is_empty() {
+                        continue;
+                    }
+                    let has_paper = conn
+                        .query_row("SELECT 1 FROM papers WHERE zotero_key = ?1 LIMIT 1", [pid], |_| Ok(()))
+                        .is_ok();
+                    if !has_paper {
+                        continue;
+                    }
+                    let tags_json = serde_json::to_string(rec.get("tags").unwrap_or(&json!([])))
+                        .unwrap_or_else(|_| "[]".to_string());
+                    let verified_int: i64 =
+                        if rec.get("verified").and_then(Value::as_bool).unwrap_or(false) {
+                            1
+                        } else {
+                            0
+                        };
+                    if conn
+                        .execute(
+                            "INSERT OR REPLACE INTO reading_log (
+                                id, paper_id, project, section, excerpt, context, usage, note,
+                                tags_json, created_at, agent, verified
+                            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                            params![
+                                id,
+                                pid,
+                                rec.get("project").and_then(Value::as_str).unwrap_or(""),
+                                rec.get("section").and_then(Value::as_str).unwrap_or(""),
+                                rec.get("excerpt").and_then(Value::as_str).unwrap_or(""),
+                                rec.get("context").and_then(Value::as_str).unwrap_or(""),
+                                rec.get("usage").and_then(Value::as_str).unwrap_or(""),
+                                rec.get("note").and_then(Value::as_str).unwrap_or(""),
+                                tags_json,
+                                rec.get("created_at").and_then(Value::as_str).unwrap_or(""),
+                                rec.get("agent").and_then(Value::as_str).unwrap_or(""),
+                                verified_int,
+                            ],
+                        )
+                        .is_ok()
+                    {
+                        rlog_cnt += 1;
+                    }
+                }
+            }
+        }
+
+        let plog_path = engine.join("logs").join("project-log.jsonl");
+        if has_plog && plog_path.is_file() {
+            if let Ok(bytes) = fs::read(&plog_path) {
+                let raw = String::from_utf8_lossy(&bytes);
+                for line in raw.lines() {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let Ok(rec) = serde_json::from_str::<Value>(trimmed) else {
+                        continue;
+                    };
+                    let id = rec.get("id").and_then(Value::as_str).unwrap_or("");
+                    if id.is_empty() {
+                        continue;
+                    }
+                    let enc = |k: &str| {
+                        serde_json::to_string(rec.get(k).unwrap_or(&json!([])))
+                            .unwrap_or_else(|_| "[]".to_string())
+                    };
+                    if conn
+                        .execute(
+                            "INSERT OR REPLACE INTO project_log (
+                                id, project, date, type, title, decisions_json, detours_json,
+                                reusable_json, todos_json, related_papers_json, tags_json, created_at, agent
+                            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+                            params![
+                                id,
+                                rec.get("project").and_then(Value::as_str).unwrap_or(""),
+                                rec.get("date").and_then(Value::as_str).unwrap_or(""),
+                                rec.get("type").and_then(Value::as_str).unwrap_or(""),
+                                rec.get("title").and_then(Value::as_str).unwrap_or(""),
+                                enc("decisions"),
+                                enc("detours"),
+                                enc("reusable"),
+                                enc("todos"),
+                                enc("related_papers"),
+                                enc("tags"),
+                                rec.get("created_at").and_then(Value::as_str).unwrap_or(""),
+                                rec.get("agent").and_then(Value::as_str).unwrap_or(""),
+                            ],
+                        )
+                        .is_ok()
+                    {
+                        plog_cnt += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    (ann_cnt, mem_cnt, rlog_cnt, plog_cnt)
 }
 
 /// Execute native `memory status` on `vault`.

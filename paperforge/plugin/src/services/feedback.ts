@@ -9,7 +9,7 @@
  *    toasts when an inline surface (e.g., Express onboarding) already owns UI.
  */
 
-import { t } from "../i18n";
+import { getActiveLang, t } from "../i18n";
 
 export interface DaemonNoticePayload {
   notice_id?: string;
@@ -137,6 +137,65 @@ export function formatHumanError(
     lower.includes("paperforge job.stream rpc timed out")
   ) {
     return t("err_human_local_timeout");
+  }
+  const zh = getActiveLang() === "zh";
+  if (
+    lower.includes("lock_timeout") ||
+    lower.includes("lock timeout") ||
+    lower.includes("write.lock") ||
+    lower.includes("write lock") ||
+    lower.includes("acquire lock") ||
+    lower.includes("could not acquire") ||
+    lower.includes("failed to acquire")
+  ) {
+    return zh
+      ? "另一项文献库操作正在进行（写入锁超时），请稍候几秒再试。"
+      : "Another library operation is still writing (lock timeout). Please wait a few seconds and retry.";
+  }
+  if (
+    lower.includes("no version manifest") ||
+    lower.includes("unknown version label") ||
+    lower.includes("version artifact not found") ||
+    lower.includes("version_not_found") ||
+    lower.includes("version_restore_failed") ||
+    lower.includes("no backup found") ||
+    lower.includes("version_conflict")
+  ) {
+    return zh
+      ? "未找到可用的历史版本备份或版本记录已变化，请刷新后重试。"
+      : "Version backup was not found or version metadata changed. Refresh and retry.";
+  }
+  if (
+    lower.includes("memory_revision_conflict") ||
+    lower.includes("revision conflict") ||
+    lower.includes("stale revision")
+  ) {
+    return zh
+      ? "记忆卡已被其他窗口更新，请刷新后再保存。"
+      : "This memory card was updated elsewhere. Refresh before saving again.";
+  }
+  if (
+    lower.includes("no memory backup") ||
+    lower.includes("memory_backup") ||
+    lower.includes("memory_not_found") ||
+    lower.includes("memory_corrupt") ||
+    lower.includes("invalid memory")
+  ) {
+    return zh
+      ? "阅读记忆记录暂时不可用或备份缺失，请刷新后重试。"
+      : "Reading memory data or backup is unavailable. Refresh and retry.";
+  }
+  if (
+    lower.includes("annotation_not_found") ||
+    lower.includes("annotation not found") ||
+    lower.includes("invalid_annotation") ||
+    lower.includes("invalid annotation") ||
+    lower.includes("annotation_conflict") ||
+    lower.includes("annotation_write_failed")
+  ) {
+    return zh
+      ? "批注数据未能保存或目标批注已不存在，请刷新后重试。"
+      : "Annotation could not be saved or no longer exists. Refresh and retry.";
   }
   if (
     lower.includes("os error 10061") ||

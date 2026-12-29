@@ -9,7 +9,7 @@
  *    surface consistent localized messages and deterministic suggested actions.
  */
 
-import { t } from "../i18n";
+import { getActiveLang, t } from "../i18n";
 import { formatHumanError } from "./feedback";
 
 export type UiReactionStage = "save" | "test" | "switch" | "sync" | "general";
@@ -43,6 +43,53 @@ function normalizeCode(code: string | null | undefined): string {
     .toLowerCase();
 }
 
+function canonicalCredentialSubcode(code: string): string | null {
+  const m = /^(auth|keyring|credential|secret)[._](.+)$/.exec(code);
+  if (!m) return null;
+  return m[2].replace(/\./g, "_");
+}
+
+function humanizeCredentialCode(subcode: string): string | null {
+  const zh = getActiveLang() === "zh";
+  switch (subcode) {
+    case "backend_locked":
+    case "locked":
+      return zh
+        ? "系统钥匙串当前已锁定，请解锁后重试。"
+        : "System keyring is locked. Unlock it and retry.";
+    case "permission_denied":
+      return zh
+        ? "系统拒绝访问钥匙串，请在系统权限设置中允许访问后重试。"
+        : "Permission denied accessing the system keyring.";
+    case "backend_unavailable":
+      return zh
+        ? "当前环境无可用的系统密钥库服务。"
+        : "System keyring backend is unavailable in this environment.";
+    case "conflict":
+      return zh
+        ? "密钥槽位已存在值，请确认替换后重试。"
+        : "A credential already exists for this slot.";
+    case "input_required":
+      return zh ? "请输入有效的 API Key。" : "Please enter a valid API key.";
+    case "missing":
+      return zh
+        ? "尚未配置该服务的 API Key。"
+        : "API key is not configured for this service.";
+    case "confirm_required":
+      return zh
+        ? "删除密钥前需要二次确认。"
+        : "Confirmation is required before deleting this credential.";
+    case "invalid_profile":
+      return zh ? "无效的密钥配置名称。" : "Invalid credential profile name.";
+    case "backend_error":
+      return zh
+        ? "系统钥匙串读写异常，请重试。"
+        : "System keyring returned an error. Please retry.";
+    default:
+      return null;
+  }
+}
+
 function stripTestPrefix(msg: string): string {
   return msg
     .replace(
@@ -60,6 +107,7 @@ function stripTestPrefix(msg: string): string {
 export function resolveUiReaction(input: UiReactionInput): UiReactionOutput {
   const code = normalizeCode(input.code);
   const { stage, hasInlineSlot, rawMessage } = input;
+  const credentialSubcode = canonicalCredentialSubcode(code);
 
   let severity: UiReactionSeverity = "error";
   let humanMessage = "";
@@ -83,17 +131,14 @@ export function resolveUiReaction(input: UiReactionInput): UiReactionOutput {
       id: "runtime.install_optional",
       labelKey: "setup_btn_install_engine",
     };
-  } else if (
-    code.startsWith("auth.") ||
-    code.startsWith("keyring.") ||
-    code.startsWith("credential.") ||
-    code.startsWith("secret.")
-  ) {
+  } else if (credentialSubcode !== null) {
     severity = "error";
-    const reason =
-      typeof rawMessage === "string" && rawMessage.trim()
-        ? stripTestPrefix(formatHumanError(rawMessage))
-        : stripTestPrefix(formatHumanError(code));
+    const rawTrimmed = typeof rawMessage === "string" ? rawMessage.trim() : "";
+    const rawMatchesCode = !rawTrimmed || normalizeCode(rawTrimmed) === code;
+    const mapped = humanizeCredentialCode(credentialSubcode);
+    const reason = rawMatchesCode
+      ? (mapped ?? stripTestPrefix(formatHumanError(code)))
+      : stripTestPrefix(formatHumanError(rawTrimmed));
     humanMessage = t("err_secret_save_failed").replace("{reason}", reason);
   } else if (code === "vault_upgrade_barrier_active") {
     severity = "warning";

@@ -580,11 +580,7 @@ export function classifyFetchOutcome(
   }
   const fetchObj = res.fetch ?? {};
   const rawStatus = String(
-    fetchObj.status ??
-      fetchObj.outcome ??
-      fetchObj.code ??
-      res.error_code ??
-      ""
+    fetchObj.status ?? fetchObj.outcome ?? fetchObj.code ?? res.error_code ?? ""
   )
     .trim()
     .toUpperCase();
@@ -682,10 +678,7 @@ export function classifyFetchOutcome(
     };
   }
 
-  if (
-    rawStatus === "VALIDATION_ERROR" ||
-    rawStatus === "FETCH_SPAWN_FAILED"
-  ) {
+  if (rawStatus === "VALIDATION_ERROR" || rawStatus === "FETCH_SPAWN_FAILED") {
     return {
       stage: "failed",
       source: failSource,
@@ -1053,6 +1046,7 @@ export class PaperForgeFloatingOrb {
   private _morphItems: OrbSearchItem[] = [];
   private _morphSelectedIdx = 0;
   private _morphReqSeq = 0;
+  private _morphComposing = false;
   private _searchHayCache = new WeakMap<OrbSearchItem, string>();
   private _lastHaloSig = "";
   private _onMorphCaptureKeyDown: ((ev: KeyboardEvent) => void) | null = null;
@@ -1066,6 +1060,7 @@ export class PaperForgeFloatingOrb {
   private _citeItems: OrbSearchItem[] = [];
   private _citeSelectedIdx = 0;
   private _citeReqSeq = 0;
+  private _citeComposing = false;
   private _copyFeedbackTimers: ReturnType<typeof setTimeout>[] = [];
 
   private _onDocKeyDown: (ev: KeyboardEvent) => void;
@@ -2950,8 +2945,11 @@ export class PaperForgeFloatingOrb {
     if (!entries.length) return;
 
     const targetZoteroKey =
-      (opts?.targetZoteroKey || this._fetchPendingTargetZoteroKey || "").trim() ||
-      undefined;
+      (
+        opts?.targetZoteroKey ||
+        this._fetchPendingTargetZoteroKey ||
+        ""
+      ).trim() || undefined;
     this._fetchPendingTargetZoteroKey = null;
 
     const client = this._opts.getClient?.();
@@ -3285,7 +3283,10 @@ export class PaperForgeFloatingOrb {
         ev.stopPropagation();
         this._fetchCancelled = true;
         const cancelledSet = new Set<OrbFetchQueueItem>();
-        for (const it of [...this._fetchQueue, ...this._activeFetchBatchItems]) {
+        for (const it of [
+          ...this._fetchQueue,
+          ...this._activeFetchBatchItems,
+        ]) {
           if (it.stage === "searching" && !cancelledSet.has(it)) {
             cancelledSet.add(it);
             it.stage = "failed";
@@ -3579,8 +3580,8 @@ export class PaperForgeFloatingOrb {
       if (assignedFolder) {
         const isOffline = Boolean(
           item.localPdfPath &&
-            item.statusText &&
-            /离线|offline/i.test(item.statusText)
+          item.statusText &&
+          /离线|offline/i.test(item.statusText)
         );
         const nextText = isOffline
           ? zh
@@ -3638,7 +3639,9 @@ export class PaperForgeFloatingOrb {
 
     const classified = classifyFetchOutcome(
       res,
-      item.targetZoteroKey ? { targetZoteroKey: item.targetZoteroKey } : undefined
+      item.targetZoteroKey
+        ? { targetZoteroKey: item.targetZoteroKey }
+        : undefined
     );
     item.stage = classified.stage;
     item.source = classified.source;
@@ -4210,7 +4213,8 @@ export class PaperForgeFloatingOrb {
   handleMorphKey(ev: KeyboardEvent): boolean {
     if (this._handledMorphKeyEvents.has(ev)) return true;
     if (!this._isMorphSearch || this._destroyed) return false;
-    if (ev.isComposing || ev.keyCode === 229) return false;
+    if (this._morphComposing || ev.isComposing || ev.keyCode === 229)
+      return false;
     const target = ev.target as Node | null;
     const inMorph =
       this._doc.activeElement === this._morphInputEl ||
@@ -4444,7 +4448,7 @@ export class PaperForgeFloatingOrb {
       this.closeMorphSearch({ restoreFocus: true });
     });
 
-    input.addEventListener("input", () => {
+    const dispatchMorphInput = () => {
       if (this._searchTimer) clearTimeout(this._searchTimer);
       const q = input.value.trim();
       clearBtn.classList.toggle("pf-is-hidden", !input.value);
@@ -4466,6 +4470,24 @@ export class PaperForgeFloatingOrb {
         () => void this._runMorphSearch(q),
         debounceMs
       );
+    };
+    input.addEventListener("compositionstart", () => {
+      this._morphComposing = true;
+      if (this._searchTimer) {
+        clearTimeout(this._searchTimer);
+        this._searchTimer = null;
+      }
+    });
+    input.addEventListener("compositionend", () => {
+      this._morphComposing = false;
+      dispatchMorphInput();
+    });
+    input.addEventListener("compositioncancel", () => {
+      this._morphComposing = false;
+    });
+    input.addEventListener("input", (ev) => {
+      if (this._morphComposing || (ev as InputEvent)?.isComposing) return;
+      dispatchMorphInput();
     });
 
     const results = this._el(
@@ -4578,10 +4600,16 @@ export class PaperForgeFloatingOrb {
         res = null;
       }
       if (this._destroyed || reqId !== this._morphReqSeq) return;
-      if (rpcErr !== null) {
+      const structErr =
+        res &&
+        typeof res === "object" &&
+        (res as unknown as { ok?: boolean }).ok === false
+          ? res
+          : null;
+      if (rpcErr !== null || structErr !== null) {
         if (this._morphLatencyEl) this._morphLatencyEl.textContent = "";
         this._renderMorphResults([], cleanQuery, true, {
-          errorMessage: formatHumanError(rpcErr),
+          errorMessage: formatHumanError(rpcErr ?? structErr),
           onRetry: () => void this._runMorphSearch(query),
         });
         return;
@@ -4595,6 +4623,16 @@ export class PaperForgeFloatingOrb {
           this._morphLatencyEl.textContent = "";
         }
       }
+      const deepEffMode = String(
+        res?.mode_effective ?? res?.mode ?? ""
+      ).toLowerCase();
+      const deepFallback = Boolean(
+        res?.fallback ||
+        deepEffMode === "fts_fallback" ||
+        deepEffMode === "bm25" ||
+        deepEffMode === "fts_only" ||
+        deepEffMode === "bm25_metadata_fallback"
+      );
       const deepHits: NativeEmbedHitDto[] = res?.hits ?? [];
       const byKey = new Map(
         (this._opts.getSearchItems?.() ?? []).map((it) => [it.key, it])
@@ -4602,7 +4640,9 @@ export class PaperForgeFloatingOrb {
       const mappedDeep: OrbSearchItem[] = deepHits.map((hit) =>
         this._mapEmbedHitToSearchItem(hit, byKey)
       );
-      this._renderMorphResults(mappedDeep, cleanQuery, true);
+      this._renderMorphResults(mappedDeep, cleanQuery, true, {
+        isFallback: deepFallback,
+      });
       return;
     }
 
@@ -4623,15 +4663,39 @@ export class PaperForgeFloatingOrb {
 
     let res: Awaited<ReturnType<PaperForgeClient["nativeEmbedSearch"]>> | null =
       null;
+    let libErr: unknown = null;
     try {
       res = await client.nativeEmbedSearch(query, {
         mode: "hybrid",
         limit: 8,
       });
-    } catch {
+    } catch (err: unknown) {
+      libErr = err;
       res = null;
     }
     if (this._destroyed || reqId !== this._morphReqSeq) return;
+
+    const libStructErr =
+      res &&
+      typeof res === "object" &&
+      (res as unknown as { ok?: boolean }).ok === false
+        ? res
+        : null;
+    if (libErr !== null || libStructErr !== null) {
+      if (!localItems.length) {
+        this._renderMorphResults([], query, false, {
+          errorMessage: formatHumanError(libErr ?? libStructErr),
+          onRetry: () => void this._runMorphSearch(query),
+        });
+      } else {
+        this._morphFooterHint(
+          this._isZh()
+            ? "语义检索暂不可用，当前显示本地匹配"
+            : "Semantic search unavailable — showing local matches"
+        );
+      }
+      return;
+    }
 
     if (this._morphLatencyEl) {
       if (res && typeof res.duration_ms === "number") {
@@ -4643,9 +4707,20 @@ export class PaperForgeFloatingOrb {
       }
     }
 
+    const effMode = String(
+      res?.mode_effective ?? res?.mode ?? ""
+    ).toLowerCase();
+    const isFallback = Boolean(
+      res?.fallback ||
+      effMode === "fts_fallback" ||
+      effMode === "bm25" ||
+      effMode === "fts_only" ||
+      effMode === "bm25_metadata_fallback"
+    );
+
     const hits: NativeEmbedHitDto[] = res?.hits ?? [];
     if (!hits.length) {
-      this._renderMorphResults(localItems, query, false);
+      this._renderMorphResults(localItems, query, false, { isFallback });
       return;
     }
 
@@ -4655,7 +4730,20 @@ export class PaperForgeFloatingOrb {
     const mapped: OrbSearchItem[] = hits.map((hit) =>
       this._mapEmbedHitToSearchItem(hit, byKey)
     );
-    this._renderMorphResults(mapped, query, false);
+    // Keep exact/strong local title matches pinned ahead of async chunk hits, deduped by key.
+    const qLower = query.toLowerCase();
+    const exactLocal = localItems.filter((it) =>
+      it.title.toLowerCase().includes(qLower)
+    );
+    const merged: OrbSearchItem[] = [];
+    const seenKeys = new Set<string>();
+    for (const it of [...exactLocal, ...mapped, ...localItems]) {
+      if (seenKeys.has(it.key)) continue;
+      seenKeys.add(it.key);
+      merged.push(it);
+      if (merged.length >= 10) break;
+    }
+    this._renderMorphResults(merged, query, false, { isFallback });
   }
 
   private _mapEmbedHitToSearchItem(
@@ -4708,7 +4796,7 @@ export class PaperForgeFloatingOrb {
     items: OrbSearchItem[],
     query: string,
     isDeep = false,
-    opts?: { errorMessage?: string; onRetry?: () => void }
+    opts?: { errorMessage?: string; onRetry?: () => void; isFallback?: boolean }
   ): void {
     const resultsEl = this._morphResultsEl;
     if (!resultsEl) return;
@@ -4816,7 +4904,19 @@ export class PaperForgeFloatingOrb {
     }
 
     this._morphFooterEl = this._el(resultsEl, "div", "pf-orb-morph-footer");
-    this._morphFooterHint();
+    if (opts?.isFallback) {
+      this._morphFooterHint(
+        zh
+          ? "关键词检索（未启用语义）· ↵ 笔记 · Ctrl↵ PDF · Esc"
+          : "Keyword search (semantic off) · ↵ Note · Ctrl↵ PDF · Esc"
+      );
+      this._morphFooterEl.setAttribute(
+        "data-pf-testid",
+        "floating-orb-morph-fallback"
+      );
+    } else {
+      this._morphFooterHint();
+    }
   }
 
   private _syncMorphSelection(): void {
@@ -5596,12 +5696,33 @@ export class PaperForgeFloatingOrb {
   private async _activateCitationItem(item: OrbSearchItem): Promise<void> {
     const bridge = this._opts.getToolboxBridge?.();
     if (!bridge?.insertCitation) return;
+    const zh = this._isZh();
     try {
-      await bridge.insertCitation(item, this._citeFormat);
+      const ok = await bridge.insertCitation(item, this._citeFormat);
+      if (ok === false) {
+        if (this._destroyed || !this._citeResultsEl) return;
+        this._citeResultsEl
+          .querySelector("[data-pf-testid='orb-cite-error']")
+          ?.remove();
+        const errEl = this._el(
+          this._citeResultsEl,
+          "div",
+          "pf-orb-morph-error",
+          zh
+            ? "未能插入或复制引用，请打开编辑中的笔记后重试"
+            : "Could not insert or copy citation — open a note editor and retry",
+          "orb-cite-error"
+        );
+        errEl.setAttribute("role", "alert");
+        return;
+      }
       this.closePopover();
       this.closeMenu();
     } catch (err: unknown) {
       if (this._destroyed || !this._citeResultsEl) return;
+      this._citeResultsEl
+        .querySelector("[data-pf-testid='orb-cite-error']")
+        ?.remove();
       const errEl = this._el(
         this._citeResultsEl,
         "div",
@@ -5690,13 +5811,31 @@ export class PaperForgeFloatingOrb {
     this._citeItems = [];
     this._citeSelectedIdx = 0;
 
-    input.addEventListener("input", () => {
+    const dispatchCiteInput = () => {
       if (this._citeTimer) clearTimeout(this._citeTimer);
       const q = input.value.trim();
       this._citeTimer = setTimeout(() => void this._runCitationSearch(q), 50);
+    };
+    input.addEventListener("compositionstart", () => {
+      this._citeComposing = true;
+      if (this._citeTimer) {
+        clearTimeout(this._citeTimer);
+        this._citeTimer = null;
+      }
+    });
+    input.addEventListener("compositionend", () => {
+      this._citeComposing = false;
+      dispatchCiteInput();
+    });
+    input.addEventListener("compositioncancel", () => {
+      this._citeComposing = false;
+    });
+    input.addEventListener("input", (ev) => {
+      if (this._citeComposing || (ev as InputEvent)?.isComposing) return;
+      dispatchCiteInput();
     });
     input.addEventListener("keydown", (ev) => {
-      if (ev.isComposing || ev.keyCode === 229) return;
+      if (this._citeComposing || ev.isComposing || ev.keyCode === 229) return;
       if (!this._citeItems.length) return;
       if (ev.key === "ArrowDown") {
         ev.preventDefault();
@@ -5715,6 +5854,11 @@ export class PaperForgeFloatingOrb {
         if (chosen) void this._activateCitationItem(chosen);
       }
     });
+    try {
+      input.focus();
+    } catch {
+      // Ignore in non-focusable headless DOM
+    }
     void this._runCitationSearch("");
   }
 

@@ -65,6 +65,10 @@ export interface MigrationDeps {
     kind: "ocr" | "embedding",
     value: string
   ) => Promise<boolean>;
+  /** Optional `auth status` readback verifier invoked after writeCredential
+   * succeeds and BEFORE clearing the legacy SecretStorage value. When
+   * provided and it returns false or throws, the legacy value is preserved. */
+  verifyCredential?: (kind: "ocr" | "embedding") => Promise<boolean>;
 }
 
 export interface LegacyMigrationResult {
@@ -106,8 +110,10 @@ export async function legacyEmbeddingSecretIds(
  * #173 corrective: one-time migration of a legacy Obsidian SecretStorage
  * value into the Python credential authority.  Explicit user action only —
  * runtime never reads SecretStorage.  Reads once → `auth set --stdin` →
- * verified via `auth status` → old value cleared (empty set is the Obsidian
- * deletion primitive; when unsupported the warning carries manual steps).
+ * verified via `auth status` (when `verifyCredential` supplied) → old value
+ * cleared (empty set is the Obsidian deletion primitive; when unsupported
+ * the warning carries manual steps). Checks all legacy candidate IDs so
+ * duplicate stale entries are cleared safely or reported explicitly.
  */
 export async function migrateLegacySecret(
   kind: "ocr" | "embedding",
@@ -128,9 +134,34 @@ export async function migrateLegacySecret(
           embeddingProfile?.model ?? ""
         )
       : [LEGACY_OCR_SECRET_ID];
+
+  const migrated: string[] = [];
+  const warnings: string[] = [];
+  let migratedValue: string | null = null;
+
   for (const id of ids) {
     const value = await ss.getSecret(id);
     if (!value) continue;
+
+    // A primary legacy ID already migrated and verified in this pass:
+    // - If a secondary ID holds the exact same secret, clear it cleanly.
+    // - If a secondary ID holds a different value, preserve it and warn
+    //   instead of silently overwriting or discarding user credentials.
+    if (migratedValue !== null) {
+      if (value === migratedValue) {
+        try {
+          await ss.setSecret(id, "");
+          migrated.push(id);
+        } catch {
+          migrated.push(id);
+          warnings.push(t("migrate_secret_clear_warn"));
+        }
+      } else {
+        warnings.push(t("migrate_secret_already_exists"));
+      }
+      continue;
+    }
+
     // The capability's contract is true-or-throw (PaperForgeClient
     // semantics); the migration workflow normalizes a rejection into a
     // host-level result — never lets it escape (e.g. the canonical keyring
@@ -150,42 +181,58 @@ export async function migrateLegacySecret(
       if (
         errLower.includes("already exists") ||
         errLower.includes("credential.conflict") ||
+        errLower.includes("credential_conflict") ||
         errLower.includes("conflict")
       ) {
-        return {
-          migrated: [],
-          warnings: [t("migrate_secret_already_exists")],
-        };
+        warnings.push(t("migrate_secret_already_exists"));
+        return { migrated, warnings };
       }
       if (
         errLower.includes("no_python") ||
         errLower.includes("runtime not installed") ||
         errLower.includes("daemon shut down")
       ) {
-        return {
-          migrated: [],
-          warnings: [t("migrate_secret_engine_not_ready")],
-        };
+        warnings.push(t("migrate_secret_engine_not_ready"));
+        return { migrated, warnings };
       }
       const detail = writeErr
         ? formatHumanError(writeErr)
         : t("err_human_generic");
-      return {
-        migrated: [],
-        warnings: [
-          t("migrate_secret_write_failed").replace("{detail}", detail),
-        ],
-      };
+      warnings.push(
+        t("migrate_secret_write_failed").replace("{detail}", detail)
+      );
+      return { migrated, warnings };
     }
+
+    // Readback verification before deleting the legacy SecretStorage value.
+    if (typeof deps.verifyCredential === "function") {
+      let verified = false;
+      let verifyErr: unknown = null;
+      try {
+        verified = await deps.verifyCredential(kind);
+      } catch (err: unknown) {
+        verified = false;
+        verifyErr = err;
+      }
+      if (!verified) {
+        const detail = verifyErr
+          ? formatHumanError(verifyErr)
+          : "auth status readback did not confirm credential";
+        warnings.push(
+          t("migrate_secret_write_failed").replace("{detail}", detail)
+        );
+        return { migrated, warnings };
+      }
+    }
+
+    migratedValue = value;
     try {
       await ss.setSecret(id, "");
+      migrated.push(id);
     } catch {
-      return {
-        migrated: [id],
-        warnings: [t("migrate_secret_clear_warn")],
-      };
+      migrated.push(id);
+      warnings.push(t("migrate_secret_clear_warn"));
     }
-    return { migrated: [id], warnings: [] };
   }
-  return { migrated: [], warnings: [] };
+  return { migrated, warnings };
 }

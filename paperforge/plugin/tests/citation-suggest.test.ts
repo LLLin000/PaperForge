@@ -12,7 +12,9 @@ vi.mock("obsidian", () => ({
     context: unknown = null;
     limit = 15;
     scope: { calls: unknown[][]; register: (...args: unknown[]) => void };
-    suggestions: { useSelectedItem: (...args: unknown[]) => boolean | undefined };
+    suggestions: {
+      useSelectedItem: (...args: unknown[]) => boolean | undefined;
+    };
     close: () => void;
     constructor(public app: unknown) {
       const self = this;
@@ -49,6 +51,7 @@ vi.mock("obsidian", () => ({
 
 import {
   PaperForgeCitationSuggest,
+  CITATION_EMPTY_KEY,
   CITATION_LOADING_KEY,
   citationLoadingRow,
 } from "../src/views/citation-suggest";
@@ -238,9 +241,9 @@ describe("PaperForgeCitationSuggest.getSuggestions", () => {
     const bare = new PaperForgeCitationSuggest(app, {
       getBaseSnapshotCache: () => null,
     });
-    await expect(bare.getSuggestions({ query: "x" } as never)).resolves.toEqual(
-      []
-    );
+    const bareOut = await bare.getSuggestions({ query: "x" } as never);
+    expect(bareOut).toHaveLength(1);
+    expect(bareOut[0].zotero_key).toBe(CITATION_EMPTY_KEY);
   });
 });
 
@@ -451,7 +454,8 @@ describe("PaperForgeCitationSuggest IME guard (CITE-009)", () => {
   it("onTrigger returns null while composing, resumes after compositionend", () => {
     const handlers: { [k: string]: () => void } = {};
     const host: CitationSuggestHost = {
-      getBaseSnapshotCache: () => ({ seq: 1, updated_at: "", rows: {} }) as never,
+      getBaseSnapshotCache: () =>
+        ({ seq: 1, updated_at: "", rows: {} }) as never,
       registerDomEvent: (_el, type, cb) => {
         handlers[type] = cb;
       },
@@ -497,7 +501,7 @@ describe("PaperForgeCitationSuggest selectSuggestion close and cursor", () => {
     expect(editor.replaceRange).toHaveBeenCalledWith(
       "[@lin2025cartilage]",
       start,
-      end,
+      end
     );
     expect(editor.setCursor).toHaveBeenCalledWith({
       line: 0,

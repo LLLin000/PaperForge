@@ -82,6 +82,7 @@ await esbuild.build({
   define: {
     "process.env.PF_MIN_ENGINE_VERSION": JSON.stringify(minEngineVersion),
     "process.env.PF_INCLUDE_GALLERY": JSON.stringify(prod ? "0" : "1"),
+    "process.env.PF_ENABLE_LEGACY_MIGRATION": JSON.stringify("1"),
   },
   external: [
     "obsidian",

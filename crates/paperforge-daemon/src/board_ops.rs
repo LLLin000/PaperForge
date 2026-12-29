@@ -4187,8 +4187,299 @@ fn filter_valid_retrieval_hits(
     out
 }
 
+fn build_rust_object_match_json(
+    unit_id: String,
+    paper_id: String,
+    section_path: String,
+    object_kind: String,
+    object_label: String,
+    caption_text: String,
+    nearby_body_text: String,
+    page_span: Value,
+    block_span: Value,
+    title: String,
+    citation_key: String,
+    domain: String,
+    score: f64,
+    source: &str,
+) -> Value {
+    let first_page = page_span
+        .as_array()
+        .and_then(|arr| arr.first())
+        .and_then(Value::as_i64)
+        .filter(|p| *p >= 1);
+    let (anchor_status, grounding_status, localization_tier) = if let Some(p) = first_page {
+        (
+            json!({
+                "status": "page_only",
+                "page": p,
+                "rects": [],
+                "grounding_tier": "page",
+                "anchor_id": "",
+                "confidence": 0.6,
+            }),
+            "page_only",
+            "L2_page",
+        )
+    } else if !section_path.trim().is_empty() {
+        (
+            json!({
+                "status": "unresolved",
+                "page": Value::Null,
+                "rects": [],
+                "grounding_tier": "unresolved",
+                "anchor_id": "",
+                "confidence": 0.0,
+            }),
+            "section_only",
+            "L1_section",
+        )
+    } else {
+        (
+            json!({
+                "status": "unresolved",
+                "page": Value::Null,
+                "rects": [],
+                "grounding_tier": "unresolved",
+                "anchor_id": "",
+                "confidence": 0.0,
+            }),
+            "unresolved",
+            "L0_unresolved",
+        )
+    };
+    let structure_status = if !section_path.trim().is_empty() {
+        "resolved"
+    } else {
+        "sectionless"
+    };
+    let rounded = (score * 10000.0).round() / 10000.0;
+    let display_text = if !caption_text.trim().is_empty() {
+        caption_text.clone()
+    } else {
+        nearby_body_text
+    };
+    json!({
+        "unit_id": unit_id,
+        "paper_id": paper_id,
+        "zotero_key": paper_id,
+        "evidence_type": "object",
+        "object_kind": object_kind,
+        "object_label": object_label,
+        "caption_text": caption_text,
+        "section_path": section_path,
+        "text": display_text,
+        "page_span": page_span,
+        "source_block_ids": block_span,
+        "pdf_anchor": anchor_status,
+        "status": {
+            "structure_status": structure_status,
+            "asset_status": "ready",
+            "grounding_status": grounding_status,
+            "localization_tier": localization_tier,
+            "quality_hints": [],
+        },
+        "title": title,
+        "citation_key": citation_key,
+        "domain": domain,
+        "score": rounded,
+        "bm25_score": rounded,
+        "vec_score": 0.0,
+        "source": source,
+    })
+}
+
+fn run_object_fts_query(
+    conn: &Connection,
+    fts_expr: &str,
+    paper_id: Option<&str>,
+    domain: Option<&str>,
+    org_folder_ids: Option<&[String]>,
+    limit: usize,
+) -> Option<Vec<Value>> {
+    if !table_exists(conn, "object_units") || !table_exists(conn, "object_units_fts") {
+        return None;
+    }
+    if let Some(fids) = org_folder_ids {
+        if fids.is_empty() {
+            return Some(Vec::new());
+        }
+    }
+    let mut sql = String::from(
+        "SELECT o.unit_id, o.paper_id, o.section_path, o.object_kind, o.object_label, \
+         o.caption_text, COALESCE(o.nearby_body_text,''), o.page_span_json, o.block_span_json, \
+         COALESCE(p.title,''), COALESCE(p.citation_key,''), COALESCE(p.domain,''), \
+         (-bm25(object_units_fts)) AS score \
+         FROM object_units_fts f \
+         JOIN object_units o ON o.rowid = f.rowid \
+         LEFT JOIN papers p ON p.zotero_key = o.paper_id \
+         WHERE object_units_fts MATCH ?1 AND o.indexable = 1 \
+         AND LOWER(COALESCE(p.ocr_status,'')) NOT IN ('failed','error','done_incomplete')",
+    );
+    let mut params: Vec<SqlValue> = vec![SqlValue::from(fts_expr.to_string())];
+    let mut next_idx = 2;
+    if let Some(pk) = paper_id.filter(|s| !s.is_empty()) {
+        sql.push_str(&format!(" AND o.paper_id = ?{next_idx}"));
+        params.push(SqlValue::from(pk.to_string()));
+        next_idx += 1;
+    }
+    if let Some(dom) = domain.filter(|s| !s.is_empty()) {
+        sql.push_str(&format!(
+            " AND LOWER(COALESCE(p.domain,'')) = LOWER(?{next_idx})"
+        ));
+        params.push(SqlValue::from(dom.to_string()));
+        next_idx += 1;
+    }
+    if let Some(fids) = org_folder_ids {
+        let mut placeholders = Vec::with_capacity(fids.len());
+        for fid in fids {
+            placeholders.push(format!("?{next_idx}"));
+            params.push(SqlValue::from(fid.clone()));
+            next_idx += 1;
+        }
+        sql.push_str(&format!(
+            " AND EXISTS (SELECT 1 FROM org_memberships om JOIN org_folders ofld ON ofld.id = om.folder_id \
+             WHERE om.paper_key = o.paper_id AND om.folder_id IN ({}))",
+            placeholders.join(",")
+        ));
+    }
+    sql.push_str(&format!(" ORDER BY rank LIMIT ?{next_idx}"));
+    params.push(SqlValue::from(limit as i64));
+
+    let mut st = conn.prepare(&sql).ok()?;
+    let rows = st
+        .query_map(params_from_iter(params), |r| {
+            let page_raw = r.get::<_, String>(7).unwrap_or_else(|_| "[]".into());
+            let page_span: Value = serde_json::from_str(&page_raw).unwrap_or_else(|_| json!([]));
+            let block_raw = r.get::<_, String>(8).unwrap_or_else(|_| "[]".into());
+            let block_span: Value = serde_json::from_str(&block_raw).unwrap_or_else(|_| json!([]));
+            let score = r.get::<_, f64>(12).unwrap_or(0.0).max(0.0);
+            Ok(build_rust_object_match_json(
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                page_span,
+                block_span,
+                r.get::<_, String>(9)?,
+                r.get::<_, String>(10)?,
+                r.get::<_, String>(11)?,
+                score,
+                "object_bm25",
+            ))
+        })
+        .ok()?;
+    Some(rows.flatten().collect())
+}
+
+fn run_object_like_query(
+    conn: &Connection,
+    query: &str,
+    paper_id: Option<&str>,
+    domain: Option<&str>,
+    org_folder_ids: Option<&[String]>,
+    limit: usize,
+) -> Vec<Value> {
+    if !table_exists(conn, "object_units") {
+        return Vec::new();
+    }
+    if let Some(fids) = org_folder_ids {
+        if fids.is_empty() {
+            return Vec::new();
+        }
+    }
+    let mut tokens = tokenize_fts_terms(query);
+    if tokens.is_empty() && !query.trim().is_empty() {
+        tokens.push(query.trim().to_string());
+    }
+    if tokens.is_empty() {
+        return Vec::new();
+    }
+    let mut sql = String::from(
+        "SELECT o.unit_id, o.paper_id, o.section_path, o.object_kind, o.object_label, \
+         o.caption_text, COALESCE(o.nearby_body_text,''), o.page_span_json, o.block_span_json, \
+         COALESCE(p.title,''), COALESCE(p.citation_key,''), COALESCE(p.domain,'') \
+         FROM object_units o \
+         LEFT JOIN papers p ON p.zotero_key = o.paper_id \
+         WHERE o.indexable = 1 \
+         AND LOWER(COALESCE(p.ocr_status,'')) NOT IN ('failed','error','done_incomplete')",
+    );
+    let mut params: Vec<SqlValue> = Vec::new();
+    let mut idx = 1;
+    for tok in tokens.iter().take(6) {
+        let escaped = tok
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        sql.push_str(&format!(
+            " AND (o.caption_text LIKE ?{idx} ESCAPE '\\' OR o.object_label LIKE ?{idx} ESCAPE '\\' OR COALESCE(o.nearby_body_text,'') LIKE ?{idx} ESCAPE '\\')"
+        ));
+        params.push(SqlValue::from(format!("%{escaped}%")));
+        idx += 1;
+    }
+    if let Some(pk) = paper_id.filter(|s| !s.is_empty()) {
+        sql.push_str(&format!(" AND o.paper_id = ?{idx}"));
+        params.push(SqlValue::from(pk.to_string()));
+        idx += 1;
+    }
+    if let Some(dom) = domain.filter(|s| !s.is_empty()) {
+        sql.push_str(&format!(
+            " AND LOWER(COALESCE(p.domain,'')) = LOWER(?{idx})"
+        ));
+        params.push(SqlValue::from(dom.to_string()));
+        idx += 1;
+    }
+    if let Some(fids) = org_folder_ids {
+        let mut placeholders = Vec::with_capacity(fids.len());
+        for fid in fids {
+            placeholders.push(format!("?{idx}"));
+            params.push(SqlValue::from(fid.clone()));
+            idx += 1;
+        }
+        sql.push_str(&format!(
+            " AND EXISTS (SELECT 1 FROM org_memberships om JOIN org_folders ofld ON ofld.id = om.folder_id \
+             WHERE om.paper_key = o.paper_id AND om.folder_id IN ({}))",
+            placeholders.join(",")
+        ));
+    }
+    sql.push_str(&format!(" LIMIT ?{idx}"));
+    params.push(SqlValue::from(limit as i64));
+
+    let Ok(mut st) = conn.prepare(&sql) else {
+        return Vec::new();
+    };
+    let Ok(rows) = st.query_map(params_from_iter(params), |r| {
+        let page_raw = r.get::<_, String>(7).unwrap_or_else(|_| "[]".into());
+        let page_span: Value = serde_json::from_str(&page_raw).unwrap_or_else(|_| json!([]));
+        let block_raw = r.get::<_, String>(8).unwrap_or_else(|_| "[]".into());
+        let block_span: Value = serde_json::from_str(&block_raw).unwrap_or_else(|_| json!([]));
+        Ok(build_rust_object_match_json(
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, String>(5)?,
+            r.get::<_, String>(6)?,
+            page_span,
+            block_span,
+            r.get::<_, String>(9)?,
+            r.get::<_, String>(10)?,
+            r.get::<_, String>(11)?,
+            0.5,
+            "object_like",
+        ))
+    }) else {
+        return Vec::new();
+    };
+    rows.flatten().collect()
+}
+
 /// 4. Native Rust BM25 retrieval (`paperforge_retrieve`).
-/// Returns `None` when `!force_bm25` and valid semantic vectors exist so Python handles hybrid vector search.
+/// Returns `None` when `!force_bm25` and valid semantic vectors exist so hybrid vector search runs.
 pub fn try_retrieve_bm25_native(
     vault: &Path,
     query: &str,
@@ -4197,6 +4488,31 @@ pub fn try_retrieve_bm25_native(
     domain: Option<&str>,
     org_folder: Option<&str>,
     force_bm25: bool,
+) -> Option<Result<Value, String>> {
+    try_retrieve_bm25_native_with_filter(
+        vault,
+        query,
+        limit,
+        paper_key,
+        domain,
+        org_folder,
+        force_bm25,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn try_retrieve_bm25_native_with_filter(
+    vault: &Path,
+    query: &str,
+    limit: usize,
+    paper_key: Option<&str>,
+    domain: Option<&str>,
+    org_folder: Option<&str>,
+    force_bm25: bool,
+    evidence_type: Option<&str>,
+    degraded_reason: Option<&str>,
 ) -> Option<Result<Value, String>> {
     let vault_root = strip_verbatim_prefix(&fs::canonicalize(vault).ok()?);
     let loaded = load_canonical_config(&vault_root).ok()?;
@@ -4210,7 +4526,17 @@ pub fn try_retrieve_bm25_native(
     let db_path = engine_dir.join("indexes").join("paperforge.db");
     let conn = open_readonly_db(&db_path)?;
 
-    if !table_exists(&conn, "body_units") || !table_exists(&conn, "body_units_fts") {
+    let ev_norm = evidence_type
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let wants_object = matches!(ev_norm.as_str(), "object" | "figure" | "figures" | "table" | "tables");
+    let wants_body_only = matches!(ev_norm.as_str(), "body" | "text");
+
+    if wants_object {
+        if !table_exists(&conn, "object_units") {
+            return None;
+        }
+    } else if !table_exists(&conn, "body_units") || !table_exists(&conn, "body_units_fts") {
         return None;
     }
 
@@ -4279,7 +4605,7 @@ pub fn try_retrieve_bm25_native(
     if let Some(ref rp) = resolved_paper {
         let (scoped_usable, scoped_ocr_state) =
             is_paper_retrieval_usable(&conn, &vault_root, &ocr_root, &rp.zotero_key);
-        if rp.body_units_count == 0 || !scoped_usable {
+        if (!wants_object && rp.body_units_count == 0) || !scoped_usable {
             return Some(Ok(json!({
                 "query": clean_q,
                 "matches": [],
@@ -4288,6 +4614,20 @@ pub fn try_retrieve_bm25_native(
                 "ocr_asset_state": scoped_ocr_state,
                 "scoped_paper": rp.zotero_key,
                 "native_rust": true,
+                "route_explanation": {
+                    "primary_arm": "rust_bm25_fts",
+                    "mode_effective": "bm25",
+                    "hybrid": false,
+                    "degraded": true,
+                    "degraded_reason": degraded_reason.unwrap_or("fulltext_unavailable"),
+                },
+                "runtime": {
+                    "backend": "rust-native",
+                    "package_version": crate::config_ops::PF_VERSION,
+                    "capabilities": {
+                        "crosslingual_retrieval": true,
+                    },
+                },
             })));
         }
     }
@@ -4296,59 +4636,130 @@ pub fn try_retrieve_bm25_native(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|f| crate::org_ops::resolve_matching_folder_ids(&conn, f));
-    let lim = limit.clamp(1, 50);
+    let lim = limit.clamp(1, 500);
     let fetch_lim = if resolved_pk.is_some() {
         lim
     } else {
-        (lim * 4).max(40)
+        (lim * 4).max(40).min(1000)
     };
 
-    let mut matches = run_body_fts_query(
-        &conn,
-        clean_q,
-        resolved_pk.as_deref(),
-        domain,
-        org_folder_ids.as_deref(),
-        fetch_lim,
-    )
-    .filter(|v| !v.is_empty())
-    .map(|v| filter_valid_retrieval_hits(&conn, &vault_root, &ocr_root, v, lim))
-    .unwrap_or_default();
-
-    if matches.is_empty() {
-        let tokens = tokenize_fts_terms(clean_q);
-        if !tokens.is_empty() {
-            let quoted_expr = tokens
-                .iter()
-                .map(|t| format!("\"{t}\""))
-                .collect::<Vec<_>>()
-                .join(" OR ");
-            matches = run_body_fts_query(
-                &conn,
-                &quoted_expr,
-                resolved_pk.as_deref(),
-                domain,
-                org_folder_ids.as_deref(),
-                fetch_lim,
-            )
-            .filter(|v| !v.is_empty())
-            .map(|v| filter_valid_retrieval_hits(&conn, &vault_root, &ocr_root, v, lim))
-            .unwrap_or_default();
-        }
-    }
-
-    if matches.is_empty() {
-        let raw_like = run_body_like_query(
+    let mut matches = if wants_object {
+        let mut obj_hits = run_object_fts_query(
             &conn,
             clean_q,
             resolved_pk.as_deref(),
             domain,
             org_folder_ids.as_deref(),
             fetch_lim,
-        );
-        matches = filter_valid_retrieval_hits(&conn, &vault_root, &ocr_root, raw_like, lim);
+        )
+        .filter(|v| !v.is_empty())
+        .map(|v| filter_valid_retrieval_hits(&conn, &vault_root, &ocr_root, v, lim))
+        .unwrap_or_default();
+        if obj_hits.is_empty() {
+            let tokens = tokenize_fts_terms(clean_q);
+            if !tokens.is_empty() {
+                let quoted_expr = tokens
+                    .iter()
+                    .map(|t| format!("\"{t}\""))
+                    .collect::<Vec<_>>()
+                    .join(" OR ");
+                obj_hits = run_object_fts_query(
+                    &conn,
+                    &quoted_expr,
+                    resolved_pk.as_deref(),
+                    domain,
+                    org_folder_ids.as_deref(),
+                    fetch_lim,
+                )
+                .filter(|v| !v.is_empty())
+                .map(|v| filter_valid_retrieval_hits(&conn, &vault_root, &ocr_root, v, lim))
+                .unwrap_or_default();
+            }
+        }
+        if obj_hits.is_empty() {
+            let raw_like = run_object_like_query(
+                &conn,
+                clean_q,
+                resolved_pk.as_deref(),
+                domain,
+                org_folder_ids.as_deref(),
+                fetch_lim,
+            );
+            obj_hits = filter_valid_retrieval_hits(&conn, &vault_root, &ocr_root, raw_like, lim);
+        }
+        obj_hits
+    } else {
+        let mut body_hits = run_body_fts_query(
+            &conn,
+            clean_q,
+            resolved_pk.as_deref(),
+            domain,
+            org_folder_ids.as_deref(),
+            fetch_lim,
+        )
+        .filter(|v| !v.is_empty())
+        .map(|v| filter_valid_retrieval_hits(&conn, &vault_root, &ocr_root, v, lim))
+        .unwrap_or_default();
+
+        if body_hits.is_empty() {
+            let tokens = tokenize_fts_terms(clean_q);
+            if !tokens.is_empty() {
+                let quoted_expr = tokens
+                    .iter()
+                    .map(|t| format!("\"{t}\""))
+                    .collect::<Vec<_>>()
+                    .join(" OR ");
+                body_hits = run_body_fts_query(
+                    &conn,
+                    &quoted_expr,
+                    resolved_pk.as_deref(),
+                    domain,
+                    org_folder_ids.as_deref(),
+                    fetch_lim,
+                )
+                .filter(|v| !v.is_empty())
+                .map(|v| filter_valid_retrieval_hits(&conn, &vault_root, &ocr_root, v, lim))
+                .unwrap_or_default();
+            }
+        }
+
+        if body_hits.is_empty() {
+            let raw_like = run_body_like_query(
+                &conn,
+                clean_q,
+                resolved_pk.as_deref(),
+                domain,
+                org_folder_ids.as_deref(),
+                fetch_lim,
+            );
+            body_hits = filter_valid_retrieval_hits(&conn, &vault_root, &ocr_root, raw_like, lim);
+        }
+
+        if !wants_body_only && body_hits.len() < lim && table_exists(&conn, "object_units") {
+            let rem = lim - body_hits.len();
+            let raw_obj = run_object_like_query(
+                &conn,
+                clean_q,
+                resolved_pk.as_deref(),
+                domain,
+                org_folder_ids.as_deref(),
+                rem * 2,
+            );
+            let obj_hits = filter_valid_retrieval_hits(&conn, &vault_root, &ocr_root, raw_obj, rem);
+            body_hits.extend(obj_hits);
+        }
+        body_hits
+    };
+
+    if matches.len() > lim {
+        matches.truncate(lim);
     }
 
+    let eff_reason = degraded_reason.unwrap_or(if valid_vecs == 0 {
+        "vector_index_not_built"
+    } else {
+        "bm25_fallback"
+    });
     let mut out = json!({
         "query": clean_q,
         "matches": matches,
@@ -4357,7 +4768,17 @@ pub fn try_retrieve_bm25_native(
         "native_rust": true,
         "route_explanation": {
             "primary_arm": "rust_bm25_fts",
+            "mode_effective": "bm25",
             "hybrid": false,
+            "degraded": true,
+            "degraded_reason": eff_reason,
+        },
+        "runtime": {
+            "backend": "rust-native",
+            "package_version": crate::config_ops::PF_VERSION,
+            "capabilities": {
+                "crosslingual_retrieval": true,
+            },
         },
     });
     if let Some(obj) = out.as_object_mut() {
@@ -4369,6 +4790,9 @@ pub fn try_retrieve_bm25_native(
         }
         if let Some(of) = org_folder.map(str::trim).filter(|s| !s.is_empty()) {
             obj.insert("org_folder".into(), json!(of));
+        }
+        if !ev_norm.is_empty() && ev_norm != "all" {
+            obj.insert("evidence_type".into(), json!(ev_norm));
         }
     }
     Some(Ok(out))

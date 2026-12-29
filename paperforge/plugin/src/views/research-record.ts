@@ -202,15 +202,27 @@ export class ResearchRecordCaptureModal extends PaperForgeModal {
       if (!form.reportValidity()) return;
       submit.disabled = true;
       try {
-        const source: ResearchSource | undefined = fields.pdf.value.trim()
-          ? {
-              path: fields.pdf.value.trim(),
-              physical_page: Number(fields.page.value),
-              printed_page: fields.printed.value,
-              basis: basis.value as ResearchSource["basis"],
-              anchor: fields.excerpt.value,
-            }
-          : undefined;
+        const rawPage = fields.page.value.trim();
+        const parsedPage = rawPage === "" ? undefined : Number(rawPage);
+        const validPage =
+          parsedPage !== undefined &&
+          Number.isFinite(parsedPage) &&
+          parsedPage > 0
+            ? Math.trunc(parsedPage)
+            : undefined;
+        const source = (
+          fields.pdf.value.trim()
+            ? {
+                path: fields.pdf.value.trim(),
+                ...(validPage !== undefined
+                  ? { physical_page: validPage }
+                  : {}),
+                printed_page: fields.printed.value,
+                basis: basis.value as ResearchSource["basis"],
+                anchor: fields.excerpt.value,
+              }
+            : undefined
+        ) as ResearchSource | undefined;
         const values = Object.fromEntries(
           Object.entries(fields).map(([key, value]) => [key, value.value])
         );
@@ -224,9 +236,16 @@ export class ResearchRecordCaptureModal extends PaperForgeModal {
         );
         status.classList.remove("is-error");
         status.classList.add("is-ok");
-        // Prevent accidental duplicate submits after durable save.
+        // Prevent accidental duplicate submits after durable save and make dismissal explicit.
         for (const field of Object.values(fields)) field.disabled = true;
         basis.disabled = true;
+        submit.setText(t("record_saved") || (isZh ? "已保存" : "Saved"));
+        submit.classList.remove("pf-btn-primary");
+        submit.classList.add("pf-btn-secondary");
+        close.setText(isZh ? "关闭" : "Close");
+        close.classList.remove("pf-btn-secondary");
+        close.classList.add("pf-btn-primary");
+        close.focus?.();
         this.saved();
       } catch (error) {
         status.setText(`${t("record_failed")}: ${formatHumanError(error)}`);
@@ -251,6 +270,8 @@ export class ResearchRecordCaptureModal extends PaperForgeModal {
 }
 
 export class ResearchRecordModal extends PaperForgeModal {
+  private _focusLastCorrection = false;
+
   constructor(
     app: App,
     private client: PaperForgeClient,
@@ -341,10 +362,11 @@ export class ResearchRecordModal extends PaperForgeModal {
       addDl(isZh ? "内部标识" : "Record ID", record.id);
     }
 
+    let lastCorrectionEl: HTMLElement | null = null;
     if (record.corrections.length > 0) {
       const corrList = el.createDiv({ cls: "pf-record-corrections" });
       for (const correction of record.corrections) {
-        corrList.createEl("p", {
+        lastCorrectionEl = corrList.createEl("p", {
           cls: "pf-record-correction-item",
           text: `${correction.correction} — ${correction.reason}`,
         });
@@ -405,6 +427,13 @@ export class ResearchRecordModal extends PaperForgeModal {
         source.disabled = false;
       }
     };
+    const closeBtn = actionRow.createEl("button", {
+      cls: "pf-btn pf-btn-ghost",
+      type: "button",
+      text: isZh ? "关闭" : "Close",
+      attr: { "data-pf-testid": "record-detail-close" },
+    });
+    closeBtn.onclick = () => this.close();
 
     const form = el.createEl("form", {
       cls: "pf-record-form pf-record-correction-form",
@@ -454,6 +483,7 @@ export class ResearchRecordModal extends PaperForgeModal {
           reason: reason.value,
         });
         this.changed();
+        this._focusLastCorrection = true;
         this.onOpen();
       } catch (error) {
         status.setText(`${t("record_failed")}: ${formatHumanError(error)}`);
@@ -461,9 +491,20 @@ export class ResearchRecordModal extends PaperForgeModal {
       }
     };
 
+    let initialFocusEl: HTMLElement = parent;
+    if (this._focusLastCorrection) {
+      this._focusLastCorrection = false;
+      if (lastCorrectionEl) {
+        lastCorrectionEl.setAttribute("tabindex", "-1");
+        initialFocusEl = lastCorrectionEl;
+      } else {
+        initialFocusEl = closeBtn;
+      }
+    }
+
     this.installA11y({
       role: "dialog",
-      initialFocusEl: parent,
+      initialFocusEl,
       layerStack: getPluginLayerStack(this.app),
       layerId: "modal:research-record-detail",
       onLayerDismiss: () => this.close(),

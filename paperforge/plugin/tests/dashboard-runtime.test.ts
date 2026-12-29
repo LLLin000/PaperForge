@@ -914,7 +914,8 @@ describe("living paper memory card & research record search", () => {
                     version: "2.1.10",
                     error: {
                       code: "VALIDATION_ERROR",
-                      message: "Remote URLs are not allowed for local PDF provenance",
+                      message:
+                        "Remote URLs are not allowed for local PDF provenance",
                     },
                   });
                 }
@@ -1053,7 +1054,11 @@ describe("living paper memory card & research record search", () => {
       );
       expect(group?.textContent).toContain("An exact saved observation");
       expect(group?.textContent).toContain("non-title-bridge-marker");
-      expect(group?.textContent).toContain("PAPER001");
+      expect(
+        group
+          ?.querySelector(".paperforge-record-result")
+          ?.getAttribute("data-paper-id")
+      ).toBe("PAPER001");
       expect(group?.textContent).not.toContain("OTHER001");
       modal.remove();
       group!.querySelector<HTMLButtonElement>("button")!.click();

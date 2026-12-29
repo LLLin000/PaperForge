@@ -93,7 +93,11 @@ import type { ActiveBackgroundTask } from "../main";
 import { formatHumanError } from "../services/feedback";
 import { classifyError } from "../services/python-bridge";
 import { getDisclosureState, toggleDisclosureState } from "../utils/disclosure";
-import { checkOrphanState } from "./modals";
+import {
+  checkOrphanState,
+  installModalA11y,
+  type ModalA11yHandle,
+} from "./modals";
 import { orchestrateFromSync } from "../services/next-actions-bridge";
 import {
   type BaseTableSnapshotDto,
@@ -128,6 +132,7 @@ import { createPfIconBtn, setPfIcon, type PfIconName } from "./icons";
 import { renderUpgradeAvailableBanner } from "./upgrade-modal";
 import {
   copyEvidenceClipboard,
+  evidenceCollectKey,
   formatCollectedComparisonMarkdown,
   formatEvidenceCitation,
   getExactFocusRects,
@@ -314,6 +319,8 @@ export class PaperForgeStatusView extends ItemView {
   _searchScopedPaperKey: string | null = null;
   _searchHasMore = false;
   _searchLoadingMore = false;
+  _searchLoadMoreError: string | null = null;
+  _searchLoadMoreAbortController: AbortController | null = null;
   _searchModePapersEl: HTMLButtonElement | null = null;
   _searchModeIndicatorEl: HTMLSpanElement | null = null;
   private _localDeepSearchSession = new DeepSearchSessionStore();
@@ -564,6 +571,10 @@ export class PaperForgeStatusView extends ItemView {
       this._searchSlowTimer = null;
     }
     this._searchSlowCold = false;
+    if (this._searchLoadMoreAbortController) {
+      this._searchLoadMoreAbortController.abort();
+      this._searchLoadMoreAbortController = null;
+    }
     if (this._searchAbortController) {
       this._searchAbortController.abort();
       this._searchAbortController = null;
@@ -601,6 +612,7 @@ export class PaperForgeStatusView extends ItemView {
     this._searchState = "idle";
     this._searchResults = null;
     this._searchRetrievalMeta = null;
+    this._searchLoadMoreError = null;
     this._searchActiveIndex = -1;
   }
 
@@ -657,7 +669,7 @@ export class PaperForgeStatusView extends ItemView {
     });
     setPfIcon(searchHeaderIcon, "search", 14);
     this._searchOrbBadgeEl = searchHeaderBtn.createEl("span", {
-      cls: "pf-search-orb-badge is-hidden",
+      cls: "pf-search-orb-badge pf-is-hidden",
       text: "0",
       attr: { "data-pf-testid": "floating-search-orb-badge" },
     });
@@ -782,7 +794,7 @@ export class PaperForgeStatusView extends ItemView {
       (this._searchInput?.value || this._searchQuery || "").trim().length > 0;
     if (this._searchOrbBadgeEl) {
       this._searchOrbBadgeEl.setText(count > 99 ? "99+" : String(count));
-      this._searchOrbBadgeEl.classList.toggle("is-hidden", count === 0);
+      this._searchOrbBadgeEl.classList.toggle("pf-is-hidden", count === 0);
     }
     this._searchOrbBtn?.classList.toggle("has-query", hasQuery || count > 0);
     if (this._recordSearchEl) {
@@ -2566,9 +2578,7 @@ export class PaperForgeStatusView extends ItemView {
     const stripRight = strip.createEl("div", {
       cls: "paperforge-status-strip-right",
     });
-    const isRunningLive = Boolean(
-      key && this._pf()?.isOcrRunningForKey?.(key)
-    );
+    const isRunningLive = Boolean(key && this._pf()?.isOcrRunningForKey?.(key));
     this._lastActivePaperRunningState = isRunningLive;
     const hasValidVectors = (entry.valid_vector_count ?? 0) > 0;
     const derivedStatus: CanonicalIndexStatus = isRunningLive
@@ -3213,6 +3223,15 @@ export class PaperForgeStatusView extends ItemView {
         }
         try {
           const show = await client.versionsShow(k);
+          const onRestored = () => {
+            this._memoryCardCache.delete(k);
+            this._companionAnnCache.delete(k);
+            void this._refreshCurrentMode();
+          };
+          const resetLive =
+            typeof client.versionsResetLive === "function"
+              ? () => client.versionsResetLive(k)
+              : undefined;
           if (show.versions.length > 0) {
             new VersionRestoreModal(
               this.app,
@@ -3220,7 +3239,9 @@ export class PaperForgeStatusView extends ItemView {
               show.versions,
               show.current_label,
               show.current_path,
-              (label) => client.versionsRestore(k, label)
+              (label) => client.versionsRestore(k, label),
+              onRestored,
+              resetLive
             ).open();
             return;
           }
@@ -3232,7 +3253,9 @@ export class PaperForgeStatusView extends ItemView {
               backups,
               "",
               show.current_path,
-              (label) => client.versionsRestore(k, label)
+              (label) => client.versionsRestore(k, label),
+              onRestored,
+              resetLive
             ).open();
           } else {
             new Notice(
@@ -3568,10 +3591,31 @@ export class PaperForgeStatusView extends ItemView {
               "data-pf-testid": "companion-ann-promote",
             },
             text: isZh ? "升格" : "Promote",
-          });
+          }) as HTMLButtonElement;
           promBtn.addEventListener("click", (ev) => {
             ev.stopPropagation();
-            void client.promoteAnnotation?.(key, annId, {});
+            if (promBtn.disabled) return;
+            promBtn.disabled = true;
+            void client
+              .promoteAnnotation?.(key, annId, {})
+              .then(() => {
+                new Notice(
+                  isZh ? "已升格为研究记录" : "Promoted to reading record",
+                  3000
+                );
+                if (this._livingMemoryBodyEl && this._currentPaperKey === key) {
+                  void this._loadLivingMemoryInto(
+                    this._livingMemoryBodyEl,
+                    key
+                  );
+                }
+              })
+              .catch((promErr: unknown) => {
+                new Notice(formatHumanError(promErr), 6000);
+              })
+              .finally(() => {
+                promBtn.disabled = false;
+              });
           });
         }
         if (typeof client?.deleteAnnotation === "function" && annId) {
@@ -3579,10 +3623,12 @@ export class PaperForgeStatusView extends ItemView {
             cls: "pf-companion-ann-action-btn",
             attr: { type: "button", "data-pf-testid": "companion-ann-delete" },
             text: isZh ? "删除" : "Delete",
-          });
+          }) as HTMLButtonElement;
           delBtn.addEventListener("click", (ev) => {
             ev.stopPropagation();
-            const deletedSnapshot = { ...ann };
+            if (delBtn.disabled) return;
+            delBtn.disabled = true;
+            const deletedSnapshot: Record<string, unknown> = { ...ann };
             void client
               .deleteAnnotation?.(key, annId)
               .then(() => {
@@ -3619,17 +3665,47 @@ export class PaperForgeStatusView extends ItemView {
                     onUndo:
                       typeof addAnnFn === "function"
                         ? () => {
+                            const rawRects = deletedSnapshot["rects"];
+                            const validRects =
+                              Array.isArray(rawRects) && rawRects.length > 0
+                                ? rawRects
+                                : undefined;
+                            const rawTags = deletedSnapshot["tags"];
+                            const rawStyle = deletedSnapshot["style"];
+                            const undoPayload: Record<string, unknown> = {
+                              page,
+                              color,
+                              quote: quote || undefined,
+                              exact_text: quote || undefined,
+                              comment: note || undefined,
+                              ...(validRects ? { rects: validRects } : {}),
+                              ...(deletedSnapshot["kind"]
+                                ? { kind: deletedSnapshot["kind"] }
+                                : {}),
+                              ...(deletedSnapshot["intent"]
+                                ? { intent: deletedSnapshot["intent"] }
+                                : {}),
+                              ...(Array.isArray(rawTags) && rawTags.length > 0
+                                ? { tags: rawTags }
+                                : {}),
+                              ...(rawStyle && typeof rawStyle === "object"
+                                ? { style: rawStyle }
+                                : {}),
+                              ...(deletedSnapshot["author"]
+                                ? { author: deletedSnapshot["author"] }
+                                : {}),
+                              ...(deletedSnapshot["lens"]
+                                ? { lens: deletedSnapshot["lens"] }
+                                : {}),
+                              ...(deletedSnapshot["grounding_tier"]
+                                ? {
+                                    grounding_tier:
+                                      deletedSnapshot["grounding_tier"],
+                                  }
+                                : {}),
+                            };
                             void addAnnFn
-                              .call(client, key, {
-                                page,
-                                color,
-                                quote: quote || undefined,
-                                exact_text: quote || undefined,
-                                comment: note || undefined,
-                                rects: Array.isArray(deletedSnapshot.rects)
-                                  ? deletedSnapshot.rects
-                                  : undefined,
-                              })
+                              .call(client, key, undoPayload)
                               .then((restored) => {
                                 const cur =
                                   this._companionAnnCache?.get(key)?.items ??
@@ -3661,6 +3737,7 @@ export class PaperForgeStatusView extends ItemView {
                 }
               })
               .catch((delErr: unknown) => {
+                delBtn.disabled = false;
                 new Notice(formatHumanError(delErr), 6000);
               });
           });
@@ -4124,8 +4201,8 @@ export class PaperForgeStatusView extends ItemView {
       header.setAttr("aria-expanded", open ? "true" : "false");
       chevEl.empty();
       setPfIcon(chevEl, open ? "chevron-down" : "chevron-right", 14);
-      body.style.display = open ? "block" : "none";
-      hintEl.style.display = open ? "none" : "inline";
+      body.classList.toggle("pf-is-hidden", !open);
+      hintEl.classList.toggle("pf-is-hidden", open);
     };
 
     const loadAndRender = (forceReload = false) => {
@@ -4195,6 +4272,53 @@ export class PaperForgeStatusView extends ItemView {
     loading: boolean,
     error: string | null
   ): void {
+    const resolveBridgeAnchor = (ev: {
+      pdf_anchor?: {
+        page?: number;
+        rects?: number[][];
+        quality?: unknown;
+      } | null;
+      page_span?: number[];
+      status?: { localization_tier?: string } | string;
+      localization_tier?: string;
+      section_title?: string;
+    }) => {
+      const anchorPage = ev.pdf_anchor?.page;
+      const spanPage =
+        Array.isArray(ev.page_span) &&
+        ev.page_span.length > 0 &&
+        Number.isFinite(Number(ev.page_span[0])) &&
+        Number(ev.page_span[0]) >= 1
+          ? Math.floor(Number(ev.page_span[0]))
+          : undefined;
+      const page =
+        typeof anchorPage === "number" && anchorPage >= 1
+          ? Math.floor(anchorPage)
+          : spanPage;
+      const rects = ev.pdf_anchor?.rects;
+      const anchorQuality = String(ev.pdf_anchor?.quality ?? "").toLowerCase();
+      const rawTier =
+        (ev.status && typeof ev.status === "object"
+          ? ev.status.localization_tier
+          : undefined) || ev.localization_tier;
+      const isExactBridge =
+        (rawTier === "L3_exact" ||
+          (!rawTier &&
+            page !== undefined &&
+            Array.isArray(rects) &&
+            rects.length > 0)) &&
+        anchorQuality !== "candidate" &&
+        anchorQuality !== "coarse" &&
+        anchorQuality !== "page_only";
+      const focusLabel =
+        ev.section_title || (page !== undefined ? `p.${page}` : undefined);
+      return {
+        page,
+        focusRects:
+          isExactBridge && rects && rects.length > 0 ? rects : undefined,
+        focusLabel,
+      };
+    };
     const pfPlugin = this._pf() as
       | {
           openPaperPdf?: (
@@ -4224,52 +4348,28 @@ export class PaperForgeStatusView extends ItemView {
       },
       onJumpToBridgeEvidence: (paper, ev) => {
         if (!pfPlugin?.openPaperPdf) return;
-        const page = ev.pdf_anchor?.page ?? undefined;
-        const rects = ev.pdf_anchor?.rects;
-        const anchorQuality = String(
-          (ev.pdf_anchor as { quality?: unknown } | undefined)?.quality ?? ""
-        ).toLowerCase();
-        const isExactBridge =
-          ev.localization_tier === "L3_exact" &&
-          anchorQuality !== "candidate" &&
-          anchorQuality !== "coarse" &&
-          anchorQuality !== "page_only";
-        const focusLabel =
-          ev.section_title || (page !== undefined ? `p.${page}` : undefined);
+        const { page, focusRects, focusLabel } = resolveBridgeAnchor(
+          ev as Parameters<typeof resolveBridgeAnchor>[0]
+        );
         void pfPlugin.openPaperPdf(paper.zotero_key, {
           page,
-          focusRects:
-            isExactBridge && rects && rects.length > 0 ? rects : undefined,
+          focusRects,
           focusLabel,
         });
       },
       onOpenBridgeSplit:
         typeof pfPlugin?.openPaperSplitReading === "function"
           ? (paper, ev) => {
-              const page = ev.pdf_anchor?.page ?? undefined;
-              const rects = ev.pdf_anchor?.rects;
-              const anchorQuality = String(
-                (ev.pdf_anchor as { quality?: unknown } | undefined)?.quality ??
-                  ""
-              ).toLowerCase();
-              const isExactBridge =
-                ev.localization_tier === "L3_exact" &&
-                anchorQuality !== "candidate" &&
-                anchorQuality !== "coarse" &&
-                anchorQuality !== "page_only";
-              const focusLabel =
-                ev.section_title ||
-                (page !== undefined ? `p.${page}` : undefined);
+              const { page, focusRects, focusLabel } = resolveBridgeAnchor(
+                ev as Parameters<typeof resolveBridgeAnchor>[0]
+              );
               void pfPlugin.openPaperSplitReading?.(
                 paper.zotero_key,
                 undefined,
                 page !== undefined
                   ? {
                       page,
-                      focusRects:
-                        isExactBridge && rects && rects.length > 0
-                          ? rects
-                          : undefined,
+                      focusRects,
                       focusLabel,
                     }
                   : undefined
@@ -4394,6 +4494,9 @@ export class PaperForgeStatusView extends ItemView {
     ): void => {
       if (!canEdit || !client?.refineMemoryCard) return;
       hostEl.empty();
+      const layerStack = this._pf()?.layerStack;
+      const layerId = `companion:memory-editor:${facet}`;
+      let composing = false;
       const editor = hostEl.createEl("textarea", {
         cls: "pf-living-memory-editor",
         attr: {
@@ -4415,9 +4518,17 @@ export class PaperForgeStatusView extends ItemView {
         attr: { type: "button", "data-pf-testid": "memory-facet-save" },
         text: t("config_save") || "Save",
       });
-      const triggerCancel = () => {
-        this._renderLivingMemoryBody(body, card, activeKey);
+      const unregisterEditor = () => {
+        layerStack?.unregister?.(layerId);
       };
+      const triggerCancel = () => {
+        unregisterEditor();
+        const latest = this._memoryCardCache.get(activeKey) ?? card;
+        this._renderLivingMemoryBody(body, latest, activeKey);
+      };
+      layerStack?.register?.(layerId, triggerCancel, {
+        priority: LAYER_PRIORITY.inline,
+      });
       cancelBtn.addEventListener("click", triggerCancel);
       saveBtn.addEventListener("click", () => {
         const nextVal = editor.value.trim();
@@ -4432,6 +4543,7 @@ export class PaperForgeStatusView extends ItemView {
         cancelBtn.disabled = true;
         void client.refineMemoryCard!(activeKey, facet, nextVal)
           .then((updated) => {
+            unregisterEditor();
             this._setBoundedCache(this._memoryCardCache, activeKey, updated);
             this._renderLivingMemoryBody(body, updated, activeKey);
           })
@@ -4447,7 +4559,17 @@ export class PaperForgeStatusView extends ItemView {
             );
           });
       });
+      editor.addEventListener("compositionstart", () => {
+        composing = true;
+      });
+      editor.addEventListener("compositionend", () => {
+        composing = false;
+      });
+      editor.addEventListener("compositioncancel", () => {
+        composing = false;
+      });
       editor.addEventListener("keydown", (ev) => {
+        if (composing || ev.isComposing || ev.keyCode === 229) return;
         if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter") {
           ev.preventDefault();
           ev.stopPropagation();
@@ -4565,6 +4687,8 @@ export class PaperForgeStatusView extends ItemView {
           });
           setPfIcon(clearBtn, "trash-2", 13);
           clearBtn.addEventListener("click", () => {
+            if (clearBtn.disabled) return;
+            clearBtn.disabled = true;
             const previousContent = f.content;
             const facetId = f.facet;
             const facetName = f.label || f.facet;
@@ -4581,6 +4705,7 @@ export class PaperForgeStatusView extends ItemView {
                 return this._loadLivingMemoryInto(body, activeKey);
               })
               .catch((err: unknown) => {
+                clearBtn.disabled = false;
                 new Notice(
                   t("dash_mem_clear_failed").replace(
                     "{detail}",
@@ -4755,17 +4880,46 @@ export class PaperForgeStatusView extends ItemView {
     body: HTMLElement,
     paperKey: string
   ): Promise<void> {
+    const hasOpenEditor = () =>
+      Boolean(body.querySelector(".pf-living-memory-editor"));
+    const showExternalUpdateHint = (card: PaperMemoryCardDto) => {
+      if (body.querySelector("[data-pf-testid='memory-external-update']")) {
+        return;
+      }
+      const isZh = this._zh();
+      const banner = body.ownerDocument.createElement("div");
+      banner.className = "pf-living-memory-ext-update";
+      banner.setAttribute("role", "status");
+      banner.setAttribute("data-pf-testid", "memory-external-update");
+      const msg = body.ownerDocument.createElement("span");
+      msg.textContent = isZh
+        ? "检测到外部记忆更新，保存或取消草稿后可加载最新内容"
+        : "External memory update available — draft preserved";
+      const btn = body.ownerDocument.createElement("button");
+      btn.type = "button";
+      btn.className = "pf-btn-link";
+      btn.textContent = isZh ? "加载最新" : "Load latest";
+      btn.addEventListener("click", () => {
+        this._renderLivingMemoryBody(body, card, paperKey);
+      });
+      banner.appendChild(msg);
+      banner.appendChild(btn);
+      body.insertBefore(banner, body.firstChild);
+    };
+
     const cached = this._memoryCardCache.get(paperKey);
-    if (cached) {
-      this._renderLivingMemoryBody(body, cached, paperKey);
-    } else {
-      body.empty();
+    if (!hasOpenEditor()) {
+      if (cached) {
+        this._renderLivingMemoryBody(body, cached, paperKey);
+      } else {
+        body.empty();
+      }
     }
     const client = this._getClient() as unknown as {
       getMemoryCard?: (key: string) => Promise<PaperMemoryCardDto>;
     } | null;
     if (typeof client?.getMemoryCard !== "function") {
-      if (!cached) {
+      if (!cached && !hasOpenEditor()) {
         this._renderLivingMemoryBody(body, null, paperKey);
       }
       return;
@@ -4774,9 +4928,13 @@ export class PaperForgeStatusView extends ItemView {
       const card = await client.getMemoryCard(paperKey);
       this._setBoundedCache(this._memoryCardCache, paperKey, card);
       if (this._currentPaperKey !== paperKey) return;
+      if (hasOpenEditor()) {
+        showExternalUpdateHint(card);
+        return;
+      }
       this._renderLivingMemoryBody(body, card, paperKey);
     } catch {
-      if (!cached) {
+      if (!cached && !hasOpenEditor()) {
         this._renderLivingMemoryBody(body, null, paperKey);
       }
     }
@@ -4920,8 +5078,15 @@ export class PaperForgeStatusView extends ItemView {
             }
             notice.hide?.();
           })
-          .catch(() => {
+          .catch((err: unknown) => {
             undoBtn.disabled = false;
+            new Notice(
+              t("dash_mem_save_failed").replace(
+                "{detail}",
+                formatHumanError(err)
+              ),
+              5000
+            );
           });
       });
     } catch {
@@ -6163,10 +6328,15 @@ export class PaperForgeStatusView extends ItemView {
               );
               const pfPlugin = this._pf();
               if (typeof pfPlugin?.refreshBaseSnapshot === "function") {
-                await pfPlugin.refreshBaseSnapshot([key]).catch(() => undefined);
+                await pfPlugin
+                  .refreshBaseSnapshot([key])
+                  .catch(() => undefined);
               }
               await this._loadDashboardData(true).catch(() => undefined);
-              if (this._currentMode === "paper" && this._currentPaperKey === key) {
+              if (
+                this._currentMode === "paper" &&
+                this._currentPaperKey === key
+              ) {
                 await this._refreshCurrentMode();
               }
             } else {
@@ -6887,13 +7057,38 @@ export class PaperForgeStatusView extends ItemView {
         : [];
 
       if (filtered.length === 0) {
+        if (this._versionsLoading) {
+          paperList.createEl("div", {
+            cls: "paperforge-meta",
+            text: isZh ? "正在加载版本历史…" : "Loading version history…",
+          });
+          return;
+        }
+        if (filter && (this._versionPapers?.length ?? 0) > 0) {
+          const emptyWrap = paperList.createDiv({
+            cls: "paperforge-meta pf-version-filter-empty",
+            attr: { "data-pf-testid": "version-filter-empty" },
+          });
+          emptyWrap.createEl("div", {
+            text: isZh
+              ? "没有匹配当前筛选条件的文献"
+              : "No papers match the current filter",
+          });
+          const resetBtn = emptyWrap.createEl("button", {
+            cls: "pf-btn-link",
+            text: isZh ? "重置筛选" : "Reset filter",
+            attr: { type: "button", "data-pf-testid": "version-filter-reset" },
+          });
+          resetBtn.addEventListener("click", () => {
+            this._versionFilter = "";
+            filterInput.value = "";
+            renderPaperList();
+          });
+          return;
+        }
         paperList.createEl("div", {
           cls: "paperforge-meta",
-          text: this._versionsLoading
-            ? isZh
-              ? "正在加载版本历史…"
-              : "Loading version history…"
-            : t("version_no_backups"),
+          text: t("version_no_backups"),
         });
         return;
       }
@@ -7063,8 +7258,8 @@ export class PaperForgeStatusView extends ItemView {
             confirmBar.createEl("span", {
               cls: "pf-inline-confirm-msg",
               text: isZh
-                ? `确认将当前全文恢复为 ${ver.label}？现有版本将自动备份。`
-                : `Restore ${ver.label} as the active fulltext? The current version will be backed up.`,
+                ? `确认将展示全文切换为 ${ver.label}？（仅影响展示层，不会修改原始解析结果；可随时重置为最新解析版本）`
+                : `Switch displayed fulltext to ${ver.label}? (Display layer only — raw parsed data is untouched and you can reset to latest anytime.)`,
             });
             const cActions = confirmBar.createEl("div", {
               cls: "pf-inline-confirm-actions",
@@ -7560,10 +7755,12 @@ export class PaperForgeStatusView extends ItemView {
         return;
       }
       if (e.key === "ArrowDown" || e.key === "ArrowUp") {
-        if (this._searchState !== "results" || !this._searchResults?.length)
-          return;
+        const cards = this._searchResultsEl?.querySelectorAll(
+          ".paperforge-search-result-card"
+        );
+        const max = cards?.length ?? 0;
+        if (this._searchState !== "results" || max === 0) return;
         e.preventDefault();
-        const max = this._searchResults.length;
         if (e.key === "ArrowDown") {
           this._searchActiveIndex = Math.min(
             this._searchActiveIndex + 1,
@@ -7572,10 +7769,7 @@ export class PaperForgeStatusView extends ItemView {
         } else {
           this._searchActiveIndex = Math.max(this._searchActiveIndex - 1, -1);
         }
-        // Update aria-selected on result cards
-        const cards = this._searchResultsEl?.querySelectorAll(
-          ".paperforge-search-result-card"
-        );
+        // Update aria-selected on visible result cards
         if (cards) {
           cards.forEach((c, i) => {
             if (i === this._searchActiveIndex) {
@@ -7600,6 +7794,17 @@ export class PaperForgeStatusView extends ItemView {
       }
       if (e.key === "Enter" && !e.ctrlKey && !e.metaKey) {
         e.preventDefault();
+        if (this._searchState === "results" && this._searchActiveIndex >= 0) {
+          const cards = this._searchResultsEl?.querySelectorAll(
+            ".paperforge-search-result-card"
+          );
+          const selectedCard = cards?.[this._searchActiveIndex] as
+            HTMLElement | undefined;
+          if (selectedCard) {
+            selectedCard.click();
+            return;
+          }
+        }
         if (this._searchTimer) {
           clearTimeout(this._searchTimer);
           this._searchTimer = undefined;
@@ -8203,6 +8408,7 @@ export class PaperForgeStatusView extends ItemView {
     this._searchDeep = isDeep;
     this._searchHasMore = false;
     this._searchLoadingMore = false;
+    this._searchLoadMoreError = null;
 
     // Set searching state immediately; escalate to animated cold-start hint after 250ms
     this._searchState = "searching";
@@ -8237,33 +8443,51 @@ export class PaperForgeStatusView extends ItemView {
               query,
               this._recordHistory
             );
-            if (generation !== this._searchGeneration) return;
+            if (
+              generation !== this._searchGeneration ||
+              abortCtrl.signal.aborted
+            ) {
+              return;
+            }
             records.empty();
             if (!result.matches.length)
               records.createEl("p", { text: t("record_no_matches") });
             for (const record of result.matches) {
               const card = records.createEl("article", {
                 cls: "paperforge-record-result",
+                attr: { "data-paper-id": record.paper_id },
               });
+              const paper = this._cachedItems?.find(
+                (item) => item.zotero_key === record.paper_id
+              );
+              const paperLabel =
+                (paper &&
+                  typeof paper.title === "string" &&
+                  paper.title.trim()) ||
+                t("ev_untitled");
               card.createEl("p", {
-                text: `${record.id} — ${record.paper_id} — ${t("record_" + record.record_status)}`,
+                text: `${paperLabel} — ${t("record_" + record.record_status)}`,
               });
               card.createEl("blockquote", { text: record.excerpt });
               card.createEl("p", { text: record.usage });
               card.createEl("p", {
                 text: t("record_" + record.provenance.status),
               });
-              const open = card.createEl("button", { text: t("record_view") });
+              const open = card.createEl("button", {
+                text: t("record_view"),
+                attr: { type: "button" },
+              });
               open.onclick = () =>
                 new ResearchRecordModal(
                   this.app,
                   client,
                   record,
                   (key) => {
-                    const paper = this._cachedItems?.find(
+                    const matched = this._cachedItems?.find(
                       (item) => item.zotero_key === key
                     );
-                    const target = paper?.main_note_path || paper?.note_path;
+                    const target =
+                      matched?.main_note_path || matched?.note_path;
                     if (target) void this._openSearchResult(target, false);
                     else new Notice(t("record_failed"));
                   },
@@ -8273,9 +8497,14 @@ export class PaperForgeStatusView extends ItemView {
                 ).open();
             }
           } catch (error) {
-            if (generation !== this._searchGeneration) return;
+            if (
+              generation !== this._searchGeneration ||
+              abortCtrl.signal.aborted
+            ) {
+              return;
+            }
             records.setText(
-              `${t("record_failed")}: ${error instanceof Error ? error.message : String(error)}`
+              `${t("record_failed")}: ${formatHumanError(error)}`
             );
             records.setAttribute("role", "alert");
           }
@@ -8290,7 +8519,7 @@ export class PaperForgeStatusView extends ItemView {
       this._searchScopedPaperKey = scopedPaper ?? null;
       const results = isDeep
         ? await client.retrieve(query, {
-            deep: true,
+            deep: false,
             signal: abortCtrl.signal,
             ...(scopedPaper ? { paper: scopedPaper } : {}),
             ...(this._searchEvidenceFilter !== "all"
@@ -8315,12 +8544,14 @@ export class PaperForgeStatusView extends ItemView {
       this._searchRetrievalMeta = retrievalMeta;
       this._searchResults = results;
       this._searchHasMore = isDeep && results.length >= 5;
-      if (
-        isDeep &&
-        results.length === 0 &&
-        retrievalMeta &&
-        !retrievalMeta.crosslingualRetrieval
-      ) {
+      const rtVer = String(retrievalMeta?.runtimeVersion ?? "").trim();
+      const isExplicitLegacyUnsupported =
+        Boolean(rtVer) &&
+        rtVer !== "rust-native" &&
+        rtVer !== "native-embed" &&
+        retrievalMeta?.crosslingualRetrieval === false &&
+        !retrievalMeta?.degraded;
+      if (isDeep && results.length === 0 && isExplicitLegacyUnsupported) {
         this._searchState = "runtime-unsupported";
       } else if (
         isDeep &&
@@ -8424,8 +8655,13 @@ export class PaperForgeStatusView extends ItemView {
     const query = raw.replace(/^@\s*/, "").trim();
     if (!query) return;
 
+    this._searchLoadMoreAbortController?.abort();
+    const loadAbort = new AbortController();
+    this._searchLoadMoreAbortController = loadAbort;
+
     const generation = this._searchGeneration;
     this._searchLoadingMore = true;
+    this._searchLoadMoreError = null;
     this._renderSearchState();
 
     try {
@@ -8433,15 +8669,18 @@ export class PaperForgeStatusView extends ItemView {
         ? this._searchScopedPaperKey || this._currentPaperKey || undefined
         : undefined;
       const nextBatch = await client.retrieve(query, {
-        deep: true,
+        deep: false,
         limit: 10,
         offset: this._searchResults.length,
+        signal: loadAbort.signal,
         ...(scopedPaper ? { paper: scopedPaper } : {}),
         ...(this._searchEvidenceFilter !== "all"
           ? { evidenceType: this._searchEvidenceFilter }
           : {}),
       });
-      if (generation !== this._searchGeneration) return;
+      if (generation !== this._searchGeneration || loadAbort.signal.aborted) {
+        return;
+      }
       const seen = new Set(
         this._searchResults.map((item) => {
           if (!item || typeof item !== "object") return "";
@@ -8449,7 +8688,7 @@ export class PaperForgeStatusView extends ItemView {
           return String(
             rec["unit_id"] ||
               rec["id"] ||
-              `${rec["zotero_key"] || rec["paper_id"] || ""}:${rec["text"] || ""}`
+              `${rec["zotero_key"] || rec["paper_id"] || rec["doc_id"] || ""}:${rec["text"] || ""}`
           );
         })
       );
@@ -8459,17 +8698,29 @@ export class PaperForgeStatusView extends ItemView {
         const dedupKey = String(
           rec["unit_id"] ||
             rec["id"] ||
-            `${rec["zotero_key"] || rec["paper_id"] || ""}:${rec["text"] || ""}`
+            `${rec["zotero_key"] || rec["paper_id"] || rec["doc_id"] || ""}:${rec["text"] || ""}`
         );
         if (dedupKey && seen.has(dedupKey)) continue;
         if (dedupKey) seen.add(dedupKey);
         this._searchResults.push(hit);
       }
       this._searchHasMore = nextBatch.length >= 10;
-    } catch {
-      // Keep already-loaded hits intact on pagination error
-      this._searchHasMore = false;
+      this._searchLoadMoreError = null;
+    } catch (err: unknown) {
+      if (
+        generation !== this._searchGeneration ||
+        loadAbort.signal.aborted ||
+        (err instanceof Error && err.name === "AbortError")
+      ) {
+        return;
+      }
+      // Keep already-loaded hits intact and expose an honest Retry button
+      this._searchHasMore = true;
+      this._searchLoadMoreError = formatHumanError(err);
     } finally {
+      if (this._searchLoadMoreAbortController === loadAbort) {
+        this._searchLoadMoreAbortController = null;
+      }
       if (generation === this._searchGeneration) {
         this._searchLoadingMore = false;
         this._renderSearchState();
@@ -8515,6 +8766,30 @@ export class PaperForgeStatusView extends ItemView {
         this._searchInput?.value ||
         ""
       ).trim();
+
+      if (this._searchRetrievalMeta?.degraded && results.length > 0) {
+        const isZh = this._zh();
+        const notice = this._searchResultsEl.createDiv({
+          cls: "paperforge-search-state-card warning-soft pf-ev-fallback-notice",
+          attr: {
+            role: "status",
+            "data-pf-testid": "dash-search-fts-fallback",
+          },
+        });
+        notice.createSpan({
+          text: isZh
+            ? "关键词检索（未启用语义）— 结果来自全文关键词匹配"
+            : "Keyword search (semantic off) — results from full-text keyword matching",
+        });
+        const settingsLink = notice.createEl("button", {
+          cls: "pf-btn-link",
+          text: t("retrieval_open_vector_settings"),
+          attr: { type: "button" },
+        });
+        settingsLink.addEventListener("click", () => {
+          this._openMemoryDetail();
+        });
+      }
 
       const session = this._getSession();
       if (session.collected.size > 0) {
@@ -8602,13 +8877,14 @@ export class PaperForgeStatusView extends ItemView {
               cls: "pf-ev-compare-paper",
               text: loc || hit.paperKey,
             });
+            const rmLabel = this._zh() ? "移除" : "Remove";
             const rmBtn = head.createEl("button", {
               cls: "pf-ev-compare-rm",
               text: "×",
-              attr: { type: "button", title: "Remove" },
+              attr: { type: "button", title: rmLabel, "aria-label": rmLabel },
             });
             rmBtn.addEventListener("click", () => {
-              session.removeCollected(hit.unitId);
+              session.removeCollected(evidenceCollectKey(hit));
               this._renderSearchState();
             });
             card.createDiv({
@@ -8667,6 +8943,7 @@ export class PaperForgeStatusView extends ItemView {
         scopePaperOnly: this._searchScopePaperOnly,
         hasMore: this._searchHasMore,
         loadingMore: this._searchLoadingMore,
+        loadMoreError: this._searchLoadMoreError,
         collectedUnitIds: session.getCollectedIds(),
         resolveNotePath: (hit) => this._resolveEvidenceNotePath(hit),
         onJumpToPdf: (hit, resolvedPath) => {
@@ -8852,7 +9129,7 @@ export class PaperForgeStatusView extends ItemView {
           ? rec["title"]
           : typeof rec["file_name"] === "string" && rec["file_name"]
             ? rec["file_name"]
-            : zoteroKey || "(untitled)";
+            : zoteroKey || t("ev_untitled");
       card.createEl("div", {
         cls: "paperforge-search-result-title",
         text: titleText,
@@ -9482,11 +9759,18 @@ export class PaperForgeStatusView extends ItemView {
         for (const k of changed) {
           this._memoryCardCache.delete(k);
           this._companionAnnCache.delete(k);
+          this._relatedCache.delete(k);
         }
       } else {
         this._memoryCardCache.clear();
         this._companionAnnCache.clear();
+        this._relatedCache.clear();
       }
+      const affectsCurrentPaper =
+        Boolean(this._currentPaperKey) &&
+        (!Array.isArray(changed) ||
+          changed.length === 0 ||
+          changed.includes(this._currentPaperKey!));
       if (state?.assetsChanged && state.snapshot) {
         const previous = this._baseSnapshot?.rows;
         const prevCount = previous
@@ -9556,18 +9840,41 @@ export class PaperForgeStatusView extends ItemView {
       }
       if (
         this._currentMode === "paper" &&
-        this._currentPaperKey &&
-        this._livingMemoryBodyEl
+        affectsCurrentPaper &&
+        this._currentPaperKey
       ) {
-        if (
-          !Array.isArray(changed) ||
-          changed.length === 0 ||
-          changed.includes(this._currentPaperKey)
-        ) {
+        if (this._livingMemoryBodyEl) {
           void this._loadLivingMemoryInto(
             this._livingMemoryBodyEl,
             this._currentPaperKey
           );
+        }
+        if (this._activeCompanionLens === "annotations") {
+          this._refreshCompanionAnnotationsLens(this._currentPaperKey, true);
+        }
+        if (this._relatedExpanded && this._relatedBodyEl?.isConnected) {
+          const client = this._getClient();
+          const key = this._currentPaperKey;
+          const body = this._relatedBodyEl;
+          if (client) {
+            const reqSeq = ++this._relatedReqSeq;
+            void client
+              .relatedPapers(key, { limit: 10 })
+              .then((res) => {
+                this._setBoundedCache(this._relatedCache, key, res);
+                if (
+                  this._currentPaperKey !== key ||
+                  reqSeq !== this._relatedReqSeq ||
+                  !body.isConnected
+                ) {
+                  return;
+                }
+                this._renderRelatedPanelBound(body, key, res, false, null);
+              })
+              .catch(() => {
+                // Keep previous view on background refresh error
+              });
+          }
         }
       }
     });
@@ -9822,6 +10129,9 @@ export class MemoryFacetHistoryModal extends Modal {
     ) => Promise<PaperMemoryCardDto>;
   };
   private readonly onRestored: (card: PaperMemoryCardDto) => void;
+  private _a11yHandle: ModalA11yHandle | null = null;
+  private _layerId = `memory-facet-history:${Math.random().toString(36).slice(2, 9)}`;
+  private _closed = false;
 
   constructor(
     app: App,
@@ -9849,7 +10159,38 @@ export class MemoryFacetHistoryModal extends Modal {
     this.onRestored = onRestored;
   }
 
+  private _layerStack(): {
+    register?: (
+      id: string,
+      dismiss: () => void,
+      opts?: { priority?: number }
+    ) => void;
+    unregister?: (id: string) => void;
+  } | null {
+    const plugins = (
+      this.app as unknown as {
+        plugins?: {
+          plugins?: Record<string, { layerStack?: unknown }>;
+        };
+      }
+    )?.plugins?.plugins;
+    const pf = plugins?.["paperforge"] as
+      | {
+          layerStack?: {
+            register?: (
+              id: string,
+              dismiss: () => void,
+              opts?: { priority?: number }
+            ) => void;
+            unregister?: (id: string) => void;
+          };
+        }
+      | undefined;
+    return pf?.layerStack ?? null;
+  }
+
   onOpen(): void {
+    this._closed = false;
     const { contentEl } = this;
     contentEl.empty();
     contentEl.addClass("paperforge-modal");
@@ -9860,6 +10201,21 @@ export class MemoryFacetHistoryModal extends Modal {
     listEl.createEl("div", {
       cls: "pf-living-memory-empty",
       text: t("dash_mem_history_loading"),
+    });
+
+    const layerStack = this._layerStack();
+    this._a11yHandle = installModalA11y(contentEl, {
+      role: "dialog",
+      layerStack: layerStack as Parameters<
+        typeof installModalA11y
+      >[1] extends infer O
+        ? O extends { layerStack?: infer L }
+          ? L
+          : never
+        : never,
+      layerId: this._layerId,
+      layerPriority: LAYER_PRIORITY.modal,
+      onLayerDismiss: () => this.close(),
     });
 
     if (typeof this.client.getMemoryCardHistory !== "function") {
@@ -9874,6 +10230,7 @@ export class MemoryFacetHistoryModal extends Modal {
     void this.client
       .getMemoryCardHistory(this.paperKey, this.facet)
       .then((entries) => {
+        if (this._closed || !listEl.isConnected) return;
         listEl.empty();
         if (!entries.length) {
           listEl.createEl("div", {
@@ -9927,6 +10284,7 @@ export class MemoryFacetHistoryModal extends Modal {
         }
       })
       .catch((err: unknown) => {
+        if (this._closed || !listEl.isConnected) return;
         listEl.empty();
         listEl.createEl("div", {
           cls: "pf-living-memory-empty",
@@ -9939,6 +10297,9 @@ export class MemoryFacetHistoryModal extends Modal {
   }
 
   onClose(): void {
+    this._closed = true;
+    this._a11yHandle?.cleanup();
+    this._a11yHandle = null;
     this.contentEl.empty();
   }
 }

@@ -586,6 +586,39 @@ pub fn resolve_default_embed_provider(model_dir: Option<&Path>) -> Option<&'stat
     }
 }
 
+/// Verify that a local embedding model directory contains actual model weights on disk.
+/// Prevents false-green `available: true` status when only the binary exists (GAP-SET-02).
+pub fn has_model_files_on_disk(model_dir: &Path) -> bool {
+    if !model_dir.is_dir() {
+        return false;
+    }
+    if model_dir.join("embeddings.fp16.npy").is_file()
+        || model_dir.join("model.safetensors").is_file()
+    {
+        return true;
+    }
+    if let Ok(rd) = std::fs::read_dir(model_dir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("onnx"))
+            {
+                return true;
+            }
+            if p.is_dir()
+                && (p.join("embeddings.fp16.npy").is_file()
+                    || p.join("model.safetensors").is_file()
+                    || p.join("model.onnx").is_file())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn is_missing_or_empty_str(v: Option<&Value>) -> bool {
     match v {
         None | Some(Value::Null) => true,
@@ -1230,21 +1263,29 @@ impl EmbedBridge {
                 None => (false, None, None),
             }
         };
-        let available = resolved.is_some();
+        let binary_available = resolved.is_some();
         let program = resolved
             .as_ref()
             .map(|(p, _)| p.to_string_lossy().into_owned())
             .or_else(|| active_program.map(|p| p.to_string_lossy().into_owned()));
-        let model_dir = req_model_dir
+        let model_dir_path = req_model_dir
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .or_else(|| resolve_default_model_dir().map(|p| p.to_string_lossy().into_owned()));
+            .map(PathBuf::from)
+            .or_else(resolve_default_model_dir);
+        let model_ready = model_dir_path
+            .as_deref()
+            .is_some_and(has_model_files_on_disk);
+        let model_dir = model_dir_path.map(|p| p.to_string_lossy().into_owned());
+        let available = binary_available && model_ready;
 
         pf_ok(
             "native.embed.status",
             json!({
                 "available": available,
+                "binary_available": binary_available,
+                "model_ready": model_ready,
+                "model_files_present": model_ready,
                 "program": program,
                 "running": running,
                 "pid": pid,
@@ -1262,10 +1303,29 @@ impl EmbedBridge {
     pub fn call_with_api_key(
         &self,
         op: &str,
-        mut body: Map<String, Value>,
+        body: Map<String, Value>,
         api_key: Option<&str>,
     ) -> Value {
+        self.call_with_api_key_cancel(op, body, api_key, None)
+    }
+
+    pub fn call_with_api_key_cancel(
+        &self,
+        op: &str,
+        mut body: Map<String, Value>,
+        api_key: Option<&str>,
+        is_cancelled: Option<&dyn Fn() -> bool>,
+    ) -> Value {
         let cmd_name = format!("native.embed.{op}");
+        if is_cancelled.is_some_and(|f| f()) {
+            return pf_err(
+                &cmd_name,
+                "RETRIEVE_CANCELLED",
+                "Embedding request cancelled before dispatch.",
+                json!({ "cancelled": true }),
+                &[],
+            );
+        }
         let Some((program, extra_args)) = self.resolve_command() else {
             return pf_err(
                 &cmd_name,
@@ -1284,7 +1344,25 @@ impl EmbedBridge {
 
         let mut last_err = String::new();
         for attempt in 0..2 {
+            if is_cancelled.is_some_and(|f| f()) {
+                return pf_err(
+                    &cmd_name,
+                    "RETRIEVE_CANCELLED",
+                    "Embedding request cancelled.",
+                    json!({ "cancelled": true }),
+                    &[],
+                );
+            }
             let mut g = self.proc.lock_recover();
+            if is_cancelled.is_some_and(|f| f()) {
+                return pf_err(
+                    &cmd_name,
+                    "RETRIEVE_CANCELLED",
+                    "Embedding request cancelled while waiting for embed worker.",
+                    json!({ "cancelled": true }),
+                    &[],
+                );
+            }
             let needs_spawn = match g.as_mut() {
                 Some(p) => {
                     !p.is_alive()
@@ -1312,6 +1390,15 @@ impl EmbedBridge {
             let proc = g.as_mut().expect("warm embed process spawned");
             match proc.send_and_recv(&req_val) {
                 Ok(resp) => {
+                    if is_cancelled.is_some_and(|f| f()) {
+                        return pf_err(
+                            &cmd_name,
+                            "RETRIEVE_CANCELLED",
+                            "Embedding request superseded by a newer query.",
+                            json!({ "cancelled": true }),
+                            &[],
+                        );
+                    }
                     let is_err = resp.get("status").and_then(Value::as_str) == Some("failed")
                         || resp.get("ok").and_then(Value::as_bool) == Some(false);
                     if is_err {
@@ -1367,6 +1454,15 @@ impl EmbedBridge {
 
     /// Handle `native.embed.search`.
     pub fn handle_search(&self, params: &Value) -> Value {
+        self.handle_search_cancellable(params, None)
+    }
+
+    /// Handle `native.embed.search` with an optional cooperative cancellation predicate.
+    pub fn handle_search_cancellable(
+        &self,
+        params: &Value,
+        is_cancelled: Option<&dyn Fn() -> bool>,
+    ) -> Value {
         let mut body = Map::new();
         for key in [
             "db",
@@ -1396,7 +1492,7 @@ impl EmbedBridge {
             body.insert("limit".to_string(), limit.clone());
         }
         let api_key = inject_default_db_and_model(&mut body, params, true);
-        self.call_with_api_key("search", body, api_key.as_deref())
+        self.call_with_api_key_cancel("search", body, api_key.as_deref(), is_cancelled)
     }
 
     /// Handle `native.embed.index`.
@@ -2498,9 +2594,20 @@ for line in sys.stdin:
 
         let st0 = bridge.handle_status(&json!({ "model_dir": "/models" }));
         assert_eq!(st0["ok"], true);
-        assert_eq!(st0["data"]["available"], true);
+        assert_eq!(st0["data"]["available"], false);
+        assert_eq!(st0["data"]["binary_available"], true);
+        assert_eq!(st0["data"]["model_ready"], false);
         assert_eq!(st0["data"]["running"], false);
         assert_eq!(st0["data"]["model_dir"], "/models");
+
+        let real_model_dir = dir.join("model_weights");
+        fs::create_dir_all(&real_model_dir).unwrap();
+        fs::write(real_model_dir.join("embeddings.fp16.npy"), b"stub").unwrap();
+        let st_ready = bridge.handle_status(&json!({ "model_dir": real_model_dir.to_string_lossy() }));
+        assert_eq!(st_ready["ok"], true);
+        assert_eq!(st_ready["data"]["available"], true);
+        assert_eq!(st_ready["data"]["binary_available"], true);
+        assert_eq!(st_ready["data"]["model_ready"], true);
 
         // Search #1 spawns warm process.
         let s1 = bridge.handle_search(&json!({

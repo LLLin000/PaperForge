@@ -478,6 +478,7 @@ export interface NativeEmbedSearchResultDto {
   mode: string;
   expanded_variants: string[];
   hits: NativeEmbedHitDto[];
+  fallback?: boolean;
   duration_ms?: number;
   duration_us?: number;
   mode_requested?: string;
@@ -758,6 +759,9 @@ export interface NativeProviderModelsDto {
   models: string[];
   total: number;
   elapsed_ms: number;
+  ok?: boolean;
+  error_code?: string;
+  error?: string;
 }
 
 export interface NativeProviderTestDto {
@@ -878,7 +882,9 @@ function extractRpcErrorFields(obj: Record<string, unknown>): {
  * Unwrap a daemon RPC JSON envelope while preserving structured `{ ok: false, error_code, error_message }`
  * responses instead of collapsing them to `null`. Unparseable non-JSON strings still return `null`.
  */
-function unwrapNativeRpcWithError(raw: string): UnwrappedNativeRpcResult | null {
+function unwrapNativeRpcWithError(
+  raw: string
+): UnwrappedNativeRpcResult | null {
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
@@ -2499,16 +2505,31 @@ export function parseRetrievalMeta(raw: unknown): RetrievalMetaDto {
     obj.route_explanation && typeof obj.route_explanation === "object"
       ? (obj.route_explanation as Record<string, unknown>)
       : null;
-  const reason = route?.degraded_reason;
+  const modeStr = String(
+    obj.mode_effective ?? obj.mode ?? route?.mode ?? ""
+  ).toLowerCase();
+  const isFtsFallback =
+    obj.fallback === true ||
+    route?.fallback === true ||
+    modeStr === "fts_fallback";
+  const reason = route?.degraded_reason ?? obj.degraded_reason;
+  const trimmedReason =
+    typeof reason === "string" && reason.trim()
+      ? reason.trim()
+      : isFtsFallback
+        ? "fts_fallback"
+        : undefined;
   return {
     runtimeVersion:
       typeof runtime?.package_version === "string" && runtime.package_version
         ? runtime.package_version
-        : undefined,
-    crosslingualRetrieval: caps?.crosslingual_retrieval === true,
-    degraded: route?.degraded === true,
-    degradedReason:
-      typeof reason === "string" && reason.trim() ? reason.trim() : undefined,
+        : typeof obj.version === "string" && obj.version && runtime !== null
+          ? obj.version
+          : undefined,
+    crosslingualRetrieval:
+      !isFtsFallback && caps?.crosslingual_retrieval === true,
+    degraded: route?.degraded === true || isFtsFallback,
+    degradedReason: trimmedReason,
   };
 }
 
@@ -3556,8 +3577,19 @@ export class PaperForgeClient {
     );
   }
 
-  /** Fetch OS keyring presence for all 4 credential kinds (`ocr`, `embedding`, `easyscholar`, `trans`). */
-  async authStatusAll(): Promise<Record<string, boolean>> {
+  /** Fetch OS keyring presence for all 4 credential kinds (`ocr`, `embedding`, `easyscholar`, `trans`).
+   * Preserves `"unknown"` in `states` (and omits boolean key so callers checking
+   * `typeof authMap[kind] === "boolean"` never wipe saved flags) when the keyring
+   * reports `backend_locked`, `permission_denied`, `backend_unavailable`, or `backend_error`. */
+  async authStatusAll(): Promise<
+    Record<
+      string,
+      boolean | Record<string, "configured" | "missing" | "unknown"> | undefined
+    > & {
+      states?: Record<string, "configured" | "missing" | "unknown">;
+      backendLocked?: boolean;
+    }
+  > {
     return this._cachedRead(
       "auth-status:all",
       15000,
@@ -3565,12 +3597,40 @@ export class PaperForgeClient {
         const data = await this._executePfResult<{
           credentials?: Array<{ kind?: string; state?: string }>;
         }>(["auth", "status", "--json"]);
-        const out: Record<string, boolean> = {};
+        const states: Record<string, "configured" | "missing" | "unknown"> = {};
+        let backendLocked = false;
+        const out: Record<
+          string,
+          | boolean
+          | Record<string, "configured" | "missing" | "unknown">
+          | undefined
+        > & {
+          states?: Record<string, "configured" | "missing" | "unknown">;
+          backendLocked?: boolean;
+        } = {};
         for (const c of data.credentials ?? []) {
-          if (typeof c?.kind === "string" && c.kind) {
-            out[c.kind] = c.state === "available";
+          if (typeof c?.kind !== "string" || !c.kind) continue;
+          const st = String(c.state ?? "").toLowerCase();
+          if (st === "available") {
+            out[c.kind] = true;
+            states[c.kind] = "configured";
+          } else if (st === "missing") {
+            out[c.kind] = false;
+            states[c.kind] = "missing";
+          } else if (
+            st === "backend_locked" ||
+            st === "permission_denied" ||
+            st === "backend_unavailable" ||
+            st === "backend_error"
+          ) {
+            states[c.kind] = "unknown";
+            backendLocked = true;
+          } else {
+            states[c.kind] = "unknown";
           }
         }
+        out.states = states;
+        out.backendLocked = backendLocked;
         return out;
       },
       ["auth"]
@@ -3601,6 +3661,18 @@ export class PaperForgeClient {
     }
   }
 
+  /** Delete a credential slot from the OS keyring (`paperforge auth delete <slot> --yes --json`). */
+  async authDeleteSecret(
+    slot: "ocr" | "embedding" | "easyscholar" | "trans"
+  ): Promise<boolean> {
+    try {
+      await this._executePfResult(["auth", "delete", slot, "--yes", "--json"]);
+      return true;
+    } finally {
+      this.invalidateCache();
+    }
+  }
+
   async memoryRestoreBackup(): Promise<unknown> {
     try {
       return await this._executePfResult(
@@ -3619,11 +3691,19 @@ export class PaperForgeClient {
           { op: "storage.snapshot", refresh },
           120000
         );
-        const parsed = JSON.parse(raw) as Record<string, unknown>;
+        const parsed = JSON.parse(raw) as Record<string, unknown> | null;
+        const hasBuckets =
+          Boolean(parsed) &&
+          typeof parsed === "object" &&
+          parsed!.buckets !== null &&
+          typeof parsed!.buckets === "object";
         if (
           parsed &&
           typeof parsed === "object" &&
-          parsed.engine === "rust_native"
+          (parsed.engine === "rust_native" ||
+            parsed.native_engine === true ||
+            parsed.native_engine_v2 === true ||
+            hasBuckets)
         ) {
           return parsed;
         }
@@ -4713,16 +4793,25 @@ export class PaperForgeClient {
             cleanQuery &&
             typeof this._transport.rpc === "function"
           ) {
-            const native = await this.nativeEmbedSearch(cleanQuery, {
-              limit,
-              offset: offset > 0 ? offset : undefined,
-              kind: evidenceType !== "all" ? evidenceType : undefined,
-              rewrite: expand,
-              mode: "hybrid",
-            });
+            let native: NativeEmbedSearchResultDto | null = null;
+            try {
+              native = await this.nativeEmbedSearch(cleanQuery, {
+                limit,
+                offset: offset > 0 ? offset : undefined,
+                kind: evidenceType !== "all" ? evidenceType : undefined,
+                rewrite: expand,
+                mode: "hybrid",
+              });
+            } catch {
+              native = null;
+            }
             if (native && native.hits.length > 0) {
-              const effMode = native.mode_effective ?? native.mode;
-              const isBm25Only = effMode === "bm25";
+              const effMode = String(
+                native.mode_effective ?? native.mode ?? ""
+              ).toLowerCase();
+              const isFtsFallback =
+                native.fallback === true || effMode === "fts_fallback";
+              const isBm25Only = effMode === "bm25" || isFtsFallback;
               return {
                 matches: native.hits.map(mapNativeEmbedHitToEvidence),
                 meta: {
@@ -4730,7 +4819,11 @@ export class PaperForgeClient {
                   crosslingualRetrieval: !isBm25Only,
                   degraded: isBm25Only,
                   ...(isBm25Only
-                    ? { degradedReason: "bm25_only_fallback" }
+                    ? {
+                        degradedReason: isFtsFallback
+                          ? "fts_fallback"
+                          : "bm25_only_fallback",
+                      }
                     : {}),
                 } satisfies RetrievalMetaDto,
               };
@@ -6161,6 +6254,35 @@ export class PaperForgeClient {
     if (typeof opts.rerank === "boolean") payload.rerank = opts.rerank;
     try {
       const raw = await this._transport.rpc(payload, opts.timeoutMs ?? 8000);
+      let topParsed: Record<string, unknown> | null = null;
+      try {
+        const p = JSON.parse(raw) as unknown;
+        if (p && typeof p === "object" && !Array.isArray(p)) {
+          topParsed = p as Record<string, unknown>;
+        }
+      } catch {
+        // Handled by unwrapNativeEmbedEnvelope below
+      }
+      if (
+        topParsed &&
+        (topParsed.ok === false || topParsed.status === "failed")
+      ) {
+        const errObj =
+          topParsed.error && typeof topParsed.error === "object"
+            ? (topParsed.error as Record<string, unknown>)
+            : null;
+        const msg =
+          typeof errObj?.message === "string" && errObj.message.trim()
+            ? errObj.message.trim()
+            : typeof topParsed.error === "string" && topParsed.error.trim()
+              ? topParsed.error.trim()
+              : "native.embed.search failed";
+        const err = new Error(msg) as Error & { code?: string };
+        if (typeof errObj?.code === "string" && errObj.code.trim()) {
+          err.code = errObj.code.trim();
+        }
+        throw err;
+      }
       const unwrapped = unwrapNativeEmbedEnvelope(raw);
       if (!unwrapped) {
         return null;
@@ -6216,21 +6338,29 @@ export class PaperForgeClient {
             ? { metadata: h.metadata as Record<string, unknown> }
             : {}),
         }));
+      const modeVal =
+        typeof data.mode === "string"
+          ? data.mode
+          : typeof metrics.mode_effective === "string"
+            ? metrics.mode_effective
+            : String(opts.mode ?? "hybrid");
+      const fallbackVal =
+        data.fallback === true ||
+        metrics.fallback === true ||
+        modeVal.toLowerCase() === "fts_fallback";
       return {
         query: typeof data.query === "string" ? data.query : cleanQuery,
-        mode:
-          typeof data.mode === "string"
-            ? data.mode
-            : typeof metrics.mode_effective === "string"
-              ? metrics.mode_effective
-              : String(opts.mode ?? "hybrid"),
+        mode: modeVal,
         expanded_variants: Array.isArray(data.expanded_variants)
           ? data.expanded_variants.map((v) => String(v))
           : [],
         hits,
+        ...(fallbackVal ? { fallback: true } : {}),
         ...(typeof metrics.duration_ms === "number"
           ? { duration_ms: metrics.duration_ms }
-          : {}),
+          : typeof data.duration_ms === "number"
+            ? { duration_ms: data.duration_ms }
+            : {}),
         ...(typeof metrics.duration_us === "number"
           ? { duration_us: metrics.duration_us }
           : {}),
@@ -6241,8 +6371,8 @@ export class PaperForgeClient {
           ? { mode_effective: metrics.mode_effective }
           : {}),
       };
-    } catch {
-      return null;
+    } catch (err) {
+      throw err instanceof Error ? err : new Error(String(err));
     }
   }
 
@@ -6944,7 +7074,8 @@ export class PaperForgeClient {
         ...(syncObj ? { sync: syncObj } : {}),
       };
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err || "RPC error");
+      const msg =
+        err instanceof Error ? err.message : String(err || "RPC error");
       const rawCode = rejectionCode(err);
       const code = rawCode
         ? rawCode.toUpperCase()
@@ -7002,7 +7133,8 @@ export class PaperForgeClient {
       const raw = await this._transport.rpc(payload, timeoutMs);
       return unwrapNativeRpcWithError(raw);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err || "RPC error");
+      const msg =
+        err instanceof Error ? err.message : String(err || "RPC error");
       const rawCode = rejectionCode(err);
       const code = rawCode
         ? rawCode.toUpperCase()
@@ -7013,14 +7145,16 @@ export class PaperForgeClient {
     }
   }
 
-  /** Fetch live model list via daemon `native.provider.models` (zero CORS). */
+  /** Fetch live model list via daemon `native.provider.models` (zero CORS).
+   * Returns structured `{ ok: false, error_code, error, models: [], total: 0, elapsed_ms: 0 }`
+   * when the RPC fails instead of silently collapsing errors to `null`. */
   async nativeProviderModels(opts: {
     baseUrl: string;
     service: "trans" | "embed";
     apiKey?: string;
     timeoutMs?: number;
   }): Promise<NativeProviderModelsDto | null> {
-    const d = await this._rpcData(
+    const res = await this._rpcDataWithError(
       "native.provider.models",
       {
         base_url: opts.baseUrl.trim(),
@@ -7029,12 +7163,34 @@ export class PaperForgeClient {
       },
       opts.timeoutMs ?? 12000
     );
-    if (!d || !Array.isArray(d.models)) return null;
+    if (!res) return null;
+    if (!res.ok) {
+      return {
+        models: [],
+        total: 0,
+        elapsed_ms: 0,
+        ok: false,
+        error_code: res.error_code ?? "RPC_ERROR",
+        error: res.error_message ?? "Failed to fetch provider models",
+      };
+    }
+    const d = res.data;
+    if (!d || !Array.isArray(d.models)) {
+      return {
+        models: [],
+        total: 0,
+        elapsed_ms: 0,
+        ok: false,
+        error_code: "MALFORMED_RESPONSE",
+        error: "Provider models response did not include a models list",
+      };
+    }
     const models = d.models.filter((m): m is string => typeof m === "string");
     return {
       models,
       total: typeof d.total === "number" ? d.total : models.length,
       elapsed_ms: typeof d.elapsed_ms === "number" ? d.elapsed_ms : 0,
+      ok: true,
     };
   }
 

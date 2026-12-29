@@ -7,9 +7,9 @@
  *
  *   1. Static AST audit (`--static`, L0 ~1s):
  *      Walks the real TypeScript AST of `paperforge/plugin/src/` and asserts that
- *      EVERY CLI route (`_executePfResult`, `streamOperation`), daemon RPC op
- *      (`_rpcData`, `transport.rpc({ op })`), and job kind (`daemonSubmitJob`)
- *      is registered in `tests/ipc_route_manifest.json`.
+ *      EVERY CLI route (`_executePfResult`, `_executeRaw`, `_executeStructuredJson`,
+ *      `streamOperation`), daemon RPC op (`_rpcData`, `transport.rpc({ op })`), and
+ *      job kind (`daemonSubmitJob`) is registered in `tests/ipc_route_manifest.json`.
  *
  *   2. Live binary verification (`--verify-daemon <bin>`, L1/L4 3-OS ~2s):
  *      Spawns the compiled `paperforge-daemon --stdio` against an isolated temp
@@ -70,7 +70,8 @@ function extractCliRouteFromArray(arrNode) {
     } else if (
       (cmd === "upgrade" && /^--(plan|apply|heal|rollback|refresh-assets)$/.test(tok)) ||
       (cmd === "doctor" && tok === "--reconcile") ||
-      (cmd === "ocr" && tok === "--dry-run")
+      (cmd === "ocr" && tok === "--dry-run") ||
+      (cmd === "reading-log" && /^--(correct|source-check)$/.test(tok))
     ) {
       parts.push(tok);
     }
@@ -174,11 +175,14 @@ export function discoverPluginIpcRoutes() {
           }
         }
 
-        // 4. CLI execution via _executePfResult(argv, ...) or streamOperation(name, argv, ...)
+        // 4. CLI execution via _executePfResult(argv, ...), _executeRaw(argv, ...),
+        //    _executeStructuredJson(argv), or streamOperation(name, argv, ...)
         const isPf = expr.endsWith("._executePfResult");
+        const isRaw = expr.endsWith("._executeRaw");
+        const isStructured = expr.endsWith("._executeStructuredJson");
         const isStream = expr.endsWith(".streamOperation");
-        if (isPf || isStream) {
-          const argvNode = isPf ? node.arguments[0] : node.arguments[1];
+        if (isPf || isRaw || isStructured || isStream) {
+          const argvNode = isStream ? node.arguments[1] : node.arguments[0];
           let route = extractCliRouteFromArray(argvNode);
           if (!route && argvNode && ts.isIdentifier(argvNode)) {
             route = arrays.get(argvNode.text) || null;

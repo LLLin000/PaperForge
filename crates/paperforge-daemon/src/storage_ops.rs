@@ -573,6 +573,108 @@ fn read_trash_records(engine_root: &Path) -> Vec<TrashRecord> {
 
     let mut items = Vec::new();
     for stamp_dir in stamp_dirs {
+        // 1. TrashBatch v2 format: trash/batch-<stamp>-<id>/{batch.json, entries.ndjson}
+        let batch_meta_path = stamp_dir.join("batch.json");
+        let entries_path = stamp_dir.join("entries.ndjson");
+        if batch_meta_path.is_file() && entries_path.is_file() {
+            if let Ok(meta_raw) = fs::read_to_string(&batch_meta_path) {
+                if let Ok(meta) = serde_json::from_str::<Value>(&meta_raw) {
+                    let batch_id = meta
+                        .get("batch_id")
+                        .and_then(Value::as_str)
+                        .or_else(|| stamp_dir.file_name().and_then(|n| n.to_str()))
+                        .unwrap_or("")
+                        .to_string();
+                    let op = meta
+                        .get("operation")
+                        .and_then(Value::as_str)
+                        .unwrap_or("batch")
+                        .to_string();
+                    let category = meta
+                        .get("category")
+                        .and_then(Value::as_str)
+                        .unwrap_or("other")
+                        .to_string();
+                    let created_at = meta
+                        .get("created_at")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    if let Ok(nd_bytes) = fs::read(&entries_path) {
+                        let nd_raw = String::from_utf8_lossy(&nd_bytes);
+                        for line in nd_raw.lines() {
+                            let trimmed = line.trim();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            let Ok(ent) = serde_json::from_str::<Value>(trimmed) else {
+                                continue;
+                            };
+                            let trash_id = ent
+                                .get("entry_id")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            let orig = ent
+                                .get("original_path")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            let payload_rel = ent
+                                .get("payload_rel")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let trash_path = if payload_rel.is_empty() {
+                                String::new()
+                            } else {
+                                stamp_dir.join(payload_rel).to_string_lossy().into_owned()
+                            };
+                            let display_name = ent
+                                .get("display_name")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .map(String::from)
+                                .or_else(|| {
+                                    Path::new(&orig)
+                                        .file_name()
+                                        .map(|s| s.to_string_lossy().into_owned())
+                                })
+                                .unwrap_or_else(|| trash_id.clone());
+                            let bytes = ent
+                                .get("bytes")
+                                .and_then(Value::as_u64)
+                                .unwrap_or_else(|| {
+                                    if !trash_path.is_empty() {
+                                        dir_disk_bytes(Path::new(&trash_path))
+                                    } else {
+                                        0
+                                    }
+                                });
+                            items.push(TrashRecord {
+                                trash_id,
+                                operation: op.clone(),
+                                group: batch_id.clone(),
+                                category: category.clone(),
+                                display_name,
+                                paper_key: ent
+                                    .get("paper_key")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string(),
+                                trashed_at: created_at.clone(),
+                                original_path: orig,
+                                trash_path,
+                                manifest_dir: stamp_dir.clone(),
+                                bytes,
+                            });
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+
+        // 2. Legacy format: trash/YYYYMMDD/<id>/manifest.json
         let Ok(entries_rd) = fs::read_dir(&stamp_dir) else {
             continue;
         };

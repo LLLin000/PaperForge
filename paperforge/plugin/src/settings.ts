@@ -977,7 +977,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         this._configMigrationRequired ||
         this._pluginNeedsConfigMigration());
     if (
-      this.plugin.settings._setup_complete === false &&
+      (this.plugin.settings._setup_complete === false ||
+        this._setupJourneyExplicitlyOpened) &&
       !this._setupJourneyDismissedForSession &&
       !legacyVaultBypass
     ) {
@@ -1777,8 +1778,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     this._setupCompleteBeforeJourney =
       this.plugin.settings._setup_complete !== false;
     this._setupOpenStep = null;
-    this.plugin.settings._setup_complete = false;
-    void this.plugin.saveSettings().then(() => this.display());
+    this.display();
   }
 
   /** One bounded line naming the real install failure (never the whole log). */
@@ -2601,8 +2601,10 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     const host = this.plugin as unknown as {
       grantEngineDownloadConsent?: (o?: {
         triggerDownload?: boolean;
+        proxyUrl?: string;
       }) => Promise<string | null>;
     };
+    const proxyUrl = this._setupProxyUrl.trim() || undefined;
     this._nativeEngineDownloading = true;
     this._setupOperation = "running";
     this._setupPhase = "installing_engine";
@@ -2613,7 +2615,10 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       try {
         const bin =
           typeof host.grantEngineDownloadConsent === "function"
-            ? await host.grantEngineDownloadConsent({ triggerDownload: true })
+            ? await host.grantEngineDownloadConsent({
+                triggerDownload: true,
+                ...(proxyUrl ? { proxyUrl } : {}),
+              })
             : null;
         this._nativeEngineDownloading = false;
         this._setupPhase = "idle";
@@ -2994,7 +2999,11 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       void this.plugin
         .refreshUpgradePlan({ full: true })
         .then(() => {
-          if (this._isOpen && this.activeTab === "storage") {
+          if (
+            this._isOpen &&
+            (this.activeTab === "storage" ||
+              this.activeTab === "kernel_storage")
+          ) {
             renderMaint(this.plugin.getUpgradePlanCache?.() ?? null);
           }
         })
@@ -3023,8 +3032,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         )
         .setDesc(
           isZhReconcile
-            ? "非破坏性同步 workspace_registry、衍生索引路径与默认视图模板，绝不修改您的笔记正文、批注或阅读记录。"
-            : "Non-destructively reconcile workspace_registry, derived index paths, and canonical Base views without modifying note bodies, annotations, or reading logs."
+            ? "非破坏性同步本地文献索引、衍生索引路径与默认视图模板，绝不修改您的笔记正文、批注或阅读记录。"
+            : "Non-destructively reconcile local library index, derived index paths, and canonical Base views without modifying note bodies, annotations, or reading logs."
         )
         .addButton((btn) =>
           btn
@@ -12213,8 +12222,19 @@ export class PaperForgeSettingTab extends PluginSettingTab {
             : isZh
               ? "保存密钥"
               : "Save Key",
-          attr: { type: "button", "data-pf-testid": "express-ocr-save" },
+          attr: {
+            type: "button",
+            "data-pf-testid": "express-ocr-save",
+            ...(rtReady
+              ? {}
+              : {
+                  title: isZh
+                    ? "请先安装并启动本地引擎后再保存密钥"
+                    : "Install and start the local engine before saving keys",
+                }),
+          },
         });
+        ocrBtn.disabled = !rtReady;
         const ocrMsg = pane.createEl("span", {
           cls: "pf-test-conn-status",
           attr: { role: "status" },
@@ -12247,6 +12267,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
                   throw new SecretSaveError(isZh ? "保存失败" : "Save failed");
                 }
                 ocrKeyIn.value = "";
+                this._expressAiDraftKeys.ocr = "";
+                syncC2Header();
               }
               if (!rtReady) {
                 ocrMsg.className = "pf-test-conn-status is-ok";
@@ -12618,8 +12640,19 @@ export class PaperForgeSettingTab extends PluginSettingTab {
               : isZh
                 ? "保存密钥"
                 : "Save Key",
-            attr: { type: "button", "data-pf-testid": "express-embed-save" },
+            attr: {
+              type: "button",
+              "data-pf-testid": "express-embed-save",
+              ...(rtReady
+                ? {}
+                : {
+                    title: isZh
+                      ? "请先安装并启动本地引擎后再保存密钥"
+                      : "Install and start the local engine before saving keys",
+                  }),
+            },
           });
+          memBtn.disabled = !rtReady;
           const memMsg = pane.createEl("span", {
             cls: "pf-test-conn-status",
             attr: { role: "status" },
@@ -12654,6 +12687,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
                     );
                   }
                   memKeyIn.value = "";
+                  this._expressAiDraftKeys.embed = "";
+                  syncC2Header();
                 }
                 if (!rtReady) {
                   memMsg.className = "pf-test-conn-status is-ok";
@@ -12719,8 +12754,19 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         const esSaveBtn = esRow.createEl("button", {
           cls: "pf-btn pf-btn-secondary",
           text: t("config_save"),
-          attr: { type: "button", "data-pf-testid": "express-es-save" },
+          attr: {
+            type: "button",
+            "data-pf-testid": "express-es-save",
+            ...(rtReady
+              ? {}
+              : {
+                  title: isZh
+                    ? "请先安装并启动本地引擎后再保存密钥"
+                    : "Install and start the local engine before saving keys",
+                }),
+          },
         });
+        esSaveBtn.disabled = !rtReady;
         const esMsg = pane.createEl("span", { cls: "pf-test-conn-status" });
         esSaveBtn.addEventListener("click", () => {
           const val = esKeyIn.value.trim();
@@ -13641,7 +13687,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   private async _migrateLegacyCredentials(
     btn: HTMLButtonElement
   ): Promise<void> {
-    if (process.env.PF_INCLUDE_GALLERY === "0") return;
+    if (process.env.PF_ENABLE_LEGACY_MIGRATION === "0") return;
     // Host responsibility: where the legacy SecretStorage value lives and
     // how to clear it.  Backend responsibility: the credential write goes
     // through the shared client — `{replace: false}` so a stale host copy
@@ -13650,6 +13696,16 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     const deps = {
       writeCredential: (kind: "ocr" | "embedding", value: string) =>
         client.authSetSecret(kind, value, { replace: false }),
+      verifyCredential: async (kind: "ocr" | "embedding"): Promise<boolean> => {
+        if (typeof client.authStatusAll !== "function") return true;
+        try {
+          const st = await client.authStatusAll();
+          if (st?.states?.[kind] === "configured") return true;
+          return st?.[kind] === true;
+        } catch {
+          return false;
+        }
+      },
     };
     btn.disabled = true;
     const results: string[] = [];
@@ -13675,10 +13731,11 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         kind: "ocr" | "embedding",
         value: string
       ) => Promise<boolean>;
+      verifyCredential?: (kind: "ocr" | "embedding") => Promise<boolean>;
     },
     results: string[]
   ): Promise<void> {
-    if (process.env.PF_INCLUDE_GALLERY === "0") return;
+    if (process.env.PF_ENABLE_LEGACY_MIGRATION === "0") return;
     for (const kind of ["ocr", "embedding"] as const) {
       const r = await migrateLegacySecret(
         kind,
@@ -14577,6 +14634,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
    * resume the Setup Journey at the stage the user left. */
   hide(): void {
     this._isOpen = false;
+    this._expressAiDraftKeys = { ocr: "", embed: "", easyscholar: "" };
     this._runV21Cleanups();
     this._cancelScheduledDisplay();
     this._storageSnapshotCache = null;

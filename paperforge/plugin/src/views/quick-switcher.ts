@@ -146,8 +146,16 @@ export interface QuickSwitcherLoadingItem {
   _pfKind: "loading";
 }
 
+export interface QuickSwitcherErrorItem {
+  _pfKind: "error";
+  message?: string;
+}
+
 export type QuickSwitcherSuggestion =
-  BasePaperRowDto | QuickSwitcherCommandItem | QuickSwitcherLoadingItem;
+  | BasePaperRowDto
+  | QuickSwitcherCommandItem
+  | QuickSwitcherLoadingItem
+  | QuickSwitcherErrorItem;
 
 export function isCommandSuggestion(
   item: QuickSwitcherSuggestion
@@ -168,6 +176,17 @@ export function isLoadingSuggestion(
     item !== null &&
     "_pfKind" in item &&
     (item as QuickSwitcherLoadingItem)._pfKind === "loading"
+  );
+}
+
+export function isErrorSuggestion(
+  item: QuickSwitcherSuggestion
+): item is QuickSwitcherErrorItem {
+  return (
+    typeof item === "object" &&
+    item !== null &&
+    "_pfKind" in item &&
+    (item as QuickSwitcherErrorItem)._pfKind === "error"
   );
 }
 
@@ -241,6 +260,9 @@ export function scorePaperQuickMatch(
   const year = (row.year || "").toLowerCase();
   const journal = (row.journal || "").toLowerCase();
   const domain = (row.domain || "").toLowerCase();
+  const abstract = String(
+    (row as { abstract?: string }).abstract || ""
+  ).toLowerCase();
   const key = (row.zotero_key || "").toLowerCase();
   const citekey = (row.citation_key || "").toLowerCase();
 
@@ -267,6 +289,9 @@ export function scorePaperQuickMatch(
     }
     if (domain.includes(tok)) {
       bestTok = Math.max(bestTok, 45);
+    }
+    if (abstract && abstract.includes(tok)) {
+      bestTok = Math.max(bestTok, 40);
     }
     if (key.includes(tok) || citekey.includes(tok) || year.includes(tok)) {
       bestTok = Math.max(bestTok, 60);
@@ -359,6 +384,8 @@ export class PaperForgeQuickSwitcherModal extends BaseSuggestModal<QuickSwitcher
   mode: QuickSwitcherMode;
   private _refreshRequested = false;
   private _loadingSnapshot = false;
+  private _snapshotError: string | null = null;
+  private _closed = false;
   private _lastQuery = "";
   private _instructionsIsCmd: boolean | null = null;
 
@@ -412,7 +439,41 @@ export class PaperForgeQuickSwitcherModal extends BaseSuggestModal<QuickSwitcher
     ]);
   }
 
+  private _startSnapshotRefresh(): void {
+    this._refreshRequested = true;
+    this._loadingSnapshot = true;
+    this._snapshotError = null;
+    void Promise.resolve(this.plugin.refreshBaseSnapshot())
+      .then((snap) => {
+        if (!snap && !this.plugin.getBaseSnapshotCache()) {
+          this._snapshotError =
+            getActiveLang(this.app) === "zh"
+              ? "文献库索引暂不可用，请检查后台服务后重试"
+              : "Library index unavailable — check background service and retry";
+        }
+      })
+      .catch((err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err || "");
+        this._snapshotError =
+          msg ||
+          (getActiveLang(this.app) === "zh"
+            ? "文献库索引加载失败，请重试"
+            : "Failed to load library index — retry");
+      })
+      .finally(() => {
+        this._loadingSnapshot = false;
+        if (
+          !this._closed &&
+          this.inputEl &&
+          this.inputEl.isConnected !== false
+        ) {
+          this.inputEl.dispatchEvent(new Event("input"));
+        }
+      });
+  }
+
   onOpen(): void {
+    this._closed = false;
     super.onOpen?.();
     this.modalEl?.classList?.add("pf-qs-modal");
     if (this.mode === "command" && this.inputEl) {
@@ -421,17 +482,13 @@ export class PaperForgeQuickSwitcherModal extends BaseSuggestModal<QuickSwitcher
       this.inputEl.dispatchEvent(new Event("input"));
     }
     if (!this.plugin.getBaseSnapshotCache() && !this._refreshRequested) {
-      this._refreshRequested = true;
-      this._loadingSnapshot = true;
-      void Promise.resolve(this.plugin.refreshBaseSnapshot())
-        .catch(() => null)
-        .finally(() => {
-          this._loadingSnapshot = false;
-          if (this.inputEl) {
-            this.inputEl.dispatchEvent(new Event("input"));
-          }
-        });
+      this._startSnapshotRefresh();
     }
+  }
+
+  onClose(): void {
+    this._closed = true;
+    super.onClose?.();
   }
 
   getSuggestions(query: string): QuickSwitcherSuggestion[] {
@@ -455,6 +512,9 @@ export class PaperForgeQuickSwitcherModal extends BaseSuggestModal<QuickSwitcher
     if (!snap) {
       if (this._loadingSnapshot || !this._refreshRequested) {
         return [{ _pfKind: "loading" }];
+      }
+      if (this._snapshotError) {
+        return [{ _pfKind: "error", message: this._snapshotError }];
       }
       return [];
     }
@@ -483,6 +543,36 @@ export class PaperForgeQuickSwitcherModal extends BaseSuggestModal<QuickSwitcher
       el.setAttribute("role", "status");
       el.setAttribute("data-pf-testid", "qs-loading-item");
       el.textContent = isZh ? "正在加载文献库索引…" : "Loading library index…";
+      return;
+    }
+    if (isErrorSuggestion(item)) {
+      const isZh = getActiveLang(this.app) === "zh";
+      el.classList.add("pf-qs-item", "pf-qs-item-error");
+      el.setAttribute("role", "alert");
+      el.setAttribute("data-pf-testid", "qs-error-item");
+      const msg =
+        item.message ||
+        (isZh
+          ? "文献库索引加载失败，回车重试"
+          : "Library index failed to load — press Enter to retry");
+      el.createDiv({ cls: "pf-qs-title", text: msg });
+      const retryBtn = el.createEl("button", {
+        cls: "pf-qs-badge pf-qs-badge-retry",
+        text: isZh ? "重试" : "Retry",
+        attr: { type: "button", "data-pf-testid": "qs-retry-btn" },
+      });
+      retryBtn.addEventListener("click", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        this._startSnapshotRefresh();
+        if (
+          !this._closed &&
+          this.inputEl &&
+          this.inputEl.isConnected !== false
+        ) {
+          this.inputEl.dispatchEvent(new Event("input"));
+        }
+      });
       return;
     }
     if (isCommandSuggestion(item)) {
@@ -571,9 +661,7 @@ export class PaperForgeQuickSwitcherModal extends BaseSuggestModal<QuickSwitcher
       domBadge.textContent = row.domain;
       badges.appendChild(domBadge);
     }
-    const isRunning = Boolean(
-      this.plugin.isOcrRunningForKey?.(row.zotero_key)
-    );
+    const isRunning = Boolean(this.plugin.isOcrRunningForKey?.(row.zotero_key));
     const statusBadge = formatQuickSwitcherStatusBadge(row, isZh, isRunning);
     if (statusBadge) {
       const stBadge = document.createElement("span");
@@ -599,6 +687,10 @@ export class PaperForgeQuickSwitcherModal extends BaseSuggestModal<QuickSwitcher
     if (isLoadingSuggestion(item)) {
       return;
     }
+    if (isErrorSuggestion(item)) {
+      this._startSnapshotRefresh();
+      return;
+    }
     if (isCommandSuggestion(item)) {
       item.command.run();
       return;
@@ -607,6 +699,10 @@ export class PaperForgeQuickSwitcherModal extends BaseSuggestModal<QuickSwitcher
     const isAlt = Boolean(evt?.altKey);
     const isMod = Boolean(evt?.ctrlKey || evt?.metaKey);
     const isShift = Boolean(evt?.shiftKey);
+    const isZh = getActiveLang(this.app) === "zh";
+    const pdfFileMissing =
+      (row as { pdf_file_missing?: boolean }).pdf_file_missing === true;
+    const hasUsablePdf = Boolean(row.has_pdf && !pdfFileMissing);
 
     if (isAlt) {
       void this.plugin.openPaperSplitReading(
@@ -616,7 +712,7 @@ export class PaperForgeQuickSwitcherModal extends BaseSuggestModal<QuickSwitcher
       return;
     }
     if (isMod) {
-      if (row.has_pdf) {
+      if (hasUsablePdf) {
         void this.plugin.openPaperPdf(row.zotero_key);
       } else if (row.main_note_path) {
         void openVaultFileSafely(this.app, {
@@ -624,11 +720,18 @@ export class PaperForgeQuickSwitcherModal extends BaseSuggestModal<QuickSwitcher
           zoteroKey: row.zotero_key,
           mod: false,
         });
+      } else {
+        new obsidian.Notice(
+          isZh
+            ? "该文献缺少可用 PDF 或笔记文件"
+            : "No usable PDF or note file for this paper",
+          3500
+        );
       }
       return;
     }
     if (isShift || this.mode === "cite") {
-      void this._insertOrCopyCitation(row);
+      void this._insertOrCopyCitation(row, { copyCitekeyOnly: isShift });
       return;
     }
     if (row.main_note_path) {
@@ -639,27 +742,39 @@ export class PaperForgeQuickSwitcherModal extends BaseSuggestModal<QuickSwitcher
       });
       return;
     }
-    if (row.has_pdf) {
+    if (hasUsablePdf) {
       void this.plugin.openPaperPdf(row.zotero_key);
+      return;
     }
+    new obsidian.Notice(
+      isZh
+        ? "该文献暂无关联笔记或可用 PDF"
+        : "This paper has no note or usable PDF yet",
+      3500
+    );
   }
 
-  private async _insertOrCopyCitation(row: BasePaperRowDto): Promise<void> {
+  private async _insertOrCopyCitation(
+    row: BasePaperRowDto,
+    opts?: { copyCitekeyOnly?: boolean }
+  ): Promise<void> {
     const citation =
-      this.mode === "cite"
+      this.mode === "cite" || opts?.copyCitekeyOnly
         ? formatCitationToken(row)
         : formatPaperCitation(row);
-    const MdView = resolveMarkdownViewClass();
-    const activeView = MdView
-      ? this.app.workspace?.getActiveViewOfType?.(MdView)
-      : null;
-    if (activeView?.editor?.replaceSelection) {
-      activeView.editor.replaceSelection(citation);
-      new obsidian.Notice(
-        t("qs_notice_inserted").replace("{cite}", citation),
-        2500
-      );
-      return;
+    if (!opts?.copyCitekeyOnly) {
+      const MdView = resolveMarkdownViewClass();
+      const activeView = MdView
+        ? this.app.workspace?.getActiveViewOfType?.(MdView)
+        : null;
+      if (activeView?.editor?.replaceSelection) {
+        activeView.editor.replaceSelection(citation);
+        new obsidian.Notice(
+          t("qs_notice_inserted").replace("{cite}", citation),
+          2500
+        );
+        return;
+      }
     }
     try {
       await navigator.clipboard?.writeText?.(citation);

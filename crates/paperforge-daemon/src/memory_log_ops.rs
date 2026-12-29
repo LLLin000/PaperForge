@@ -188,9 +188,24 @@ fn append_jsonl_atomic(filepath: &Path, record: &mut Map<String, Value>) -> Resu
     line.push('\n');
     let mut file = OpenOptions::new()
         .create(true)
+        .read(true)
         .append(true)
         .open(filepath)
         .map_err(|e| format!("Failed to open {}: {e}", filepath.display()))?;
+    let len = file
+        .metadata()
+        .map_err(|e| format!("Failed to stat {}: {e}", filepath.display()))?
+        .len();
+    if len > 0 {
+        use std::io::{Read, Seek, SeekFrom};
+        if file.seek(SeekFrom::End(-1)).is_ok() {
+            let mut last = [0u8; 1];
+            if file.read_exact(&mut last).is_ok() && last[0] != b'\n' && last[0] != b'\r' {
+                file.write_all(b"\n")
+                    .map_err(|e| format!("Failed to terminate previous line in {}: {e}", filepath.display()))?;
+            }
+        }
+    }
     file.write_all(line.as_bytes())
         .map_err(|e| format!("Failed to write {}: {e}", filepath.display()))?;
     file.flush()
@@ -610,13 +625,30 @@ fn card_file_for_workspace(ws_dir: &Path) -> PathBuf {
     ws_dir.join("ai").join("memory-card.json")
 }
 
-fn read_card_facets(card_path: &Path) -> BTreeMap<String, Value> {
-    let mut map = BTreeMap::new();
-    let Ok(raw) = fs::read_to_string(card_path) else {
-        return map;
+fn read_card_json_checked(card_path: &Path) -> Result<Option<Value>, String> {
+    let bytes = match fs::read(card_path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(format!(
+                "Failed to read {} (refusing overwrite): {e}",
+                card_path.display()
+            ));
+        }
     };
-    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
-        return map;
+    let val: Value = serde_json::from_slice(&bytes).map_err(|e| {
+        format!(
+            "Corrupt memory-card.json at {} (refusing overwrite): {e}",
+            card_path.display()
+        )
+    })?;
+    Ok(Some(val))
+}
+
+fn read_card_facets_checked(card_path: &Path) -> Result<BTreeMap<String, Value>, String> {
+    let mut map = BTreeMap::new();
+    let Some(val) = read_card_json_checked(card_path)? else {
+        return Ok(map);
     };
     match val.get("facets") {
         Some(Value::Array(arr)) => {
@@ -637,18 +669,15 @@ fn read_card_facets(card_path: &Path) -> BTreeMap<String, Value> {
         }
         _ => {}
     }
-    map
+    Ok(map)
 }
 
-fn read_card_history(card_path: &Path) -> Vec<Value> {
-    let Ok(raw) = fs::read_to_string(card_path) else {
-        return Vec::new();
-    };
-    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
-        return Vec::new();
+fn read_card_history_checked(card_path: &Path) -> Result<Vec<Value>, String> {
+    let Some(val) = read_card_json_checked(card_path)? else {
+        return Ok(Vec::new());
     };
     let Some(arr) = val.get("history").and_then(Value::as_array) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let mut out = Vec::new();
     for entry in arr {
@@ -685,7 +714,17 @@ fn read_card_history(card_path: &Path) -> Vec<Value> {
             "created_at": created_at,
         }));
     }
-    out
+    Ok(out)
+}
+
+#[allow(dead_code)]
+fn read_card_facets(card_path: &Path) -> BTreeMap<String, Value> {
+    read_card_facets_checked(card_path).unwrap_or_default()
+}
+
+#[allow(dead_code)]
+fn read_card_history(card_path: &Path) -> Vec<Value> {
+    read_card_history_checked(card_path).unwrap_or_default()
 }
 
 fn sort_facets_list(raw_facets: &BTreeMap<String, Value>) -> Vec<Value> {
@@ -806,67 +845,35 @@ fn refine_memory_facet_native(
         return Err(format!("Unknown paper key: {key}"));
     }
 
-    let mut current_map: BTreeMap<String, Value> = if let Some(ref ws) = ws_dir_opt {
-        read_card_facets(&card_file_for_workspace(ws))
-    } else if in_db {
-        let mut m = BTreeMap::new();
-        if let Some(conn) = open_readonly_db(&db_path) {
-            if table_exists(&conn, "paper_memory_cards") {
-                if let Ok(mut st) = conn.prepare(
-                    "SELECT facet, COALESCE(content,''), COALESCE(revision,1), COALESCE(updated_at,'') \
-                     FROM paper_memory_cards WHERE zotero_key = ?1",
-                ) {
-                    if let Ok(rows) = st.query_map([key], |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, i64>(2)?,
-                            r.get::<_, String>(3)?,
-                        ))
-                    }) {
-                        for row in rows.flatten() {
-                            let (f_slug, f_content, f_rev, f_upd) = row;
-                            m.insert(
-                                f_slug.clone(),
-                                json!({
-                                    "facet": f_slug,
-                                    "label": facet_label(&f_slug),
-                                    "content": f_content,
-                                    "revision": f_rev,
-                                    "updated_at": f_upd,
-                                }),
-                            );
-                        }
-                    }
-                }
-            }
-        }
-        m
-    } else {
-        BTreeMap::new()
-    };
-
-    let prev_rev = current_map
-        .get(&slug)
-        .and_then(|v| v.get("revision"))
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
-    let revision = prev_rev + 1;
-    let label = facet_label(&slug);
-    let record = json!({
-        "facet": slug,
-        "label": label,
-        "content": cleaned,
-        "revision": revision,
-        "updated_at": now,
-    });
-    current_map.insert(slug.clone(), record.clone());
-
-    let sorted = sort_facets_list(&current_map);
-
+    let record: Value;
+    let revision: i64;
     if let Some(ref ws) = ws_dir_opt {
         let card_path = card_file_for_workspace(ws);
-        let mut history = read_card_history(&card_path);
+        if let Some(parent) = card_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create memory card dir: {e}"))?;
+        }
+        let lock_path = PathBuf::from(format!("{}.lock", card_path.to_string_lossy()));
+        let _card_lock = acquire_advisory_lock(&lock_path, JSONL_LOCK_TIMEOUT_MS)
+            .map_err(|e| format!("Failed to acquire memory-card.json.lock: {e}"))?;
+        let mut current_map = read_card_facets_checked(&card_path)?;
+        let mut history = read_card_history_checked(&card_path)?;
+        let prev_rev = current_map
+            .get(&slug)
+            .and_then(|v| v.get("revision"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        revision = prev_rev + 1;
+        let label = facet_label(&slug);
+        record = json!({
+            "facet": slug,
+            "label": label,
+            "content": cleaned,
+            "revision": revision,
+            "updated_at": now,
+        });
+        current_map.insert(slug.clone(), record.clone());
+        let sorted = sort_facets_list(&current_map);
         history.push(json!({
             "facet": slug,
             "label": label,
@@ -885,42 +892,105 @@ fn refine_memory_facet_native(
             "history": history,
         });
         write_json_atomic(&card_path, &payload)?;
+    } else {
+        let mut current_map = BTreeMap::new();
+        if in_db {
+            if let Some(conn) = open_readonly_db(&db_path) {
+                if table_exists(&conn, "paper_memory_cards") {
+                    if let Ok(mut st) = conn.prepare(
+                        "SELECT facet, COALESCE(content,''), COALESCE(revision,1), COALESCE(updated_at,'') \
+                         FROM paper_memory_cards WHERE zotero_key = ?1",
+                    ) {
+                        if let Ok(rows) = st.query_map([key], |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, i64>(2)?,
+                                r.get::<_, String>(3)?,
+                            ))
+                        }) {
+                            for row in rows.flatten() {
+                                let (f_slug, f_content, f_rev, f_upd) = row;
+                                current_map.insert(
+                                    f_slug.clone(),
+                                    json!({
+                                        "facet": f_slug,
+                                        "label": facet_label(&f_slug),
+                                        "content": f_content,
+                                        "revision": f_rev,
+                                        "updated_at": f_upd,
+                                    }),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let prev_rev = current_map
+            .get(&slug)
+            .and_then(|v| v.get("revision"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        revision = prev_rev + 1;
+        let label = facet_label(&slug);
+        record = json!({
+            "facet": slug,
+            "label": label,
+            "content": cleaned,
+            "revision": revision,
+            "updated_at": now,
+        });
     }
 
+    let mut sqlite_warn: Option<String> = None;
     if db_path.is_file() {
         let lock_path = PathBuf::from(format!("{}.write.lock", db_path.to_string_lossy()));
-        let _guard = acquire_advisory_lock(&lock_path, DB_WRITE_LOCK_TIMEOUT_MS).map_err(|_| {
-            "Database is busy (paperforge.db.write.lock timed out); sidecar memory-card.json was saved safely."
-                .to_string()
-        })?;
-        let conn = open_rw_db(&db_path)?;
-        let paper_exists = conn
-            .query_row("SELECT 1 FROM papers WHERE zotero_key = ?1", [key], |_| Ok(()))
-            .is_ok();
-        if paper_exists {
-            conn.execute(
-                "INSERT OR REPLACE INTO paper_memory_cards (zotero_key, facet, content, revision, updated_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![key, slug, cleaned, revision, now],
-            )
-            .map_err(|e| format!("Failed to upsert paper_memory_cards: {e}"))?;
-            conn.execute(
-                "INSERT INTO paper_memory_history (zotero_key, facet, content, revision, created_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![key, slug, cleaned, revision, now],
-            )
-            .map_err(|e| format!("Failed to insert paper_memory_history: {e}"))?;
+        match acquire_advisory_lock(&lock_path, DB_WRITE_LOCK_TIMEOUT_MS) {
+            Ok(_guard) => match open_rw_db(&db_path) {
+                Ok(conn) => {
+                    let paper_exists = conn
+                        .query_row("SELECT 1 FROM papers WHERE zotero_key = ?1", [key], |_| Ok(()))
+                        .is_ok();
+                    if paper_exists {
+                        if let Err(e) = conn.execute(
+                            "INSERT OR REPLACE INTO paper_memory_cards (zotero_key, facet, content, revision, updated_at) \
+                             VALUES (?1, ?2, ?3, ?4, ?5)",
+                            params![key, slug, cleaned, revision, now],
+                        ) {
+                            sqlite_warn = Some(format!("Failed to upsert paper_memory_cards: {e}"));
+                        } else if let Err(e) = conn.execute(
+                            "INSERT INTO paper_memory_history (zotero_key, facet, content, revision, created_at) \
+                             VALUES (?1, ?2, ?3, ?4, ?5)",
+                            params![key, slug, cleaned, revision, now],
+                        ) {
+                            sqlite_warn = Some(format!("Failed to insert paper_memory_history: {e}"));
+                        }
+                    }
+                }
+                Err(e) => sqlite_warn = Some(e),
+            },
+            Err(_) => {
+                sqlite_warn = Some(
+                    "Database is busy (paperforge.db.write.lock timed out); sidecar memory-card.json was saved safely."
+                        .to_string(),
+                );
+            }
         }
     }
 
     let _ = bump_vault_state_seq(&vault_root, "memory_card.refine", &[key]);
     let conn_ro = open_readonly_db(&db_path);
     let card = load_memory_card_native(ws_dir_opt.as_deref(), conn_ro.as_ref(), key);
-    Ok(json!({
+    let mut out = json!({
         "paper_id": key,
         "updated": record,
         "card": card,
-    }))
+    });
+    if let (Some(w), Some(obj)) = (sqlite_warn, out.as_object_mut()) {
+        obj.insert("sqlite_sync_warning".to_string(), Value::String(w));
+    }
+    Ok(out)
 }
 
 fn clear_memory_facet_native(vault: &Path, paper_key: &str, facet: &str) -> Result<Value, String> {
@@ -941,8 +1011,15 @@ fn clear_memory_facet_native(vault: &Path, paper_key: &str, facet: &str) -> Resu
 
     if let Some(ref ws) = ws_dir_opt {
         let card_path = card_file_for_workspace(ws);
-        let mut current_map = read_card_facets(&card_path);
-        let history = read_card_history(&card_path);
+        if let Some(parent) = card_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create memory card dir: {e}"))?;
+        }
+        let lock_path = PathBuf::from(format!("{}.lock", card_path.to_string_lossy()));
+        let _card_lock = acquire_advisory_lock(&lock_path, JSONL_LOCK_TIMEOUT_MS)
+            .map_err(|e| format!("Failed to acquire memory-card.json.lock: {e}"))?;
+        let mut current_map = read_card_facets_checked(&card_path)?;
+        let history = read_card_history_checked(&card_path)?;
         if slug.is_empty() {
             removed += current_map.len();
             current_map.clear();
@@ -1401,9 +1478,102 @@ fn render_reading_log_md(vault: &Path, project: &str) -> Result<Option<PathBuf>,
     Ok(Some(output_path))
 }
 
+fn sync_reading_log_row_sqlite(vault: &Path, entry: &Map<String, Value>) -> Result<(), String> {
+    let db_path = resolve_db_path(vault);
+    if !db_path.is_file() {
+        return Ok(());
+    }
+    let lock_path = PathBuf::from(format!("{}.write.lock", db_path.to_string_lossy()));
+    let _guard = acquire_advisory_lock(&lock_path, DB_WRITE_LOCK_TIMEOUT_MS)
+        .map_err(|e| format!("paperforge.db.write.lock timed out: {e}"))?;
+    let conn = open_rw_db(&db_path)?;
+    if !table_exists(&conn, "reading_log") {
+        return Ok(());
+    }
+    let paper_id = entry.get("paper_id").and_then(Value::as_str).unwrap_or("");
+    let has_paper = conn
+        .query_row("SELECT 1 FROM papers WHERE zotero_key = ?1 LIMIT 1", [paper_id], |_| Ok(()))
+        .is_ok();
+    if !has_paper {
+        return Ok(());
+    }
+    let tags_json = serde_json::to_string(entry.get("tags").unwrap_or(&json!([])))
+        .unwrap_or_else(|_| "[]".to_string());
+    let verified_int: i64 = if entry.get("verified").and_then(Value::as_bool).unwrap_or(false) {
+        1
+    } else {
+        0
+    };
+    conn.execute(
+        "INSERT OR REPLACE INTO reading_log (
+            id, paper_id, project, section, excerpt, context, usage, note,
+            tags_json, created_at, agent, verified
+        ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+        params![
+            entry.get("id").and_then(Value::as_str).unwrap_or(""),
+            paper_id,
+            entry.get("project").and_then(Value::as_str).unwrap_or(""),
+            entry.get("section").and_then(Value::as_str).unwrap_or(""),
+            entry.get("excerpt").and_then(Value::as_str).unwrap_or(""),
+            entry.get("context").and_then(Value::as_str).unwrap_or(""),
+            entry.get("usage").and_then(Value::as_str).unwrap_or(""),
+            entry.get("note").and_then(Value::as_str).unwrap_or(""),
+            tags_json,
+            entry.get("created_at").and_then(Value::as_str).unwrap_or(""),
+            entry.get("agent").and_then(Value::as_str).unwrap_or(""),
+            verified_int,
+        ],
+    )
+    .map_err(|e| format!("Failed to upsert reading_log row: {e}"))?;
+    Ok(())
+}
+
+fn sync_project_log_row_sqlite(vault: &Path, record: &Map<String, Value>) -> Result<(), String> {
+    let db_path = resolve_db_path(vault);
+    if !db_path.is_file() {
+        return Ok(());
+    }
+    let lock_path = PathBuf::from(format!("{}.write.lock", db_path.to_string_lossy()));
+    let _guard = acquire_advisory_lock(&lock_path, DB_WRITE_LOCK_TIMEOUT_MS)
+        .map_err(|e| format!("paperforge.db.write.lock timed out: {e}"))?;
+    let conn = open_rw_db(&db_path)?;
+    if !table_exists(&conn, "project_log") {
+        return Ok(());
+    }
+    let enc = |k: &str| {
+        serde_json::to_string(record.get(k).unwrap_or(&json!([])))
+            .unwrap_or_else(|_| "[]".to_string())
+    };
+    conn.execute(
+        "INSERT OR REPLACE INTO project_log (
+            id, project, date, type, title, decisions_json, detours_json,
+            reusable_json, todos_json, related_papers_json, tags_json, created_at, agent
+        ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+        params![
+            record.get("id").and_then(Value::as_str).unwrap_or(""),
+            record.get("project").and_then(Value::as_str).unwrap_or(""),
+            record.get("date").and_then(Value::as_str).unwrap_or(""),
+            record.get("type").and_then(Value::as_str).unwrap_or(""),
+            record.get("title").and_then(Value::as_str).unwrap_or(""),
+            enc("decisions"),
+            enc("detours"),
+            enc("reusable"),
+            enc("todos"),
+            enc("related_papers"),
+            enc("tags"),
+            record.get("created_at").and_then(Value::as_str).unwrap_or(""),
+            record.get("agent").and_then(Value::as_str).unwrap_or(""),
+        ],
+    )
+    .map_err(|e| format!("Failed to upsert project_log row: {e}"))?;
+    Ok(())
+}
+
 /// Append one schema-stamped reading note to `<engine>/logs/reading-log.jsonl`
-/// atomically under lock. If `project` is set, updates
-/// `<resources>/Projects/<proj>/reading-log.index.md` (NEVER overwrites `reading-log.md`).
+/// atomically under lock, deduplicated on `(paper_id, excerpt)` (READ-005),
+/// mirrored to SQLite `reading_log`, and bumping `.state-seq.json`.
+/// If `project` is set, updates `<resources>/Projects/<proj>/reading-log.index.md`
+/// (NEVER overwrites `reading-log.md`).
 pub fn append_reading_note_native(vault: &Path, params: &Value) -> Result<Value, String> {
     let obj = params
         .as_object()
@@ -1462,6 +1632,44 @@ pub fn append_reading_note_native(vault: &Path, params: &Value) -> Result<Value,
         .unwrap_or("")
         .to_string();
 
+    let filepath = resolve_logs_dir(vault).join("reading-log.jsonl");
+    let norm_excerpt = excerpt.trim();
+    if filepath.is_file() {
+        for existing in read_jsonl_lenient(&filepath) {
+            if existing.get("supersedes").is_some() {
+                continue;
+            }
+            let ex_pid = existing.get("paper_id").and_then(Value::as_str).unwrap_or("");
+            let ex_exc = existing
+                .get("excerpt")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if ex_pid == paper_id && ex_exc == norm_excerpt {
+                let existing_id = existing
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let mut dup_prov = json!({ "status": "unknown", "basis": "none" });
+                if let Some(v) = existing
+                    .get("source")
+                    .and_then(|s| s.get("verification"))
+                {
+                    dup_prov = v.clone();
+                }
+                return Ok(json!({
+                    "ok": true,
+                    "written": false,
+                    "duplicate": true,
+                    "id": existing_id,
+                    "path": filepath.to_string_lossy().into_owned(),
+                    "provenance": dup_prov,
+                }));
+            }
+        }
+    }
+
     let (date_compact, _date_iso, now) = utc_now_parts();
     let entry_id = format!("rln_{date_compact}_{}", random_hex("rln", 4));
 
@@ -1491,20 +1699,25 @@ pub fn append_reading_note_native(vault: &Path, params: &Value) -> Result<Value,
         entry.insert("source".to_string(), Value::Object(captured));
     }
 
-    let filepath = resolve_logs_dir(vault).join("reading-log.jsonl");
     append_jsonl_atomic(&filepath, &mut entry)?;
+    let sqlite_warn = sync_reading_log_row_sqlite(vault, &entry).err();
 
     if !project.is_empty() {
         let _ = render_reading_log_md(vault, &project);
     }
+    let _ = bump_vault_state_seq(vault, "reading_log.write", &[paper_id]);
 
-    Ok(json!({
+    let mut out = json!({
         "ok": true,
         "written": true,
         "id": entry_id,
         "path": filepath.to_string_lossy().into_owned(),
         "provenance": provenance,
-    }))
+    });
+    if let (Some(w), Some(o)) = (sqlite_warn, out.as_object_mut()) {
+        o.insert("sqlite_sync_warning".to_string(), Value::String(w));
+    }
+    Ok(out)
 }
 
 fn render_project_log_md(vault: &Path, project: &str) -> Result<Option<PathBuf>, String> {
@@ -1614,8 +1827,8 @@ fn render_project_log_md(vault: &Path, project: &str) -> Result<Option<PathBuf>,
     Ok(Some(out_path))
 }
 
-/// Append one entry to `<engine>/logs/project-log.jsonl` and render
-/// `<resources>/Projects/<proj>/project-log.md`.
+/// Append one entry to `<engine>/logs/project-log.jsonl`, mirror into SQLite
+/// `project_log`, bump `.state-seq.json`, and render `<resources>/Projects/<proj>/project-log.md`.
 pub fn append_project_log_native(vault: &Path, params: &Value) -> Result<Value, String> {
     let obj = params
         .as_object()
@@ -1669,13 +1882,19 @@ pub fn append_project_log_native(vault: &Path, params: &Value) -> Result<Value, 
 
     let filepath = resolve_logs_dir(vault).join("project-log.jsonl");
     append_jsonl_atomic(&filepath, &mut record)?;
+    let sqlite_warn = sync_project_log_row_sqlite(vault, &record).err();
     let _ = render_project_log_md(vault, &project)?;
+    let _ = bump_vault_state_seq(vault, "project_log.write", &[]);
 
-    Ok(json!({
+    let mut out = json!({
         "ok": true,
         "id": entry_id,
         "path": filepath.to_string_lossy().into_owned(),
-    }))
+    });
+    if let (Some(w), Some(o)) = (sqlite_warn, out.as_object_mut()) {
+        o.insert("sqlite_sync_warning".to_string(), Value::String(w));
+    }
+    Ok(out)
 }
 
 fn slugify_ascii(input: &str, allow_underscore: bool) -> String {
@@ -2252,6 +2471,213 @@ fn read_input_json_object(input_arg: &str, payload_str: &str) -> Result<Map<Stri
         .ok_or_else(|| "JSON payload must be an object".to_string())
 }
 
+fn correct_reading_record_native(
+    vault: &Path,
+    record_id: &str,
+    paper_filter: Option<&str>,
+    correction: &str,
+    reason: &str,
+) -> Result<Value, String> {
+    let target_id = record_id.trim();
+    if target_id.is_empty() {
+        return Err("record id is required for --correct".to_string());
+    }
+    let corr_text = correction.trim();
+    if corr_text.is_empty() {
+        return Err("--correction text is required".to_string());
+    }
+    let reason_text = reason.trim();
+    let filepath = resolve_logs_dir(vault).join("reading-log.jsonl");
+    let existing = read_jsonl_lenient(&filepath);
+    let orig = existing
+        .iter()
+        .find(|e| {
+            let id_ok = e.get("id").and_then(Value::as_str) == Some(target_id);
+            let paper_ok = paper_filter
+                .filter(|s| !s.trim().is_empty())
+                .is_none_or(|p| e.get("paper_id").and_then(Value::as_str) == Some(p.trim()));
+            id_ok && paper_ok
+        })
+        .cloned();
+    let paper_id = orig
+        .as_ref()
+        .and_then(|o| o.get("paper_id").and_then(Value::as_str))
+        .or_else(|| paper_filter.filter(|s| !s.trim().is_empty()))
+        .unwrap_or("")
+        .to_string();
+    if orig.is_none() && paper_id.is_empty() {
+        return Err(format!("Reading record not found: {target_id}"));
+    }
+
+    let (date_compact, _date_iso, now) = utc_now_parts();
+    let new_id = format!("rln_{date_compact}_{}", random_hex("rlc", 4));
+    let mut entry = Map::new();
+    entry.insert("id".to_string(), json!(new_id));
+    entry.insert("created_at".to_string(), json!(now));
+    entry.insert("paper_id".to_string(), json!(paper_id));
+    entry.insert("supersedes".to_string(), json!(target_id));
+    entry.insert(
+        "section".to_string(),
+        orig.as_ref()
+            .and_then(|o| o.get("section").cloned())
+            .unwrap_or_else(|| json!("")),
+    );
+    entry.insert("excerpt".to_string(), json!(corr_text));
+    entry.insert(
+        "usage".to_string(),
+        orig.as_ref()
+            .and_then(|o| o.get("usage").cloned())
+            .unwrap_or_else(|| json!("correction")),
+    );
+    entry.insert(
+        "context".to_string(),
+        orig.as_ref()
+            .and_then(|o| o.get("context").cloned())
+            .unwrap_or_else(|| json!("")),
+    );
+    entry.insert("note".to_string(), json!(reason_text));
+    entry.insert("correction".to_string(), json!(corr_text));
+    entry.insert("reason".to_string(), json!(reason_text));
+    entry.insert(
+        "project".to_string(),
+        orig.as_ref()
+            .and_then(|o| o.get("project").cloned())
+            .unwrap_or_else(|| json!("")),
+    );
+    entry.insert(
+        "tags".to_string(),
+        orig.as_ref()
+            .and_then(|o| o.get("tags").cloned())
+            .unwrap_or_else(|| json!(["correction"])),
+    );
+    entry.insert("agent".to_string(), json!("user"));
+    entry.insert("verified".to_string(), json!(false));
+    if let Some(src) = orig.as_ref().and_then(|o| o.get("source")) {
+        entry.insert("source".to_string(), src.clone());
+    }
+
+    append_jsonl_atomic(&filepath, &mut entry)?;
+    let sqlite_warn = sync_reading_log_row_sqlite(vault, &entry).err();
+    let project_str = entry
+        .get("project")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if !project_str.is_empty() {
+        let _ = render_reading_log_md(vault, &project_str);
+    }
+    let _ = bump_vault_state_seq(vault, "reading_log.correct", &[paper_id.as_str()]);
+
+    let mut out = json!({
+        "ok": true,
+        "jsonl_id": new_id,
+        "id": new_id,
+        "supersedes": target_id,
+        "paper_id": paper_id,
+        "correction": corr_text,
+        "reason": reason_text,
+        "path": filepath.to_string_lossy().into_owned(),
+    });
+    if let (Some(w), Some(o)) = (sqlite_warn, out.as_object_mut()) {
+        o.insert("sqlite_sync_warning".to_string(), Value::String(w));
+    }
+    Ok(out)
+}
+
+fn source_check_reading_record_native(
+    vault: &Path,
+    record_id: &str,
+    paper_filter: Option<&str>,
+) -> Result<Value, String> {
+    let target_id = record_id.trim();
+    if target_id.is_empty() {
+        return Err("record id is required for --source-check".to_string());
+    }
+    let filepath = resolve_logs_dir(vault).join("reading-log.jsonl");
+    let existing = read_jsonl_lenient(&filepath);
+    let rec = existing
+        .into_iter()
+        .find(|e| {
+            let id_ok = e.get("id").and_then(Value::as_str) == Some(target_id);
+            let paper_ok = paper_filter
+                .filter(|s| !s.trim().is_empty())
+                .is_none_or(|p| e.get("paper_id").and_then(Value::as_str) == Some(p.trim()));
+            id_ok && paper_ok
+        })
+        .ok_or_else(|| format!("Reading record not found: {target_id}"))?;
+
+    let mut out_obj = rec
+        .get("source")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let stored_sha = out_obj
+        .get("file_sha256")
+        .or_else(|| out_obj.get("pdf_sha256"))
+        .or_else(|| out_obj.get("sha256"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let rel_or_abs = out_obj
+        .get("pdf_path")
+        .or_else(|| out_obj.get("path"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let mut status = out_obj
+        .get("verification")
+        .and_then(|v| v.get("status"))
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+        .to_string();
+    let mut basis = out_obj
+        .get("verification")
+        .and_then(|v| v.get("basis"))
+        .and_then(Value::as_str)
+        .unwrap_or("none")
+        .to_string();
+
+    if !rel_or_abs.is_empty() {
+        let p = Path::new(&rel_or_abs);
+        let cand = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            vault.join(rel_or_abs.replace('\\', "/"))
+        };
+        if cand.is_file() {
+            if !stored_sha.is_empty() {
+                let cur_sha = crate::query_ops::sha256_file_hex(&cand);
+                if !cur_sha.is_empty() {
+                    if cur_sha == stored_sha {
+                        status = "verified".to_string();
+                        basis = "sha256_match".to_string();
+                    } else {
+                        status = "changed".to_string();
+                        basis = "sha256_mismatch".to_string();
+                    }
+                }
+            } else if status == "unknown" {
+                status = "verified".to_string();
+                basis = "file_exists".to_string();
+            }
+        } else if !stored_sha.is_empty() || status != "unknown" {
+            status = "changed".to_string();
+            basis = "source_missing".to_string();
+        }
+    }
+
+    let prov = json!({
+        "status": status,
+        "basis": basis,
+    });
+    out_obj.insert("id".to_string(), json!(target_id));
+    if let Some(pid) = rec.get("paper_id") {
+        out_obj.entry("paper_id".to_string()).or_insert_with(|| pid.clone());
+    }
+    out_obj.insert("provenance".to_string(), prov);
+    Ok(Value::Object(out_obj))
+}
+
 fn handle_reading_log_cli(vault: &Path, argv: &[String]) -> Option<(i32, String, String)> {
     let json_mode = argv.iter().any(|a| a == "--json");
     if !json_mode {
@@ -2272,6 +2698,10 @@ fn handle_reading_log_cli(vault: &Path, argv: &[String]) -> Option<(i32, String,
     let mut include_history = false;
     let mut lookup_key: Option<String> = None;
     let mut validate_path: Option<String> = None;
+    let mut correct_id: Option<String> = None;
+    let mut correction_text = String::new();
+    let mut reason_text = String::new();
+    let mut source_check_id: Option<String> = None;
     let mut do_render = false;
     let mut since = String::new();
     let mut limit: Option<usize> = None;
@@ -2347,6 +2777,22 @@ fn handle_reading_log_cli(vault: &Path, argv: &[String]) -> Option<(i32, String,
                 validate_path = Some(argv.get(i + 1).cloned().unwrap_or_default());
                 i += 2;
             }
+            "--correct" => {
+                correct_id = Some(argv.get(i + 1).cloned().unwrap_or_default());
+                i += 2;
+            }
+            "--correction" => {
+                correction_text = argv.get(i + 1).cloned().unwrap_or_default();
+                i += 2;
+            }
+            "--reason" => {
+                reason_text = argv.get(i + 1).cloned().unwrap_or_default();
+                i += 2;
+            }
+            "--source-check" => {
+                source_check_id = Some(argv.get(i + 1).cloned().unwrap_or_default());
+                i += 2;
+            }
             "--since" => {
                 since = argv.get(i + 1).cloned().unwrap_or_default();
                 i += 2;
@@ -2355,9 +2801,7 @@ fn handle_reading_log_cli(vault: &Path, argv: &[String]) -> Option<(i32, String,
                 limit = argv.get(i + 1).and_then(|v| v.parse::<usize>().ok());
                 i += 2;
             }
-            // Fall through to Python for --import, --correct, --source-check, --output, etc.
-            "--import" | "--correct" | "--correction" | "--reason" | "--source-check"
-            | "--output" => {
+            "--import" | "--output" => {
                 return None;
             }
             _ if a.starts_with("--") => {
@@ -2377,6 +2821,10 @@ fn handle_reading_log_cli(vault: &Path, argv: &[String]) -> Option<(i32, String,
                         "--paper" => paper_filter = Some(val.to_string()),
                         "--lookup" => lookup_key = Some(val.to_string()),
                         "--validate" => validate_path = Some(val.to_string()),
+                        "--correct" => correct_id = Some(val.to_string()),
+                        "--correction" => correction_text = val.to_string(),
+                        "--reason" => reason_text = val.to_string(),
+                        "--source-check" => source_check_id = Some(val.to_string()),
                         "--since" => since = val.to_string(),
                         "--limit" => limit = val.parse::<usize>().ok(),
                         _ => return None,
@@ -2390,6 +2838,32 @@ fn handle_reading_log_cli(vault: &Path, argv: &[String]) -> Option<(i32, String,
                 i += 1;
             }
         }
+    }
+
+    if let Some(cid) = correct_id {
+        return match correct_reading_record_native(
+            vault,
+            &cid,
+            paper_filter.as_deref(),
+            &correction_text,
+            &reason_text,
+        ) {
+            Ok(data) => Some((0, format!("{}\n", pf_ok("reading-log", data)), String::new())),
+            Err(msg) => {
+                let err = pf_err("reading-log", "VALIDATION_ERROR", &msg, json!({}), &[]);
+                Some((1, format!("{err}\n"), String::new()))
+            }
+        };
+    }
+
+    if let Some(sid) = source_check_id {
+        return match source_check_reading_record_native(vault, &sid, paper_filter.as_deref()) {
+            Ok(data) => Some((0, format!("{}\n", pf_ok("reading-log", data)), String::new())),
+            Err(msg) => {
+                let err = pf_err("reading-log", "VALIDATION_ERROR", &msg, json!({}), &[]);
+                Some((1, format!("{err}\n"), String::new()))
+            }
+        };
     }
 
     if let Some(q) = search_query {

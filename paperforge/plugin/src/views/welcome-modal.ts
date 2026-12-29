@@ -120,8 +120,7 @@ export class PaperForgeWelcomeModal extends PaperForgeModal {
     }) as HTMLButtonElement;
 
     const syncStartState = () => {
-      const allowed =
-        Boolean(this.opts.engineInstalled) || consentCheckbox.checked;
+      const allowed = consentCheckbox.checked;
       startBtn.disabled = !allowed;
       startBtn.setAttribute("aria-disabled", String(!allowed));
     };
@@ -129,8 +128,7 @@ export class PaperForgeWelcomeModal extends PaperForgeModal {
     consentCheckbox.addEventListener("change", syncStartState);
 
     startBtn.addEventListener("click", () => {
-      const consentDownload =
-        Boolean(this.opts.engineInstalled) || consentCheckbox.checked;
+      const consentDownload = consentCheckbox.checked;
       if (!consentDownload) return;
       this._settled = true;
       this.close();

@@ -18,7 +18,7 @@ import {
   type PaperForgeClient,
 } from "./client/paperforge-client";
 import type { PaperForgeSettings } from "./constants";
-import { getActiveLang } from "./i18n";
+import { getActiveLang, t } from "./i18n";
 import { ensureCompanionBinaryById } from "./services/companion-bins";
 import { resolveUiReaction } from "./services/ui-reaction-registry";
 import {
@@ -454,7 +454,8 @@ function setInlineStatus(
 function applyReactionToSlot(
   slot: HTMLElement,
   input: Parameters<typeof resolveUiReaction>[0],
-  isZh?: boolean
+  isZh?: boolean,
+  onAction?: (actionId: string) => void
 ): void {
   const resolvedZh = isZh ?? getActiveLang() === "zh";
   const rx = resolveUiReaction({ ...input, hasInlineSlot: true });
@@ -473,6 +474,39 @@ function applyReactionToSlot(
     msg = "操作未完成，请重试。";
   }
   setInlineStatus(slot, tone, msg);
+  if (rx.suggestedAction) {
+    const action = rx.suggestedAction;
+    const translated = t(action.labelKey);
+    const label =
+      translated && translated !== action.labelKey ? translated : action.id;
+    const actionBtn = el(slot, "button", {
+      cls: "pf-set-btn is-ghost pf-set-inline-action",
+      text: label,
+      attr: {
+        type: "button",
+        "data-pf-action-id": action.id,
+        "data-pf-testid": "v21-inline-suggested-action",
+      },
+    }) as HTMLButtonElement;
+    actionBtn.addEventListener("click", () => {
+      if (onAction) {
+        onAction(action.id);
+        return;
+      }
+      if (action.id === "credential.focus_input") {
+        const row = slot.closest(".pf-set-row") ?? slot.parentElement;
+        row?.querySelector<HTMLInputElement>("input")?.focus();
+      } else if (action.id === "credential.copy_libsecret_cmd") {
+        const cmd = "sudo apt install libsecret-tools";
+        void navigator.clipboard?.writeText?.(cmd).catch(() => undefined);
+      } else if (action.id === "config.migrate") {
+        const migrateBtn = slot.ownerDocument?.querySelector<HTMLButtonElement>(
+          '[data-pf-testid="config-migration-btn"]'
+        );
+        migrateBtn?.click();
+      }
+    });
+  }
 }
 
 const explicitRemoteEmbedSettings = new WeakSet<object>();
@@ -1111,11 +1145,14 @@ function renderKeyringSecretRow(
     label: string;
     desc?: string;
     configuredFlag: string;
+    providerId?: string;
+    providerMetaKey?: string;
     placeholderUnset: string;
     testIdPrefix: string;
     keyUrl?: string;
     keyOptional?: boolean;
     hasBaseUrl?: boolean;
+    onInputMounted?: (getValue: () => string) => void;
     onTest?: (statusSlot: HTMLElement, inputVal: string) => Promise<void>;
     onSaved?: () => void;
   }
@@ -1141,23 +1178,34 @@ function renderKeyringSecretRow(
       `${opts.testIdPrefix}-link`
     );
   }
-  const configured = Boolean(
-    (host.settings as Record<string, unknown>)[opts.configuredFlag]
-  );
+  const settingsRec = host.settings as Record<string, unknown>;
+  const configured = Boolean(settingsRec[opts.configuredFlag]);
+  const savedProvider =
+    opts.providerMetaKey &&
+    typeof settingsRec[opts.providerMetaKey] === "string"
+      ? String(settingsRec[opts.providerMetaKey]).trim()
+      : "";
+  const providerMismatch =
+    configured &&
+    Boolean(opts.providerId) &&
+    savedProvider.length > 0 &&
+    savedProvider !== opts.providerId;
 
   const input = el(ctrl, "input", {
     cls: "pf-set-input is-key",
     attr: {
       type: "password",
       autocomplete: "off",
-      placeholder: configured
-        ? host.isZh
-          ? "••••••••（已存入密钥链）"
-          : "•••••••• (in keyring)"
-        : opts.placeholderUnset,
+      placeholder:
+        configured && !providerMismatch
+          ? host.isZh
+            ? "••••••••（已存入密钥链）"
+            : "•••••••• (in keyring)"
+          : opts.placeholderUnset,
       "data-pf-testid": `${opts.testIdPrefix}-input`,
     },
   }) as HTMLInputElement;
+  opts.onInputMounted?.(() => input.value);
 
   const eyeBtn = el(ctrl, "button", {
     cls: "pf-set-btn is-ghost",
@@ -1183,13 +1231,14 @@ function renderKeyringSecretRow(
 
   const saveBtn = el(ctrl, "button", {
     cls: "pf-set-btn",
-    text: configured
-      ? host.isZh
-        ? "更换"
-        : "Replace"
-      : host.isZh
-        ? "保存"
-        : "Save",
+    text:
+      configured && !providerMismatch
+        ? host.isZh
+          ? "更换"
+          : "Replace"
+        : host.isZh
+          ? "保存"
+          : "Save",
     attr: {
       type: "button",
       "data-pf-testid": `${opts.testIdPrefix}-save`,
@@ -1243,7 +1292,15 @@ function renderKeyringSecretRow(
       "data-pf-testid": `${opts.testIdPrefix}-status`,
     },
   });
-  if (configured) {
+  if (providerMismatch) {
+    setInlineStatus(
+      statusSlot,
+      "warn",
+      host.isZh
+        ? `当前密钥属于 ${savedProvider}，请为新服务商保存密钥`
+        : `Saved key is for ${savedProvider} — save a key for this provider`
+    );
+  } else if (configured) {
     setInlineStatus(statusSlot, "ok", host.isZh ? "已存 · 密钥链" : "Keyring");
   } else if (opts.keyOptional) {
     const hasBase = opts.hasBaseUrl !== false;
@@ -1309,6 +1366,9 @@ function renderKeyringSecretRow(
         }
         input.value = "";
         writeSetting(host.settings, opts.configuredFlag, false);
+        if (opts.providerMetaKey) {
+          writeSetting(host.settings, opts.providerMetaKey, "");
+        }
         await host.saveSettings();
         input.placeholder = opts.placeholderUnset;
         saveBtn.textContent = host.isZh ? "保存" : "Save";
@@ -1348,7 +1408,18 @@ function renderKeyringSecretRow(
         setInlineStatus(statusSlot, "idle", host.isZh ? "保存中…" : "Saving…");
         void (async () => {
           try {
+            const cli = host.getClient();
+            if (typeof cli?.authDeleteSecret === "function") {
+              await cli.authDeleteSecret(opts.kind).catch(() => false);
+            } else if (typeof host.authDeleteSecret === "function") {
+              await host
+                .authDeleteSecret(opts.kind)
+                .catch(() => ({ ok: false }));
+            }
             writeSetting(host.settings, opts.configuredFlag, false);
+            if (opts.providerMetaKey) {
+              writeSetting(host.settings, opts.providerMetaKey, "");
+            }
             await host.saveSettings();
             input.placeholder = opts.placeholderUnset;
             saveBtn.textContent = host.isZh ? "保存" : "Save";
@@ -1406,6 +1477,9 @@ function renderKeyringSecretRow(
         }
         input.value = "";
         writeSetting(host.settings, opts.configuredFlag, true);
+        if (opts.providerMetaKey && opts.providerId) {
+          writeSetting(host.settings, opts.providerMetaKey, opts.providerId);
+        }
         await host.saveSettings();
         input.placeholder = host.isZh
           ? "••••••••（已存入密钥链）"
@@ -1481,10 +1555,16 @@ export function renderUnifiedProviderCard(
     readStringSetting(s, opts.modelField, opts.preset.model);
   let mStatusRef: HTMLElement | null = null;
 
+  let getKeyInputVal: () => string = () => "";
   renderKeyringSecretRow(parent, host, {
     kind: opts.kind,
     label: opts.keyLabel,
     configuredFlag: opts.configuredFlag,
+    providerId: opts.preset.id,
+    providerMetaKey:
+      opts.service === "embed"
+        ? "_embed_configured_provider"
+        : "_trans_configured_provider",
     placeholderUnset: isCustom
       ? isZh
         ? "免密钥可留空"
@@ -1494,6 +1574,9 @@ export function renderUnifiedProviderCard(
     keyUrl: opts.preset.keyUrl || undefined,
     keyOptional: opts.preset.keyOptional,
     hasBaseUrl: Boolean(curBase().trim()),
+    onInputMounted: (getter) => {
+      getKeyInputVal = getter;
+    },
     onTest: (slot, inputVal) =>
       runProviderProbe(host, slot, {
         service: opts.service,
@@ -1603,11 +1686,36 @@ export function renderUnifiedProviderCard(
       setInlineStatus(mStatus, "warn", isZh ? "接口暂不可用" : "Unavailable");
       return;
     }
+    const unsavedApiKey = getKeyInputVal().trim();
     fetchBtn.disabled = true;
     setInlineStatus(mStatus, "idle", isZh ? "拉取中…" : "Loading…");
     void cli
-      .nativeProviderModels({ baseUrl, service: opts.service })
+      .nativeProviderModels({
+        baseUrl,
+        service: opts.service,
+        ...(unsavedApiKey ? { apiKey: unsavedApiKey } : {}),
+      })
       .then((res) => {
+        const resAny = res as
+          | (NonNullable<typeof res> & {
+              ok?: boolean;
+              error_code?: string;
+              error?: string;
+            })
+          | null;
+        if (resAny && resAny.ok === false) {
+          applyReactionToSlot(
+            mStatus,
+            {
+              code: resAny.error_code,
+              stage: "test",
+              hasInlineSlot: true,
+              rawMessage: resAny.error || (isZh ? "拉取失败" : "Failed"),
+            },
+            isZh
+          );
+          return;
+        }
         if (!res || !res.models.length) {
           setInlineStatus(mStatus, "warn", isZh ? "未返回模型" : "No models");
           return;
@@ -1640,8 +1748,17 @@ export function renderUnifiedProviderCard(
             : `${res.models.length} · ${res.elapsed_ms} ms`
         );
       })
-      .catch(() =>
-        setInlineStatus(mStatus, "err", isZh ? "拉取失败" : "Failed")
+      .catch((err) =>
+        applyReactionToSlot(
+          mStatus,
+          {
+            code: String((err as { code?: unknown })?.code ?? "") || undefined,
+            stage: "test",
+            hasInlineSlot: true,
+            rawMessage: (err as { message?: unknown })?.message ?? err,
+          },
+          isZh
+        )
       )
       .finally(() => {
         fetchBtn.disabled = false;
@@ -1736,6 +1853,8 @@ export function renderV21TopBar(
       attr: {
         type: "button",
         role: "tab",
+        id: `pf-v21-tab-${tab.id}`,
+        "aria-controls": `pf-v21-panel-${tab.id}`,
         "aria-selected": String(selected),
         tabindex: selected ? "0" : "-1",
         "data-pf-tab": tab.id,
@@ -1812,16 +1931,20 @@ export function renderKernelDegradedBanner(
   });
   banner.hidden = true;
 
+  let probed = host.getKernelState() !== null;
   const paint = (state: KernelStateDto | null) => {
     const caps = state?.engine_capabilities;
     if (!caps) {
-      banner.classList.add("pf-is-hidden");
-      banner.hidden = true;
-      banner.textContent = "";
-      return;
+      if (!probed) {
+        banner.classList.add("pf-is-hidden");
+        banner.hidden = true;
+        banner.textContent = "";
+        return;
+      }
+      // Probe finished without capabilities — show honest offline alert.
     }
-    const daemonOk = caps.daemon?.available !== false;
-    const pyReq = caps.python_optional?.required === true;
+    const daemonOk = Boolean(caps && caps.daemon?.available !== false);
+    const pyReq = caps?.python_optional?.required === true;
     if (daemonOk && !pyReq) {
       banner.classList.add("pf-is-hidden");
       banner.hidden = true;
@@ -1858,10 +1981,9 @@ export function renderKernelDegradedBanner(
       void fetchKernelStateCached(cli, true)
         .then((next) => {
           if (!banner.isConnected) return;
-          if (next) {
-            host.setKernelState?.(next);
-            paint(next);
-          }
+          probed = true;
+          if (next) host.setKernelState?.(next);
+          paint(next ?? null);
         })
         .finally(() => {
           retryBtn.disabled = false;
@@ -1884,9 +2006,10 @@ export function renderKernelDegradedBanner(
   const cli = host.getClient();
   if (cli && typeof cli.kernelState === "function") {
     void fetchKernelStateCached(cli).then((next) => {
-      if (!next || !banner.isConnected) return;
-      host.setKernelState?.(next);
-      paint(next);
+      if (!banner.isConnected) return;
+      probed = true;
+      if (next) host.setKernelState?.(next);
+      paint(next ?? null);
     });
   }
   return banner;
@@ -1909,20 +2032,6 @@ export function renderKernelStateStrip(
   const paint = (state: KernelStateDto | null) => {
     strip.textContent = "";
     const caps = state?.engine_capabilities;
-    const daemonOk = caps?.daemon?.available ?? true;
-    const daemonVer = caps?.daemon?.version || host.version || "2.1.14";
-    const pyReq = caps?.python_optional?.required === true;
-    const ocrOk = caps?.ocr_rs?.available ?? false;
-    const embedOk = caps?.embed?.available ?? false;
-    const transCap = (
-      caps as Record<string, { available?: boolean }> | undefined
-    )?.trans;
-    const fetchCap = (
-      caps as Record<string, { available?: boolean }> | undefined
-    )?.fetch;
-    const transOk = transCap?.available ?? false;
-    const fetchOk = fetchCap?.available ?? false;
-
     const addItem = (
       tone: "ok" | "warn" | "idle",
       text: string,
@@ -1938,6 +2047,29 @@ export function renderKernelStateStrip(
     };
     const sep = () =>
       el(strip, "span", { cls: "pf-set-kernel-sep", text: "·" });
+
+    if (!state || !caps) {
+      addItem(
+        "idle",
+        host.isZh ? "本地引擎 · 检测中…" : "Local engine · Checking…",
+        true
+      );
+      return;
+    }
+
+    const daemonOk = caps.daemon?.available === true;
+    const daemonVer = caps.daemon?.version || host.version || "2.1.14";
+    const pyReq = caps.python_optional?.required === true;
+    const ocrOk = caps.ocr_rs?.available ?? false;
+    const embedOk = caps.embed?.available ?? false;
+    const transCap = (
+      caps as Record<string, { available?: boolean }> | undefined
+    )?.trans;
+    const fetchCap = (
+      caps as Record<string, { available?: boolean }> | undefined
+    )?.fetch;
+    const transOk = transCap?.available ?? false;
+    const fetchOk = fetchCap?.available ?? false;
 
     addItem(
       daemonOk ? "ok" : "warn",
@@ -1988,7 +2120,12 @@ export function renderV21OverviewTab(
 ): void {
   const panel = el(containerEl, "div", {
     cls: "pf-set-panel",
-    attr: { "data-pf-testid": "v21-panel-overview" },
+    attr: {
+      role: "tabpanel",
+      id: "pf-v21-panel-overview",
+      "aria-labelledby": "pf-v21-tab-overview",
+      "data-pf-testid": "v21-panel-overview",
+    },
   });
   host.renderOverviewBody(panel);
 
@@ -2022,7 +2159,12 @@ export function renderV21ZoteroTab(
   const s = host.settings;
   const panel = el(containerEl, "div", {
     cls: "pf-set-panel",
-    attr: { "data-pf-testid": "v21-panel-zotero" },
+    attr: {
+      role: "tabpanel",
+      id: "pf-v21-panel-zotero",
+      "aria-labelledby": "pf-v21-tab-zotero",
+      "data-pf-testid": "v21-panel-zotero",
+    },
   });
 
   const srcSec = createSection(
@@ -2091,11 +2233,14 @@ export function renderV21ZoteroTab(
   }) as HTMLButtonElement;
   rescanBtn.addEventListener("click", () => {
     const typedDir = dirInput.value.trim();
+    const cli = host.getClient();
     if (typedDir !== (s.zotero_data_dir || "").trim()) {
       s.zotero_data_dir = typedDir;
       void host.saveSettings();
+      if (cli && typeof cli.configSet === "function") {
+        void cli.configSet("zotero_data_dir", typedDir).catch(() => undefined);
+      }
     }
-    const cli = host.getClient();
     invalidateV21ClientCaches(cli, "zotero");
     rescanBtn.disabled = true;
     setInlineStatus(dirStatus, "idle", isZh ? "探测中…" : "Scanning…", true);
@@ -2117,6 +2262,11 @@ export function renderV21ZoteroTab(
               dirInput.value = det.zotero_dir;
               s.zotero_data_dir = det.zotero_dir;
               await host.saveSettings();
+              if (typeof cli.configSet === "function") {
+                await cli
+                  .configSet("zotero_data_dir", det.zotero_dir)
+                  .catch(() => undefined);
+              }
             }
             if (typeof det.total_papers === "number") {
               detectedTotal = det.total_papers;
@@ -2571,7 +2721,12 @@ export function renderV21OcrEmbedTab(
   const s = host.settings;
   const panel = el(containerEl, "div", {
     cls: "pf-set-panel",
-    attr: { "data-pf-testid": "v21-panel-ocr-embed" },
+    attr: {
+      role: "tabpanel",
+      id: "pf-v21-panel-ocr_embed",
+      "aria-labelledby": "pf-v21-tab-ocr_embed",
+      "data-pf-testid": "v21-panel-ocr-embed",
+    },
   });
 
   // ── Section 1: OCR ──
@@ -2668,6 +2823,9 @@ export function renderV21OcrEmbedTab(
             },
             isNativeActive
           );
+          if (isNativeActive) {
+            host.refresh();
+          }
         })
         .catch(() => undefined);
     }
@@ -2703,6 +2861,8 @@ export function renderV21OcrEmbedTab(
             ? "PaddleOCR API 密钥"
             : "PaddleOCR API Key",
       configuredFlag: "_paddleocr_configured",
+      providerId: activeOcr,
+      providerMetaKey: "_ocr_configured_provider",
       placeholderUnset:
         activeOcr === "mineru"
           ? isZh
@@ -2925,51 +3085,86 @@ export function renderV21OcrEmbedTab(
     vecChoices,
     activeEmbedChoice,
     (next) => {
+      const prevEmbedChoice = activeEmbedChoice;
+      const draftKeyInput = embSec.querySelector<HTMLInputElement>(
+        '[data-pf-testid="v21-embed-key-input"]'
+      );
+      const hasUnsavedDraft = Boolean(draftKeyInput?.value.trim());
       vecSeg.setActive(next);
       if (next === "onnx_local") {
         explicitRemoteEmbedSettings.delete(s);
-        void persistConfigField(
-          host,
-          "vector_db_provider_type",
-          "onnx_local",
-          vecStatus
-        )
-          .then(() =>
-            persistConfigField(host, "local_embedding_enabled", true, vecStatus)
-          )
-          .then(() => host.refresh());
+        void (async () => {
+          const ok1 = await persistConfigField(
+            host,
+            "vector_db_provider_type",
+            "onnx_local",
+            vecStatus,
+            () => {
+              vecSeg.setActive(prevEmbedChoice);
+            }
+          );
+          if (!ok1) return;
+          const ok2 = await persistConfigField(
+            host,
+            "local_embedding_enabled",
+            true,
+            vecStatus
+          );
+          if (!ok2) return;
+          host.refresh();
+        })();
         return;
       }
       explicitRemoteEmbedSettings.add(s);
       const preset =
         EMBED_PROVIDER_PRESETS.find((p) => p.id === next) ??
         EMBED_PROVIDER_PRESETS[EMBED_PROVIDER_PRESETS.length - 1];
-      void persistConfigField(
-        host,
-        "vector_db_provider_type",
-        "openai_sdk",
-        vecStatus
-      )
-        .then(() =>
-          persistConfigField(host, "local_embedding_enabled", false, vecStatus)
-        )
-        .then(async () => {
-          if (preset.baseUrl) {
-            await persistConfigField(
-              host,
-              "vector_db_api_base",
-              preset.baseUrl,
-              vecStatus
-            );
-            await persistConfigField(
-              host,
-              "vector_db_api_model",
-              preset.model,
-              vecStatus
-            );
+      void (async () => {
+        const ok1 = await persistConfigField(
+          host,
+          "vector_db_provider_type",
+          "openai_sdk",
+          vecStatus,
+          () => {
+            vecSeg.setActive(prevEmbedChoice);
           }
-          host.refresh();
-        });
+        );
+        if (!ok1) return;
+        const ok2 = await persistConfigField(
+          host,
+          "local_embedding_enabled",
+          false,
+          vecStatus
+        );
+        if (!ok2) return;
+        if (preset.baseUrl) {
+          const ok3 = await persistConfigField(
+            host,
+            "vector_db_api_base",
+            preset.baseUrl,
+            vecStatus
+          );
+          if (!ok3) return;
+          const ok4 = await persistConfigField(
+            host,
+            "vector_db_api_model",
+            preset.model,
+            vecStatus
+          );
+          if (!ok4) return;
+        }
+        if (hasUnsavedDraft) {
+          setInlineStatus(
+            vecStatus,
+            "warn",
+            isZh
+              ? "已切换服务商，请先保存或重新输入未保存的密钥"
+              : "Provider switched — re-enter unsaved key draft if needed"
+          );
+          return;
+        }
+        host.refresh();
+      })();
     },
     isZh ? "向量服务商" : "Embedding provider",
     "v21-vec-provider-seg"
@@ -3016,13 +3211,48 @@ export function renderV21OcrEmbedTab(
         .then((installedPath) => {
           if (!localStatus?.isConnected) return;
           if (installedPath) {
+            invalidateV21ClientCaches(host.getClient(), "kernel");
+            invalidateV21ClientCaches(host.getClient(), "embed");
             setEmbedInstallVisible(false);
-            setInlineStatus(localStatus, "ok", isZh ? "已就绪" : "Ready");
+            setInlineStatus(
+              localStatus,
+              "idle",
+              isZh
+                ? "组件已安装，正在校验模型…"
+                : "Component installed, verifying model…",
+              true
+            );
+            const cli = host.getClient();
+            if (cli && typeof cli.nativeEmbedStatus === "function") {
+              void cli
+                .nativeEmbedStatus()
+                .then((st) => {
+                  if (!localStatus?.isConnected) return;
+                  if (st?.available === true) {
+                    setInlineStatus(
+                      localStatus,
+                      "ok",
+                      isZh ? "已就绪" : "Ready"
+                    );
+                  } else {
+                    setInlineStatus(
+                      localStatus,
+                      "warn",
+                      isZh
+                        ? "已安装组件，模型待下载"
+                        : "Installed — model pending"
+                    );
+                  }
+                })
+                .catch(() => undefined);
+            }
           } else {
             setInlineStatus(
               localStatus,
               "err",
-              isZh ? "安装未完成，请稍后重试" : "Install failed"
+              isZh
+                ? "安装未完成，请稍后重试或检查代理"
+                : "Install failed — retry or check proxy"
             );
           }
         })
@@ -3255,7 +3485,12 @@ export function renderV21ReadingTransTab(
   const s = host.settings;
   const panel = el(containerEl, "div", {
     cls: "pf-set-panel",
-    attr: { "data-pf-testid": "v21-panel-reading-trans" },
+    attr: {
+      role: "tabpanel",
+      id: "pf-v21-panel-reading_trans",
+      "aria-labelledby": "pf-v21-tab-reading_trans",
+      "data-pf-testid": "v21-panel-reading-trans",
+    },
   });
 
   // ── Section 1: PDF Viewer preferences ──
@@ -3382,6 +3617,7 @@ export function renderV21ReadingTransTab(
       .then((installedPath) => {
         if (!trStatusSlot.isConnected) return;
         if (installedPath) {
+          invalidateV21ClientCaches(host.getClient(), "kernel");
           setTrInstallVisible(false);
           setInlineStatus(trStatusSlot, "ok", isZh ? "已就绪" : "Available");
           checkTrStatus();
@@ -3389,16 +3625,25 @@ export function renderV21ReadingTransTab(
           setInlineStatus(
             trStatusSlot,
             "err",
-            isZh ? "安装失败" : "Install failed"
+            isZh
+              ? "安装未完成，请重试或检查代理"
+              : "Install failed — retry or check proxy"
           );
         }
       })
-      .catch(() => {
+      .catch((err) => {
         if (!trStatusSlot.isConnected) return;
+        const msg = err instanceof Error ? err.message : String(err ?? "");
         setInlineStatus(
           trStatusSlot,
           "err",
-          isZh ? "安装失败" : "Install failed"
+          msg
+            ? isZh
+              ? `安装失败：${msg.slice(0, 80)}`
+              : `Install failed: ${msg.slice(0, 80)}`
+            : isZh
+              ? "安装失败"
+              : "Install failed"
         );
       })
       .finally(() => {
@@ -3458,7 +3703,10 @@ export function renderV21ReadingTransTab(
   const curLang = readStringSetting(s, "trans_target_lang", "zh");
   const langSelect = el(langRow.ctrl, "select", {
     cls: "pf-set-select",
-    attr: { "data-pf-testid": "v21-trans-target-lang-select" },
+    attr: {
+      "aria-label": isZh ? "目标翻译语言" : "Target language",
+      "data-pf-testid": "v21-trans-target-lang-select",
+    },
   }) as HTMLSelectElement;
   for (const [val, text] of [
     ["zh", isZh ? "中文 (zh)" : "Chinese (zh)"],
@@ -3503,7 +3751,11 @@ export function renderV21ReadingTransTab(
   customLang.addEventListener("change", () => {
     const v = customLang.value.trim();
     if (!v) return;
-    void persistConfigField(host, "trans_target_lang", v, langStatus);
+    const prev = readStringSetting(s, "trans_target_lang", "zh");
+    void persistConfigField(host, "trans_target_lang", v, langStatus, () => {
+      customLang.value =
+        prev === "zh" || prev === "en" || prev === "ja" ? "" : prev;
+    });
   });
 
   // Unified translation provider selector + key + model fetch + base URL
@@ -3526,29 +3778,54 @@ export function renderV21ReadingTransTab(
     })),
     curTransPreset.id,
     (next) => {
+      const prevProv = curTransPreset.id;
+      const draftKeyInput = trSec.querySelector<HTMLInputElement>(
+        '[data-pf-testid="v21-trans-key-input"]'
+      );
+      const hasUnsavedDraft = Boolean(draftKeyInput?.value.trim());
       tpSeg.setActive(next);
       const preset =
         TRANS_PROVIDER_PRESETS.find((p) => p.id === next) ??
         TRANS_PROVIDER_PRESETS[0];
-      void persistConfigField(host, "trans_provider", next, tpStatus).then(
-        async () => {
-          if (preset.baseUrl) {
-            await persistConfigField(
-              host,
-              "trans_base_url",
-              preset.baseUrl,
-              tpStatus
-            );
-            await persistConfigField(
-              host,
-              "trans_model",
-              preset.model,
-              tpStatus
-            );
+      void (async () => {
+        const ok1 = await persistConfigField(
+          host,
+          "trans_provider",
+          next,
+          tpStatus,
+          () => {
+            tpSeg.setActive(prevProv);
           }
-          host.refresh();
+        );
+        if (!ok1) return;
+        if (preset.baseUrl) {
+          const ok2 = await persistConfigField(
+            host,
+            "trans_base_url",
+            preset.baseUrl,
+            tpStatus
+          );
+          if (!ok2) return;
+          const ok3 = await persistConfigField(
+            host,
+            "trans_model",
+            preset.model,
+            tpStatus
+          );
+          if (!ok3) return;
         }
-      );
+        if (hasUnsavedDraft) {
+          setInlineStatus(
+            tpStatus,
+            "warn",
+            isZh
+              ? "已切换服务商，请先保存或重新输入未保存的密钥"
+              : "Provider switched — re-enter unsaved key draft if needed"
+          );
+          return;
+        }
+        host.refresh();
+      })();
     },
     isZh ? "翻译服务商" : "Translation provider",
     "v21-trans-provider-seg"
@@ -3618,7 +3895,12 @@ export function renderV21FetchTab(
   const cli = host.getClient();
   const panel = el(containerEl, "div", {
     cls: "pf-set-panel",
-    attr: { "data-pf-testid": "v21-panel-fetch" },
+    attr: {
+      role: "tabpanel",
+      id: "pf-v21-panel-fetch",
+      "aria-labelledby": "pf-v21-tab-fetch",
+      "data-pf-testid": "v21-panel-fetch",
+    },
   });
 
   const sec = createSection(
@@ -3854,7 +4136,10 @@ export function renderV21FetchTab(
   });
   const schoolSelect = el(schoolRow.ctrl, "select", {
     cls: "pf-set-select pf-set-fetch-school",
-    attr: { "data-pf-testid": "v21-fetch-school-select" },
+    attr: {
+      "aria-label": isZh ? "高校机构" : "Institution",
+      "data-pf-testid": "v21-fetch-school-select",
+    },
   }) as HTMLSelectElement;
   let schoolsCache: NativeFetchSchoolDto[] = [];
   let schoolAliasToCanonical = new Map<string, string>();
@@ -4226,7 +4511,10 @@ export function renderV21FetchTab(
   });
   const colSelect = el(colRow.ctrl, "select", {
     cls: "pf-set-select",
-    attr: { "data-pf-testid": "v21-fetch-default-collection-select" },
+    attr: {
+      "aria-label": isZh ? "Zotero 默认收件夹" : "Zotero default inbox",
+      "data-pf-testid": "v21-fetch-default-collection-select",
+    },
   }) as HTMLSelectElement;
   const colStatus = el(colRow.ctrl, "span", { cls: "pf-set-inline-status" });
   const curCol = readStringSetting(s, "fetch_default_collection", "");
@@ -4402,6 +4690,27 @@ export function renderV21FetchTab(
         "data-pf-testid": `v21-fetch-key-${pk.flag}-input`,
       },
     }) as HTMLInputElement;
+    const kToggle = el(kRow.ctrl, "button", {
+      cls: "pf-set-btn is-ghost",
+      text: isZh ? "显示" : "Show",
+      attr: {
+        type: "button",
+        "aria-pressed": "false",
+        "data-pf-testid": `v21-fetch-key-${pk.flag}-toggle`,
+      },
+    }) as HTMLButtonElement;
+    kToggle.addEventListener("click", () => {
+      const show = kInput.type === "password";
+      kInput.type = show ? "text" : "password";
+      kToggle.textContent = show
+        ? isZh
+          ? "隐藏"
+          : "Hide"
+        : isZh
+          ? "显示"
+          : "Show";
+      kToggle.setAttribute("aria-pressed", String(show));
+    });
     const kStatus = el(kRow.ctrl, "span", {
       cls: "pf-set-inline-status",
       attr: { "data-pf-testid": `v21-fetch-key-${pk.flag}-status` },
@@ -4414,26 +4723,112 @@ export function renderV21FetchTab(
         "data-pf-testid": `v21-fetch-key-${pk.flag}-save`,
       },
     }) as HTMLButtonElement;
+    const kClear = el(kRow.ctrl, "button", {
+      cls: "pf-set-btn is-ghost",
+      text: isZh ? "清除" : "Clear",
+      attr: {
+        type: "button",
+        "data-pf-testid": `v21-fetch-key-${pk.flag}-clear`,
+      },
+    }) as HTMLButtonElement;
+    kClear.addEventListener("click", () => {
+      if (!cli?.nativeFetchConfigure) {
+        setInlineStatus(
+          kStatus,
+          "warn",
+          isZh ? "本地引擎未连接" : "Engine offline"
+        );
+        return;
+      }
+      kClear.disabled = kSave.disabled = true;
+      void cli
+        .nativeFetchConfigure({ [pk.field]: "" })
+        .then((r) => {
+          if (r) {
+            kInput.value = "";
+            setInlineStatus(kStatus, "idle", isZh ? "已清除" : "Cleared", true);
+            invalidateV21ClientCaches(cli, "fetch");
+            if (netPill.isConnected) runDiag(true, true);
+            else dispatchFetchStatusChanged();
+          } else {
+            setInlineStatus(
+              kStatus,
+              "err",
+              isZh ? "清除失败，请重试" : "Failed to clear — retry"
+            );
+          }
+        })
+        .catch((err) => {
+          const msg = err instanceof Error ? err.message : String(err ?? "");
+          setInlineStatus(
+            kStatus,
+            "err",
+            msg
+              ? isZh
+                ? `清除失败：${msg.slice(0, 80)}`
+                : `Failed to clear: ${msg.slice(0, 80)}`
+              : isZh
+                ? "清除失败"
+                : "Failed to clear"
+          );
+        })
+        .finally(() => {
+          kClear.disabled = kSave.disabled = false;
+        });
+    });
     kSave.addEventListener("click", () => {
       const val = kInput.value.trim();
-      if (!val || !cli?.nativeFetchConfigure) return;
-      kSave.disabled = true;
-      if (cli) invalidateV21ClientCaches(cli, "fetch");
+      if (!val) {
+        setInlineStatus(
+          kStatus,
+          "warn",
+          isZh ? "请先输入 API 密钥" : "Enter an API key first"
+        );
+        return;
+      }
+      if (!cli?.nativeFetchConfigure) {
+        setInlineStatus(
+          kStatus,
+          "warn",
+          isZh ? "本地引擎未连接" : "Engine offline"
+        );
+        return;
+      }
+      kSave.disabled = kClear.disabled = true;
+      invalidateV21ClientCaches(cli, "fetch");
       void cli
         .nativeFetchConfigure({ [pk.field]: val })
         .then((r) => {
           if (r) {
             kInput.value = "";
             setInlineStatus(kStatus, "ok", isZh ? "已保存" : "Saved");
-            if (cli) invalidateV21ClientCaches(cli, "fetch");
+            invalidateV21ClientCaches(cli, "fetch");
             if (netPill.isConnected) runDiag(true, true);
             else dispatchFetchStatusChanged();
           } else {
-            setInlineStatus(kStatus, "err", isZh ? "失败" : "Failed");
+            setInlineStatus(
+              kStatus,
+              "err",
+              isZh ? "保存失败，请检查配置并重试" : "Save failed — retry"
+            );
           }
         })
+        .catch((err) => {
+          const msg = err instanceof Error ? err.message : String(err ?? "");
+          setInlineStatus(
+            kStatus,
+            "err",
+            msg
+              ? isZh
+                ? `保存失败：${msg.slice(0, 80)}`
+                : `Save failed: ${msg.slice(0, 80)}`
+              : isZh
+                ? "保存失败"
+                : "Save failed"
+          );
+        })
         .finally(() => {
-          kSave.disabled = false;
+          kSave.disabled = kClear.disabled = false;
         });
     });
   }
@@ -4459,16 +4854,34 @@ export function renderV21FetchTab(
         if (!netPill.isConnected) return;
         if (installedPath) {
           invalidateV21ClientCaches(cli, "fetch");
+          invalidateV21ClientCaches(cli, "kernel");
           setFetchInstallVisible(false);
           runDiag(true);
           loadSchools(true);
         } else {
-          setInlineStatus(netPill, "err", isZh ? "安装失败" : "Install failed");
+          setInlineStatus(
+            netPill,
+            "err",
+            isZh
+              ? "安装未完成，请重试或检查代理"
+              : "Install failed — retry or check proxy"
+          );
         }
       })
-      .catch(() => {
+      .catch((err) => {
         if (!netPill.isConnected) return;
-        setInlineStatus(netPill, "err", isZh ? "安装失败" : "Install failed");
+        const msg = err instanceof Error ? err.message : String(err ?? "");
+        setInlineStatus(
+          netPill,
+          "err",
+          msg
+            ? isZh
+              ? `安装失败：${msg.slice(0, 80)}`
+              : `Install failed: ${msg.slice(0, 80)}`
+            : isZh
+              ? "安装失败"
+              : "Install failed"
+        );
       })
       .finally(() => {
         fetchInstallBtn.disabled = false;
@@ -4550,7 +4963,12 @@ export function renderV21KernelStorageTab(
   const s = host.settings;
   const panel = el(containerEl, "div", {
     cls: "pf-set-panel",
-    attr: { "data-pf-testid": "v21-panel-kernel-storage" },
+    attr: {
+      role: "tabpanel",
+      id: "pf-v21-panel-kernel_storage",
+      "aria-labelledby": "pf-v21-tab-kernel_storage",
+      "data-pf-testid": "v21-panel-kernel-storage",
+    },
   });
 
   // ── Primary Section: Startup boost + Storage Explorer (single source for DB optimization & Trash) ──

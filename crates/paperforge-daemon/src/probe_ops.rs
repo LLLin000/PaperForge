@@ -157,7 +157,7 @@ fn ollama_origin(url: &str) -> String {
     format!("{scheme}://{authority}")
 }
 
-fn default_models_dir() -> Option<PathBuf> {
+pub(crate) fn default_models_dir() -> Option<PathBuf> {
     let home = env::var("PAPERFORGE_HOME")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -172,7 +172,7 @@ fn default_models_dir() -> Option<PathBuf> {
     Some(home.join("models"))
 }
 
-fn has_local_model_files(models_dir: &Path) -> bool {
+pub(crate) fn has_local_model_files(models_dir: &Path) -> bool {
     let Ok(rd) = fs::read_dir(models_dir) else {
         return false;
     };
@@ -198,6 +198,18 @@ fn has_local_model_files(models_dir: &Path) -> bool {
         }
     }
     false
+}
+
+/// Shared predicate aligning `embed status`, `embed test-connection`, and `probe memory`
+/// on whether embedding is configured in local ONNX mode vs remote HTTP API mode.
+pub(crate) fn is_local_embedding_mode(
+    provider_type: &str,
+    api_base: &str,
+    local_enabled: bool,
+) -> bool {
+    provider_type.eq_ignore_ascii_case("onnx_local")
+        || api_base.trim().starts_with("local://")
+        || (local_enabled && api_base.trim().is_empty())
 }
 
 fn parse_flag_value(argv: &[String], flag: &str) -> Option<String> {
@@ -923,7 +935,7 @@ fn collect_ocr_rows(vault: &Path, filter_keys: Option<&HashSet<String>>) -> Vec<
     out
 }
 
-fn resolve_mineru_probe_endpoint(raw: &str) -> String {
+pub(crate) fn resolve_mineru_probe_endpoint(raw: &str) -> String {
     let trimmed = raw.trim().trim_end_matches('/');
     if trimmed.is_empty() {
         return "https://mineru.net/api/v4/extract/task".into();
@@ -975,16 +987,41 @@ fn handle_ocr_test_connection(vault: &Path) -> (i32, String, String) {
     };
 
     if ocr_provider == "native_pdf" {
-        let out = pf_ok(
-            "ocr test-connection",
-            json!({
-                "level": 3,
-                "passed": true,
+        let ocr_bin = crate::tool_bridges::resolve_sibling_ocr_rs_bin(None);
+        return if let Some(bin_path) = ocr_bin {
+            let out = pf_ok(
+                "ocr test-connection",
+                json!({
+                    "level": 3,
+                    "passed": true,
+                    "provider": "native_pdf",
+                    "binary": bin_path.to_string_lossy(),
+                    "message": "Local native PDF extraction binary ready — no cloud API key needed",
+                }),
+            );
+            (0, format!("{out}\n"), String::new())
+        } else {
+            let msg = "Local native_pdf OCR selected, but paperforge-ocr-rs binary was not found";
+            let diag = json!({
+                "level": 1,
+                "passed": false,
                 "provider": "native_pdf",
-                "message": "Local native PDF extraction active — no cloud API key needed",
-            }),
-        );
-        return (0, format!("{out}\n"), String::new());
+                "error": msg,
+                "fix": "Install paperforge-ocr-rs or set PAPERFORGE_OCR_BIN",
+            });
+            let out = json!({
+                "ok": false,
+                "command": "ocr test-connection",
+                "version": PF_VERSION,
+                "data": diag,
+                "error": {
+                    "code": "VALIDATION_ERROR",
+                    "message": msg,
+                    "details": {},
+                },
+            });
+            (1, format!("{out}\n"), String::new())
+        };
     }
 
     let offline = env::var("PAPERFORGE_OFFLINE")
@@ -1047,8 +1084,7 @@ fn handle_ocr_test_connection(vault: &Path) -> (i32, String, String) {
             return (0, format!("{out}\n"), String::new());
         }
 
-        let agent = ureq::AgentBuilder::new()
-            .timeout(Duration::from_secs(10))
+        let agent = crate::platform::http_agent_builder(Duration::from_secs(10), Some(&mineru_endpoint))
             .build();
         let resp = agent
             .post(&mineru_endpoint)
@@ -1108,13 +1144,15 @@ fn handle_ocr_test_connection(vault: &Path) -> (i32, String, String) {
                 }),
             ),
             400 | 422 => (
-                true,
+                false,
                 json!({
-                    "level": 3,
-                    "passed": true,
+                    "level": 2,
+                    "passed": false,
                     "provider": "mineru",
                     "endpoint": mineru_endpoint,
-                    "message": "MinerU endpoint reachable and token accepted.",
+                    "status": status,
+                    "error": format!("MinerU API returned HTTP {status} on probe request"),
+                    "fix": "Verify MinerU API URL and token with a live probe request.",
                 }),
             ),
             200 => {
@@ -1128,12 +1166,7 @@ fn handle_ocr_test_connection(vault: &Path) -> (i32, String, String) {
                     .and_then(|v| v.get("msg").or_else(|| v.get("message")))
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                let msg_low = api_msg.to_ascii_lowercase();
-                let auth_rejected = matches!(api_code, Some(401 | 403 | -60001 | -60005))
-                    || msg_low.contains("unauth")
-                    || msg_low.contains("invalid token")
-                    || msg_low.contains("token expired");
-                if auth_rejected {
+                if parsed.is_none() {
                     (
                         false,
                         json!({
@@ -1141,8 +1174,25 @@ fn handle_ocr_test_connection(vault: &Path) -> (i32, String, String) {
                             "passed": false,
                             "provider": "mineru",
                             "endpoint": mineru_endpoint,
-                            "error": format!("MinerU API rejected token: {api_msg}"),
-                            "fix": "MinerU API token is invalid or expired. Update OCR API Key in PaperForge Settings.",
+                            "error": "MinerU API returned non-JSON HTTP 200 response",
+                            "fix": "Check MinerU API URL in PaperForge Settings.",
+                        }),
+                    )
+                } else if !matches!(api_code, Some(0) | Some(200)) {
+                    (
+                        false,
+                        json!({
+                            "level": 2,
+                            "passed": false,
+                            "provider": "mineru",
+                            "endpoint": mineru_endpoint,
+                            "api_code": api_code,
+                            "error": format!(
+                                "MinerU API error (code {:?}): {}",
+                                api_code,
+                                if api_msg.is_empty() { "rejected request" } else { api_msg }
+                            ),
+                            "fix": "MinerU API token or endpoint rejected the probe. Update OCR API Key in PaperForge Settings.",
                         }),
                     )
                 } else {
@@ -1229,9 +1279,7 @@ fn handle_ocr_test_connection(vault: &Path) -> (i32, String, String) {
         return (0, format!("{out}\n"), String::new());
     }
 
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(10))
-        .build();
+    let agent = crate::platform::http_agent_builder(Duration::from_secs(10), Some(&job_url)).build();
     let body = json!({ "model": ocr_model }).to_string();
     let resp = agent
         .post(&job_url)
@@ -1239,7 +1287,7 @@ fn handle_ocr_test_connection(vault: &Path) -> (i32, String, String) {
         .set("Content-Type", "application/json")
         .send_string(&body);
 
-    let (status, _body_text) = match resp {
+    let (status, body_text) = match resp {
         Ok(r) => (r.status(), r.into_string().unwrap_or_default()),
         Err(ureq::Error::Status(code, r)) => (code, r.into_string().unwrap_or_default()),
         Err(ureq::Error::Transport(t)) => {
@@ -1267,14 +1315,14 @@ fn handle_ocr_test_connection(vault: &Path) -> (i32, String, String) {
     };
 
     let (passed, diag) = match status {
-        401 => (
+        401 | 403 => (
             false,
             json!({
                 "level": 2,
                 "passed": false,
                 "provider": ocr_provider,
-                "error": "URL returned 401 Unauthorized",
-                "fix": "PaddleOCR API token is invalid. Update OCR API Key in PaperForge Settings or run `paperforge auth set ocr --stdin --replace`",
+                "error": format!("URL returned {status} Unauthorized"),
+                "fix": "PaddleOCR API token is invalid or forbidden. Update OCR API Key in PaperForge Settings or run `paperforge auth set ocr --stdin --replace`",
             }),
         ),
         s if s >= 500 => (
@@ -1287,24 +1335,63 @@ fn handle_ocr_test_connection(vault: &Path) -> (i32, String, String) {
                 "fix": "OCR provider is experiencing issues. Retry later with `paperforge ocr --diagnose`",
             }),
         ),
-        400 => (
-            true,
+        400 | 422 => (
+            false,
             json!({
-                "level": 3,
-                "passed": true,
+                "level": 2,
+                "passed": false,
                 "provider": ocr_provider,
-                "message": "Skipped (requires file upload). Use `paperforge ocr --diagnose --live` for full validation.",
+                "status": status,
+                "error": format!("OCR endpoint returned HTTP {status} on probe request"),
+                "fix": "Check PaddleOCR Job URL and token in PaperForge Settings, or run `paperforge ocr --diagnose --live`.",
             }),
         ),
-        200 => (
-            true,
-            json!({
-                "level": 3,
-                "passed": true,
-                "provider": ocr_provider,
-                "message": "All diagnostics passed. OCR is ready.",
-            }),
-        ),
+        200 => {
+            let parsed = serde_json::from_str::<Value>(&body_text).ok();
+            let api_code = parsed
+                .as_ref()
+                .and_then(|v| v.get("code"))
+                .and_then(Value::as_i64);
+            let error_field = parsed
+                .as_ref()
+                .and_then(|v| v.get("error").or_else(|| v.get("errorMsg")))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if parsed.is_none() {
+                (
+                    false,
+                    json!({
+                        "level": 2,
+                        "passed": false,
+                        "provider": ocr_provider,
+                        "error": "OCR endpoint returned non-JSON HTTP 200 response",
+                        "fix": "Check PaddleOCR Job URL in PaperForge Settings.",
+                    }),
+                )
+            } else if api_code.is_some_and(|c| c != 0 && c != 200) || !error_field.trim().is_empty() {
+                (
+                    false,
+                    json!({
+                        "level": 2,
+                        "passed": false,
+                        "provider": ocr_provider,
+                        "api_code": api_code,
+                        "error": format!("OCR API error (code {:?}): {error_field}", api_code),
+                        "fix": "PaddleOCR API rejected the probe request. Verify your token and URL.",
+                    }),
+                )
+            } else {
+                (
+                    true,
+                    json!({
+                        "level": 3,
+                        "passed": true,
+                        "provider": ocr_provider,
+                        "message": "All diagnostics passed. OCR is ready.",
+                    }),
+                )
+            }
+        }
         other => (
             false,
             json!({
@@ -1518,9 +1605,7 @@ fn compute_embed_status(vault: &Path) -> Value {
         "not_built"
     };
 
-    let is_local = provider_type.eq_ignore_ascii_case("onnx_local")
-        || api_base.starts_with("local://")
-        || local_enabled;
+    let is_local = is_local_embedding_mode(&provider_type, &api_base, local_enabled);
     if is_local
         && embed_snap.model.is_empty()
         && (model.is_empty() || model == "text-embedding-3-small")
@@ -1531,7 +1616,7 @@ fn compute_embed_status(vault: &Path) -> Value {
     let models_dir = default_models_dir();
     let local_model_ready = models_dir.as_deref().is_some_and(has_local_model_files);
     let api_ready = is_ollama_url(&api_base)
-        || auth_ops::read_secret("embedding", Some(&emb_profile)).is_some();
+        || auth_ops::read_secret_with_fallback("embedding", Some(&emb_profile)).is_some();
     let vector_available = if !vault_configured {
         false
     } else if is_local {
@@ -1607,9 +1692,7 @@ fn handle_embed_test_connection(vault: &Path) -> (i32, String, String) {
             }
         };
 
-    let is_local = provider_type.eq_ignore_ascii_case("onnx_local")
-        || api_base.starts_with("local://")
-        || (local_enabled && api_base.is_empty());
+    let is_local = is_local_embedding_mode(&provider_type, &api_base, local_enabled);
     if is_local {
         let local_model = if model.is_empty() || model == "text-embedding-3-small" {
             "potion-multilingual-128M".to_string()
@@ -1667,9 +1750,8 @@ fn handle_embed_test_connection(vault: &Path) -> (i32, String, String) {
     })
     .to_string();
 
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(15))
-        .build();
+    let agent =
+        crate::platform::http_agent_builder(Duration::from_secs(15), Some(&endpoint)).build();
     let mut req = agent
         .post(&endpoint)
         .set("Content-Type", "application/json")
@@ -1789,9 +1871,8 @@ fn handle_embed_list_models(vault: &Path, base_override: Option<&str>) -> (i32, 
 
     if is_ollama_url(&raw) {
         let tags_url = format!("{}/api/tags", ollama_origin(&raw));
-        let agent = ureq::AgentBuilder::new()
-            .timeout(Duration::from_secs(5))
-            .build();
+        let agent =
+            crate::platform::http_agent_builder(Duration::from_secs(5), Some(&tags_url)).build();
         let data = match agent
             .get(&tags_url)
             .set("Accept", "application/json")
@@ -1872,11 +1953,10 @@ fn handle_embed_list_models(vault: &Path, base_override: Option<&str>) -> (i32, 
     }
 
     let models_url = format!("{raw}/models");
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(8))
-        .build();
+    let agent =
+        crate::platform::http_agent_builder(Duration::from_secs(8), Some(&models_url)).build();
     let mut req = agent.get(&models_url).set("Accept", "application/json");
-    if let Some(key) = auth_ops::read_secret("embedding", Some(&emb_profile)) {
+    if let Some(key) = auth_ops::read_secret_with_fallback("embedding", Some(&emb_profile)) {
         req = req.set("Authorization", &format!("Bearer {key}"));
     }
 
@@ -2273,7 +2353,11 @@ fn probe_ocr_native(vault: &Path) -> Value {
     let is_local_native_pdf = ocr_provider == "native_pdf";
     let ocr_rs_bin = crate::tool_bridges::resolve_sibling_ocr_rs_bin(None);
     let ocr_profile = cfg_str(&cfg.doc, "ocr_profile");
-    let has_key = auth_ops::read_secret_with_fallback("ocr", Some(&ocr_profile)).is_some();
+    let has_key = (ocr_provider == "mineru"
+        && ["MINERU_API_KEY", "MINERU_TOKEN", "PAPERFORGE_OCR_API_KEY"]
+            .iter()
+            .any(|k| env::var(k).ok().is_some_and(|v| !v.trim().is_empty())))
+        || auth_ops::read_secret_with_fallback("ocr", Some(&ocr_profile)).is_some();
 
     let rows = collect_ocr_rows(vault, None);
     let mut total_rows = 0usize;
@@ -2454,9 +2538,7 @@ fn probe_memory_native(vault: &Path) -> Value {
     let provider_type = cfg_str(&cfg.doc, "vector_db_provider_type");
     let api_base = cfg_str(&cfg.doc, "vector_db_api_base");
     let local_enabled = cfg_bool(&cfg.doc, "local_embedding_enabled");
-    let is_local = provider_type.eq_ignore_ascii_case("onnx_local")
-        || api_base.starts_with("local://")
-        || local_enabled;
+    let is_local = is_local_embedding_mode(&provider_type, &api_base, local_enabled);
     let embed_bin = resolve_embed_binary();
     let local_model_ready = default_models_dir()
         .as_deref()
@@ -2811,16 +2893,36 @@ fn probe_lineage_native(vault: &Path) -> Value {
         .and_then(Value::as_str)
         .map(PathBuf::from)
         .unwrap_or_else(|| vault.join(".paperforge"));
-    let lib_path = engine_dir.join("formal-library.json");
+    let v2_lib_path = engine_dir.join("indexes").join("formal-library.json");
+    let legacy_lib_path = engine_dir.join("formal-library.json");
+    let lib_path = if v2_lib_path.is_file() {
+        v2_lib_path
+    } else {
+        legacy_lib_path
+    };
     if let Ok(raw) = fs::read_to_string(&lib_path) {
         if let Ok(val) = serde_json::from_str::<Value>(&raw) {
             if let Some(items) = val.get("items").and_then(Value::as_object) {
                 for k in items.keys() {
                     active_keys.insert(k.clone());
                 }
+            } else if let Some(arr) = val.get("items").and_then(Value::as_array) {
+                for p in arr {
+                    if let Some(k) = p
+                        .get("zotero_key")
+                        .or_else(|| p.get("key"))
+                        .and_then(Value::as_str)
+                    {
+                        active_keys.insert(k.to_string());
+                    }
+                }
             } else if let Some(arr) = val.get("papers").and_then(Value::as_array) {
                 for p in arr {
-                    if let Some(k) = p.get("zotero_key").and_then(Value::as_str) {
+                    if let Some(k) = p
+                        .get("zotero_key")
+                        .or_else(|| p.get("key"))
+                        .and_then(Value::as_str)
+                    {
                         active_keys.insert(k.to_string());
                     }
                 }
@@ -3244,17 +3346,39 @@ mod tests {
         env::set_var("PAPERFORGE_CREDENTIAL_OCR__DEFAULT", "test_ocr_tok");
         env::set_var("PAPERFORGE_CREDENTIAL_EMBEDDING__DEFAULT", "test_emb_tok");
 
+        // HTTP 400 on PaddleOCR probe must fail honestly (GAP-SET-02: no fake green).
         let (rc_o, out_o, _) = try_handle_probe_cli(
             &dir,
             &["ocr".into(), "test-connection".into(), "--json".into()],
             false,
         )
         .unwrap();
-        assert_eq!(rc_o, 0, "{out_o}");
+        assert_eq!(rc_o, 1, "HTTP 400 must fail honestly: {out_o}");
         let ojson: Value = serde_json::from_str(&out_o).unwrap();
-        assert_eq!(ojson["ok"], true);
-        assert_eq!(ojson["data"]["passed"], true);
-        assert_eq!(ojson["data"]["level"], 3);
+        assert_eq!(ojson["ok"], false);
+        assert_eq!(ojson["data"]["passed"], false);
+        assert_eq!(ojson["data"]["level"], 2);
+
+        // HTTP 200 valid JSON on PaddleOCR probe passes.
+        let ocr_ok_base = spawn_mock_http("200 OK", r#"{"code":0,"result":{}}"#);
+        let dir_ocr_ok = setup_vault(
+            "http-ocr-ok",
+            json!({
+                "paddleocr_job_url": format!("{ocr_ok_base}/api/v2/ocr/jobs"),
+            }),
+        );
+        let (rc_ok, out_ok, _) = try_handle_probe_cli(
+            &dir_ocr_ok,
+            &["ocr".into(), "test-connection".into(), "--json".into()],
+            false,
+        )
+        .unwrap();
+        assert_eq!(rc_ok, 0, "HTTP 200 valid JSON must pass: {out_ok}");
+        let okjson: Value = serde_json::from_str(&out_ok).unwrap();
+        assert_eq!(okjson["ok"], true);
+        assert_eq!(okjson["data"]["passed"], true);
+        assert_eq!(okjson["data"]["level"], 3);
+        let _ = fs::remove_dir_all(&dir_ocr_ok);
 
         let (rc_e, out_e, _) = try_handle_probe_cli(
             &dir,
@@ -3506,6 +3630,7 @@ mod tests {
         let old_ocr_api = env::var_os("PAPERFORGE_OCR_API_KEY");
         let old_offline = env::var_os("PAPERFORGE_OFFLINE");
         let old_provider = env::var_os("PAPERFORGE_OCR_PROVIDER");
+        let old_ocr_bin = env::var_os("PAPERFORGE_OCR_BIN");
 
         let root =
             env::temp_dir().join(format!("pf-ocr-test-conn-provider-{}", std::process::id()));
@@ -3522,8 +3647,9 @@ mod tests {
         env::remove_var("PAPERFORGE_OCR_API_KEY");
         env::remove_var("PAPERFORGE_OCR_PROVIDER");
         env::remove_var("PAPERFORGE_OFFLINE");
+        env::remove_var("PAPERFORGE_OCR_BIN");
 
-        // 1. native_pdf -> ok: true even with ZERO cloud API keys
+        // 1a. native_pdf without paperforge-ocr-rs binary -> must fail honestly (no fake green)
         fs::write(
             vault.join("paperforge.json"),
             json!({
@@ -3534,8 +3660,29 @@ mod tests {
             .to_string(),
         )
         .unwrap();
+        let (rc_missing, out_missing, _) = handle_ocr_test_connection(&vault);
+        assert_eq!(rc_missing, 1, "native_pdf without binary must fail: {out_missing}");
+        let v_missing: Value = serde_json::from_str(&out_missing).unwrap();
+        assert_eq!(v_missing["ok"], false);
+        assert_eq!(v_missing["data"]["passed"], false);
+
+        // 1b. native_pdf with paperforge-ocr-rs binary present -> ok: true even with ZERO cloud API keys
+        let fake_ocr_bin = fake_home.join(if cfg!(windows) {
+            "paperforge-ocr-rs.exe"
+        } else {
+            "paperforge-ocr-rs"
+        });
+        fs::write(&fake_ocr_bin, b"dummy").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&fake_ocr_bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&fake_ocr_bin, perms).unwrap();
+        }
+        env::set_var("PAPERFORGE_OCR_BIN", &fake_ocr_bin);
         let (rc_native, out_native, _) = handle_ocr_test_connection(&vault);
-        assert_eq!(rc_native, 0, "native_pdf should succeed: {out_native}");
+        assert_eq!(rc_native, 0, "native_pdf with binary should succeed: {out_native}");
         let v_native: Value = serde_json::from_str(&out_native).unwrap();
         assert_eq!(v_native["ok"], true);
         assert_eq!(v_native["data"]["passed"], true);
@@ -3590,6 +3737,7 @@ mod tests {
             ("PAPERFORGE_OCR_API_KEY", old_ocr_api),
             ("PAPERFORGE_OFFLINE", old_offline),
             ("PAPERFORGE_OCR_PROVIDER", old_provider),
+            ("PAPERFORGE_OCR_BIN", old_ocr_bin),
         ] {
             if let Some(v) = old {
                 env::set_var(k, v);
@@ -3597,6 +3745,33 @@ mod tests {
                 env::remove_var(k);
             }
         }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn probe_lineage_native_v2_path_detects_orphans() {
+        let root = env::temp_dir().join(format!("pf-lineage-v2-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let idx = root.join(".paperforge").join("indexes");
+        let ocr = root.join(".paperforge").join("ocr");
+        fs::create_dir_all(&idx).unwrap();
+        fs::create_dir_all(ocr.join("KEEP1234")).unwrap();
+        fs::create_dir_all(ocr.join("ORPH9999")).unwrap();
+        fs::write(
+            root.join("paperforge.json"),
+            json!({ "schema_version": 2, "vault_config": { "system_dir": ".paperforge" } })
+                .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            idx.join("formal-library.json"),
+            json!({ "items": [{ "key": "KEEP1234", "title": "Kept" }] }).to_string(),
+        )
+        .unwrap();
+        let res = probe_lineage_native(&root);
+        let papers = res["residuals"]["papers"].as_array().unwrap();
+        assert_eq!(papers.len(), 1, "expected 1 orphan in v2 layout: {res}");
+        assert_eq!(papers[0]["key"], "ORPH9999");
         let _ = fs::remove_dir_all(&root);
     }
 

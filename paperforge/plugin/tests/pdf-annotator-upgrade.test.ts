@@ -596,7 +596,7 @@ describe("PaperForgePdfView upgrade: Option B selection, CRUD closed-loop, and p
         view.contentEl.querySelector(
           '[data-pf-testid="pdf-popover-grounding-badge"]'
         )?.textContent
-      ).toBe("exact");
+      ).toBe("精确定位");
       const directAdoptBtn = view.contentEl.querySelector(
         '[data-pf-testid="pdf-popover-adopt-btn"]'
       ) as HTMLButtonElement;

@@ -414,13 +414,12 @@ describe("DS-2 Evidence List & Reading Interaction", () => {
     view._searchInput.value = "@ cartilage repair";
     await view.executeSearch();
 
-    // Preserves default argv without --offset
+    // Preserves default argv without --offset (hybrid mode omits --deep)
     expect(transport.calls[0].argv).toEqual([
       "retrieve",
       "cartilage repair",
       "--limit",
       "5",
-      "--deep",
       "--json",
     ]);
 
@@ -449,7 +448,6 @@ describe("DS-2 Evidence List & Reading Interaction", () => {
       "10",
       "--offset",
       "5",
-      "--deep",
       "--json",
     ]);
   });

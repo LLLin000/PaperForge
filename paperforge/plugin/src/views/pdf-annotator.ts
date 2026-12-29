@@ -79,6 +79,7 @@ import { t, getActiveLang } from "../i18n";
 import { formatHumanError } from "../services/feedback";
 import type {
   AnnotationColor,
+  AnnotationIntent,
   AnnotationKind,
   AnnotationStyleDto,
   NativeReconstructStatusDto,
@@ -232,7 +233,20 @@ type AuthorFilter = "all" | "user" | "agent";
 
 type UndoEntry =
   | { type: "delete"; ann: PdfAnnotationDto }
-  | { type: "create"; annId: string; page: number };
+  | { type: "create"; annId: string; page: number }
+  | {
+      type: "update";
+      annId: string;
+      page: number;
+      prev: {
+        color: AnnotationColor | string;
+        comment: string;
+        intent?: AnnotationIntent | string;
+        tags?: string[];
+        style?: AnnotationStyleDto;
+      };
+    }
+  | { type: "adopt"; ann: PdfAnnotationDto };
 
 const PREVIEW_HIGHLIGHT_SWATCHES: Array<{
   id: AnnotationColor;
@@ -712,6 +726,8 @@ export class PaperForgePdfView extends ItemView {
     exactText: string;
   } | null = null;
   private _undoStack: UndoEntry[] = [];
+  private _undoInFlight = false;
+  private _marginMdComponents = new Map<number, obsidian.Component[]>();
 
   private _scrollEl: HTMLElement | null = null;
   private _fallbackEscHandler: ((ev: KeyboardEvent) => void) | null = null;
@@ -2384,7 +2400,11 @@ export class PaperForgePdfView extends ItemView {
         "paperforge:state-changed",
         (payload?: unknown) => {
           const key = this._state.paperKey;
-          if (!key || !this._doc) return;
+          const hasSurface =
+            Boolean(this._doc) ||
+            this._reconstructReader.isMounted() ||
+            this._surfaceMode === "reconstruct";
+          if (!key || !hasSurface) return;
           const state =
             payload && typeof payload === "object"
               ? (payload as {
@@ -2431,6 +2451,41 @@ export class PaperForgePdfView extends ItemView {
     }
   }
 
+  private _syncReconstructHighlights(): void {
+    if (this._reconstructReader.isMounted()) {
+      this._reconstructReader.applyHighlights(
+        annotationsToReconstructHighlights(this._annotations)
+      );
+    }
+  }
+
+  private _unloadMarginMdComponents(pageNumber?: number): void {
+    if (pageNumber !== undefined) {
+      const comps = this._marginMdComponents.get(pageNumber);
+      if (comps) {
+        for (const comp of comps) {
+          try {
+            comp.unload?.();
+          } catch {
+            // Non-fatal teardown noise
+          }
+        }
+        this._marginMdComponents.delete(pageNumber);
+      }
+      return;
+    }
+    for (const comps of this._marginMdComponents.values()) {
+      for (const comp of comps) {
+        try {
+          comp.unload?.();
+        } catch {
+          // Non-fatal teardown noise
+        }
+      }
+    }
+    this._marginMdComponents.clear();
+  }
+
   private _scheduleReloadAnnotations(): void {
     if (this._reloadDebounceTimer) {
       clearTimeout(this._reloadDebounceTimer);
@@ -2443,19 +2498,30 @@ export class PaperForgePdfView extends ItemView {
 
   private async _reloadAnnotationsOnly(): Promise<void> {
     const key = this._state.paperKey;
+    const loadVersion = this._loadVersion;
     if (!key) return;
     try {
       const list = await this.plugin.getClient().listAnnotations(key);
+      if (this._state.paperKey !== key || this._loadVersion !== loadVersion) {
+        return;
+      }
       this._annotations = list;
       if (this._ctx) {
         this._ctx.annotations = list;
       }
       if (this._doc) {
         await this._loadTocOutline();
+        if (this._state.paperKey !== key || this._loadVersion !== loadVersion) {
+          return;
+        }
       }
       this._refreshOverlays();
+      this._syncReconstructHighlights();
       this._renderSidebarBody();
-      void this._upgradeUngroundedAnnotations(key, this._loadVersion);
+      this._emitReaderStateToCompanion();
+      if (this._doc) {
+        void this._upgradeUngroundedAnnotations(key, loadVersion);
+      }
     } catch {
       // Transient reload errors stay silent so the reading flow continues
     }
@@ -2620,6 +2686,7 @@ export class PaperForgePdfView extends ItemView {
     this._lastErrorRetry = null;
     this._dismissHoverCard(true);
     this._closeVisualLightbox(false);
+    this._unloadMarginMdComponents();
     this._mdComponent.unload?.();
     this._isFastScrolling = false;
     this._searchGen += 1;
@@ -2655,6 +2722,7 @@ export class PaperForgePdfView extends ItemView {
     this._pagesStageEl = null;
     this._activeSelection = null;
     this._undoStack = [];
+    this._undoInFlight = false;
     this._jumpHistory = [];
     this._jumpHistoryIdx = -1;
     this._areaMarqueeEl?.remove();
@@ -8067,14 +8135,22 @@ export class PaperForgePdfView extends ItemView {
 
     const pop = this.contentEl.createDiv({
       cls: "pf-pdf-popover",
-      attr: { "data-pf-testid": "pdf-create-popover" },
+      attr: {
+        "data-pf-testid": "pdf-create-popover",
+        role: "dialog",
+        "aria-label": params.existingAnn
+          ? lbl(`编辑第 ${params.page} 页批注`, `Edit Note (p.${params.page})`)
+          : lbl(`第 ${params.page} 页批注`, `Note (p.${params.page})`),
+      },
     });
     this._popoverEl = pop;
     this._positionPopover(pop, params.anchorEl, params.rects);
     this._popoverColor =
       (params.existingAnn?.color as AnnotationColor) || this._highlightColor;
 
+    let mutating = false;
     const closePop = () => {
+      if (mutating) return;
       this._closeNotePopover(true);
     };
 
@@ -8128,10 +8204,16 @@ export class PaperForgePdfView extends ItemView {
         text: `AI${lensText}`,
       });
       if (params.existingAnn.grounding_tier) {
+        const tierLabel = this._formatGroundingTierLabel(
+          params.existingAnn.grounding_tier
+        );
         metaRow.createEl("span", {
           cls: "pf-pdf-popover-grounding",
-          text: params.existingAnn.grounding_tier,
-          attr: { "data-pf-testid": "pdf-popover-grounding-badge" },
+          text: tierLabel,
+          attr: {
+            "data-pf-testid": "pdf-popover-grounding-badge",
+            title: tierLabel,
+          },
         });
       }
     }
@@ -8181,6 +8263,15 @@ export class PaperForgePdfView extends ItemView {
     commentBox.rows = 3;
 
     const actions = pop.createDiv({ cls: "pf-pdf-popover-actions" });
+    let cancelBtnRef: HTMLButtonElement | null = null;
+    let saveBtnRef: HTMLButtonElement | null = null;
+    const setMutating = (busy: boolean) => {
+      mutating = busy;
+      if (cancelBtnRef) cancelBtnRef.disabled = busy;
+      closeIcon.disabled = busy;
+      if (saveBtnRef) saveBtnRef.disabled = busy;
+    };
+
     if (params.existingAnn) {
       const existing = params.existingAnn;
       const delBtn = actions.createEl("button", {
@@ -8190,12 +8281,16 @@ export class PaperForgePdfView extends ItemView {
         attr: { "data-pf-testid": "pdf-popover-delete-btn" },
       });
       delBtn.addEventListener("click", () => {
+        if (mutating) return;
         void (async () => {
           delBtn.disabled = true;
+          setMutating(true);
           try {
             await this._deleteAnnotationWithUndo(existing);
+            setMutating(false);
             closePop();
           } catch (err) {
+            setMutating(false);
             delBtn.disabled = false;
             this.showErrorPill(formatHumanError(err));
           }
@@ -8210,8 +8305,11 @@ export class PaperForgePdfView extends ItemView {
           attr: { "data-pf-testid": "pdf-popover-adopt-btn" },
         });
         adoptBtn.addEventListener("click", () => {
+          if (mutating) return;
           void (async () => {
+            const snapshot = this._cloneAnnotationSnapshot(existing);
             adoptBtn.disabled = true;
+            setMutating(true);
             try {
               const updated = await this.plugin
                 .getClient()
@@ -8220,13 +8318,18 @@ export class PaperForgePdfView extends ItemView {
                 (a) => a.ann_id === existing.ann_id
               );
               if (idx >= 0) this._annotations[idx] = updated;
+              this._pushUndo({ type: "adopt", ann: snapshot });
+              setMutating(false);
               closePop();
               this._refreshOverlays(updated.page ?? existing.page);
+              this._syncReconstructHighlights();
               this._renderSidebarBody();
+              this._emitReaderStateToCompanion();
               new Notice(
                 t("pdf_adopted_notice") || "Adopted into your annotations"
               );
             } catch (err) {
+              setMutating(false);
               adoptBtn.disabled = false;
               this.showErrorPill(formatHumanError(err));
             }
@@ -8246,16 +8349,41 @@ export class PaperForgePdfView extends ItemView {
       text: t("pdf_save_annotation") || "Save",
       attr: { "data-pf-testid": "pdf-save-ann-btn" },
     });
+    cancelBtnRef = cancelBtn;
+    saveBtnRef = saveBtn;
 
     closeIcon.addEventListener("click", closePop);
     cancelBtn.addEventListener("click", closePop);
 
     const submitPopover = () => {
-      if (saveBtn.disabled) return;
+      if (saveBtn.disabled || mutating) return;
       saveBtn.click();
     };
-    commentBox.addEventListener("keydown", (ev) => {
+    pop.addEventListener("keydown", (ev) => {
       if (ev.isComposing || ev.keyCode === 229) return;
+      if (ev.key === "Tab") {
+        const focusable = Array.from(
+          pop.querySelectorAll<HTMLElement>(
+            'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"]):not([disabled])'
+          )
+        ).filter(
+          (el) => !el.closest("[hidden]") && !el.closest(".pf-is-hidden")
+        );
+        if (focusable.length === 0) return;
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        const active = doc.activeElement;
+        if (ev.shiftKey) {
+          if (active === first || !pop.contains(active)) {
+            ev.preventDefault();
+            last.focus();
+          }
+        } else if (active === last || !pop.contains(active)) {
+          ev.preventDefault();
+          first.focus();
+        }
+        return;
+      }
       if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter") {
         ev.preventDefault();
         ev.stopPropagation();
@@ -8289,12 +8417,24 @@ export class PaperForgePdfView extends ItemView {
     }
 
     saveBtn.addEventListener("click", () => {
+      if (mutating) return;
       void (async () => {
-        saveBtn.disabled = true;
+        setMutating(true);
         try {
           const client = this.plugin.getClient();
           const key = this._state.paperKey;
           if (params.existingAnn) {
+            const prev = {
+              color: params.existingAnn.color,
+              comment: params.existingAnn.comment ?? "",
+              intent: params.existingAnn.intent,
+              tags: Array.isArray(params.existingAnn.tags)
+                ? [...params.existingAnn.tags]
+                : undefined,
+              style: params.existingAnn.style
+                ? { ...params.existingAnn.style }
+                : undefined,
+            };
             const upd = await client.updateAnnotation(
               key,
               params.existingAnn.ann_id,
@@ -8307,6 +8447,12 @@ export class PaperForgePdfView extends ItemView {
               (a) => a.ann_id === upd.ann_id
             );
             if (idx >= 0) this._annotations[idx] = upd;
+            this._pushUndo({
+              type: "update",
+              annId: upd.ann_id,
+              page: upd.page ?? params.existingAnn.page,
+              prev,
+            });
           } else {
             const saved = await client.addAnnotation(key, {
               page: params.page,
@@ -8333,12 +8479,15 @@ export class PaperForgePdfView extends ItemView {
               }
             }
           }
+          setMutating(false);
           closePop();
           this._refreshOverlays(params.existingAnn?.page ?? params.page);
+          this._syncReconstructHighlights();
           this._renderSidebarBody();
+          this._emitReaderStateToCompanion();
           this.dismissErrorPill();
         } catch (err) {
-          saveBtn.disabled = false;
+          setMutating(false);
           this.showErrorPill(formatHumanError(err));
         }
       })();
@@ -8506,8 +8655,7 @@ export class PaperForgePdfView extends ItemView {
       cls: "pf-pdf-icon-btn",
       testid: "pdf-lightbox-zoom-in",
     });
-    const closeLabel =
-      t("lightbox_close") || lbl("关闭 (Esc)", "Close (Esc)");
+    const closeLabel = t("lightbox_close") || lbl("关闭 (Esc)", "Close (Esc)");
     const closeBtn = createPfIconBtn(controls, {
       icon: "x",
       label: closeLabel,
@@ -8740,6 +8888,7 @@ export class PaperForgePdfView extends ItemView {
       });
       adoptBtn.addEventListener("click", () => {
         adoptBtn.disabled = true;
+        const snapshot = this._cloneAnnotationSnapshot(ann);
         void (async () => {
           try {
             const updated = await this.plugin
@@ -8749,9 +8898,12 @@ export class PaperForgePdfView extends ItemView {
               (a) => a.ann_id === ann.ann_id
             );
             if (idx >= 0) this._annotations[idx] = updated;
+            this._pushUndo({ type: "adopt", ann: snapshot });
             this._dismissHoverCard(true);
             this._refreshOverlays(updated.page ?? ann.page);
+            this._syncReconstructHighlights();
             this._renderSidebarBody();
+            this._emitReaderStateToCompanion();
             new Notice(
               t("pdf_adopted_notice") || "Adopted into your annotations"
             );
@@ -8786,6 +8938,9 @@ export class PaperForgePdfView extends ItemView {
     pageEl: HTMLElement,
     pageAnns: PdfAnnotationDto[]
   ): void {
+    const pageNumber =
+      pageAnns[0]?.page ?? (Number(pageEl.getAttribute?.("data-page")) || 0);
+    this._unloadMarginMdComponents(pageNumber);
     const existingRail = pageEl.querySelector(".pf-pdf-margin-rail");
     existingRail?.remove();
     if (!this._showMarginRail) return;
@@ -8807,6 +8962,8 @@ export class PaperForgePdfView extends ItemView {
       targetTopPx: number;
       fallbackHeightPx: number;
     }> = [];
+    const pageComponents: obsidian.Component[] = [];
+    this._marginMdComponents.set(pageNumber, pageComponents);
 
     for (const ann of sorted) {
       const targetTopPx = Math.max(
@@ -8815,11 +8972,21 @@ export class PaperForgePdfView extends ItemView {
       );
       const fallbackHeightPx = hasRichVisualSyntax(ann.comment) ? 148 : 88;
       const isActive = this._activeMarginAnnId === ann.ann_id;
+      const authorLabel =
+        ann.author === "agent"
+          ? lbl("AI 导读批注", "AI Guide note")
+          : lbl("我的批注", "My note");
       const card = rail.createDiv({
         cls: `pf-pdf-margin-card${ann.author === "agent" ? " is-agent" : ""}${isActive ? " is-active-pin" : ""}`,
         attr: {
           "data-pf-testid": "pdf-margin-card",
           "data-ann-id": ann.ann_id,
+          role: "button",
+          tabindex: "0",
+          "aria-label": lbl(
+            `${authorLabel}（第 ${ann.page} 页）：${(ann.comment || "").slice(0, 48)}`,
+            `${authorLabel} (p.${ann.page}): ${(ann.comment || "").slice(0, 48)}`
+          ),
         },
       });
       card.style.top = `${targetTopPx}px`;
@@ -8827,25 +8994,26 @@ export class PaperForgePdfView extends ItemView {
       const head = card.createDiv({ cls: "pf-pdf-margin-head" });
       this._renderAnnotationBadges(head, ann);
       const body = card.createDiv({ cls: "pf-pdf-margin-body" });
+      const cardMdComp = createSafeComponent();
+      cardMdComp.load?.();
+      pageComponents.push(cardMdComp);
       renderRichAnnotationContent({
         app: this.app,
         markdown: ann.comment,
         containerEl: body,
         sourcePath: this._ctx?.note_rel_path || "",
-        component: this._mdComponent,
+        component: cardMdComp,
         compact: !hasRichVisualSyntax(ann.comment),
         onOpenLightbox: (title, fn) => this._openVisualLightbox(title, fn),
       });
       this._renderLinkedAnchorChips(card, ann);
 
-      card.addEventListener("click", (ev) => {
-        const tEl = ev.target as HTMLElement | null;
-        if (tEl?.closest?.("button, a")) return;
+      const activateCard = () => {
         this._activeMarginAnnId = ann.ann_id;
         this.scrollToPage(ann.page, ann.ann_id);
         this._applyMarginRailLayout(cardRecords);
-      });
-      card.addEventListener("dblclick", () => {
+      };
+      const editCard = () => {
         this._openCreatePopover({
           anchorEl: pageEl,
           page: ann.page,
@@ -8854,6 +9022,41 @@ export class PaperForgePdfView extends ItemView {
           exactText: ann.exact_text,
           existingAnn: ann,
         });
+      };
+
+      card.addEventListener("click", (ev) => {
+        const tEl = ev.target as HTMLElement | null;
+        if (tEl?.closest?.("button, a")) return;
+        activateCard();
+      });
+      card.addEventListener("dblclick", () => {
+        editCard();
+      });
+      card.addEventListener("keydown", (ev: KeyboardEvent) => {
+        if (ev.isComposing || ev.keyCode === 229) return;
+        const tEl = ev.target as HTMLElement | null;
+        if (
+          tEl &&
+          tEl !== card &&
+          tEl.closest?.("button, a, input, textarea")
+        ) {
+          return;
+        }
+        if (ev.key === "Enter" && ev.shiftKey) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          editCard();
+        } else if (ev.key === "Enter" || ev.key === " ") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          activateCard();
+        } else if (ev.key === "Escape") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          this._activeMarginAnnId = null;
+          this._applyMarginRailLayout(cardRecords);
+          this._focusPdfSurface();
+        }
       });
 
       cardRecords.push({ ann, card, targetTopPx, fallbackHeightPx });
@@ -10292,6 +10495,88 @@ export class PaperForgePdfView extends ItemView {
     return lbl(lensZh[lens] || lens, lens);
   }
 
+  private _formatGroundingTierLabel(tier: string): string {
+    const norm = String(tier || "")
+      .trim()
+      .toLowerCase();
+    if (
+      norm === "exact" ||
+      norm === "exact_text" ||
+      norm === "exact_object" ||
+      norm === "exact_visual" ||
+      norm === "pdf_verified_grounding" ||
+      norm === "l1_exact" ||
+      norm === "table_exact" ||
+      norm === "figure_exact"
+    ) {
+      return lbl("精确定位", "Exact match");
+    }
+    if (
+      norm === "block_match" ||
+      norm === "block_fuzzy" ||
+      norm === "fuzzy" ||
+      norm === "l2_page" ||
+      norm === "section_match"
+    ) {
+      return lbl("段落定位", "Section match");
+    }
+    if (norm === "manual") {
+      return lbl("手动标记", "Manual mark");
+    }
+    if (
+      norm === "margin_fallback" ||
+      norm === "margin" ||
+      norm === "unmatched" ||
+      norm === "fallback"
+    ) {
+      return t("pdf_margin_grounding") || lbl("页边批注", "Margin note");
+    }
+    return t("pdf_verified_grounding") || lbl("原文定位", "Source located");
+  }
+
+  private _cloneAnnotationSnapshot(ann: PdfAnnotationDto): PdfAnnotationDto {
+    return {
+      ...ann,
+      rects: Array.isArray(ann.rects) ? ann.rects.map((r) => [...r]) : [],
+      tags: Array.isArray(ann.tags) ? [...ann.tags] : [],
+      style: ann.style
+        ? {
+            ...ann.style,
+            ...(Array.isArray(ann.style.linked_anchors)
+              ? {
+                  linked_anchors: ann.style.linked_anchors.map((la) => ({
+                    ...la,
+                    ...(Array.isArray(la.rects)
+                      ? { rects: la.rects.map((r) => [...r]) }
+                      : {}),
+                  })),
+                }
+              : {}),
+            ...(Array.isArray(ann.style.visual_rect)
+              ? { visual_rect: [...ann.style.visual_rect] }
+              : {}),
+          }
+        : undefined,
+    };
+  }
+
+  private _remapUndoAnnId(oldId: string, newId: string): void {
+    if (!oldId || !newId || oldId === newId) return;
+    for (let i = 0; i < this._undoStack.length; i += 1) {
+      const item = this._undoStack[i];
+      if (item.type === "create" || item.type === "update") {
+        if (item.annId === oldId) {
+          this._undoStack[i] = { ...item, annId: newId };
+        }
+      } else if (item.ann.ann_id === oldId) {
+        this._undoStack[i] = {
+          ...item,
+          ann: { ...item.ann, ann_id: newId },
+        };
+      }
+    }
+  }
+
   private _pushUndo(entry: UndoEntry): void {
     this._undoStack.push(entry);
     if (this._undoStack.length > PaperForgePdfView.MAX_UNDO_STACK) {
@@ -10299,9 +10584,14 @@ export class PaperForgePdfView extends ItemView {
     }
   }
 
-  private async _executeUndoEntry(entry: UndoEntry): Promise<void> {
+  private async _executeUndoEntry(
+    entry: UndoEntry,
+    restoreOnError = true
+  ): Promise<boolean> {
+    if (this._undoInFlight) return false;
     const key = this._state.paperKey;
-    if (!key) return;
+    if (!key) return false;
+    this._undoInFlight = true;
     try {
       const client = this.plugin.getClient();
       if (entry.type === "delete") {
@@ -10317,40 +10607,116 @@ export class PaperForgePdfView extends ItemView {
           tags: ann.tags,
           style: ann.style,
         });
-        this._annotations.push(restored);
-        this._refreshOverlays(restored.page ?? ann.page);
-        if (this._reconstructReader.isMounted()) {
-          this._reconstructReader.applyHighlights(
-            annotationsToReconstructHighlights(this._annotations)
-          );
-        }
+        const merged: PdfAnnotationDto = {
+          ...this._cloneAnnotationSnapshot(ann),
+          ...restored,
+          author:
+            restored.author && restored.author !== "user"
+              ? restored.author
+              : ann.author,
+          lens: restored.lens || ann.lens,
+          grounding_tier:
+            restored.grounding_tier && restored.grounding_tier !== "manual"
+              ? restored.grounding_tier
+              : ann.grounding_tier,
+          figure_id: restored.figure_id || ann.figure_id,
+          section_path: restored.section_path || ann.section_path,
+          block_id: restored.block_id || ann.block_id,
+          embed_wikilink: restored.embed_wikilink || ann.embed_wikilink,
+          crop_asset_rel: restored.crop_asset_rel || ann.crop_asset_rel,
+          style: ann.style
+            ? { ...ann.style, ...(restored.style ?? {}) }
+            : restored.style,
+        };
+        this._annotations.push(merged);
+        this._remapUndoAnnId(ann.ann_id, merged.ann_id);
+        this._refreshOverlays(merged.page ?? ann.page);
+        this._syncReconstructHighlights();
         this._renderSidebarBody();
+        this._emitReaderStateToCompanion();
         new Notice(lbl("已恢复批注", "Annotation restored"));
+      } else if (entry.type === "update") {
+        const reverted = await client.updateAnnotation(key, entry.annId, {
+          color: entry.prev.color,
+          comment: entry.prev.comment,
+          intent: entry.prev.intent,
+          tags: entry.prev.tags,
+          style: entry.prev.style,
+        });
+        const idx = this._annotations.findIndex(
+          (x) => x.ann_id === entry.annId || x.ann_id === reverted.ann_id
+        );
+        if (idx >= 0) this._annotations[idx] = reverted;
+        this._refreshOverlays(reverted.page ?? entry.page);
+        this._syncReconstructHighlights();
+        this._renderSidebarBody();
+        this._emitReaderStateToCompanion();
+        new Notice(lbl("已撤销批注修改", "Annotation edit undone"));
+      } else if (entry.type === "adopt") {
+        const prevAnn = this._cloneAnnotationSnapshot(entry.ann);
+        const maybeClient = client as {
+          unadoptAnnotation?: (
+            k: string,
+            id: string
+          ) => Promise<PdfAnnotationDto>;
+        };
+        let nextAnn = prevAnn;
+        let persistedFull = false;
+        if (typeof maybeClient.unadoptAnnotation === "function") {
+          const res = await maybeClient.unadoptAnnotation(key, prevAnn.ann_id);
+          nextAnn = { ...prevAnn, ...res };
+          persistedFull = true;
+        }
+        const idx = this._annotations.findIndex(
+          (x) => x.ann_id === prevAnn.ann_id
+        );
+        if (idx >= 0) this._annotations[idx] = nextAnn;
+        this._refreshOverlays(nextAnn.page ?? prevAnn.page);
+        this._syncReconstructHighlights();
+        this._renderSidebarBody();
+        this._emitReaderStateToCompanion();
+        new Notice(
+          persistedFull
+            ? lbl("已撤销采纳", "Adoption undone")
+            : lbl(
+                "已在当前视图撤销采纳状态",
+                "Adoption reverted in current view"
+              )
+        );
       } else {
         await client.deleteAnnotation(key, entry.annId);
         this._annotations = this._annotations.filter(
           (x) => x.ann_id !== entry.annId
         );
         this._refreshOverlays(entry.page);
-        if (this._reconstructReader.isMounted()) {
-          this._reconstructReader.applyHighlights(
-            annotationsToReconstructHighlights(this._annotations)
-          );
-        }
+        this._syncReconstructHighlights();
         this._renderSidebarBody();
+        this._emitReaderStateToCompanion();
         new Notice(lbl("已撤销批注", "Annotation undone"));
       }
+      return true;
     } catch (err) {
+      if (restoreOnError && !this._undoStack.includes(entry)) {
+        this._pushUndo(entry);
+      }
       this.showErrorPill(formatHumanError(err), {
-        onRetry: () => this._executeUndoEntry(entry),
+        onRetry: () => {
+          const idx = this._undoStack.indexOf(entry);
+          if (idx >= 0) this._undoStack.splice(idx, 1);
+          void this._executeUndoEntry(entry, true);
+        },
       });
+      return false;
+    } finally {
+      this._undoInFlight = false;
     }
   }
 
   private async _undoLastAction(): Promise<void> {
+    if (this._undoInFlight) return;
     const entry = this._undoStack.pop();
     if (!entry) return;
-    await this._executeUndoEntry(entry);
+    await this._executeUndoEntry(entry, true);
   }
 
   private _showUndoNotice(message: string, entry: UndoEntry): void {
@@ -10373,11 +10739,12 @@ export class PaperForgePdfView extends ItemView {
         hide?: () => void;
       };
       undoBtn.addEventListener("click", () => {
+        if (this._undoInFlight) return;
         undoBtn.disabled = true;
         const idx = this._undoStack.indexOf(entry);
         if (idx >= 0) {
           this._undoStack.splice(idx, 1);
-          void this._executeUndoEntry(entry);
+          void this._executeUndoEntry(entry, true);
         }
         notice.hide?.();
       });
@@ -10391,18 +10758,16 @@ export class PaperForgePdfView extends ItemView {
   ): Promise<void> {
     const key = this._state.paperKey;
     if (!key) return;
+    const snapshot = this._cloneAnnotationSnapshot(ann);
     await this.plugin.getClient().deleteAnnotation(key, ann.ann_id);
     this._annotations = this._annotations.filter(
       (x) => x.ann_id !== ann.ann_id
     );
     this._refreshOverlays(ann.page);
-    if (this._reconstructReader.isMounted()) {
-      this._reconstructReader.applyHighlights(
-        annotationsToReconstructHighlights(this._annotations)
-      );
-    }
+    this._syncReconstructHighlights();
     this._renderSidebarBody();
-    const entry: UndoEntry = { type: "delete", ann: { ...ann } };
+    this._emitReaderStateToCompanion();
+    const entry: UndoEntry = { type: "delete", ann: snapshot };
     this._pushUndo(entry);
     this._showUndoNotice(lbl("已删除批注", "Annotation deleted"), entry);
   }
@@ -10481,7 +10846,9 @@ export class PaperForgePdfView extends ItemView {
               (a) => a.author !== "agent"
             );
             this._refreshOverlays();
+            this._syncReconstructHighlights();
             this._renderSidebarBody();
+            this._emitReaderStateToCompanion();
             new Notice(
               `${t("pdf_cleared_ai_notice") || "Cleared AI annotations"} (${
                 res.deleted_count ?? 0
@@ -10636,6 +11003,7 @@ export class PaperForgePdfView extends ItemView {
         });
         adoptBtn.addEventListener("click", () => {
           adoptBtn.disabled = true;
+          const snapshot = this._cloneAnnotationSnapshot(ann);
           void (async () => {
             try {
               const updated = await this.plugin
@@ -10645,8 +11013,11 @@ export class PaperForgePdfView extends ItemView {
                 (a) => a.ann_id === ann.ann_id
               );
               if (idx >= 0) this._annotations[idx] = updated;
+              this._pushUndo({ type: "adopt", ann: snapshot });
               this._refreshOverlays(updated.page ?? ann.page);
+              this._syncReconstructHighlights();
               this._renderSidebarBody();
+              this._emitReaderStateToCompanion();
               new Notice(
                 t("pdf_adopted_notice") || "Adopted into your annotations"
               );

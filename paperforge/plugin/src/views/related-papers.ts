@@ -50,6 +50,7 @@ function relationTypeLabel(type: string): string {
 function bridgeRoleLabel(role: string): string {
   switch (role) {
     case "citation_context":
+    case "context":
       return t("rel_role_citation_context");
     case "results":
       return t("rel_role_results");
@@ -58,12 +59,53 @@ function bridgeRoleLabel(role: string): string {
     case "methods":
       return t("rel_role_methods");
     case "introduction":
+    case "background":
       return t("rel_role_introduction");
     case "abstract":
       return t("rel_role_abstract");
     default:
       return t("rel_role_body");
   }
+}
+
+function bridgePageOf(ev: EvidenceResultDto): number | null {
+  const anchorPage = ev.pdf_anchor?.page;
+  if (
+    typeof anchorPage === "number" &&
+    Number.isFinite(anchorPage) &&
+    anchorPage >= 1
+  ) {
+    return Math.floor(anchorPage);
+  }
+  const span = (ev as { page_span?: unknown }).page_span;
+  if (Array.isArray(span) && span.length > 0) {
+    const first = Number(span[0]);
+    if (Number.isFinite(first) && first >= 1) return Math.floor(first);
+  }
+  const topPage = (ev as { page?: unknown }).page;
+  if (typeof topPage === "number" && Number.isFinite(topPage) && topPage >= 1) {
+    return Math.floor(topPage);
+  }
+  return null;
+}
+
+function bridgeTierOf(ev: EvidenceResultDto): string {
+  const rawStatus = (ev as { status?: unknown }).status;
+  if (rawStatus && typeof rawStatus === "object") {
+    const tier = (rawStatus as { localization_tier?: unknown })
+      .localization_tier;
+    if (typeof tier === "string" && tier.trim()) return tier.trim();
+  }
+  const topTier = (ev as { localization_tier?: unknown }).localization_tier;
+  if (typeof topTier === "string" && topTier.trim()) return topTier.trim();
+  const page = bridgePageOf(ev);
+  const rects = ev.pdf_anchor?.rects;
+  if (page !== null && Array.isArray(rects) && rects.length > 0) {
+    return "L3_exact";
+  }
+  if (page !== null) return "L2_page";
+  if (ev.section_title) return "L1_section";
+  return "L0_unresolved";
 }
 
 function friendlyTierLabel(tier: string): string {
@@ -351,6 +393,16 @@ function renderHubSpokeSvg(
   }
 
   const spokes = data.related.slice(0, 8);
+  if (data.related.length > spokes.length) {
+    const isZh = t("rel_section_title").includes("相关");
+    header.createSpan({
+      cls: "pf-rel-graph-overflow pf-tnum",
+      attr: { "data-pf-testid": "rel-graph-overflow" },
+      text: isZh
+        ? `显示前 ${spokes.length} / 共 ${data.related.length} 篇`
+        : `Showing top ${spokes.length} of ${data.related.length}`,
+    });
+  }
   const hasSelection =
     selectedKey !== null && spokes.some((s) => s.zotero_key === selectedKey);
 
@@ -689,6 +741,14 @@ export function renderRelatedPapersPanel(
   container: HTMLElement,
   opts: RenderRelatedPapersOptions
 ): void {
+  const doc = container.ownerDocument || document;
+  const activeEl = doc.activeElement as Element | null;
+  const focusedSpokeKey =
+    activeEl &&
+    container.contains(activeEl) &&
+    activeEl.classList?.contains("pf-rel-node-spoke")
+      ? activeEl.getAttribute("data-key")
+      : null;
   container.empty();
   const root = container.createDiv({ cls: "pf-rel-panel" });
 
@@ -717,6 +777,7 @@ export function renderRelatedPapersPanel(
       const retryBtn = errEl.createEl("button", {
         cls: "pf-rel-btn",
         text: t("rel_retry"),
+        attr: { type: "button" },
       });
       retryBtn.addEventListener("click", () => opts.onRetry?.());
     }
@@ -748,6 +809,22 @@ export function renderRelatedPapersPanel(
 
   // Hub-and-spoke SVG graph
   renderHubSpokeSvg(root, data, opts.selectedKey, opts.onSelectPaper);
+
+  // Restore SVG spoke focus if the user selected a node via keyboard
+  if (focusedSpokeKey) {
+    const spokeNodes = root.querySelectorAll(".pf-rel-node-spoke");
+    for (let i = 0; i < spokeNodes.length; i++) {
+      const el = spokeNodes[i] as HTMLElement & { focus?: () => void };
+      if (el.getAttribute("data-key") === focusedSpokeKey) {
+        try {
+          el.focus?.();
+        } catch {
+          // Ignore headless SVG focus quirks
+        }
+        break;
+      }
+    }
+  }
 
   // Ranked cards
   const list = root.createDiv({ cls: "pf-rel-list" });
@@ -823,16 +900,17 @@ export function renderRelatedPapersPanel(
           text: bridgeRoleLabel(ev.bridge_role),
         });
       }
-      const tier = ev.status?.localization_tier || "L0";
+      const evPage = bridgePageOf(ev);
+      const tier = bridgeTierOf(ev);
       bridgeHead.createSpan({
         cls: `pf-rel-tier pf-rel-tier-${tier.toLowerCase()} pf-tnum`,
         text: friendlyTierLabel(tier),
         attr: { "data-tier": tier },
       });
-      if (typeof ev.pdf_anchor?.page === "number") {
+      if (evPage !== null) {
         bridgeHead.createSpan({
           cls: "pf-rel-page pf-tnum",
-          text: `p.${ev.pdf_anchor.page}`,
+          text: `p.${evPage}`,
         });
       }
 
@@ -846,7 +924,7 @@ export function renderRelatedPapersPanel(
               : snippetText,
         });
       }
-      if (!isPrimary && typeof ev.pdf_anchor?.page === "number") {
+      if (!isPrimary && evPage !== null) {
         const extraJump = bridgeBox.createEl("button", {
           cls: "pf-rel-btn pf-rel-extra-jump",
           text: t("rel_jump_pdf"),
@@ -894,14 +972,17 @@ export function renderRelatedPapersPanel(
     const actions = card.createDiv({ cls: "pf-rel-actions" });
     const noteBtn = actions.createEl("button", {
       cls: "pf-rel-btn",
+      attr: { type: "button" },
     });
     setPfIcon(noteBtn.createSpan({ cls: "pf-rel-btn-icon" }), "book-open", 12);
     noteBtn.createSpan({ text: t("rel_open_note") });
     noteBtn.addEventListener("click", () => opts.onOpenRelatedNote(item));
 
-    if (bridge && typeof bridge.pdf_anchor?.page === "number") {
+    const bridgePage = bridge ? bridgePageOf(bridge) : null;
+    if (bridge && bridgePage !== null) {
       const jumpBtn = actions.createEl("button", {
         cls: "pf-rel-btn",
+        attr: { type: "button" },
       });
       setPfIcon(
         jumpBtn.createSpan({ cls: "pf-rel-btn-icon" }),
@@ -916,6 +997,7 @@ export function renderRelatedPapersPanel(
       if (opts.onOpenBridgeSplit) {
         const splitBtn = actions.createEl("button", {
           cls: "pf-rel-btn",
+          attr: { type: "button" },
         });
         setPfIcon(
           splitBtn.createSpan({ cls: "pf-rel-btn-icon" }),

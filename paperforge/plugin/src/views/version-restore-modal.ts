@@ -7,7 +7,35 @@ import type {
 } from "../client/paperforge-client";
 import { getActiveLang, t } from "../i18n";
 import { formatHumanError } from "../services/feedback";
+import { LAYER_PRIORITY, type LayerStack } from "../uikit/layer-stack";
 import { PaperForgeModal } from "./modals";
+
+export interface VersionRestoreModalOptions {
+  /** Explicitly indicate whether live fulltext currently diverges from canonical (e.g. restore_provenance present). */
+  isRestored?: boolean;
+  layerStack?: LayerStack | null;
+}
+
+function getPluginLayerStack(app: unknown): LayerStack | null {
+  const pf = (
+    app as {
+      plugins?: {
+        plugins?: Record<string, { layerStack?: LayerStack }>;
+      };
+    }
+  )?.plugins?.plugins?.paperforge;
+  return pf?.layerStack ?? null;
+}
+
+function formatVersionTimestamp(
+  raw: string | undefined | null,
+  mode: "date" | "datetime"
+): string {
+  if (!raw || typeof raw !== "string" || !raw.trim()) return "—";
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return "—";
+  return mode === "date" ? d.toLocaleDateString() : d.toLocaleString();
+}
 
 /* ── Version Restore Modal ── */
 
@@ -21,10 +49,16 @@ export class VersionRestoreModal extends PaperForgeModal {
   ) => ReturnType<PaperForgeClient["versionsRestore"]>;
   private resetLive:
     (() => ReturnType<PaperForgeClient["versionsResetLive"]>) | null;
+  private _isRestored: boolean | undefined;
+  private _explicitLayerStack: LayerStack | null;
   private restoreFeedback: string | null = null;
   private pendingRestoreVer: VersionEntryDTO | null = null;
   private pendingResetLive = false;
   private _busy = false;
+  private _closed = false;
+  private _renderSeq = 0;
+  private _compareSeq = 0;
+  private _focusTargetTestId: string | null = null;
   private selectedIdx: number = 0;
   private onRestored: (() => void) | null;
   private contentCache: Map<string, string> = new Map();
@@ -39,7 +73,8 @@ export class VersionRestoreModal extends PaperForgeModal {
     restore: (label: string) => ReturnType<PaperForgeClient["versionsRestore"]>,
     onRestored?: () => void,
     resetLive?: () => ReturnType<PaperForgeClient["versionsResetLive"]>,
-    previewContentByLabel?: Record<string, string>
+    previewContentByLabel?: Record<string, string>,
+    options?: VersionRestoreModalOptions
   ) {
     super(app);
     this.paperKey = paperKey;
@@ -49,6 +84,8 @@ export class VersionRestoreModal extends PaperForgeModal {
     this.restore = restore;
     this.resetLive = resetLive ?? null;
     this.onRestored = onRestored ?? null;
+    this._isRestored = options?.isRestored;
+    this._explicitLayerStack = options?.layerStack ?? null;
     this.mdComponent = new Component();
     this.mdComponent.load();
     if (previewContentByLabel) {
@@ -64,24 +101,50 @@ export class VersionRestoreModal extends PaperForgeModal {
     }
   }
 
-  /** Presentation only: read the daemon-returned canonical artifact path. */
-  private getContent(label: string): string {
+  private _resolveLayerStack(): LayerStack | null {
+    return this._explicitLayerStack ?? getPluginLayerStack(this.app);
+  }
+
+  private _canShowResetLive(): boolean {
+    if (!this.resetLive) return false;
+    if (this._isRestored !== undefined) return this._isRestored;
+    return true;
+  }
+
+  private _resetMdComponent(): Component {
+    try {
+      this.mdComponent?.unload?.();
+    } catch {}
+    const next = new Component();
+    next.load();
+    this.mdComponent = next;
+    return next;
+  }
+
+  /** Presentation only: asynchronously read the daemon-returned canonical artifact path. */
+  private async loadContent(label: string): Promise<string> {
     const cached = this.contentCache.get(label);
     if (cached !== undefined) return cached;
+    const fp =
+      label === "__current__"
+        ? this.currentPath
+        : (this.versions.find((v) => v.label === label)?.source_path ?? "");
+    if (!fp) {
+      this.contentCache.set(label, "");
+      return "";
+    }
     try {
-      const entry = this.versions.find((v) => v.label === label);
-      const fp = entry?.source_path ?? "";
-      if (fp && fs.existsSync(fp)) {
-        const text = fs.readFileSync(fp, "utf-8");
-        this.contentCache.set(label, text);
-        return text;
-      }
-    } catch {}
-    this.contentCache.set(label, "");
-    return "";
+      const text = await fs.promises.readFile(fp, "utf-8");
+      this.contentCache.set(label, text);
+      return text;
+    } catch {
+      this.contentCache.set(label, "");
+      return "";
+    }
   }
 
   onOpen() {
+    this._closed = false;
     const { contentEl } = this;
     contentEl.addClass("paperforge-modal");
     try {
@@ -90,27 +153,36 @@ export class VersionRestoreModal extends PaperForgeModal {
       if (innerModal) innerModal.classList.add("pf-modal-wide");
     } catch {}
 
-    // Cache current render content (daemon-returned canonical path)
-    try {
-      if (this.currentPath && fs.existsSync(this.currentPath)) {
-        this.contentCache.set(
-          "__current__",
-          fs.readFileSync(this.currentPath, "utf-8")
-        );
-      }
-    } catch {}
+    // Preload current render content asynchronously without blocking Obsidian UI thread
+    if (this.currentPath && !this.contentCache.has("__current__")) {
+      void this.loadContent("__current__");
+    }
 
     this.renderAll();
     this.installA11y({
       role: "dialog",
       canClose: () => !this._busy,
     });
+    const layerStack = this._resolveLayerStack();
+    layerStack?.register(
+      "modal:version-restore",
+      () => {
+        if (this._busy) return;
+        this.close();
+      },
+      {
+        priority: LAYER_PRIORITY.modal,
+        element: contentEl as unknown as HTMLElement,
+      }
+    );
     this._a11yHandle?.focusInitial();
   }
 
   private renderAll(focusEntryIdx?: number) {
     const { contentEl } = this;
     const isZhVr = getActiveLang(this.app) === "zh";
+    const renderSeq = ++this._renderSeq;
+    const mdComp = this._resetMdComponent();
     contentEl.empty();
     if (this.restoreFeedback) {
       contentEl.createEl("p", {
@@ -164,7 +236,7 @@ export class VersionRestoreModal extends PaperForgeModal {
     });
     const entryEls: HTMLElement[] = [];
     this.versions.forEach((ver, i) => {
-      const date = new Date(ver.created_at).toLocaleDateString();
+      const date = formatVersionTimestamp(ver.created_at, "date");
       const isSelected = i === this.selectedIdx;
       const entry = timeline.createDiv({
         cls:
@@ -195,6 +267,7 @@ export class VersionRestoreModal extends PaperForgeModal {
         this.selectedIdx = clamped;
         this.pendingRestoreVer = null;
         this.pendingResetLive = false;
+        this._focusTargetTestId = null;
         this.renderAll(focusTarget ? clamped : undefined);
       };
       entry.addEventListener("click", () => selectIndex(i, false));
@@ -230,7 +303,7 @@ export class VersionRestoreModal extends PaperForgeModal {
     const info = toolbar.createDiv({ cls: "pf-vr-info" });
     const actionsDiv = toolbar.createDiv({ cls: "pf-vr-actions" });
 
-    const date = new Date(ver.created_at).toLocaleString();
+    const date = formatVersionTimestamp(ver.created_at, "datetime");
     const sizeStr =
       ver.fulltext_size > 1024
         ? (ver.fulltext_size / 1024).toFixed(0) + "KB"
@@ -249,6 +322,8 @@ export class VersionRestoreModal extends PaperForgeModal {
       cls: "pf-vr-info-meta pf-tnum",
       text: `${date} · ${sizeStr}`,
     });
+
+    let confirmFocusEl: HTMLElement | null = null;
 
     // Inline confirmation bar for version restore (eliminates modal-over-modal stacking!)
     if (
@@ -273,12 +348,16 @@ export class VersionRestoreModal extends PaperForgeModal {
       const cancelBtn = cActions.createEl("button", {
         cls: "btn-secondary pf-vr-btn",
         text: isZhVr ? "取消" : "Cancel",
-        attr: { type: "button" },
+        attr: {
+          type: "button",
+          "data-pf-testid": "version-restore-cancel",
+        },
       }) as HTMLButtonElement;
       cancelBtn.disabled = this._busy;
       cancelBtn.addEventListener("click", () => {
         if (this._busy) return;
         this.pendingRestoreVer = null;
+        this._focusTargetTestId = "version-restore";
         this.renderAll();
       });
       const confirmBtn = cActions.createEl("button", {
@@ -296,10 +375,11 @@ export class VersionRestoreModal extends PaperForgeModal {
         const target = this.pendingRestoreVer;
         if (target) void this._executeRestore(target);
       });
+      confirmFocusEl = cancelBtn;
     }
 
     // Inline confirmation bar for destructive resetLive ("Restore latest auto-parsed version")
-    if (this.pendingResetLive && this.resetLive) {
+    if (this.pendingResetLive && this._canShowResetLive()) {
       const confirmBar = preview.createDiv({
         cls: "pf-inline-confirm-bar",
         attr: {
@@ -325,6 +405,7 @@ export class VersionRestoreModal extends PaperForgeModal {
       cancelBtn.addEventListener("click", () => {
         if (this._busy) return;
         this.pendingResetLive = false;
+        this._focusTargetTestId = "version-reset-live";
         this.renderAll();
       });
       const confirmBtn = cActions.createEl("button", {
@@ -346,18 +427,78 @@ export class VersionRestoreModal extends PaperForgeModal {
         if (this._busy) return;
         void this._executeResetLive();
       });
+      confirmFocusEl = cancelBtn;
     }
 
     const contentArea = preview.createDiv({ cls: "pf-vr-content" });
     const diffArea = preview.createDiv({ cls: "pf-vr-diff" });
-    MarkdownRenderer.render(
-      this.app,
-      this.getContent(ver.label),
-      contentArea,
-      ver.source_path ?? "",
-      this.mdComponent
-    );
+    const renderPreviewMarkdown = (text: string) => {
+      contentArea.empty();
+      MarkdownRenderer.render(
+        this.app,
+        text,
+        contentArea,
+        ver.source_path ?? "",
+        mdComp
+      );
+    };
+    if (this.contentCache.has(ver.label)) {
+      renderPreviewMarkdown(this.contentCache.get(ver.label) ?? "");
+    } else {
+      contentArea.createDiv({
+        cls: "pf-vr-loading paperforge-meta",
+        text: isZhVr ? "正在加载预览…" : "Loading preview…",
+        attr: { "data-pf-testid": "version-preview-loading" },
+      });
+      void this.loadContent(ver.label).then((text) => {
+        if (this._closed || this._renderSeq !== renderSeq) return;
+        if (!contentArea.isConnected) return;
+        renderPreviewMarkdown(text);
+      });
+    }
     diffArea.classList.add("pf-is-hidden");
+
+    const renderDiffView = (textA: string, textB: string) => {
+      diffArea.empty();
+      const hdr = diffArea.createEl("div", { cls: "pf-vr-diff-header" });
+      hdr.setText(
+        (t("ocr_ws_restore_diff_title") || "Changes from current").replace(
+          "{v}",
+          ver.label
+        )
+      );
+      const body = diffArea.createEl("div", { cls: "pf-vr-diff-body" });
+      const diffs = diffParagraphs(textA, textB);
+      for (const d of diffs) {
+        const line = body.createEl("div", {
+          cls: "pf-vr-diff-line pf-vr-diff-" + d.type,
+        });
+        line.createEl("span", {
+          cls: "pf-vr-diff-prefix",
+          text:
+            d.type === "added" ? "+ " : d.type === "removed" ? "\u2212 " : "  ",
+        });
+        line.createEl("span", {
+          cls: "pf-vr-diff-text",
+          text: d.text.slice(0, 200) + (d.text.length > 200 ? "\u2026" : ""),
+        });
+      }
+      if (diffs.length === 0)
+        body.createEl("div", {
+          cls: "pf-vr-diff-empty",
+          text: t("ocr_ws_restore_no_diff") || "No differences",
+        });
+      const backBtn = diffArea.createEl("button", {
+        cls: "btn-secondary pf-vr-btn",
+        attr: { type: "button" },
+        text: t("ocr_ws_restore_back") || "Back",
+      });
+      backBtn.addEventListener("click", () => {
+        contentArea.classList.remove("pf-is-hidden");
+        diffArea.classList.add("pf-is-hidden");
+        diffArea.empty();
+      });
+    };
 
     if (!isCurrent) {
       const compareBtn = actionsDiv.createEl("button", {
@@ -367,52 +508,38 @@ export class VersionRestoreModal extends PaperForgeModal {
       }) as HTMLButtonElement;
       compareBtn.disabled = this._busy;
       compareBtn.addEventListener("click", () => {
-        const textA = this.getContent("__current__");
-        const textB = this.getContent(ver.label);
+        const compareSeq = ++this._compareSeq;
         contentArea.classList.add("pf-is-hidden");
         diffArea.classList.remove("pf-is-hidden");
-        diffArea.empty();
-        const hdr = diffArea.createEl("div", { cls: "pf-vr-diff-header" });
-        hdr.setText(
-          (t("ocr_ws_restore_diff_title") || "Changes from current").replace(
-            "{v}",
-            ver.label
-          )
-        );
-        const body = diffArea.createEl("div", { cls: "pf-vr-diff-body" });
-        const diffs = diffParagraphs(textA, textB);
-        for (const d of diffs) {
-          const line = body.createEl("div", {
-            cls: "pf-vr-diff-line pf-vr-diff-" + d.type,
-          });
-          line.createEl("span", {
-            cls: "pf-vr-diff-prefix",
-            text:
-              d.type === "added"
-                ? "+ "
-                : d.type === "removed"
-                  ? "\u2212 "
-                  : "  ",
-          });
-          line.createEl("span", {
-            cls: "pf-vr-diff-text",
-            text: d.text.slice(0, 200) + (d.text.length > 200 ? "\u2026" : ""),
-          });
+        if (
+          this.contentCache.has("__current__") &&
+          this.contentCache.has(ver.label)
+        ) {
+          renderDiffView(
+            this.contentCache.get("__current__") ?? "",
+            this.contentCache.get(ver.label) ?? ""
+          );
+          return;
         }
-        if (diffs.length === 0)
-          body.createEl("div", {
-            cls: "pf-vr-diff-empty",
-            text: t("ocr_ws_restore_no_diff") || "No differences",
-          });
-        const backBtn = diffArea.createEl("button", {
-          cls: "btn-secondary pf-vr-btn",
-          attr: { type: "button" },
-          text: t("ocr_ws_restore_back") || "Back",
+        diffArea.empty();
+        diffArea.createDiv({
+          cls: "pf-vr-loading paperforge-meta",
+          text: isZhVr ? "正在加载对比…" : "Loading diff…",
+          attr: { "data-pf-testid": "version-diff-loading" },
         });
-        backBtn.addEventListener("click", () => {
-          contentArea.classList.remove("pf-is-hidden");
-          diffArea.classList.add("pf-is-hidden");
-          diffArea.empty();
+        void Promise.all([
+          this.loadContent("__current__"),
+          this.loadContent(ver.label),
+        ]).then(([textA, textB]) => {
+          if (
+            this._closed ||
+            this._renderSeq !== renderSeq ||
+            this._compareSeq !== compareSeq ||
+            !diffArea.isConnected
+          ) {
+            return;
+          }
+          renderDiffView(textA, textB);
         });
       });
 
@@ -424,7 +551,7 @@ export class VersionRestoreModal extends PaperForgeModal {
       restoreBtn.disabled = this._busy;
       restoreBtn.addEventListener("click", () => this.doRestore(ver));
     }
-    if (this.resetLive) {
+    if (this._canShowResetLive()) {
       const resetLiveBtn = actionsDiv.createEl("button", {
         cls: "btn-secondary pf-vr-btn pf-vr-reset-live-btn",
         attr: { type: "button", "data-pf-testid": "version-reset-live" },
@@ -437,11 +564,27 @@ export class VersionRestoreModal extends PaperForgeModal {
         if (this._busy) return;
         this.pendingRestoreVer = null;
         this.pendingResetLive = true;
+        this._focusTargetTestId = null;
         this.renderAll();
       });
     }
 
-    if (
+    if (confirmFocusEl && typeof confirmFocusEl.focus === "function") {
+      try {
+        confirmFocusEl.focus();
+      } catch {}
+    } else if (this._focusTargetTestId) {
+      const tid = this._focusTargetTestId;
+      this._focusTargetTestId = null;
+      const target = contentEl.querySelector<HTMLElement>(
+        `[data-pf-testid="${tid}"]`
+      );
+      if (target && typeof target.focus === "function") {
+        try {
+          target.focus();
+        } catch {}
+      }
+    } else if (
       focusEntryIdx !== undefined &&
       entryEls[focusEntryIdx] &&
       typeof entryEls[focusEntryIdx].focus === "function"
@@ -455,6 +598,7 @@ export class VersionRestoreModal extends PaperForgeModal {
     // Inline confirmation inside the same modal — never stack modal-over-modal
     this.pendingResetLive = false;
     this.pendingRestoreVer = ver;
+    this._focusTargetTestId = null;
     this.renderAll();
   }
 
@@ -465,6 +609,7 @@ export class VersionRestoreModal extends PaperForgeModal {
     try {
       const result = await this.restore(ver.label);
       this.currentLabel = result.label;
+      this._isRestored = true;
       this.pendingRestoreVer = null;
       this._busy = false;
       if (result.provenance_persisted) {
@@ -481,7 +626,7 @@ export class VersionRestoreModal extends PaperForgeModal {
         this.restoreFeedback = message;
         this.contentCache.delete("__current__");
         this.contentCache.delete(ver.label);
-        if (this.contentEl.isConnected) {
+        if (this.contentEl.isConnected && !this._closed) {
           this.renderAll();
         } else {
           new Notice(message, 6000);
@@ -497,7 +642,7 @@ export class VersionRestoreModal extends PaperForgeModal {
       );
       this.restoreFeedback = msg;
       new Notice(msg, 6000);
-      if (this.contentEl.isConnected) this.renderAll();
+      if (this.contentEl.isConnected && !this._closed) this.renderAll();
     }
   }
 
@@ -508,6 +653,7 @@ export class VersionRestoreModal extends PaperForgeModal {
     try {
       await this.resetLive();
       this.contentCache.delete("__current__");
+      this._isRestored = false;
       this.restoreFeedback = null;
       this.pendingResetLive = false;
       this._busy = false;
@@ -523,16 +669,22 @@ export class VersionRestoreModal extends PaperForgeModal {
       );
       this.restoreFeedback = msg;
       new Notice(msg, 6000);
-      if (this.contentEl.isConnected) this.renderAll();
+      if (this.contentEl.isConnected && !this._closed) this.renderAll();
     }
   }
 
   onClose() {
+    this._closed = true;
+    this._renderSeq += 1;
+    this._compareSeq += 1;
+    this._resolveLayerStack()?.unregister("modal:version-restore");
     this.cleanupA11y();
     try {
       this.contentEl.empty();
     } catch {}
     this.contentCache.clear();
-    this.mdComponent.unload();
+    try {
+      this.mdComponent.unload();
+    } catch {}
   }
 }

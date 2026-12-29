@@ -252,6 +252,65 @@ fn normalize_style(raw: Option<&Value>) -> Result<Map<String, Value>, String> {
             }
         }
     }
+    if let Some(la_v) = obj.get("linked_anchors").filter(|v| !v.is_null()) {
+        let arr = la_v
+            .as_array()
+            .ok_or_else(|| "style.linked_anchors must be an array".to_string())?;
+        let mut kept: Vec<Value> = Vec::with_capacity(arr.len().min(32));
+        for item in arr.iter().take(32) {
+            if item.is_object() || item.is_string() {
+                kept.push(item.clone());
+            }
+        }
+        out.insert("linked_anchors".to_string(), Value::Array(kept));
+    }
+    if let Some(vs_v) = obj.get("verification_status").filter(|v| !v.is_null()) {
+        if let Some(raw_vs) = vs_v.as_str() {
+            let trimmed = raw_vs.trim().to_ascii_lowercase();
+            if !trimmed.is_empty()
+                && trimmed.len() <= 32
+                && trimmed
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+            {
+                out.insert("verification_status".to_string(), Value::String(trimmed));
+            }
+        }
+    }
+    if let Some(vp_v) = obj.get("visual_placement").filter(|v| !v.is_null()) {
+        if let Some(raw_vp) = vp_v.as_str() {
+            let trimmed = raw_vp.trim().to_ascii_lowercase();
+            if !trimmed.is_empty()
+                && trimmed.len() <= 32
+                && trimmed
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+            {
+                out.insert("visual_placement".to_string(), Value::String(trimmed));
+            }
+        }
+    }
+    if let Some(vr_v) = obj.get("visual_rect").filter(|v| !v.is_null()) {
+        if let Some(arr) = vr_v.as_array() {
+            if arr.len() == 4 {
+                let mut norm = Vec::with_capacity(4);
+                let mut all_num = true;
+                for n in arr {
+                    if let Some(f) = n.as_f64() {
+                        norm.push(json!(round_n(f.clamp(0.0, 1.0), 5)));
+                    } else {
+                        all_num = false;
+                        break;
+                    }
+                }
+                if all_num {
+                    out.insert("visual_rect".to_string(), Value::Array(norm));
+                }
+            }
+        } else if vr_v.is_object() {
+            out.insert("visual_rect".to_string(), vr_v.clone());
+        }
+    }
     Ok(out)
 }
 
@@ -486,13 +545,26 @@ fn resolve_paper_context(
     })
 }
 
-fn scan_jsonl_state(jsonl_path: &Path) -> (HashMap<String, Value>, usize, bool) {
-    let Ok(raw) = fs::read_to_string(jsonl_path) else {
-        return (HashMap::new(), 0, false);
+fn scan_jsonl_state(jsonl_path: &Path) -> Result<(HashMap<String, Value>, usize, bool), String> {
+    let bytes = match fs::read(jsonl_path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((HashMap::new(), 0, false));
+        }
+        Err(e) => {
+            return Err(format!("Failed to read annotations.jsonl (refusing overwrite): {e}"));
+        }
+    };
+    let mut has_corrupt = false;
+    let raw = match std::str::from_utf8(&bytes) {
+        Ok(s) => std::borrow::Cow::Borrowed(s),
+        Err(_) => {
+            has_corrupt = true;
+            String::from_utf8_lossy(&bytes)
+        }
     };
     let mut state: HashMap<String, Value> = HashMap::new();
     let mut total_lines = 0usize;
-    let mut has_corrupt = false;
     for line in raw.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -545,7 +617,7 @@ fn scan_jsonl_state(jsonl_path: &Path) -> (HashMap<String, Value>, usize, bool) 
             _ => {}
         }
     }
-    (state, total_lines, has_corrupt)
+    Ok((state, total_lines, has_corrupt))
 }
 
 fn format_compacted_jsonl(state: &HashMap<String, Value>) -> String {
@@ -579,7 +651,8 @@ fn format_compacted_jsonl(state: &HashMap<String, Value>) -> String {
 
 /// Atomically append JSONL events to `jsonl_path` under caller's advisory lock.
 /// When `compact_state` is provided and line bloat hits `>= 100` and `> 2 * active`,
-/// writes a compacted snapshot atomically instead.
+/// writes a compacted snapshot atomically instead (only when `!has_corrupt`).
+/// Fails closed on any non-NotFound read error to prevent wiping existing annotations.
 fn write_jsonl_events_atomic(
     jsonl_path: &Path,
     events: &[Value],
@@ -598,16 +671,24 @@ fn write_jsonl_events_atomic(
                 .map_err(|e| format!("Failed to compact annotations.jsonl: {e}"));
         }
     }
-    let mut content = fs::read_to_string(jsonl_path).unwrap_or_default();
-    if !content.is_empty() && !content.ends_with('\n') && !content.ends_with('\r') {
-        content.push('\n');
+    let mut content = match fs::read(jsonl_path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => {
+            return Err(format!(
+                "Failed to read existing annotations.jsonl (refusing overwrite): {e}"
+            ));
+        }
+    };
+    if !content.is_empty() && !content.ends_with(b"\n") && !content.ends_with(b"\r") {
+        content.push(b'\n');
     }
     for ev in events {
         let s = serde_json::to_string(ev).map_err(|e| format!("Failed to encode event: {e}"))?;
-        content.push_str(&s);
-        content.push('\n');
+        content.extend_from_slice(s.as_bytes());
+        content.push(b'\n');
     }
-    atomic_write_bytes(jsonl_path, content.as_bytes())
+    atomic_write_bytes(jsonl_path, &content)
         .map_err(|e| format!("Failed to write annotations.jsonl: {e}"))
 }
 
@@ -633,33 +714,53 @@ fn attach_live_provenance(mut rec: Value, current_sha: &str) -> Value {
     rec
 }
 
-fn sync_sqlite_annotation(engine: &Path, record: Option<&Value>, delete_ids: &[String]) {
+fn sync_sqlite_annotation(
+    engine: &Path,
+    record: Option<&Value>,
+    delete_ids: &[String],
+) -> Result<(), String> {
     if record.is_none() && delete_ids.is_empty() {
-        return;
+        return Ok(());
     }
     let db_path = engine.join("indexes").join("paperforge.db");
     if !db_path.is_file() {
-        return;
+        return Ok(());
     }
     let lock_path = PathBuf::from(format!("{}.write.lock", db_path.to_string_lossy()));
-    let Ok(_guard) = acquire_advisory_lock(&lock_path, SQLITE_LOCK_TIMEOUT_MS) else {
-        return;
+    let mut last_err = String::new();
+    let mut guard_opt = None;
+    for attempt in 0..2 {
+        match acquire_advisory_lock(&lock_path, SQLITE_LOCK_TIMEOUT_MS) {
+            Ok(g) => {
+                guard_opt = Some(g);
+                break;
+            }
+            Err(e) => {
+                last_err = format!("paperforge.db.write.lock timed out: {e}");
+                if attempt == 0 {
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+            }
+        }
+    }
+    let Some(_guard) = guard_opt else {
+        return Err(last_err);
     };
-    let Ok(conn) = Connection::open_with_flags(
+    let conn = Connection::open_with_flags(
         &db_path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    ) else {
-        return;
-    };
-    let _ = conn.busy_timeout(Duration::from_millis(1500));
+    )
+    .map_err(|e| format!("Failed to open paperforge.db for annotation sync: {e}"))?;
+    let _ = conn.busy_timeout(Duration::from_millis(2500));
     if !table_exists(&conn, "paper_annotations") {
-        return;
+        return Ok(());
     }
-    let Ok(tx) = conn.unchecked_transaction() else {
-        return;
-    };
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| format!("Failed to begin annotation sync tx: {e}"))?;
     for did in delete_ids {
-        let _ = tx.execute("DELETE FROM paper_annotations WHERE ann_id = ?1", [did]);
+        tx.execute("DELETE FROM paper_annotations WHERE ann_id = ?1", [did])
+            .map_err(|e| format!("Failed to delete paper_annotations row: {e}"))?;
     }
     if let Some(rec) = record {
         let paper_id = rec.get("paper_id").and_then(Value::as_str).unwrap_or("");
@@ -677,7 +778,7 @@ fn sync_sqlite_annotation(engine: &Path, record: Option<&Value>, delete_ids: &[S
                 .unwrap_or_else(|_| "[]".to_string());
             let style_json = serde_json::to_string(rec.get("style").unwrap_or(&json!({})))
                 .unwrap_or_else(|_| "{}".to_string());
-            let _ = tx.execute(
+            tx.execute(
                 "INSERT OR REPLACE INTO paper_annotations (
                     ann_id, paper_id, page, kind, color, intent, author, lens,
                     grounding_tier, exact_text, comment, section_path, block_id,
@@ -708,10 +809,13 @@ fn sync_sqlite_annotation(engine: &Path, record: Option<&Value>, delete_ids: &[S
                     rec.get("created_at").and_then(Value::as_str).unwrap_or(""),
                     rec.get("updated_at").and_then(Value::as_str).unwrap_or(""),
                 ],
-            );
+            )
+            .map_err(|e| format!("Failed to upsert paper_annotations row: {e}"))?;
         }
     }
-    let _ = tx.commit();
+    tx.commit()
+        .map_err(|e| format!("Failed to commit annotation sync tx: {e}"))?;
+    Ok(())
 }
 
 fn tree_block_to_section_path(node: &Value, ancestors: &[String], out: &mut HashMap<String, String>) {
@@ -1251,19 +1355,29 @@ fn handle_add(vault: &Path, argv: &[String]) -> Option<(i32, String, String)> {
         Ok(g) => g,
         Err(e) => return Some(err_resp(&format!("Failed to lock annotations.jsonl: {e}"))),
     };
+    let (mut state, prior_lines, has_corrupt) = match scan_jsonl_state(&jsonl_path) {
+        Ok(s) => s,
+        Err(e) => return Some(err_resp(&e)),
+    };
+    state.insert(ann_id.clone(), record.clone());
     let ev = json!({ "op": "add", "ann_id": ann_id, "record": record });
-    if let Err(e) = write_jsonl_events_atomic(&jsonl_path, &[ev], None, 0, false) {
+    if let Err(e) =
+        write_jsonl_events_atomic(&jsonl_path, &[ev], Some(&state), prior_lines, has_corrupt)
+    {
         return Some(err_resp(&e));
     }
     drop(_guard);
 
-    sync_sqlite_annotation(&ctx.engine, Some(&record), &[]);
+    let sqlite_warn = sync_sqlite_annotation(&ctx.engine, Some(&record), &[]).err();
     let _ = bump_vault_state_seq(&ctx.vault_root, "annotations.add", &[paper_key]);
 
     let prov = if pdf_sha.is_empty() { "unknown" } else { "verified" };
     let mut resp = record;
     if let Some(obj) = resp.as_object_mut() {
         obj.insert("provenance_status".to_string(), Value::String(prov.to_string()));
+        if let Some(w) = sqlite_warn {
+            obj.insert("sqlite_sync_warning".to_string(), Value::String(w));
+        }
     }
     Some(ok_resp(resp))
 }
@@ -1346,7 +1460,10 @@ fn handle_update(vault: &Path, argv: &[String]) -> Option<(i32, String, String)>
         Ok(g) => g,
         Err(e) => return Some(err_resp(&format!("Failed to lock annotations.jsonl: {e}"))),
     };
-    let (mut state, prior_lines, has_corrupt) = scan_jsonl_state(&jsonl_path);
+    let (mut state, prior_lines, has_corrupt) = match scan_jsonl_state(&jsonl_path) {
+        Ok(s) => s,
+        Err(e) => return Some(err_resp(&e)),
+    };
     let Some(existing) = state.get_mut(ann_id) else {
         return Some(err_resp(&format!("Annotation not found: {ann_id}")));
     };
@@ -1380,9 +1497,13 @@ fn handle_update(vault: &Path, argv: &[String]) -> Option<(i32, String, String)>
     }
     drop(_guard);
 
-    sync_sqlite_annotation(&ctx.engine, Some(&updated_rec), &[]);
+    let sqlite_warn = sync_sqlite_annotation(&ctx.engine, Some(&updated_rec), &[]).err();
     let _ = bump_vault_state_seq(&ctx.vault_root, "annotations.update", &[paper_key]);
-    Some(ok_resp(attach_live_provenance(updated_rec, &pdf_sha)))
+    let mut resp = attach_live_provenance(updated_rec, &pdf_sha);
+    if let (Some(w), Some(obj)) = (sqlite_warn, resp.as_object_mut()) {
+        obj.insert("sqlite_sync_warning".to_string(), Value::String(w));
+    }
+    Some(ok_resp(resp))
 }
 
 fn handle_delete(vault: &Path, argv: &[String]) -> Option<(i32, String, String)> {
@@ -1404,7 +1525,10 @@ fn handle_delete(vault: &Path, argv: &[String]) -> Option<(i32, String, String)>
         Ok(g) => g,
         Err(e) => return Some(err_resp(&format!("Failed to lock annotations.jsonl: {e}"))),
     };
-    let (mut state, prior_lines, has_corrupt) = scan_jsonl_state(&jsonl_path);
+    let (mut state, prior_lines, has_corrupt) = match scan_jsonl_state(&jsonl_path) {
+        Ok(s) => s,
+        Err(e) => return Some(err_resp(&e)),
+    };
     if state.remove(ann_id).is_none() {
         return Some(err_resp(&format!("Annotation not found: {ann_id}")));
     }
@@ -1415,13 +1539,17 @@ fn handle_delete(vault: &Path, argv: &[String]) -> Option<(i32, String, String)>
     }
     drop(_guard);
 
-    sync_sqlite_annotation(&ctx.engine, None, &[ann_id.to_string()]);
+    let sqlite_warn = sync_sqlite_annotation(&ctx.engine, None, &[ann_id.to_string()]).err();
     let _ = bump_vault_state_seq(&ctx.vault_root, "annotations.delete", &[paper_key]);
-    Some(ok_resp(json!({
+    let mut resp = json!({
         "deleted": true,
         "ann_id": ann_id,
         "paper_id": paper_key,
-    })))
+    });
+    if let (Some(w), Some(obj)) = (sqlite_warn, resp.as_object_mut()) {
+        obj.insert("sqlite_sync_warning".to_string(), Value::String(w));
+    }
+    Some(ok_resp(resp))
 }
 
 fn handle_adopt(vault: &Path, argv: &[String]) -> Option<(i32, String, String)> {
@@ -1452,7 +1580,10 @@ fn handle_adopt(vault: &Path, argv: &[String]) -> Option<(i32, String, String)> 
         Ok(g) => g,
         Err(e) => return Some(err_resp(&format!("Failed to lock annotations.jsonl: {e}"))),
     };
-    let (mut state, prior_lines, has_corrupt) = scan_jsonl_state(&jsonl_path);
+    let (mut state, prior_lines, has_corrupt) = match scan_jsonl_state(&jsonl_path) {
+        Ok(s) => s,
+        Err(e) => return Some(err_resp(&e)),
+    };
     let Some(existing) = state.get_mut(ann_id) else {
         return Some(err_resp(&format!("Annotation not found: {ann_id}")));
     };
@@ -1473,9 +1604,13 @@ fn handle_adopt(vault: &Path, argv: &[String]) -> Option<(i32, String, String)> 
     }
     drop(_guard);
 
-    sync_sqlite_annotation(&ctx.engine, Some(&updated_rec), &[]);
+    let sqlite_warn = sync_sqlite_annotation(&ctx.engine, Some(&updated_rec), &[]).err();
     let _ = bump_vault_state_seq(&ctx.vault_root, "annotations.adopt", &[paper_key]);
-    Some(ok_resp(attach_live_provenance(updated_rec, &pdf_sha)))
+    let mut resp = attach_live_provenance(updated_rec, &pdf_sha);
+    if let (Some(w), Some(obj)) = (sqlite_warn, resp.as_object_mut()) {
+        obj.insert("sqlite_sync_warning".to_string(), Value::String(w));
+    }
+    Some(ok_resp(resp))
 }
 
 fn handle_clear_agent(vault: &Path, argv: &[String]) -> Option<(i32, String, String)> {
@@ -1506,7 +1641,10 @@ fn handle_clear_agent(vault: &Path, argv: &[String]) -> Option<(i32, String, Str
         Ok(g) => g,
         Err(e) => return Some(err_resp(&format!("Failed to lock annotations.jsonl: {e}"))),
     };
-    let (mut state, prior_lines, has_corrupt) = scan_jsonl_state(&jsonl_path);
+    let (mut state, prior_lines, has_corrupt) = match scan_jsonl_state(&jsonl_path) {
+        Ok(s) => s,
+        Err(e) => return Some(err_resp(&e)),
+    };
     let mut targets: Vec<String> = state
         .iter()
         .filter(|(_, rec)| {
@@ -1535,15 +1673,20 @@ fn handle_clear_agent(vault: &Path, argv: &[String]) -> Option<(i32, String, Str
     }
     drop(_guard);
 
+    let mut sqlite_warn: Option<String> = None;
     if !targets.is_empty() {
-        sync_sqlite_annotation(&ctx.engine, None, &targets);
+        sqlite_warn = sync_sqlite_annotation(&ctx.engine, None, &targets).err();
         let _ = bump_vault_state_seq(&ctx.vault_root, "annotations.clear_agent", &[paper_key]);
     }
-    Some(ok_resp(json!({
+    let mut resp = json!({
         "paper_id": paper_key,
         "deleted_count": targets.len(),
         "deleted_ids": targets,
-    })))
+    });
+    if let (Some(w), Some(obj)) = (sqlite_warn, resp.as_object_mut()) {
+        obj.insert("sqlite_sync_warning".to_string(), Value::String(w));
+    }
+    Some(ok_resp(resp))
 }
 
 #[cfg(test)]

@@ -260,7 +260,7 @@ describe("Deep Search & Narrow Split-PDF UX", () => {
     await Promise.resolve();
     expect(retrieveSpy).toHaveBeenCalledWith(
       "75 Hz PEMF",
-      expect.objectContaining({ deep: true })
+      expect.objectContaining({ deep: false })
     );
 
     // Switching back to Papers segment restores metadata mode

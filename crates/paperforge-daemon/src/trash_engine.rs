@@ -112,7 +112,23 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Cross-device safe move (`fs::rename` fast path -> copy + remove on `EXDEV`).
+fn is_cross_device_err(e: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        if e.raw_os_error() == Some(18) {
+            return true;
+        }
+    }
+    #[cfg(windows)]
+    {
+        if e.raw_os_error() == Some(17) {
+            return true;
+        }
+    }
+    e.to_string().to_ascii_lowercase().contains("cross-device")
+}
+
+/// Cross-device safe move (`fs::rename` fast path -> copy + verify + remove ONLY on `EXDEV`).
 pub fn move_with_fallback(src: &Path, dst: &Path) -> std::io::Result<()> {
     if let Some(p) = dst.parent() {
         fs::create_dir_all(p)?;
@@ -120,6 +136,9 @@ pub fn move_with_fallback(src: &Path, dst: &Path) -> std::io::Result<()> {
     match fs::rename(src, dst) {
         Ok(()) => Ok(()),
         Err(e) => {
+            if !is_cross_device_err(&e) {
+                return Err(e);
+            }
             let md = fs::symlink_metadata(src)?;
             if is_reparse_or_symlink(src, &md) {
                 return Err(e);
@@ -128,7 +147,15 @@ pub fn move_with_fallback(src: &Path, dst: &Path) -> std::io::Result<()> {
                 copy_dir_recursive(src, dst)?;
                 fs::remove_dir_all(src)?;
             } else {
-                fs::copy(src, dst)?;
+                let src_len = md.len();
+                let copied = fs::copy(src, dst)?;
+                if copied != src_len {
+                    let _ = fs::remove_file(dst);
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Other,
+                        format!("cross-device copy size mismatch ({copied} != {src_len})"),
+                    ));
+                }
                 fs::remove_file(src)?;
             }
             Ok(())
@@ -544,16 +571,33 @@ impl TrashIndex {
         let mut groups = Vec::new();
         if let Some(arr) = val.get("groups").and_then(|v| v.as_array()) {
             for g in arr {
+                let gid = g
+                    .get("group_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let is_batch = g.get("is_batch").and_then(|v| v.as_bool()).unwrap_or(false);
+                let batch_dir = if is_batch
+                    && !gid.is_empty()
+                    && !gid.contains('/')
+                    && !gid.contains('\\')
+                    && !gid.contains("..")
+                {
+                    let cand = engine_root.join("trash").join(&gid);
+                    cand.is_dir().then_some(cand)
+                } else {
+                    None
+                };
                 groups.push(TrashGroup {
-                    group_id: g.get("group_id").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    group_id: gid,
                     display_name: g.get("display_name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
                     category: g.get("category").and_then(|v| v.as_str()).unwrap_or("other").to_string(),
                     created_at: g.get("created_at").and_then(|v| v.as_str()).unwrap_or("").to_string(),
                     date_label: g.get("date_label").and_then(|v| v.as_str()).unwrap_or("").to_string(),
                     item_count: g.get("item_count").and_then(|v| v.as_u64()).unwrap_or(0),
                     total_bytes: g.get("total_bytes").and_then(|v| v.as_u64()).unwrap_or(0),
-                    is_batch: g.get("is_batch").and_then(|v| v.as_bool()).unwrap_or(false),
-                    batch_dir: None,
+                    is_batch,
+                    batch_dir,
                     sample_keys: g
                         .get("sample_keys")
                         .and_then(|v| v.as_array())
@@ -911,6 +955,9 @@ where
     let mut last_emit = Instant::now();
     let mut touched_batches: HashMap<String, HashSet<String>> = HashMap::new();
 
+    let canon_eng = fs::canonicalize(engine_root).ok();
+    let canon_vault = canon_eng.as_ref().and_then(|e| e.parent().map(Path::to_path_buf));
+
     for it in items {
         if cancel.load(Ordering::Relaxed) {
             break;
@@ -925,8 +972,49 @@ where
                 return Err("refusing restore outside trash root".into());
             }
             let dst = PathBuf::from(&it.original_path);
-            if dst.exists() {
+            if dst
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return Err(format!("PATH_ESCAPE: refusing restore path with '..': {}", dst.display()));
+            }
+            if let Ok(md) = fs::symlink_metadata(&dst) {
+                if is_reparse_or_symlink(&dst, &md) {
+                    return Err(format!("UNSAFE_PATH: refusing symlink destination: {}", dst.display()));
+                }
                 return Err(format!("destination already exists: {}", dst.display()));
+            }
+            // Verify destination parent resolves inside vault root (or engine root) without symlink escape.
+            if let Some(ref allowed_root) = canon_vault.as_ref().or(canon_eng.as_ref()) {
+                let mut probe = dst.parent();
+                let mut checked = false;
+                while let Some(p) = probe {
+                    if let Ok(md) = fs::symlink_metadata(p) {
+                        if is_reparse_or_symlink(p, &md) {
+                            return Err(format!(
+                                "UNSAFE_PATH: refusing symlink ancestor on restore: {}",
+                                p.display()
+                            ));
+                        }
+                        if let Ok(cp) = fs::canonicalize(p) {
+                            if !cp.starts_with(allowed_root) {
+                                return Err(format!(
+                                    "PATH_ESCAPE: refusing restore outside vault boundary: {}",
+                                    dst.display()
+                                ));
+                            }
+                            checked = true;
+                            break;
+                        }
+                    }
+                    probe = p.parent();
+                }
+                if !checked && !dst.starts_with(allowed_root) {
+                    return Err(format!(
+                        "PATH_ESCAPE: refusing restore outside vault boundary: {}",
+                        dst.display()
+                    ));
+                }
             }
             move_with_fallback(&canon_src, &dst).map_err(|e| e.to_string())?;
             if let Some(ref mdir) = it.manifest_dir {
@@ -983,13 +1071,34 @@ where
             }
         }
         if remaining.is_empty() {
-            let _ = fs::remove_dir_all(&batch_dir);
+            if let Err(e) = fs::remove_dir_all(&batch_dir) {
+                if errs.len() < 10 {
+                    errs.push(format!("failed to remove emptied trash batch {batch_id}: {e}"));
+                }
+            }
         } else {
-            if let Ok(nf) = File::create(&nd_path) {
-                let mut w = BufWriter::new(nf);
-                for ent in &remaining {
-                    if let Ok(l) = serde_json::to_string(ent) {
-                        let _ = writeln!(w, "{l}");
+            match File::create(&nd_path) {
+                Ok(nf) => {
+                    let mut w = BufWriter::new(nf);
+                    for ent in &remaining {
+                        if let Ok(l) = serde_json::to_string(ent) {
+                            if let Err(e) = writeln!(w, "{l}") {
+                                if errs.len() < 10 {
+                                    errs.push(format!("failed to update entries.ndjson for {batch_id}: {e}"));
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    if let Err(e) = w.flush() {
+                        if errs.len() < 10 {
+                            errs.push(format!("failed to flush entries.ndjson for {batch_id}: {e}"));
+                        }
+                    }
+                }
+                Err(e) => {
+                    if errs.len() < 10 {
+                        errs.push(format!("failed to open entries.ndjson for {batch_id}: {e}"));
                     }
                 }
             }
@@ -998,7 +1107,11 @@ where
                     meta.item_count = remaining.len() as u64;
                     meta.total_bytes = remaining.iter().map(|r| r.bytes).sum();
                     if let Ok(bytes) = serde_json::to_vec_pretty(&meta) {
-                        let _ = fs::write(batch_dir.join("batch.json"), bytes);
+                        if let Err(e) = fs::write(batch_dir.join("batch.json"), bytes) {
+                            if errs.len() < 10 {
+                                errs.push(format!("failed to update batch.json for {batch_id}: {e}"));
+                            }
+                        }
                     }
                 }
             }

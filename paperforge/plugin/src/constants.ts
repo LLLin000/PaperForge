@@ -215,7 +215,7 @@ export const DEFAULT_SETTINGS: PaperForgeSettings = {
   paddleocr_job_url: "https://paddleocr.aistudio-app.com/api/v2/ocr/jobs",
   paddleocr_model: "PaddleOCR-VL-1.6",
   ocr_provider: "paddleocr",
-  mineru_ocr_mode: "vlm",
+  mineru_ocr_mode: "auto",
   zotero_data_dir: "",
   agent_platform: "opencode",
   features: {

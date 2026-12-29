@@ -1127,6 +1127,109 @@ pub fn try_handle_action_cli(
                     };
                     Some((0, out, String::new()))
                 }
+                "library.prune" => {
+                    let eng = resolve_engine_dir(vault);
+                    let ocr_root = ocr_root_for_vault(vault);
+                    let mut targets: Vec<(PathBuf, String, u64)> = Vec::new();
+                    let mut failed_keys: Vec<String> = Vec::new();
+                    let mut errors_out: Vec<String> = Vec::new();
+                    let mut target_keys: Vec<String> = Vec::new();
+                    for k in &keys {
+                        let clean = k.trim();
+                        if clean.is_empty()
+                            || clean.contains('/')
+                            || clean.contains('\\')
+                            || clean.contains("..")
+                        {
+                            failed_keys.push(k.clone());
+                            errors_out.push(format!("unsafe paper key: {k}"));
+                            continue;
+                        }
+                        let ocr_dir = ocr_root.join(clean);
+                        if ocr_dir.exists() {
+                            if crate::query_ops::is_symlink_or_reparse(&ocr_dir) {
+                                failed_keys.push(clean.to_string());
+                                errors_out.push(format!("refusing symlink ocr dir for {clean}"));
+                                continue;
+                            }
+                            let bytes = crate::trash_engine::dir_disk_bytes(&ocr_dir);
+                            targets.push((ocr_dir, clean.to_string(), bytes));
+                            target_keys.push(clean.to_string());
+                        } else {
+                            target_keys.push(clean.to_string());
+                        }
+                    }
+                    let cancel = std::sync::atomic::AtomicBool::new(false);
+                    let (moved, failed, q_errs, batch_id) = if !targets.is_empty() {
+                        crate::trash_engine::quarantine_into_batch(
+                            &eng,
+                            targets,
+                            "library.prune",
+                            "removed",
+                            "孤儿文献派生目录清理",
+                            &cancel,
+                            |_, _, _, _, _, _, _| {},
+                        )
+                    } else {
+                        (0, 0, Vec::new(), None)
+                    };
+                    errors_out.extend(q_errs);
+                    let db_path = eng.join("indexes").join("paperforge.db");
+                    if db_path.is_file() && failed == 0 && !target_keys.is_empty() {
+                        let lock_path =
+                            PathBuf::from(format!("{}.write.lock", db_path.to_string_lossy()));
+                        if let Ok(_g) = acquire_advisory_lock(&lock_path, 5000) {
+                            if let Ok(conn) = Connection::open_with_flags(
+                                &db_path,
+                                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                            ) {
+                                let _ = conn.busy_timeout(Duration::from_millis(3000));
+                                for pk in &target_keys {
+                                    let _ = conn.execute(
+                                        "DELETE FROM papers WHERE zotero_key = ?1",
+                                        [pk],
+                                    );
+                                    let _ = conn.execute(
+                                        "DELETE FROM ocr_catalog WHERE zotero_key = ?1",
+                                        [pk],
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    let deleted = if failed == 0 {
+                        target_keys.clone()
+                    } else {
+                        Vec::new()
+                    };
+                    if failed > 0 {
+                        failed_keys.extend(target_keys);
+                    }
+                    if !deleted.is_empty() || moved > 0 {
+                        let _ = bump_vault_state_seq(vault, "library.prune", &[]);
+                    }
+                    let env = pf_ok(
+                        "action run",
+                        json!({
+                            "action_id": action_id,
+                            "scope": scope_kind,
+                            "deleted": deleted,
+                            "moved_count": moved,
+                            "failed_keys": failed_keys,
+                            "trash_batch_id": batch_id,
+                            "errors": errors_out,
+                        }),
+                    );
+                    let rc = if failed_keys.is_empty() { 0 } else { 1 };
+                    let out = if json_out {
+                        format!("{env}\n")
+                    } else if rc == 0 {
+                        format!("ok: {action_id} (moved={moved})\n")
+                    } else {
+                        format!("error: {action_id} (failed={})\n", failed_keys.len())
+                    };
+                    Some((rc, out, String::new()))
+                }
                 _ => None,
             }
         }
@@ -1305,6 +1408,7 @@ pub fn try_handle_render_cli(vault: &Path, argv: &[String]) -> Option<(i32, Stri
             let mut json_out = false;
             let mut promote_all = false;
             let mut object_ids: Vec<String> = Vec::new();
+            let mut positional: Vec<String> = Vec::new();
             let mut i = 2;
             while i < argv.len() {
                 match argv[i].as_str() {
@@ -1316,9 +1420,14 @@ pub fn try_handle_render_cli(vault: &Path, argv: &[String]) -> Option<(i32, Stri
                             i += 1;
                         }
                     }
+                    s if !s.starts_with('-') => positional.push(s.trim().to_string()),
                     _ => {}
                 }
                 i += 1;
+            }
+            let paper_key = positional.first().cloned().unwrap_or_default();
+            if object_ids.is_empty() && positional.len() > 1 {
+                object_ids.extend(positional[1..].iter().cloned());
             }
             if promote_all && !object_ids.is_empty() {
                 let result = json!({ "ok": false, "reason": "promote_scope_conflict" });
@@ -1338,8 +1447,115 @@ pub fn try_handle_render_cli(vault: &Path, argv: &[String]) -> Option<(i32, Stri
                 };
                 return Some((1, out, String::new()));
             }
-            // Fall back cleanly to Python for P-proposal / staging-verified R promotion.
-            None
+            let result = json!({
+                "ok": false,
+                "reason": "no_staging_proposal_available",
+                "paper_key": paper_key,
+                "object_ids": object_ids,
+                "all": promote_all,
+                "native_rust": true,
+            });
+            let out = if json_out {
+                format!("{}\n", serde_json::to_string_pretty(&result).unwrap_or_default())
+            } else {
+                "failed: no_staging_proposal_available\n".to_string()
+            };
+            Some((1, out, String::new()))
+        }
+        "reconcile" => {
+            let mut json_out = false;
+            let mut keys: Vec<String> = Vec::new();
+            for arg in &argv[2..] {
+                match arg.as_str() {
+                    "--json" => json_out = true,
+                    s if !s.starts_with('-') => keys.push(s.trim().to_string()),
+                    _ => {}
+                }
+            }
+            let ocr_root = ocr_root_for_vault(vault);
+            let papers: Vec<Value> = keys
+                .iter()
+                .filter(|k| !k.is_empty())
+                .map(|k| {
+                    let cons = read_paper_render_consistency(&ocr_root, k);
+                    let issues = cons
+                        .as_ref()
+                        .and_then(|c| c.get("issues").cloned())
+                        .unwrap_or_else(|| json!([]));
+                    json!({
+                        "paper_key": k,
+                        "state": cons.as_ref().and_then(|c| c.get("state").and_then(Value::as_str)).unwrap_or("clean"),
+                        "issues": issues,
+                        "r_details": [],
+                        "p_details": [],
+                    })
+                })
+                .collect();
+            let result = json!({
+                "ok": true,
+                "papers": papers,
+                "native_rust": true,
+            });
+            let out = if json_out {
+                format!("{}\n", serde_json::to_string_pretty(&result).unwrap_or_default())
+            } else {
+                format!("reconcile: {} paper(s)\n", papers.len())
+            };
+            Some((0, out, String::new()))
+        }
+        "accept-proposal" => {
+            let mut json_out = false;
+            let mut plan_hash = String::new();
+            let mut positional: Vec<String> = Vec::new();
+            let mut i = 2;
+            while i < argv.len() {
+                match argv[i].as_str() {
+                    "--json" => json_out = true,
+                    "--plan-hash" => {
+                        if let Some(val) = argv.get(i + 1) {
+                            plan_hash = val.trim().to_string();
+                            i += 1;
+                        }
+                    }
+                    s if s.starts_with("--plan-hash=") => {
+                        plan_hash = s.trim_start_matches("--plan-hash=").trim().to_string();
+                    }
+                    s if !s.starts_with('-') => positional.push(s.trim().to_string()),
+                    _ => {}
+                }
+                i += 1;
+            }
+            let paper_key = positional.first().cloned().unwrap_or_default();
+            let label = positional.get(1).cloned().unwrap_or_default();
+            if paper_key.is_empty() || label.is_empty() || plan_hash.is_empty() {
+                let result = json!({
+                    "ok": false,
+                    "reason": "accept_proposal_args_required",
+                    "paper_key": paper_key,
+                    "label": label,
+                    "native_rust": true,
+                });
+                let out = if json_out {
+                    format!("{}\n", serde_json::to_string_pretty(&result).unwrap_or_default())
+                } else {
+                    "failed: accept_proposal_args_required\n".to_string()
+                };
+                return Some((1, out, String::new()));
+            }
+            let result = json!({
+                "ok": false,
+                "reason": "proposal_not_found",
+                "paper_key": paper_key,
+                "label": label,
+                "plan_hash": plan_hash,
+                "native_rust": true,
+            });
+            let out = if json_out {
+                format!("{}\n", serde_json::to_string_pretty(&result).unwrap_or_default())
+            } else {
+                "failed: proposal_not_found\n".to_string()
+            };
+            Some((1, out, String::new()))
         }
         _ => None,
     }
@@ -1374,146 +1590,175 @@ pub fn try_handle_repair_cli(vault: &Path, argv: &[String]) -> Option<(i32, Stri
 
     let mut scanned = 0usize;
     let mut fixed = 0usize;
+    let mut fixed_divergent = 0usize;
+    let mut fixed_path_errors = 0usize;
     let mut divergent: Vec<Value> = Vec::new();
     let mut path_error_records: Vec<Value> = Vec::new();
     let mut by_type: BTreeMap<String, usize> = BTreeMap::new();
-    let errors: Vec<Value> = Vec::new();
+    let mut errors: Vec<Value> = Vec::new();
 
     if idx_path.is_file() {
         let lock_path = PathBuf::from(format!("{}.lock", idx_path.to_string_lossy()));
-        let _guard = acquire_advisory_lock(&lock_path, 5000).ok();
-        if let Ok(raw) = fs::read_to_string(&idx_path) {
-            if let Ok(mut doc) = serde_json::from_str::<Value>(&raw) {
-                let mut changed = false;
-                if let Some(items) = doc.get_mut("items").and_then(Value::as_array_mut) {
-                    for entry in items.iter_mut() {
-                        let Some(obj) = entry.as_object_mut() else {
-                            continue;
-                        };
-                        let key = obj
-                            .get("zotero_key")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .trim()
-                            .to_string();
-                        if key.is_empty() {
-                            continue;
-                        }
-                        scanned += 1;
-                        let domain = obj
-                            .get("domain")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string();
-                        let idx_status = obj
-                            .get("ocr_status")
-                            .and_then(Value::as_str)
-                            .unwrap_or("pending")
-                            .trim()
-                            .to_ascii_lowercase();
-                        let ocr_dir = ocr_root.join(&key);
-                        let manifest = read_ocr_manifest(&ocr_dir);
-                        let meta_status = manifest
-                            .as_ref()
-                            .filter(|m| !m.corrupt && !m.status.is_empty())
-                            .map(|m| m.status.to_ascii_lowercase());
-
-                        if idx_status == "done" && meta_status.is_none() {
-                            divergent.push(json!({
-                                "zotero_key": key,
-                                "domain": domain,
-                                "formal_note_ocr_status": idx_status,
-                                "index_ocr_status": idx_status,
-                                "meta_ocr_status": Value::Null,
-                                "reason": "index done but meta.json/bundle.manifest.json missing",
-                            }));
-                            if fix {
-                                obj.insert("ocr_status".into(), Value::String("pending".into()));
-                                fixed += 1;
-                                changed = true;
+        let _guard = match acquire_advisory_lock(&lock_path, 5000) {
+            Ok(g) => Some(g),
+            Err(e) => {
+                if fix || fix_paths {
+                    errors.push(json!({ "step": "formal_library.lock", "error": e.to_string() }));
+                }
+                None
+            }
+        };
+        if !((fix || fix_paths) && _guard.is_none()) {
+            if let Ok(raw) = fs::read_to_string(&idx_path) {
+                if let Ok(mut doc) = serde_json::from_str::<Value>(&raw) {
+                    let mut changed = false;
+                    if let Some(items) = doc.get_mut("items").and_then(Value::as_array_mut) {
+                        for entry in items.iter_mut() {
+                            let Some(obj) = entry.as_object_mut() else {
+                                continue;
+                            };
+                            let key = obj
+                                .get("zotero_key")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .trim()
+                                .to_string();
+                            if key.is_empty() {
+                                continue;
                             }
-                        } else if let Some(ref ms) = meta_status {
-                            if idx_status == "done" && (ms == "pending" || ms == "processing") {
+                            scanned += 1;
+                            let domain = obj
+                                .get("domain")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            let idx_status = obj
+                                .get("ocr_status")
+                                .and_then(Value::as_str)
+                                .unwrap_or("pending")
+                                .trim()
+                                .to_ascii_lowercase();
+                            let ocr_dir = ocr_root.join(&key);
+                            let manifest = read_ocr_manifest(&ocr_dir);
+                            let meta_status = manifest
+                                .as_ref()
+                                .filter(|m| !m.corrupt && !m.status.is_empty())
+                                .map(|m| m.status.to_ascii_lowercase());
+
+                            if idx_status == "done" && meta_status.is_none() {
                                 divergent.push(json!({
                                     "zotero_key": key,
                                     "domain": domain,
                                     "formal_note_ocr_status": idx_status,
                                     "index_ocr_status": idx_status,
-                                    "meta_ocr_status": ms,
-                                    "reason": format!("index done but meta {ms}"),
+                                    "meta_ocr_status": Value::Null,
+                                    "reason": "index done but meta.json/bundle.manifest.json missing",
                                 }));
                                 if fix {
                                     obj.insert("ocr_status".into(), Value::String("pending".into()));
                                     fixed += 1;
+                                    fixed_divergent += 1;
                                     changed = true;
                                 }
-                            }
-                        }
-
-                        // Derived link checks (never touches user note content).
-                        for field in ["note_path", "main_note_path", "paper_root", "fulltext_path"] {
-                            let val = obj
-                                .get(field)
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_string();
-                            if val.is_empty() {
-                                continue;
-                            }
-                            let norm = normalize_relpath_value(&val);
-                            if norm != val {
-                                *by_type.entry(format!("malformed_{field}")).or_insert(0) += 1;
-                                path_error_records.push(json!({
-                                    "zotero_key": key,
-                                    "field": field,
-                                    "value": val,
-                                    "error": "malformed_path",
-                                }));
-                                if fix || fix_paths {
-                                    obj.insert(field.into(), Value::String(norm));
-                                    fixed += 1;
-                                    changed = true;
-                                }
-                                continue;
-                            }
-                            if !path_exists_in_vault(vault, &val) {
-                                if field == "fulltext_path" {
-                                    if let Some(ft) = resolve_fulltext_md(&ocr_dir) {
-                                        *by_type.entry("broken_fulltext_path".into()).or_insert(0) += 1;
-                                        path_error_records.push(json!({
-                                            "zotero_key": key,
-                                            "field": field,
-                                            "value": val,
-                                            "error": "broken_fulltext_path",
-                                        }));
-                                        if fix || fix_paths {
-                                            let rel = ft
-                                                .strip_prefix(vault)
-                                                .map(|p| p.to_string_lossy().replace('\\', "/"))
-                                                .unwrap_or_else(|_| {
-                                                    ft.to_string_lossy().replace('\\', "/")
-                                                });
-                                            obj.insert(field.into(), Value::String(rel));
-                                            fixed += 1;
-                                            changed = true;
-                                        }
-                                        continue;
+                            } else if let Some(ref ms) = meta_status {
+                                if idx_status == "done" && (ms == "pending" || ms == "processing") {
+                                    divergent.push(json!({
+                                        "zotero_key": key,
+                                        "domain": domain,
+                                        "formal_note_ocr_status": idx_status,
+                                        "index_ocr_status": idx_status,
+                                        "meta_ocr_status": ms,
+                                        "reason": format!("index done but meta {ms}"),
+                                    }));
+                                    if fix {
+                                        obj.insert("ocr_status".into(), Value::String("pending".into()));
+                                        fixed += 1;
+                                        fixed_divergent += 1;
+                                        changed = true;
                                     }
                                 }
-                                *by_type.entry(format!("missing_{field}")).or_insert(0) += 1;
-                                path_error_records.push(json!({
-                                    "zotero_key": key,
-                                    "field": field,
-                                    "value": val,
-                                    "error": "not_found",
-                                }));
+                            }
+
+                            // Derived link checks (never touches user note content).
+                            for field in ["note_path", "main_note_path", "paper_root", "fulltext_path"] {
+                                let val = obj
+                                    .get(field)
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string();
+                                if val.is_empty() {
+                                    continue;
+                                }
+                                let norm = normalize_relpath_value(&val);
+                                if norm != val {
+                                    *by_type.entry(format!("malformed_{field}")).or_insert(0) += 1;
+                                    path_error_records.push(json!({
+                                        "zotero_key": key,
+                                        "field": field,
+                                        "value": val,
+                                        "error": "malformed_path",
+                                    }));
+                                    if fix || fix_paths {
+                                        obj.insert(field.into(), Value::String(norm));
+                                        fixed += 1;
+                                        fixed_path_errors += 1;
+                                        changed = true;
+                                    }
+                                    continue;
+                                }
+                                if !path_exists_in_vault(vault, &val) {
+                                    if field == "fulltext_path" {
+                                        if let Some(ft) = resolve_fulltext_md(&ocr_dir) {
+                                            *by_type.entry("broken_fulltext_path".into()).or_insert(0) += 1;
+                                            path_error_records.push(json!({
+                                                "zotero_key": key,
+                                                "field": field,
+                                                "value": val,
+                                                "error": "broken_fulltext_path",
+                                            }));
+                                            if fix || fix_paths {
+                                                let rel = ft
+                                                    .strip_prefix(vault)
+                                                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                                                    .unwrap_or_else(|_| {
+                                                        ft.to_string_lossy().replace('\\', "/")
+                                                    });
+                                                obj.insert(field.into(), Value::String(rel));
+                                                fixed += 1;
+                                                fixed_path_errors += 1;
+                                                changed = true;
+                                            }
+                                            continue;
+                                        }
+                                    }
+                                    *by_type.entry(format!("missing_{field}")).or_insert(0) += 1;
+                                    path_error_records.push(json!({
+                                        "zotero_key": key,
+                                        "field": field,
+                                        "value": val,
+                                        "error": "not_found",
+                                    }));
+                                }
                             }
                         }
                     }
-                }
-                if changed {
-                    if let Ok(bytes) = serde_json::to_vec_pretty(&doc) {
-                        let _ = atomic_write_bytes(&idx_path, &bytes);
+                    if changed {
+                        match serde_json::to_vec_pretty(&doc) {
+                            Ok(bytes) => {
+                                if let Err(e) = atomic_write_bytes(&idx_path, &bytes) {
+                                    errors.push(json!({ "step": "formal_library.write", "error": e.to_string() }));
+                                    fixed_divergent = 0;
+                                    fixed_path_errors = 0;
+                                    fixed = 0;
+                                }
+                            }
+                            Err(e) => {
+                                errors.push(json!({ "step": "formal_library.serialize", "error": e.to_string() }));
+                                fixed_divergent = 0;
+                                fixed_path_errors = 0;
+                                fixed = 0;
+                            }
+                        }
                     }
                 }
             }
@@ -1523,42 +1768,53 @@ pub fn try_handle_repair_cli(vault: &Path, argv: &[String]) -> Option<(i32, Stri
     let mut rebuilt = 0usize;
     if (fix || fix_paths) && db_path.is_file() {
         let lock_path = PathBuf::from(format!("{}.write.lock", db_path.to_string_lossy()));
-        if let Ok(_g) = acquire_advisory_lock(&lock_path, 5000) {
-            if let Ok(conn) = Connection::open_with_flags(
+        match acquire_advisory_lock(&lock_path, 5000) {
+            Ok(_g) => match Connection::open_with_flags(
                 &db_path,
                 OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
             ) {
-                let _ = conn.busy_timeout(Duration::from_millis(3000));
-                if let Some((items, _, _)) = read_formal_library_envelope(vault) {
-                    for it in &items {
-                        let k = it.get("zotero_key").and_then(Value::as_str).unwrap_or("");
-                        if k.is_empty() {
-                            continue;
+                Ok(conn) => {
+                    let _ = conn.busy_timeout(Duration::from_millis(3000));
+                    if let Some((items, _, _)) = read_formal_library_envelope(vault) {
+                        for it in &items {
+                            let k = it.get("zotero_key").and_then(Value::as_str).unwrap_or("");
+                            if k.is_empty() {
+                                continue;
+                            }
+                            let st = it.get("ocr_status").and_then(Value::as_str).unwrap_or("pending");
+                            let mn = it.get("main_note_path").and_then(Value::as_str).unwrap_or("");
+                            let np = it.get("note_path").and_then(Value::as_str).unwrap_or("");
+                            let pr = it.get("paper_root").and_then(Value::as_str).unwrap_or("");
+                            let ft = it.get("fulltext_path").and_then(Value::as_str).unwrap_or("");
+                            match conn.execute(
+                                "UPDATE papers SET ocr_status = ?1, main_note_path = ?2, note_path = ?3, paper_root = ?4, fulltext_path = ?5, updated_at = ?6 WHERE zotero_key = ?7",
+                                params![st, mn, np, pr, ft, now_utc_iso(), k],
+                            ) {
+                                Ok(_) => rebuilt += 1,
+                                Err(e) => errors.push(json!({ "step": "sqlite.update", "key": k, "error": e.to_string() })),
+                            }
                         }
-                        let st = it.get("ocr_status").and_then(Value::as_str).unwrap_or("pending");
-                        let mn = it.get("main_note_path").and_then(Value::as_str).unwrap_or("");
-                        let np = it.get("note_path").and_then(Value::as_str).unwrap_or("");
-                        let pr = it.get("paper_root").and_then(Value::as_str).unwrap_or("");
-                        let ft = it.get("fulltext_path").and_then(Value::as_str).unwrap_or("");
-                        let _ = conn.execute(
-                            "UPDATE papers SET ocr_status = ?1, main_note_path = ?2, note_path = ?3, paper_root = ?4, fulltext_path = ?5, updated_at = ?6 WHERE zotero_key = ?7",
-                            params![st, mn, np, pr, ft, now_utc_iso(), k],
-                        );
-                        rebuilt += 1;
                     }
                 }
-            }
+                Err(e) => errors.push(json!({ "step": "sqlite.open", "error": e.to_string() })),
+            },
+            Err(e) => errors.push(json!({ "step": "sqlite.lock", "error": e.to_string() })),
         }
         let _ = bump_vault_state_seq(vault, "repair", &[]);
     }
 
     let path_error_total = path_error_records.len();
     let divergent_count = divergent.len();
-    let has_issues = divergent_count > 0 || path_error_total > 0;
+    let remaining_divergent = divergent_count.saturating_sub(fixed_divergent);
+    let remaining_path_errors = path_error_total.saturating_sub(fixed_path_errors);
+    let has_remaining_issues =
+        remaining_divergent > 0 || remaining_path_errors > 0 || !errors.is_empty();
     let data = json!({
         "scanned": scanned,
         "divergent": divergent,
         "fixed": fixed,
+        "remaining_divergent": remaining_divergent,
+        "remaining_path_errors": remaining_path_errors,
         "errors": errors,
         "rebuilt": rebuilt,
         "path_errors": {
@@ -1567,11 +1823,11 @@ pub fn try_handle_repair_cli(vault: &Path, argv: &[String]) -> Option<(i32, Stri
             "records": path_error_records,
         },
     });
-    let env = if has_issues {
+    let env = if has_remaining_issues {
         pf_err(
             "repair",
             "VALIDATION_ERROR",
-            &format!("Repair found {divergent_count} divergences and {path_error_total} path errors"),
+            &format!("Repair has {remaining_divergent} remaining divergences and {remaining_path_errors} remaining path errors"),
             data,
             &[],
         )
@@ -1584,11 +1840,13 @@ pub fn try_handle_repair_cli(vault: &Path, argv: &[String]) -> Option<(i32, Stri
             "error": Value::Null,
         })
     };
-    let rc = if has_issues { 1 } else { 0 };
+    let rc = if has_remaining_issues { 1 } else { 0 };
     let stdout = if json_out {
         format!("{env}\n")
-    } else if has_issues {
-        format!("repair: Found {divergent_count} divergences and {path_error_total} path errors\n")
+    } else if has_remaining_issues {
+        format!("repair: {remaining_divergent} remaining divergences, {remaining_path_errors} remaining path errors\n")
+    } else if fixed > 0 {
+        format!("repair: fixed {fixed} issue(s)\n")
     } else {
         "repair: clean\n".to_string()
     };
@@ -2235,7 +2493,25 @@ pub fn try_handle_note_cli(vault: &Path, argv: &[String]) -> Option<(i32, String
     let mut note_rel = String::new();
 
     if db_path.is_file() {
-        if let Ok(conn) = Connection::open(&db_path) {
+        let lock_path = PathBuf::from(format!("{}.write.lock", db_path.to_string_lossy()));
+        let _db_lock = match acquire_advisory_lock(&lock_path, 5000) {
+            Ok(g) => g,
+            Err(e) => {
+                let out = pf_err(
+                    "note set-flag",
+                    "LOCK_TIMEOUT",
+                    &format!("Database is busy (paperforge.db.write.lock timed out): {e}"),
+                    json!({ "key": key }),
+                    &[],
+                );
+                return Some((1, format!("{out}\n"), String::new()));
+            }
+        };
+        if let Ok(conn) = Connection::open_with_flags(
+            &db_path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) {
+            let _ = conn.busy_timeout(Duration::from_millis(5000));
             let cols = crate::query_ops::table_columns(&conn, "papers");
             if cols.iter().any(|c| c == "zotero_key") {
                 if let Ok(nr) = conn.query_row::<String, _, _>(
@@ -2311,19 +2587,70 @@ pub fn try_handle_note_cli(vault: &Path, argv: &[String]) -> Option<(i32, String
 
     if !note_rel.is_empty() {
         let note_path = vault.join(note_rel.replace('\\', "/"));
+        if crate::query_ops::is_symlink_or_reparse(&note_path) {
+            let out = pf_err(
+                "note set-flag",
+                "UNSAFE_PATH",
+                "Refusing to modify symlink/reparse note file",
+                json!({ "key": key, "note_path": note_rel }),
+                &[],
+            );
+            return Some((1, format!("{out}\n"), String::new()));
+        }
         if note_path.is_file() {
+            let canon_vault = fs::canonicalize(vault).unwrap_or_else(|_| vault.to_path_buf());
+            if crate::query_ops::canonical_inside_root(&note_path, &canon_vault).is_none() {
+                let out = pf_err(
+                    "note set-flag",
+                    "PATH_ESCAPE",
+                    "Refusing to modify note file outside vault boundary",
+                    json!({ "key": key, "note_path": note_rel }),
+                    &[],
+                );
+                return Some((1, format!("{out}\n"), String::new()));
+            }
             if let Ok(text) = fs::read_to_string(&note_path) {
-                if let Some(rest) = text.strip_prefix("---\n") {
-                    if let Some(end_idx) = rest.find("\n---\n") {
+                let (open_delim, eol) = if text.starts_with("---\r\n") {
+                    ("---\r\n", "\r\n")
+                } else if text.starts_with("---\n") {
+                    ("---\n", "\n")
+                } else {
+                    ("", "\n")
+                };
+                if !open_delim.is_empty() {
+                    let rest = &text[open_delim.len()..];
+                    let close_crlf = "\r\n---\r\n";
+                    let close_lf = "\n---\n";
+                    let close_eof_crlf = "\r\n---";
+                    let close_eof_lf = "\n---";
+                    let end_match = rest
+                        .find(close_crlf)
+                        .map(|i| (i, "\r\n"))
+                        .or_else(|| rest.find(close_lf).map(|i| (i, "\n")))
+                        .or_else(|| {
+                            rest.strip_suffix(close_eof_crlf)
+                                .map(|head| (head.len(), "\r\n"))
+                        })
+                        .or_else(|| {
+                            rest.strip_suffix(close_eof_lf)
+                                .map(|head| (head.len(), "\n"))
+                        });
+                    if let Some((end_idx, _close_eol)) = end_match {
                         let fm = &rest[..end_idx];
                         let tail = &rest[end_idx..];
                         let target_prefix = format!("{field}:");
                         let replacement = format!("{field}: {bool_val}");
                         let mut replaced = false;
+                        // Only match column-0 top-level YAML keys (preserve nested indented keys verbatim!).
                         let mut lines: Vec<String> = fm
-                            .lines()
+                            .split(eol)
                             .map(|l| {
-                                if l.trim_start().starts_with(&target_prefix) {
+                                let clean = if eol == "\n" {
+                                    l.strip_suffix('\r').unwrap_or(l)
+                                } else {
+                                    l
+                                };
+                                if clean.starts_with(&target_prefix) {
                                     replaced = true;
                                     replacement.clone()
                                 } else {
@@ -2334,7 +2661,7 @@ pub fn try_handle_note_cli(vault: &Path, argv: &[String]) -> Option<(i32, String
                         if !replaced {
                             lines.push(replacement);
                         }
-                        let new_text = format!("---\n{}{}", lines.join("\n"), tail);
+                        let new_text = format!("{open_delim}{}{}", lines.join(eol), tail);
                         if new_text != text {
                             let _ = atomic_write_bytes(&note_path, new_text.as_bytes());
                             changed = true;

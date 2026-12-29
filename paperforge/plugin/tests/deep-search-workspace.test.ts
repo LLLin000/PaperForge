@@ -237,7 +237,7 @@ describe("Deep Search Research Workspace & Evidence-First UX", () => {
 
     expect(retrieveSpy).toHaveBeenCalledWith(
       "histological score",
-      expect.objectContaining({ deep: true })
+      expect.objectContaining({ deep: false })
     );
 
     const objFilter = host1.querySelector(
@@ -248,7 +248,7 @@ describe("Deep Search Research Workspace & Evidence-First UX", () => {
     expect(retrieveSpy).toHaveBeenLastCalledWith(
       "histological score",
       expect.objectContaining({
-        deep: true,
+        deep: false,
         evidenceType: "object",
       })
     );
@@ -582,12 +582,15 @@ describe("Deep Search Research Workspace & Evidence-First UX", () => {
     // Switch active paper to PAPER_B before loadMore
     (view1 as any)._currentPaperKey = "PAPER_B";
     await view1.loadMoreSearchResults();
-    expect(retrieveSpy).toHaveBeenLastCalledWith("SOX9", {
-      deep: true,
-      limit: 10,
-      offset: 5,
-      paper: "PAPER_A",
-    });
+    expect(retrieveSpy).toHaveBeenLastCalledWith(
+      "SOX9",
+      expect.objectContaining({
+        deep: false,
+        limit: 10,
+        offset: 5,
+        paper: "PAPER_A",
+      })
+    );
 
     // Simulate scroll & remount
     session.state.scrollTop = 180;

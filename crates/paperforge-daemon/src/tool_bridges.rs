@@ -1104,24 +1104,43 @@ impl TransBridge {
         cmd.env("PAPERFORGE_TRANS_NO_PROMPT", "1");
         configure_worker_command(&mut cmd);
 
-        let output = match cmd.output() {
-            Ok(out) => out,
-            Err(e) => {
-                let _ = fs::remove_dir_all(&work_dir);
-                return pf_err(
-                    "native.trans.pdf",
-                    "TRANS_SPAWN_FAILED",
-                    &format!("failed to invoke paperforge-trans: {e}"),
-                    json!({ "program": bin.to_string_lossy().into_owned() }),
-                    &[],
-                );
-            }
-        };
+        let trans_pdf_timeout = resolve_timeout_with_env_ms(
+            "PAPERFORGE_TRANS_PDF_TIMEOUT_MS",
+            Duration::from_secs(1800),
+        );
+        let (status, _stdout_bytes, stderr_bytes) =
+            match run_command_with_timeout(&mut cmd, trans_pdf_timeout) {
+                Ok(BoundedCommandResult::Exited {
+                    status,
+                    stdout,
+                    stderr,
+                }) => (status, stdout, stderr),
+                Ok(BoundedCommandResult::TimedOut { .. }) => {
+                    let _ = fs::remove_dir_all(&work_dir);
+                    return pf_err(
+                        "native.trans.pdf",
+                        "TRANS_TIMEOUT",
+                        "paperforge-trans timed out while translating PDF",
+                        json!({ "paper_key": paper_key, "target_lang": target_lang }),
+                        &[],
+                    );
+                }
+                Err(e) => {
+                    let _ = fs::remove_dir_all(&work_dir);
+                    return pf_err(
+                        "native.trans.pdf",
+                        "TRANS_SPAWN_FAILED",
+                        &format!("failed to invoke paperforge-trans: {e}"),
+                        json!({ "program": bin.to_string_lossy().into_owned() }),
+                        &[],
+                    );
+                }
+            };
 
-        if !output.status.success() {
+        if !status.success() {
             let _ = fs::remove_dir_all(&work_dir);
-            let rc = output.status.code().unwrap_or(1);
-            let reason = summarize_stderr(&output.stderr, rc);
+            let rc = status.code().unwrap_or(1);
+            let reason = summarize_stderr(&stderr_bytes, rc);
             return pf_err(
                 "native.trans.pdf",
                 "TRANS_PDF_FAILED",
@@ -1799,8 +1818,29 @@ impl TransBridge {
         inject_trans_companion_env(&mut cmd, &bin);
         configure_worker_command(&mut cmd);
 
-        let output = match cmd.output() {
-            Ok(out) => out,
+        let trans_render_timeout = resolve_timeout_with_env_ms(
+            "PAPERFORGE_TRANS_RENDER_TIMEOUT_MS",
+            Duration::from_secs(300),
+        );
+        let output = match run_command_with_timeout(&mut cmd, trans_render_timeout) {
+            Ok(BoundedCommandResult::Exited {
+                status,
+                stdout,
+                stderr,
+            }) => std::process::Output {
+                status,
+                stdout,
+                stderr,
+            },
+            Ok(BoundedCommandResult::TimedOut { .. }) => {
+                return pf_err(
+                    "native.trans.render",
+                    "TRANS_TIMEOUT",
+                    "paperforge-trans render timed out",
+                    json!({ "paper_key": paper_key, "target_lang": target_lang }),
+                    &[],
+                );
+            }
             Err(e) => {
                 return pf_err(
                     "native.trans.render",
@@ -4366,9 +4406,7 @@ fn fetch_models_http(
     api_key: Option<&str>,
 ) -> Result<Vec<String>, (Option<u16>, String)> {
     let base = normalize_provider_base_url(base_url);
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(8))
-        .build();
+    let agent = crate::platform::http_agent_builder(Duration::from_secs(8), Some(&base)).build();
 
     let call_url = |url: &str| -> Result<Vec<String>, (Option<u16>, String)> {
         let mut req = agent.get(url).set("Accept", "application/json");
@@ -4431,7 +4469,7 @@ pub struct ProviderBridge;
 
 impl ProviderBridge {
     /// Handle `native.provider.models`:
-    /// `{ base_url, service ("trans"|"embed"), api_key? }`.
+    /// `{ base_url, service ("trans"|"embed"), api_key?, profile? }`.
     pub fn handle_models(params: &Value) -> Value {
         let started = Instant::now();
         let service = params
@@ -4468,13 +4506,18 @@ impl ProviderBridge {
         } else {
             "trans"
         };
+        let profile = params
+            .get("profile")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let api_key = params
             .get("api_key")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
-            .or_else(|| auth_ops::read_secret(keyring_kind, None));
+            .or_else(|| auth_ops::read_secret_with_fallback(keyring_kind, profile));
 
         match fetch_models_http(base_url, api_key.as_deref()) {
             Ok(all_models) => {
@@ -4560,12 +4603,37 @@ impl ProviderBridge {
                     && (provider.eq_ignore_ascii_case("onnx_local")
                         || base_url.starts_with("local://"))
                 {
+                    let embed_bin = crate::embed_bridge::resolve_embed_binary();
+                    let models_dir = crate::probe_ops::default_models_dir();
+                    let has_models = models_dir
+                        .as_deref()
+                        .is_some_and(crate::probe_ops::has_local_model_files);
+                    let latency_ms = started.elapsed().as_millis() as u64;
+                    if embed_bin.is_some() && has_models {
+                        return pf_ok(
+                            "native.provider.test",
+                            json!({
+                                "reachable": true,
+                                "latency_ms": latency_ms,
+                                "local_ready": true,
+                                "message": "Local embedding binary and model files ready",
+                            }),
+                        );
+                    }
+                    let msg = if embed_bin.is_none() {
+                        "paperforge-embed binary not found for local embedding"
+                    } else {
+                        "Local embedding model files not found under ~/.paperforge/models"
+                    };
                     return pf_ok(
                         "native.provider.test",
                         json!({
-                            "reachable": true,
-                            "latency_ms": started.elapsed().as_millis() as u64,
-                            "message": "Local embedding mode configured",
+                            "reachable": false,
+                            "latency_ms": latency_ms,
+                            "local_ready": false,
+                            "embed_binary_available": embed_bin.is_some(),
+                            "local_model_ready": has_models,
+                            "message": msg,
                         }),
                     );
                 }
@@ -4584,6 +4652,19 @@ impl ProviderBridge {
                 } else {
                     "trans"
                 };
+                let emb_profile = if service == "embed" {
+                    params
+                        .get("profile")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| {
+                            resolve_canonical_string(vault, "embedding_profile", "default")
+                        })
+                } else {
+                    "default".to_string()
+                };
                 let keyless = if service == "trans" {
                     is_trans_provider_keyless(provider, base_url)
                 } else {
@@ -4600,7 +4681,7 @@ impl ProviderBridge {
                         } else if service == "trans" {
                             resolve_trans_api_key()
                         } else {
-                            auth_ops::read_secret(keyring_kind, None)
+                            auth_ops::read_secret_with_fallback(keyring_kind, Some(&emb_profile))
                         }
                     })
                 };
@@ -4676,7 +4757,7 @@ impl ProviderBridge {
                 let api_key = if explicit_empty_key {
                     None
                 } else {
-                    override_key.or_else(|| auth_ops::read_secret("easyscholar", None))
+                    override_key.or_else(|| auth_ops::read_secret_with_fallback("easyscholar", None))
                 };
                 let Some(key) = api_key else {
                     return pf_ok(
@@ -4692,9 +4773,8 @@ impl ProviderBridge {
                     "https://www.easyscholar.cc/open/getPublicationRank?secretKey={}&publicationName=Nature",
                     url_encode_query(&key)
                 );
-                let agent = ureq::AgentBuilder::new()
-                    .timeout(Duration::from_secs(8))
-                    .build();
+                let agent =
+                    crate::platform::http_agent_builder(Duration::from_secs(8), Some(&url)).build();
                 match agent.get(&url).set("Accept", "application/json").call() {
                     Ok(resp) => {
                         let latency_ms = started.elapsed().as_millis() as u64;
@@ -4713,7 +4793,7 @@ impl ProviderBridge {
                                     "message": "EasyScholar returned non-JSON response",
                                 }),
                             )
-                        } else if api_code == Some(200) || api_code.is_none() {
+                        } else if api_code == Some(200) {
                             pf_ok(
                                 "native.provider.test",
                                 json!({
@@ -4726,7 +4806,7 @@ impl ProviderBridge {
                             let api_msg = parsed
                                 .as_ref()
                                 .and_then(|v| v.get("msg").and_then(Value::as_str))
-                                .unwrap_or("API rejected key");
+                                .unwrap_or("API rejected key or returned unexpected response");
                             pf_ok(
                                 "native.provider.test",
                                 json!({
@@ -4767,26 +4847,62 @@ impl ProviderBridge {
                     .filter(|s| !s.is_empty())
                     .unwrap_or(cfg_provider);
                 if provider == "native_pdf" {
-                    return pf_ok(
-                        "native.provider.test",
-                        json!({
-                            "reachable": true,
-                            "latency_ms": 0,
-                            "message": "Native PDF extraction requires no remote endpoint",
-                        }),
-                    );
+                    let ocr_bin = resolve_sibling_ocr_rs_bin(None);
+                    return if let Some(bin_path) = ocr_bin {
+                        pf_ok(
+                            "native.provider.test",
+                            json!({
+                                "reachable": true,
+                                "latency_ms": started.elapsed().as_millis() as u64,
+                                "binary": bin_path.to_string_lossy(),
+                                "message": "Native PDF extraction binary ready — no remote endpoint required",
+                            }),
+                        )
+                    } else {
+                        pf_ok(
+                            "native.provider.test",
+                            json!({
+                                "reachable": false,
+                                "latency_ms": started.elapsed().as_millis() as u64,
+                                "message": "paperforge-ocr-rs binary not found for native_pdf OCR",
+                            }),
+                        )
+                    };
                 }
-                let default_url = resolve_canonical_string(
-                    vault,
-                    "paddleocr_job_url",
-                    "https://paddleocr.aistudio-app.com/api/v2/ocr/jobs",
-                );
-                let endpoint = params
-                    .get("base_url")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(&default_url);
+                let is_mineru = provider == "mineru";
+                let endpoint_owned = if is_mineru {
+                    let explicit_url = params
+                        .get("base_url")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| {
+                            let cfg_url = resolve_canonical_string(vault, "mineru_api_url", "");
+                            if !cfg_url.is_empty() {
+                                cfg_url
+                            } else {
+                                env::var("MINERU_API_URL")
+                                    .or_else(|_| env::var("MINERU_API_BASE_URL"))
+                                    .unwrap_or_default()
+                            }
+                        });
+                    crate::probe_ops::resolve_mineru_probe_endpoint(&explicit_url)
+                } else {
+                    let default_url = resolve_canonical_string(
+                        vault,
+                        "paddleocr_job_url",
+                        "https://paddleocr.aistudio-app.com/api/v2/ocr/jobs",
+                    );
+                    params
+                        .get("base_url")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                        .unwrap_or(default_url)
+                };
+                let endpoint = endpoint_owned.as_str();
                 if !validate_http_url_basic(endpoint) {
                     return pf_ok(
                         "native.provider.test",
@@ -4802,6 +4918,20 @@ impl ProviderBridge {
                     None
                 } else {
                     override_key
+                        .or_else(|| {
+                            if is_mineru {
+                                ["MINERU_API_KEY", "MINERU_TOKEN", "PAPERFORGE_OCR_API_KEY"]
+                                    .iter()
+                                    .find_map(|k| {
+                                        env::var(k)
+                                            .ok()
+                                            .map(|v| v.trim().to_string())
+                                            .filter(|v| !v.is_empty())
+                                    })
+                            } else {
+                                None
+                            }
+                        })
                         .or_else(|| auth_ops::read_secret_with_fallback("ocr", Some(&ocr_profile)))
                 };
                 let Some(token) = api_key else {
@@ -4810,23 +4940,31 @@ impl ProviderBridge {
                         json!({
                             "reachable": false,
                             "latency_ms": 0,
-                            "message": "OCR API token not configured",
+                            "message": if is_mineru {
+                                "MinerU API token not configured"
+                            } else {
+                                "OCR API token not configured"
+                            },
                         }),
                     );
                 };
-                let ocr_model = params
-                    .get("model")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToOwned::to_owned)
-                    .unwrap_or_else(|| {
-                        resolve_canonical_string(vault, "paddleocr_model", "PaddleOCR-VL-1.6")
-                    });
-                let agent = ureq::AgentBuilder::new()
-                    .timeout(Duration::from_secs(8))
-                    .build();
-                let body = json!({ "model": ocr_model }).to_string();
+                let agent =
+                    crate::platform::http_agent_builder(Duration::from_secs(8), Some(endpoint))
+                        .build();
+                let body = if is_mineru {
+                    "{}".to_string()
+                } else {
+                    let ocr_model = params
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| {
+                            resolve_canonical_string(vault, "paddleocr_model", "PaddleOCR-VL-1.6")
+                        });
+                    json!({ "model": ocr_model }).to_string()
+                };
                 let resp = agent
                     .post(endpoint)
                     .set("Authorization", &format!("Bearer {token}"))
@@ -4836,24 +4974,75 @@ impl ProviderBridge {
                 match resp {
                     Ok(r) => {
                         let status = r.status();
-                        pf_ok(
-                            "native.provider.test",
-                            json!({
-                                "reachable": status < 400,
-                                "latency_ms": latency_ms,
-                                "message": format!("OCR endpoint reachable (HTTP {status})"),
-                            }),
-                        )
+                        let body_text = r.into_string().unwrap_or_default();
+                        if status >= 400 {
+                            return pf_ok(
+                                "native.provider.test",
+                                json!({
+                                    "reachable": false,
+                                    "latency_ms": latency_ms,
+                                    "message": format!("OCR endpoint returned HTTP {status}"),
+                                }),
+                            );
+                        }
+                        let parsed = serde_json::from_str::<Value>(&body_text).ok();
+                        let api_code = parsed
+                            .as_ref()
+                            .and_then(|v| v.get("code"))
+                            .and_then(Value::as_i64);
+                        let api_msg = parsed
+                            .as_ref()
+                            .and_then(|v| {
+                                v.get("msg")
+                                    .or_else(|| v.get("message"))
+                                    .or_else(|| v.get("error"))
+                                    .or_else(|| v.get("errorMsg"))
+                            })
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if parsed.is_none() {
+                            pf_ok(
+                                "native.provider.test",
+                                json!({
+                                    "reachable": false,
+                                    "latency_ms": latency_ms,
+                                    "message": "OCR endpoint returned non-JSON HTTP 200 response",
+                                }),
+                            )
+                        } else if (is_mineru && !matches!(api_code, Some(0) | Some(200)))
+                            || (!is_mineru
+                                && (api_code.is_some_and(|c| c != 0 && c != 200)
+                                    || !api_msg.trim().is_empty()))
+                        {
+                            pf_ok(
+                                "native.provider.test",
+                                json!({
+                                    "reachable": false,
+                                    "latency_ms": latency_ms,
+                                    "api_code": api_code,
+                                    "message": redact_secret(
+                                        &format!(
+                                            "{} API error (code {:?}): {}",
+                                            if is_mineru { "MinerU" } else { "OCR" },
+                                            api_code,
+                                            if api_msg.is_empty() { "rejected probe" } else { api_msg }
+                                        ),
+                                        Some(&token),
+                                    ),
+                                }),
+                            )
+                        } else {
+                            pf_ok(
+                                "native.provider.test",
+                                json!({
+                                    "reachable": true,
+                                    "latency_ms": latency_ms,
+                                    "message": format!("OCR endpoint reachable (HTTP {status})"),
+                                }),
+                            )
+                        }
                     }
                     Err(ureq::Error::Status(code, _)) => match code {
-                        400 => pf_ok(
-                            "native.provider.test",
-                            json!({
-                                "reachable": true,
-                                "latency_ms": latency_ms,
-                                "message": "OCR endpoint reachable and token accepted (HTTP 400 on empty probe)",
-                            }),
-                        ),
                         401 | 403 => pf_ok(
                             "native.provider.test",
                             json!({
@@ -5625,12 +5814,47 @@ mod tests {
         assert_eq!(es_missing["data"]["reachable"], false);
         assert_eq!(es_missing["data"]["latency_ms"], 0);
 
+        let old_ocr_bin = env::var_os("PAPERFORGE_OCR_BIN");
+        let old_emb_bin = env::var_os("PAPERFORGE_EMBED_BIN");
+        let old_pf_home = env::var_os("PAPERFORGE_HOME");
+        let fake_dir = make_temp_dir("provider_honesty");
+        env::remove_var("PAPERFORGE_OCR_BIN");
+        env::remove_var("PAPERFORGE_EMBED_BIN");
+        env::set_var("PAPERFORGE_HOME", &fake_dir);
+
+        let ocr_native_missing = ProviderBridge::handle_test(
+            None,
+            &json!({ "service": "ocr", "provider": "native_pdf" }),
+        );
+        assert_eq!(ocr_native_missing["ok"], true);
+        assert_eq!(ocr_native_missing["data"]["reachable"], false);
+
+        let fake_ocr_bin = fake_dir.join(if cfg!(windows) {
+            "paperforge-ocr-rs.exe"
+        } else {
+            "paperforge-ocr-rs"
+        });
+        write_dummy_exec(&fake_ocr_bin);
+        env::set_var("PAPERFORGE_OCR_BIN", &fake_ocr_bin);
+
         let ocr_native = ProviderBridge::handle_test(
             None,
             &json!({ "service": "ocr", "provider": "native_pdf" }),
         );
         assert_eq!(ocr_native["ok"], true);
         assert_eq!(ocr_native["data"]["reachable"], true);
+
+        let embed_local_missing = ProviderBridge::handle_test(
+            None,
+            &json!({ "service": "embed", "provider": "onnx_local", "base_url": "local://model2vec" }),
+        );
+        assert_eq!(embed_local_missing["ok"], true);
+        assert_eq!(embed_local_missing["data"]["reachable"], false);
+
+        if let Some(v) = old_ocr_bin { env::set_var("PAPERFORGE_OCR_BIN", v); } else { env::remove_var("PAPERFORGE_OCR_BIN"); }
+        if let Some(v) = old_emb_bin { env::set_var("PAPERFORGE_EMBED_BIN", v); } else { env::remove_var("PAPERFORGE_EMBED_BIN"); }
+        if let Some(v) = old_pf_home { env::set_var("PAPERFORGE_HOME", v); } else { env::remove_var("PAPERFORGE_HOME"); }
+        let _ = fs::remove_dir_all(&fake_dir);
 
         let _ = handle.join();
     }

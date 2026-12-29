@@ -305,7 +305,6 @@ describe("Knowledge & Retrieval Domain Cutover (Ticket 05)", () => {
         "transformer architecture",
         "--limit",
         "5",
-        "--deep",
         "--json",
       ]);
       expect(view._searchResults).toEqual([
@@ -338,7 +337,6 @@ describe("Knowledge & Retrieval Domain Cutover (Ticket 05)", () => {
           "hello",
           "--limit",
           "5",
-          "--deep",
           "--json",
         ]);
         // Real render seam: loading label then results header carry deep.

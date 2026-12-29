@@ -71,7 +71,11 @@ import {
   readNativeDaemonMeta,
   resolveNativeDaemonBinary,
 } from "./services/native-daemon";
-import { ensureAllCompanionBinaries } from "./services/companion-bins";
+import {
+  ensureAllCompanionBinaries,
+  ensureSkillsBundleDownloaded,
+  skillsBundleDir,
+} from "./services/companion-bins";
 import { normalizeSemverForCompare } from "./services/setup-decision-tree";
 import {
   resolveElectronSessionProxy,
@@ -148,12 +152,59 @@ import {
 } from "./client";
 import { dumpTrace, setTraceEnabled } from "./client/trace";
 
+/** Deterministic SHA-256 across all files in a skill directory (SKILL.md,
+ * scripts/, molecules/, atoms/, etc.). Returns null if the directory is absent. */
+export function computeSkillTreeDigest(skillDir: string): string | null {
+  try {
+    if (!fs.existsSync(skillDir) || !fs.statSync(skillDir).isDirectory()) {
+      return null;
+    }
+    const relFiles: string[] = [];
+    const walk = (dir: string, relPrefix: string) => {
+      const entries = fs.readdirSync(dir, { withFileTypes: true });
+      for (const ent of entries) {
+        if (
+          ent.name === "__pycache__" ||
+          ent.name === ".DS_Store" ||
+          ent.name.endsWith(".pyc") ||
+          ent.name.endsWith(".tmp")
+        ) {
+          continue;
+        }
+        const full = path.join(dir, ent.name);
+        const rel = relPrefix ? `${relPrefix}/${ent.name}` : ent.name;
+        if (ent.isDirectory()) {
+          walk(full, rel);
+        } else if (ent.isFile()) {
+          relFiles.push(rel);
+        }
+      }
+    };
+    walk(skillDir, "");
+    if (relFiles.length === 0) return null;
+    relFiles.sort();
+    const h = createHash("sha256");
+    for (const rel of relFiles) {
+      h.update(rel, "utf-8");
+      h.update("\0", "utf-8");
+      h.update(fs.readFileSync(path.join(skillDir, rel)));
+      h.update("\0", "utf-8");
+    }
+    return h.digest("hex");
+  } catch {
+    return null;
+  }
+}
+
 /** Content fingerprint for the skill-sync short-circuit: plugin version plus
- * SHA-256 of hub SKILL.md and agent-installs.json bytes (missing = "missing").
- * Pure/testable; callers pass file contents (or null when absent). */
+ * SHA-256 of the full skill hub tree (or SKILL.md fallback for callers passing
+ * raw bytes) and agent-installs.json bytes (missing = "missing").
+ * Pure/testable; callers pass file contents or hubTreeDigest/hubDir. */
 export function computeSkillSyncSignature(input: {
   pluginVersion: string;
   hubSkillMd?: Buffer | string | null;
+  hubTreeDigest?: string | null;
+  hubDir?: string | null;
   agentInstalls?: Buffer | string | null;
 }): string {
   const fp = (v: Buffer | string | null | undefined) =>
@@ -162,7 +213,13 @@ export function computeSkillSyncSignature(input: {
       : createHash("sha256")
           .update(typeof v === "string" ? Buffer.from(v, "utf-8") : v)
           .digest("hex");
-  return `${input.pluginVersion}:${fp(input.hubSkillMd)}:${fp(input.agentInstalls)}`;
+  const hubFp =
+    input.hubTreeDigest !== undefined
+      ? input.hubTreeDigest || "missing"
+      : input.hubDir
+        ? computeSkillTreeDigest(input.hubDir) || fp(input.hubSkillMd)
+        : fp(input.hubSkillMd);
+  return `${input.pluginVersion}:${hubFp}:${fp(input.agentInstalls)}`;
 }
 
 export const MAX_PROTOCOL_PAGE = 100000;
@@ -233,21 +290,26 @@ export function isSkillSyncResponseSuccessful(res: unknown): boolean {
   return true;
 }
 
-/** Persist the skill-sync signature only when the daemon response is explicit success. */
+/** Persist the skill-sync signature atomically only when the daemon response is explicit success. */
 export function persistSkillSyncSignatureIfSuccessful(params: {
   res: unknown;
   sigFile: string;
   sig: string;
 }): boolean {
   if (!isSkillSyncResponseSuccessful(params.res)) return false;
+  const dir = path.dirname(params.sigFile);
+  const tmpFile = `${params.sigFile}.tmp.${process.pid}.${Date.now()}`;
   try {
-    fs.writeFileSync(
-      params.sigFile,
-      JSON.stringify({ sig: params.sig }),
-      "utf-8"
-    );
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(tmpFile, JSON.stringify({ sig: params.sig }), "utf-8");
+    fs.renameSync(tmpFile, params.sigFile);
     return true;
   } catch {
+    try {
+      if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+    } catch {
+      // Ignore temp cleanup failure
+    }
     return false;
   }
 }
@@ -401,6 +463,22 @@ export default class PaperForgePlugin extends Plugin {
   private _activeIndexBatchKeys = new Set<string>();
   private _settingTab: PaperForgeSettingTab | null = null;
   private _baseSnapshotCache: BaseTableSnapshotDto | null = null;
+  private _unknownSettingsExtras: Record<string, unknown> = {};
+  private _searchItemsMemo: {
+    snap: BaseTableSnapshotDto | null;
+    seq: number;
+    items: Array<{
+      key: string;
+      title: string;
+      firstAuthor?: string;
+      year?: string;
+      journal?: string;
+      citekey?: string;
+      notePath?: string;
+      hasPdf: boolean;
+      badge?: string;
+    }>;
+  } = { snap: null, seq: -1, items: [] };
   /** Last snapshot refresh error (cleared to null on successful refresh) so Base view can render offline/error state honestly. */
   lastBaseSnapshotError: string | null = null;
   private _lastStateSeq = -1;
@@ -1997,8 +2075,8 @@ export default class PaperForgePlugin extends Plugin {
           : partialSucceeded;
         const daemonTriggeredEmbed = Boolean(
           ocrData?.auto_embed_triggered === true ||
-            (typeof ocrData?.embed_job_id === "string" &&
-              ocrData.embed_job_id.trim())
+          (typeof ocrData?.embed_job_id === "string" &&
+            ocrData.embed_job_id.trim())
         );
         if (result.ok) {
           if (embedTargets.length === 0) {
@@ -2009,8 +2087,7 @@ export default class PaperForgePlugin extends Plugin {
         } else {
           const payload = result.payload as Record<string, unknown> | null;
           const payloadError = payload?.error as
-            | { message?: unknown }
-            | undefined;
+            { message?: unknown } | undefined;
           const failedList = Array.isArray(
             (payload?.data as { failed?: unknown } | undefined)?.failed
           )
@@ -2315,7 +2392,8 @@ export default class PaperForgePlugin extends Plugin {
         if (embedKeys.length === 0) {
           const isZh = getActiveLang() === "zh";
           const noPdfCount = planInfo.no_pdf_keys?.length ?? 0;
-          const alreadyIndexedCount = planInfo.already_indexed_keys?.length ?? 0;
+          const alreadyIndexedCount =
+            planInfo.already_indexed_keys?.length ?? 0;
           if (noPdfCount > 0 && alreadyIndexedCount === 0) {
             new Notice(
               isZh
@@ -2379,7 +2457,8 @@ export default class PaperForgePlugin extends Plugin {
                 }
               }
             } catch (err) {
-              const msg = err instanceof Error ? err.message : String(err ?? "");
+              const msg =
+                err instanceof Error ? err.message : String(err ?? "");
               if (this._isBenignEmbedConflictReason(msg)) {
                 benignConflict = true;
                 submitted = true;
@@ -2488,8 +2567,7 @@ export default class PaperForgePlugin extends Plugin {
           },
         });
         const data = result.payload?.data as
-          | Record<string, unknown>
-          | undefined;
+          Record<string, unknown> | undefined;
         const changed =
           data && typeof data === "object"
             ? Array.isArray(data.succeeded)
@@ -2531,7 +2609,7 @@ export default class PaperForgePlugin extends Plugin {
           : [...new Set([...partialSucceeded, ...skipKeys])];
         const daemonTriggeredEmbed = Boolean(
           data?.auto_embed_triggered === true ||
-            (typeof data?.embed_job_id === "string" && data.embed_job_id.trim())
+          (typeof data?.embed_job_id === "string" && data.embed_job_id.trim())
         );
         if (result.ok) {
           if (embedTargets.length === 0) {
@@ -2542,8 +2620,7 @@ export default class PaperForgePlugin extends Plugin {
         } else {
           const payload = result.payload as Record<string, unknown> | null;
           const payloadErr = payload?.error as
-            | { message?: unknown }
-            | undefined;
+            { message?: unknown } | undefined;
           const detail =
             (typeof payloadErr?.message === "string"
               ? payloadErr.message
@@ -2571,11 +2648,7 @@ export default class PaperForgePlugin extends Plugin {
         if (refreshKeys.length > 0) {
           // The worker may publish even when cancelled or partially failed.
           this.getClient().invalidateCache();
-          void refreshBaseSnapshotLogged(
-            this,
-            refreshKeys,
-            "ocr.changed-keys"
-          );
+          void refreshBaseSnapshotLogged(this, refreshKeys, "ocr.changed-keys");
         }
       })().catch((error: Error) => {
         this._ocrRunning = false;
@@ -3196,12 +3269,8 @@ export default class PaperForgePlugin extends Plugin {
           skillSyncDone = true;
           const nativeReady = Boolean(this._hasNativeDaemonReady?.(vaultBase));
           const pfHome = resolvePaperForgeHomeDir();
-          const hubSkillMd = path.join(
-            pfHome,
-            "skills",
-            "paperforge",
-            "SKILL.md"
-          );
+          const hubSkillDir = path.join(pfHome, "skills", "paperforge");
+          const hubSkillMd = path.join(hubSkillDir, "SKILL.md");
           const agentRegFile = path.join(pfHome, "agent-installs.json");
           const skillSyncSigFile = path.join(pfHome, ".skill-sync-sig.json");
           const readOrNull = (p: string): Buffer | null => {
@@ -3211,13 +3280,26 @@ export default class PaperForgePlugin extends Plugin {
               return null;
             }
           };
-          const hubBytes = readOrNull(hubSkillMd);
-          const agentBytes = readOrNull(agentRegFile);
-          const wantSkillSig = computeSkillSyncSignature({
-            pluginVersion,
-            hubSkillMd: hubBytes,
-            agentInstalls: agentBytes,
-          });
+          const computeCurrentSig = () => {
+            const hubBytesNow = readOrNull(hubSkillMd);
+            const agentBytesNow = readOrNull(agentRegFile);
+            const hubTreeDigest = computeSkillTreeDigest(hubSkillDir);
+            return {
+              hubBytesNow,
+              agentBytesNow,
+              sig: computeSkillSyncSignature({
+                pluginVersion,
+                hubSkillMd: hubBytesNow,
+                hubTreeDigest,
+                agentInstalls: agentBytesNow,
+              }),
+            };
+          };
+          const {
+            hubBytesNow: hubBytes,
+            agentBytesNow: agentBytes,
+            sig: wantSkillSig,
+          } = computeCurrentSig();
           let prevSkillSig = "";
           try {
             if (fs.existsSync(skillSyncSigFile)) {
@@ -3229,43 +3311,113 @@ export default class PaperForgePlugin extends Plugin {
           } catch {
             prevSkillSig = "";
           }
-          if (nativeReady && !hubBytes) {
-            void this.getClient()
-              .skillSyncHub()
-              .catch((err) => logBackgroundError(this, "skillSyncHub", err));
-          } else if (
-            (forceSync || prevSkillSig !== wantSkillSig) &&
-            agentBytes
-          ) {
-            void this.getClient()
-              .skillSyncAll()
-              .then((res) => {
-                // Persist the signature only on an explicit success schema;
-                // failure/anomalous responses leave it stale for next startup.
-                if (!isSkillSyncResponseSuccessful(res)) {
-                  this._logBackgroundError(
-                    "skillSyncAll.invalid-response",
-                    new Error(
-                      "skill-sync-all returned an unsuccessful or unexpected response"
+          const prevPluginVersion = prevSkillSig.includes(":")
+            ? prevSkillSig.slice(0, prevSkillSig.indexOf(":"))
+            : "";
+          const upgraded =
+            Boolean(pluginVersion) &&
+            prevPluginVersion.length > 0 &&
+            prevPluginVersion !== pluginVersion;
+          const shouldRefreshHub =
+            nativeReady && (forceSync || !hubBytes || upgraded);
+          const syncAllAndPersist = async () => {
+            const res = await this.getClient().skillSyncAll();
+            // Persist the signature only on an explicit success schema;
+            // failure/anomalous responses leave it stale for next startup.
+            if (!isSkillSyncResponseSuccessful(res)) {
+              this._logBackgroundError(
+                "skillSyncAll.invalid-response",
+                new Error(
+                  "skill-sync-all returned an unsuccessful or unexpected response"
+                )
+              );
+              return;
+            }
+            // Re-read hub tree digest and agent-installs.json AFTER skillSyncAll().
+            const postSync = computeCurrentSig();
+            const postRes = res as { hub_digest?: string };
+            const postSig = computeSkillSyncSignature({
+              pluginVersion,
+              hubSkillMd: postSync.hubBytesNow,
+              hubTreeDigest:
+                (typeof postRes.hub_digest === "string" &&
+                  postRes.hub_digest) ||
+                computeSkillTreeDigest(hubSkillDir),
+              agentInstalls: postSync.agentBytesNow,
+            });
+            if (
+              !persistSkillSyncSignatureIfSuccessful({
+                res,
+                sigFile: skillSyncSigFile,
+                sig: postSig,
+              })
+            ) {
+              this._logBackgroundError(
+                "skillSyncAll.write-signature",
+                new Error("failed to persist skill sync signature")
+              );
+            }
+          };
+          void (async () => {
+            try {
+              if (shouldRefreshHub) {
+                const bundleDir = skillsBundleDir(pfHome);
+                if (!fs.existsSync(path.join(bundleDir, "SKILL.md"))) {
+                  await ensureSkillsBundleDownloaded(pluginVersion, {
+                    home: pfHome,
+                    fetchBuffer:
+                      typeof requestUrl === "function"
+                        ? createObsidianRequestFetcher(requestUrl)
+                        : undefined,
+                  }).catch((err) =>
+                    logBackgroundError(
+                      this,
+                      "ensureSkillsBundleDownloaded",
+                      err
                     )
                   );
-                  return;
                 }
-                if (
-                  !persistSkillSyncSignatureIfSuccessful({
-                    res,
-                    sigFile: skillSyncSigFile,
-                    sig: wantSkillSig,
-                  })
-                ) {
-                  this._logBackgroundError(
-                    "skillSyncAll.write-signature",
-                    new Error("failed to persist skill sync signature")
-                  );
+                const hubRes = await this.getClient()
+                  .skillSyncHub()
+                  .catch((err) => {
+                    logBackgroundError(this, "skillSyncHub", err);
+                    return null;
+                  });
+                const hubFailedMissing =
+                  hubRes !== null &&
+                  typeof hubRes === "object" &&
+                  (hubRes as { ok?: unknown }).ok === false;
+                if (hubFailedMissing) {
+                  const dl = await ensureSkillsBundleDownloaded(pluginVersion, {
+                    home: pfHome,
+                    force: true,
+                    fetchBuffer:
+                      typeof requestUrl === "function"
+                        ? createObsidianRequestFetcher(requestUrl)
+                        : undefined,
+                  }).catch(() => null);
+                  if (dl?.ok) {
+                    await this.getClient()
+                      .skillSyncHub()
+                      .catch((err) =>
+                        logBackgroundError(this, "skillSyncHub.retry", err)
+                      );
+                  }
                 }
-              })
-              .catch((err) => this._logBackgroundError("skillSyncAll", err));
-          }
+                // After refreshing hub on upgrade/missing, also propagate to registered agents.
+                const afterHub = computeCurrentSig();
+                if (afterHub.agentBytesNow) {
+                  await syncAllAndPersist();
+                }
+                return;
+              }
+              if ((forceSync || prevSkillSig !== wantSkillSig) && agentBytes) {
+                await syncAllAndPersist();
+              }
+            } catch (err) {
+              this._logBackgroundError("skillSyncAll", err);
+            }
+          })();
         };
 
         this._startupDaemonCheckPending = true;
@@ -3603,11 +3755,21 @@ export default class PaperForgePlugin extends Plugin {
     this._pollTimer = setInterval(() => {
       if (this._unloaded || !isConfigHydrated()) return;
       this._maybeAutoSync(vaultPath);
+      const planProv = this._upgradePlanCache?.provenance;
+      const planManifest = this._upgradePlanCache?.manifest_state;
+      const upgradeBlocked =
+        !this._upgradePlanLoaded ||
+        this._upgradeModalOpen ||
+        planProv?.needs_upgrade === true ||
+        planManifest?.heavy_cutover_pending === true ||
+        planManifest?.heal_pending === true ||
+        this._hasUnmigratedLegacyLayoutSync(vaultPath);
       if (
         !this._daemonUpdating &&
         !this.isRuntimeUpdating() &&
         !this.isHealing() &&
         !this._hasActiveBackgroundWork() &&
+        !upgradeBlocked &&
         this.settings?._setup_complete !== false
       ) {
         void this.getClient()
@@ -3799,14 +3961,17 @@ export default class PaperForgePlugin extends Plugin {
    */
   async grantEngineDownloadConsent(opts?: {
     triggerDownload?: boolean;
+    proxyUrl?: string;
   }): Promise<string | null> {
     this.settings.engine_download_consented = true;
     await this.saveSettings();
     if (opts?.triggerDownload === false) return null;
     const pluginVersion = String(this.manifest?.version || "").trim();
+    const proxyUrl = opts?.proxyUrl?.trim() || undefined;
     return ensureNativeDaemonDownloaded(pluginVersion, {
       checkVersionUpdate: true,
       useRemoteTtl: true,
+      ...(proxyUrl ? { proxyUrl } : {}),
       fetchBuffer:
         typeof requestUrl === "function"
           ? createObsidianRequestFetcher(requestUrl)
@@ -5132,7 +5297,9 @@ export default class PaperForgePlugin extends Plugin {
       return true;
     }
     for (const dj of this._daemonJobs?.values() ?? []) {
-      if (["succeeded", "failed", "cancelled"].includes(String(dj.status ?? ""))) {
+      if (
+        ["succeeded", "failed", "cancelled"].includes(String(dj.status ?? ""))
+      ) {
         continue;
       }
       const isIndexLike =
@@ -5173,7 +5340,10 @@ export default class PaperForgePlugin extends Plugin {
       return this._cancelOcrBackgroundTask(task);
     }
     if (task.kind === "embed") {
-      if (task.jobId && typeof this.getClient().daemonCancelJob === "function") {
+      if (
+        task.jobId &&
+        typeof this.getClient().daemonCancelJob === "function"
+      ) {
         try {
           const res = await this.getClient().daemonCancelJob(task.jobId);
           if (res?.ok) {
@@ -6481,7 +6651,8 @@ export default class PaperForgePlugin extends Plugin {
     // 1. Resolve display path / name to immutable Zotero collection key.
     let resolvedKey = clean;
     try {
-      const zoteroDir = (this.settings.zotero_data_dir || "").trim() || undefined;
+      const zoteroDir =
+        (this.settings.zotero_data_dir || "").trim() || undefined;
       let collections: Array<{
         key?: string;
         name?: string;
@@ -6534,7 +6705,9 @@ export default class PaperForgePlugin extends Plugin {
     }
 
     // 2. Read existing backend `zotero_selected_collections` so we merge instead of overwriting.
-    const prevLocalCols = Array.isArray(this.settings.zotero_selected_collections)
+    const prevLocalCols = Array.isArray(
+      this.settings.zotero_selected_collections
+    )
       ? [...this.settings.zotero_selected_collections]
       : undefined;
     let backendCols: string[] | null = null;
@@ -6675,20 +6848,29 @@ export default class PaperForgePlugin extends Plugin {
         if (active) this._pushMorphSearchScope();
         else this._popMorphSearchScope();
       },
-      getSearchItems: () =>
-        Object.values(this._baseSnapshotCache?.rows ?? {})
-          .slice(0, 200)
-          .map((row) => ({
-            key: row.zotero_key,
-            title: row.title || row.zotero_key,
-            firstAuthor: row.first_author || undefined,
-            year: row.year || undefined,
-            journal: row.journal || undefined,
-            citekey: row.citation_key || undefined,
-            notePath: row.main_note_path || undefined,
-            hasPdf: Boolean(row.has_pdf),
-            badge: row.year || undefined,
-          })),
+      getSearchItems: () => {
+        const snap = this._baseSnapshotCache ?? null;
+        const seq = Number(snap?.seq ?? -1);
+        if (
+          this._searchItemsMemo.snap === snap &&
+          this._searchItemsMemo.seq === seq
+        ) {
+          return this._searchItemsMemo.items;
+        }
+        const items = Object.values(snap?.rows ?? {}).map((row) => ({
+          key: row.zotero_key,
+          title: row.title || row.zotero_key,
+          firstAuthor: row.first_author || undefined,
+          year: row.year || undefined,
+          journal: row.journal || undefined,
+          citekey: row.citation_key || undefined,
+          notePath: row.main_note_path || undefined,
+          hasPdf: Boolean(row.has_pdf),
+          badge: row.year || undefined,
+        }));
+        this._searchItemsMemo = { snap, seq, items };
+        return items;
+      },
       onOpenPaper: (docId, opts) => {
         const row = this._baseSnapshotCache?.rows?.[docId];
         const pageOpts =
@@ -8861,6 +9043,14 @@ export default class PaperForgePlugin extends Plugin {
       : this._readSettingsBackup();
     const restoredFromBackup = backupSnapshot !== null;
     const effectiveSaved = validSavedSnapshot ?? backupSnapshot ?? saved;
+    this._unknownSettingsExtras = {};
+    if (effectiveSaved && typeof effectiveSaved === "object") {
+      for (const [k, v] of Object.entries(effectiveSaved)) {
+        if (!(k in DEFAULT_SETTINGS)) {
+          this._unknownSettingsExtras[k] = v;
+        }
+      }
+    }
     this.settings = Object.assign({}, DEFAULT_SETTINGS, effectiveSaved);
     if (this.settings.features && DEFAULT_SETTINGS.features) {
       this.settings.features = Object.assign(
@@ -8924,8 +9114,28 @@ export default class PaperForgePlugin extends Plugin {
         ["_easyscholar_configured", "easyscholar"],
         ["_trans_configured", "trans"],
       ];
+      const states = authMap.states;
+      const backendLocked = authMap.backendLocked === true;
       let changed = false;
       for (const [flag, kind] of map) {
+        const slotState = states?.[kind];
+        // Never clear existing configured flags when keyring is locked or slot status is unknown.
+        if (slotState === "unknown") continue;
+        if (backendLocked && authMap[kind] !== true) continue;
+        if (slotState === "configured") {
+          if (Boolean(this.settings[flag]) !== true) {
+            this.settings[flag] = true;
+            changed = true;
+          }
+          continue;
+        }
+        if (slotState === "missing") {
+          if (Boolean(this.settings[flag]) !== false) {
+            this.settings[flag] = false;
+            changed = true;
+          }
+          continue;
+        }
         if (
           typeof authMap[kind] === "boolean" &&
           Boolean(this.settings[flag]) !== authMap[kind]
@@ -8948,8 +9158,8 @@ export default class PaperForgePlugin extends Plugin {
       const prevSystemDir = this.settings.system_dir;
       const list = await this.getClient().configList();
       applyPathConfigFromList(this.settings, list.fields);
-      const pick = (key: string) =>
-        list.fields.find((f) => f.key === key)?.value;
+      const findField = (key: string) => list.fields.find((f) => f.key === key);
+      const pick = (key: string) => findField(key)?.value;
       const localEnabled = pick("local_embedding_enabled");
       if (localEnabled != null) {
         this.settings.local_embedding_enabled =
@@ -8959,29 +9169,43 @@ export default class PaperForgePlugin extends Plugin {
         "vector_db_api_base",
         "vector_db_api_model",
         "vector_db_provider_type",
+        "vector_db_dimensions",
         "paddleocr_job_url",
         "paddleocr_model",
         "ocr_provider",
         "mineru_ocr_mode",
+        "mineru_api_url",
         "trans_provider",
         "trans_base_url",
         "trans_model",
         "trans_font_preset",
         "trans_target_lang",
+        "trans_default_view",
+        "domain_mode",
+        "journal_metrics_mode",
+        "fetch_default_collection",
+        "fetch_unpaywall_email",
         "agent_platform",
         "zotero_data_dir",
       ]) {
-        const val = String(pick(key) ?? "").trim();
-        if (val) this.settings[key] = val;
+        const field = findField(key);
+        if (field !== undefined) {
+          this.settings[key] = String(field.value ?? "").trim();
+        }
       }
       const zoteroMode = String(pick("zotero_source_mode") ?? "").trim();
       if (zoteroMode === "sqlite" || zoteroMode === "bbt") {
         this.settings.zotero_source_mode = zoteroMode;
       }
-      const zoteroColsRaw = pick("zotero_selected_collections");
-      if (zoteroColsRaw) {
-        const parsed = parseZoteroScopeStoredValue(zoteroColsRaw);
-        if (parsed) this.settings.zotero_selected_collections = parsed;
+      const zoteroColsField = findField("zotero_selected_collections");
+      if (zoteroColsField !== undefined) {
+        const raw = zoteroColsField.value;
+        if (raw == null || String(raw).trim() === "") {
+          this.settings.zotero_selected_collections = [];
+        } else {
+          const parsed = parseZoteroScopeStoredValue(raw);
+          if (parsed) this.settings.zotero_selected_collections = parsed;
+        }
       }
       const platformField = list.fields.find((f) => f.key === "agent_platform");
       this.agentPlatformChoices = platformField?.choices ?? [];
@@ -9013,6 +9237,17 @@ export default class PaperForgePlugin extends Plugin {
     const dataToSave: Record<string, unknown> = {};
     if (!this.settings || typeof this.settings !== "object") {
       return;
+    }
+    // Preserve unknown/future/legacy keys already present in data.json so upgrades/rollbacks never drop them.
+    for (const [k, v] of Object.entries(this._unknownSettingsExtras ?? {})) {
+      if (!(k in DEFAULT_SETTINGS)) {
+        dataToSave[k] = v;
+      }
+    }
+    for (const k of Object.keys(this.settings)) {
+      if (!(k in DEFAULT_SETTINGS)) {
+        dataToSave[k] = this.settings[k];
+      }
     }
     for (const key of Object.keys(DEFAULT_SETTINGS)) {
       if (key in this.settings) {

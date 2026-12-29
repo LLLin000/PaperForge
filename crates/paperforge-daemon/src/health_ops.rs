@@ -31,9 +31,35 @@ fn probe_writable(dir: &Path) -> bool {
     }
 }
 
+fn resolve_obsidian_config_dir(vault: &Path) -> String {
+    for var in ["PAPERFORGE_OBSIDIAN_CONFIG_DIR", "OBSIDIAN_CONFIG_DIR"] {
+        if let Ok(raw) = std::env::var(var) {
+            let trimmed = raw.trim().trim_matches(['/', '\\']);
+            if !trimmed.is_empty() && !trimmed.contains("..") && !trimmed.contains('/') && !trimmed.contains('\\') {
+                return trimmed.to_string();
+            }
+        }
+    }
+    if let Ok(cfg) = load_canonical_config(vault) {
+        if let Some(raw) = cfg
+            .doc
+            .get("obsidian_config_dir")
+            .or_else(|| cfg.doc.get("vault_config").and_then(|vc| vc.get("obsidian_config_dir")))
+            .and_then(Value::as_str)
+        {
+            let trimmed = raw.trim().trim_matches(['/', '\\']);
+            if !trimmed.is_empty() && !trimmed.contains("..") && !trimmed.contains('/') && !trimmed.contains('\\') {
+                return trimmed.to_string();
+            }
+        }
+    }
+    ".obsidian".to_string()
+}
+
 fn read_vector_enabled(vault: &Path) -> (bool, Option<String>) {
+    let config_dir = resolve_obsidian_config_dir(vault);
     let settings_path = vault
-        .join(".obsidian")
+        .join(&config_dir)
         .join("plugins")
         .join("paperforge")
         .join("data.json");
@@ -778,6 +804,24 @@ pub fn build_doctor(
             "Run `paperforge memory build` to create the SQLite index",
         );
     } else if let Some(conn) = open_readonly_db(&db_path) {
+        let qc = conn
+            .query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))
+            .unwrap_or_else(|e| format!("error: {e}"));
+        if qc.eq_ignore_ascii_case("ok") {
+            add(
+                "Index Health",
+                "pass",
+                "paperforge.db integrity quick_check passed".to_string(),
+                "",
+            );
+        } else {
+            add(
+                "Index Health",
+                "fail",
+                format!("paperforge.db integrity quick_check failed: {qc}"),
+                "Run `paperforge memory build` to rebuild the corrupted database",
+            );
+        }
         let schema_ver = conn
             .query_row(
                 "SELECT value FROM meta WHERE key = 'schema_version'",
@@ -1184,5 +1228,47 @@ mod tests {
         assert_eq!(shval["data"]["summary"]["safe_read"], true, "{shval}");
         assert_eq!(shval["data"]["summary"]["safe_write"], true, "{shval}");
         let _ = fs::remove_dir_all(&synced);
+    }
+
+    #[test]
+    fn doctor_runs_quick_check_and_honors_custom_obsidian_config_dir() {
+        let vault = make_temp_vault("doctor-quick-check-custom-cfg");
+        let custom_dir = vault.join(".my-obsidian").join("plugins").join("paperforge");
+        fs::create_dir_all(&custom_dir).unwrap();
+        fs::write(
+            custom_dir.join("data.json"),
+            json!({ "features": { "vector_db": true } }).to_string(),
+        )
+        .unwrap();
+        let cfg_path = vault.join("paperforge.json");
+        let mut cfg: Value = serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        cfg["obsidian_config_dir"] = json!(".my-obsidian");
+        fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+
+        let (enabled, err) = read_vector_enabled(&vault);
+        assert!(err.is_none(), "unexpected error: {err:?}");
+        assert!(enabled, "must read vector_db from custom obsidian_config_dir");
+
+        let daemon = NativeControlDaemon::new(None, None);
+        let (_rc, rout, _) = try_handle_health_cli(
+            &daemon,
+            &vault,
+            &["doctor".into(), "--json".into()],
+            false,
+        )
+        .unwrap();
+        let parsed: Value = serde_json::from_str(&rout).unwrap();
+        let has_qc = parsed["data"]["checks"]
+            .as_array()
+            .is_some_and(|arr| {
+                arr.iter().any(|c| {
+                    c["message"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("quick_check passed")
+                })
+            });
+        assert!(has_qc, "doctor must run PRAGMA quick_check: {parsed}");
+        let _ = fs::remove_dir_all(&vault);
     }
 }

@@ -862,8 +862,18 @@ pub fn is_pid_alive(pid: u32, initial_ppid: Option<u32>) -> bool {
     }
 }
 
-pub fn configure_worker_command(cmd: &mut Command) {
-    // Propagate daemon PID and force UTF-8 stdio in child Python workers (prevents Windows GBK pipe errors).
+#[cfg(target_os = "linux")]
+fn is_linux_main_thread() -> bool {
+    let pid = std::process::id().to_string();
+    fs::read_link("/proc/thread-self")
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy() == pid))
+        .unwrap_or(false)
+}
+
+/// Configure a persistent child worker (e.g. warm `paperforge-embed`) that must
+/// outlive the spawning thread on Linux while still staying isolated from console windows.
+pub fn configure_persistent_worker_command(cmd: &mut Command) {
     cmd.env("PAPERFORGE_PARENT_PID", std::process::id().to_string());
     cmd.env("PYTHONUTF8", "1");
     cmd.env("PYTHONIOENCODING", "utf-8");
@@ -878,7 +888,20 @@ pub fn configure_worker_command(cmd: &mut Command) {
     {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
-        #[cfg(target_os = "linux")]
+    }
+}
+
+pub fn configure_worker_command(cmd: &mut Command) {
+    // Propagate daemon PID and force UTF-8 stdio in child workers (prevents Windows GBK pipe errors).
+    configure_persistent_worker_command(cmd);
+
+    #[cfg(target_os = "linux")]
+    // Only bind PR_SET_PDEATHSIG when running on the process main thread.
+    // On Linux, PR_SET_PDEATHSIG tracks the calling *thread* TID, so arming it
+    // from a short-lived worker thread (e.g. `embed.warmup` or a Deferred RPC)
+    // prematurely kills long-lived companions such as `paperforge-embed`.
+    if is_linux_main_thread() {
+        use std::os::unix::process::CommandExt;
         unsafe {
             extern "C" {
                 fn prctl(option: i32, arg2: usize, arg3: usize, arg4: usize, arg5: usize) -> i32;
@@ -891,6 +914,104 @@ pub fn configure_worker_command(cmd: &mut Command) {
             });
         }
     }
+}
+
+fn extract_url_host(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    let after_scheme = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(trimmed);
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority);
+    if host_port.starts_with('[') {
+        host_port
+            .strip_prefix('[')
+            .and_then(|s| s.split_once(']'))
+            .map(|(h, _)| h.to_ascii_lowercase())
+    } else {
+        let h = host_port
+            .split_once(':')
+            .map(|(h, _)| h)
+            .unwrap_or(host_port);
+        if h.is_empty() {
+            None
+        } else {
+            Some(h.to_ascii_lowercase())
+        }
+    }
+}
+
+fn should_bypass_proxy(target_url: Option<&str>, no_proxy_raw: Option<&str>) -> bool {
+    let Some(host) = target_url.and_then(extract_url_host) else {
+        return false;
+    };
+    if matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1" | "0.0.0.0")
+        || host.ends_with(".localhost")
+    {
+        return true;
+    }
+    let Some(raw) = no_proxy_raw else {
+        return false;
+    };
+    for entry in raw.split(',') {
+        let pat = entry.trim().to_ascii_lowercase();
+        if pat.is_empty() {
+            continue;
+        }
+        if pat == "*" {
+            return true;
+        }
+        let pat_host = pat.split(':').next().unwrap_or(&pat);
+        let stripped = pat_host.trim_start_matches('.');
+        if !stripped.is_empty() && (host == stripped || host.ends_with(&format!(".{stripped}"))) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolve the effective proxy URL for `target_url` from environment variables.
+pub fn resolve_proxy_url(target_url: Option<&str>) -> Option<String> {
+    let no_proxy = std::env::var("NO_PROXY")
+        .or_else(|_| std::env::var("no_proxy"))
+        .ok();
+    if should_bypass_proxy(target_url, no_proxy.as_deref()) {
+        return None;
+    }
+    for var in [
+        "PAPERFORGE_PROXY",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+    ] {
+        if let Ok(val) = std::env::var(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Build a `ureq::AgentBuilder` configured with `timeout` and proxy environment variables
+/// (`PAPERFORGE_PROXY` / `HTTPS_PROXY` / `HTTP_PROXY`), bypassing loopback & `NO_PROXY` hosts.
+pub fn http_agent_builder(timeout: Duration, target_url: Option<&str>) -> ureq::AgentBuilder {
+    let mut builder = ureq::AgentBuilder::new().timeout(timeout);
+    if let Some(proxy_url) = resolve_proxy_url(target_url) {
+        if let Ok(proxy) = ureq::Proxy::new(&proxy_url) {
+            builder = builder.proxy(proxy);
+        }
+    }
+    builder
 }
 
 pub fn kill_pid_tree(pid: u32) {
@@ -1497,5 +1618,24 @@ mod tests {
         .join();
         assert!(m.is_poisoned());
         assert_eq!(*m.lock_recover(), 42);
+    }
+
+    #[test]
+    fn proxy_bypass_skips_loopback_and_no_proxy_hosts() {
+        assert!(should_bypass_proxy(Some("http://127.0.0.1:11434/api/tags"), None));
+        assert!(should_bypass_proxy(Some("http://localhost:8080/v1/models"), None));
+        assert!(should_bypass_proxy(Some("http://[::1]:11434/v1/models"), None));
+        assert!(should_bypass_proxy(
+            Some("https://internal.corp.local/v1/models"),
+            Some("foo.bar, .corp.local")
+        ));
+        assert!(!should_bypass_proxy(
+            Some("https://api.openai.com/v1/models"),
+            Some("localhost,.corp.local")
+        ));
+        assert!(should_bypass_proxy(
+            Some("https://api.openai.com/v1/models"),
+            Some("*")
+        ));
     }
 }

@@ -558,19 +558,31 @@ export class PaperForgeUpgradeModal extends PaperForgeModal {
         attr: { "data-pf-testid": "upgrade-recheck-btn" },
       });
       retryBtn.addEventListener("click", () => {
+        if (retryBtn.disabled) return;
+        retryBtn.disabled = true;
         void (async () => {
-          const refreshed = await this._client.vaultUpgradePlan(
-            finishing ? { fast: true } : undefined
-          );
-          if (this._closed) return;
-          this._plan = refreshed;
-          this._render();
-          if (this._blockingIssues().length > 0) {
-            const card = this.contentEl.querySelector(
-              '[data-pf-testid="upgrade-blocker-card"]'
+          try {
+            const refreshed = await this._client.vaultUpgradePlan(
+              finishing ? { fast: true } : undefined
             );
-            card?.classList.remove("pf-nudge");
-            card?.classList.add("pf-nudge");
+            if (this._closed) return;
+            this._plan = refreshed;
+            this._render();
+            if (this._blockingIssues().length > 0) {
+              const card = this.contentEl.querySelector<HTMLElement>(
+                '[data-pf-testid="upgrade-blocker-card"]'
+              );
+              if (card) {
+                card.classList.remove("pf-nudge");
+                void card.offsetWidth;
+                card.classList.add("pf-nudge");
+              }
+            }
+          } catch (err: unknown) {
+            if (this._closed) return;
+            new Notice(formatHumanError(err), 6000);
+          } finally {
+            if (retryBtn.isConnected) retryBtn.disabled = false;
           }
         })();
       });
@@ -1638,12 +1650,81 @@ export function renderStorageMigrationMaintenanceSection(
       cls: "pf-upgrade-rollback-hint",
       text: t("upgrade_maint_rollback_hint"),
     });
+    const rbStatusSlot = section.createDiv({
+      cls: "pf-upgrade-rollback-status pf-is-hidden",
+      attr: { role: "alert", "data-pf-testid": "vault-upgrade-rollback-error" },
+    });
     const rbBtn = rbRow.createEl("button", {
       cls: "pf-action-btn",
       type: "button",
       text: t("upgrade_maint_rollback_btn"),
       attr: { "data-pf-testid": "vault-upgrade-rollback-btn" },
     });
+    const runRollback = () => {
+      void (async () => {
+        rbBtn.disabled = true;
+        rbStatusSlot.empty();
+        rbStatusSlot.classList.add("pf-is-hidden");
+        try {
+          const res = await client.vaultUpgradeRollback();
+          if (res.rolled_back) {
+            new Notice(t("upgrade_maint_rollback_done"));
+            onUpdated();
+          } else {
+            const isZhRb = getActiveLang(app) === "zh";
+            const detail =
+              res.reason === "unsupported_hybrid_layout_snapshot"
+                ? isZhRb
+                  ? "此快照不支持自动回滚，当前文献库未被修改。"
+                  : "This snapshot does not support automatic rollback. Your library was not modified."
+                : (res.reason ?? t("upgrade_maint_rollback_missing"));
+            const msg =
+              res.reason === "unsupported_hybrid_layout_snapshot"
+                ? detail
+                : t("upgrade_maint_rollback_unable").replace(
+                    "{detail}",
+                    detail
+                  );
+            new Notice(msg, 8000);
+            rbStatusSlot.classList.remove("pf-is-hidden");
+            rbStatusSlot.createSpan({
+              cls: "pf-upgrade-error-msg",
+              text: msg,
+            });
+            if (res.reason !== "unsupported_hybrid_layout_snapshot") {
+              const retryRbBtn = rbStatusSlot.createEl("button", {
+                cls: "pf-action-btn",
+                type: "button",
+                text: isZhRb ? "重试回滚" : "Retry rollback",
+                attr: { "data-pf-testid": "vault-upgrade-rollback-retry-btn" },
+              });
+              retryRbBtn.addEventListener("click", () => runRollback());
+            }
+            rbBtn.disabled = false;
+          }
+        } catch (err: unknown) {
+          const isZhRb = getActiveLang(app) === "zh";
+          const msg = t("upgrade_maint_rollback_failed").replace(
+            "{detail}",
+            formatHumanError(err)
+          );
+          new Notice(msg, 8000);
+          rbStatusSlot.classList.remove("pf-is-hidden");
+          rbStatusSlot.createSpan({
+            cls: "pf-upgrade-error-msg",
+            text: msg,
+          });
+          const retryRbBtn = rbStatusSlot.createEl("button", {
+            cls: "pf-action-btn",
+            type: "button",
+            text: isZhRb ? "重试回滚" : "Retry rollback",
+            attr: { "data-pf-testid": "vault-upgrade-rollback-retry-btn" },
+          });
+          retryRbBtn.addEventListener("click", () => runRollback());
+          rbBtn.disabled = false;
+        }
+      })();
+    };
     rbBtn.addEventListener("click", () => {
       new PaperForgeConfirmModal(
         app,
@@ -1653,45 +1734,7 @@ export function renderStorageMigrationMaintenanceSection(
           confirmLabel: t("upgrade_maint_rollback_confirm"),
           cancelLabel: t("maintenance_confirm_cancel"),
         },
-        () => {
-          void (async () => {
-            rbBtn.disabled = true;
-            try {
-              const res = await client.vaultUpgradeRollback();
-              if (res.rolled_back) {
-                new Notice(t("upgrade_maint_rollback_done"));
-                onUpdated();
-              } else {
-                const isZhRb = getActiveLang(app) === "zh";
-                const detail =
-                  res.reason === "unsupported_hybrid_layout_snapshot"
-                    ? isZhRb
-                      ? "此快照不支持自动回滚，当前文献库未被修改。"
-                      : "This snapshot does not support automatic rollback. Your library was not modified."
-                    : (res.reason ?? t("upgrade_maint_rollback_missing"));
-                new Notice(
-                  res.reason === "unsupported_hybrid_layout_snapshot"
-                    ? detail
-                    : t("upgrade_maint_rollback_unable").replace(
-                        "{detail}",
-                        detail
-                      ),
-                  8000
-                );
-                rbBtn.disabled = false;
-              }
-            } catch (err: unknown) {
-              new Notice(
-                t("upgrade_maint_rollback_failed").replace(
-                  "{detail}",
-                  formatHumanError(err)
-                ),
-                8000
-              );
-              rbBtn.disabled = false;
-            }
-          })();
-        }
+        runRollback
       ).open();
     });
   }

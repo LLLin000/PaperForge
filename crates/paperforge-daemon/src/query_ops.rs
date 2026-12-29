@@ -2043,18 +2043,23 @@ pub fn try_handle_retrieve_cli(
         }
     }
 
+    let slot_seq = daemon.begin_retrieve_slot(vault);
+    let is_cancelled = || !daemon.is_retrieve_current(vault, slot_seq);
+
     let fallback_bm25 = |vault: &Path,
                          query: &str,
                          limit: i64,
                          offset: i64,
                          paper_key: Option<&str>,
                          domain: Option<&str>,
-                         org_folder: Option<&str>|
+                         org_folder: Option<&str>,
+                         ev_type: Option<&str>,
+                         degraded_reason: Option<&str>|
      -> Option<(i32, String, String)> {
         let lim = limit.max(1) as usize;
         let off = offset.max(0) as usize;
-        let fetch_limit = lim.saturating_add(off).min(50);
-        match crate::board_ops::try_retrieve_bm25_native(
+        let fetch_limit = lim.saturating_add(off).min(500);
+        match crate::board_ops::try_retrieve_bm25_native_with_filter(
             vault,
             query,
             fetch_limit,
@@ -2062,6 +2067,8 @@ pub fn try_handle_retrieve_cli(
             domain,
             org_folder,
             true,
+            ev_type,
+            degraded_reason,
         ) {
             Some(Ok(mut data)) => {
                 if let Some(arr) = data.get_mut("matches").and_then(Value::as_array_mut) {
@@ -2071,6 +2078,7 @@ pub fn try_handle_retrieve_cli(
                         *arr = sliced;
                         if let Some(obj) = data.as_object_mut() {
                             obj.insert("count".into(), json!(count));
+                            obj.insert("has_more".into(), json!(count == lim));
                         }
                     }
                 }
@@ -2085,24 +2093,37 @@ pub fn try_handle_retrieve_cli(
         }
     };
 
-    // When `deep=true`, route to FTS5 BM25 deep fulltext search as advertised.
-    if deep {
-        if let Some(bm25_res) = fallback_bm25(
-            vault,
-            &query,
-            limit,
-            offset,
-            paper_key.as_deref(),
-            domain.as_deref(),
-            org_folder.as_deref(),
-        ) {
-            return Some(bm25_res);
-        }
+    if is_cancelled() {
+        let err = pf_err(
+            "retrieve",
+            "RETRIEVE_CANCELLED",
+            "Retrieval superseded by a newer query.",
+            json!({ "cancelled": true }),
+            &[],
+        );
+        return Some((1, format!("{err}\n"), String::new()));
     }
 
     // Check bridge availability without spawning any process.
+    // For cloud OpenAI-compatible embeddings, only the binary is required (no local model weights).
+    let cloud_cfg = crate::embed_bridge::resolve_vault_embed_runtime_config(vault);
     let status = daemon.embed_bridge().status(None);
-    if status["data"]["available"].as_bool() != Some(true) {
+    let binary_avail = status["data"]["binary_available"]
+        .as_bool()
+        .or_else(|| status["data"]["available"].as_bool())
+        .unwrap_or(false);
+    let local_avail = status["data"]["available"].as_bool() == Some(true);
+    let bridge_ready = if cloud_cfg.is_cloud_openai {
+        binary_avail
+    } else {
+        local_avail
+    };
+    if !bridge_ready {
+        let reason = if !binary_avail {
+            "embed_binary_missing"
+        } else {
+            "embed_model_missing"
+        };
         return fallback_bm25(
             vault,
             &query,
@@ -2111,6 +2132,8 @@ pub fn try_handle_retrieve_cli(
             paper_key.as_deref(),
             domain.as_deref(),
             org_folder.as_deref(),
+            evidence_type.as_deref(),
+            Some(reason),
         );
     }
     // Strictly use dedicated embed.db when present and non-empty.
@@ -2125,6 +2148,8 @@ pub fn try_handle_retrieve_cli(
             paper_key.as_deref(),
             domain.as_deref(),
             org_folder.as_deref(),
+            evidence_type.as_deref(),
+            Some("embed_db_missing"),
         );
     }
     let db_len = fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
@@ -2137,6 +2162,8 @@ pub fn try_handle_retrieve_cli(
             paper_key.as_deref(),
             domain.as_deref(),
             org_folder.as_deref(),
+            evidence_type.as_deref(),
+            Some("embed_db_empty"),
         );
     }
 
@@ -2153,6 +2180,7 @@ pub fn try_handle_retrieve_cli(
     };
 
     let mut req = json!({
+        "vault": vault.to_string_lossy(),
         "db": db_path.to_string_lossy(),
         "query": query,
         "mode": "hybrid",
@@ -2166,12 +2194,31 @@ pub fn try_handle_retrieve_cli(
         }
     }
     if let Some(ref ev) = evidence_type {
-        if ev == "body" || ev == "object" {
-            req["kind"] = json!(ev);
+        match ev.as_str() {
+            "body" | "text" => req["kind"] = json!("body"),
+            "object" | "figure" | "figures" | "table" | "tables" => req["kind"] = json!("object"),
+            _ => {}
         }
     }
-    let resp = daemon.embed_bridge().handle_search(&req);
+    let resp = daemon
+        .embed_bridge()
+        .handle_search_cancellable(&req, Some(&is_cancelled));
     if resp.get("ok").and_then(Value::as_bool) != Some(true) {
+        let err_code = resp
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if err_code == "RETRIEVE_CANCELLED" {
+            let err = pf_err(
+                "retrieve",
+                "RETRIEVE_CANCELLED",
+                "Retrieval superseded by a newer query.",
+                json!({ "cancelled": true }),
+                &[],
+            );
+            return Some((1, format!("{err}\n"), String::new()));
+        }
         return fallback_bm25(
             vault,
             &query,
@@ -2180,6 +2227,8 @@ pub fn try_handle_retrieve_cli(
             paper_key.as_deref(),
             domain.as_deref(),
             org_folder.as_deref(),
+            evidence_type.as_deref(),
+            Some("embed_search_failed"),
         );
     }
     let inner = resp
@@ -2195,6 +2244,31 @@ pub fn try_handle_retrieve_cli(
         .cloned()
         .unwrap_or_default();
 
+    let eff_mode = inner
+        .get("mode_effective")
+        .or_else(|| inner.get("mode"))
+        .and_then(Value::as_str)
+        .unwrap_or("hybrid");
+    let embed_fallback = inner.get("fallback").and_then(Value::as_bool).unwrap_or(false)
+        || matches!(eff_mode, "bm25" | "fts_only" | "fts_fallback");
+
+    // When embed_bridge returns 0 hits, fall back cleanly to paperforge.db FTS5 (GAP-SEARCH-03).
+    if hits.is_empty() {
+        if let Some(bm25_res) = fallback_bm25(
+            vault,
+            &query,
+            limit,
+            offset,
+            paper_key.as_deref(),
+            domain.as_deref(),
+            org_folder.as_deref(),
+            evidence_type.as_deref(),
+            Some("embed_zero_hits_fts_fallback"),
+        ) {
+            return Some(bm25_res);
+        }
+    }
+
     fn hit_paper_key(h: &Value) -> &str {
         h.get("paper_id")
             .or_else(|| h.get("doc_id"))
@@ -2203,9 +2277,9 @@ pub fn try_handle_retrieve_cli(
             .unwrap_or("")
     }
 
+    let pf_db = resolve_engine_dir(vault).join("indexes").join("paperforge.db");
     if has_domain_filter {
         let dom = domain.as_deref().unwrap_or("");
-        let pf_db = resolve_engine_dir(vault).join("indexes").join("paperforge.db");
         let allowed_domain: std::collections::HashSet<String> = open_readonly_db(&pf_db)
             .map(|conn| {
                 conn.prepare(
@@ -2223,7 +2297,6 @@ pub fn try_handle_retrieve_cli(
 
     if has_org_filter {
         let of = org_folder.as_deref().unwrap_or("");
-        let pf_db = resolve_engine_dir(vault).join("indexes").join("paperforge.db");
         let allowed: std::collections::HashSet<String> = open_readonly_db(&pf_db)
             .map(|conn| {
                 let fids = crate::org_ops::resolve_matching_folder_ids(&conn, of);
@@ -2255,15 +2328,138 @@ pub fn try_handle_retrieve_cli(
         hits = hits.into_iter().skip(want_off).take(want_lim).collect();
     }
 
+    // Batch-enrich missing paper metadata (title, first_author, year, citation_key, domain) from paperforge.db.
+    if !hits.is_empty() && pf_db.is_file() {
+        let need_keys: Vec<String> = hits
+            .iter()
+            .filter_map(|h| {
+                let pk = hit_paper_key(h);
+                if pk.is_empty() {
+                    None
+                } else {
+                    Some(pk.to_string())
+                }
+            })
+            .collect::<std::collections::HashSet<_>>()
+            .into_iter()
+            .collect();
+        if !need_keys.is_empty() {
+            if let Some(conn) = open_readonly_db(&pf_db) {
+                let placeholders = vec!["?"; need_keys.len()].join(",");
+                let sql = format!(
+                    "SELECT zotero_key, COALESCE(title,''), COALESCE(first_author,''), \
+                            COALESCE(CAST(year AS TEXT),''), COALESCE(citation_key,''), COALESCE(domain,'') \
+                     FROM papers WHERE zotero_key IN ({placeholders})"
+                );
+                let params: Vec<rusqlite::types::Value> =
+                    need_keys.into_iter().map(Into::into).collect();
+                let mut meta_map: HashMap<String, (String, String, String, String, String)> =
+                    HashMap::new();
+                if let Ok(mut st) = conn.prepare(&sql) {
+                    if let Ok(rows) = st.query_map(params_from_iter(params), |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, String>(5)?,
+                        ))
+                    }) {
+                        for (zk, title, author, year, ckey, dom) in rows.flatten() {
+                            meta_map.insert(zk, (title, author, year, ckey, dom));
+                        }
+                    }
+                }
+                for h in &mut hits {
+                    let pk = hit_paper_key(h).to_string();
+                    if let (Some(obj), Some((title, author, year, ckey, dom))) =
+                        (h.as_object_mut(), meta_map.get(&pk))
+                    {
+                        obj.entry("paper_id".to_string())
+                            .or_insert_with(|| json!(pk));
+                        obj.entry("zotero_key".to_string())
+                            .or_insert_with(|| json!(pk));
+                        if obj
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .is_none_or(|s| s.is_empty())
+                            && !title.is_empty()
+                        {
+                            obj.insert("title".to_string(), json!(title));
+                        }
+                        if obj
+                            .get("first_author")
+                            .and_then(Value::as_str)
+                            .is_none_or(|s| s.is_empty())
+                            && !author.is_empty()
+                        {
+                            obj.insert("first_author".to_string(), json!(author));
+                        }
+                        if obj
+                            .get("year")
+                            .is_none_or(|v| v.is_null() || v.as_str() == Some(""))
+                            && !year.is_empty()
+                        {
+                            obj.insert(
+                                "year".to_string(),
+                                year.parse::<i64>()
+                                    .map(Value::from)
+                                    .unwrap_or_else(|_| json!(year)),
+                            );
+                        }
+                        if obj
+                            .get("citation_key")
+                            .and_then(Value::as_str)
+                            .is_none_or(|s| s.is_empty())
+                            && !ckey.is_empty()
+                        {
+                            obj.insert("citation_key".to_string(), json!(ckey));
+                        }
+                        if obj
+                            .get("domain")
+                            .and_then(Value::as_str)
+                            .is_none_or(|s| s.is_empty())
+                            && !dom.is_empty()
+                        {
+                            obj.insert("domain".to_string(), json!(dom));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let degraded_reason_opt = inner
+        .get("degraded_reason")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let mut route_expl = json!({
+        "primary_arm": if deep { "deep_search" } else { "vector_retrieve" },
+        "engine": "paperforge-embed",
+        "mode_effective": eff_mode,
+        "hybrid": !embed_fallback,
+        "degraded": embed_fallback,
+        "query_rewrite": deep,
+    });
+    if let Some(dr) = degraded_reason_opt {
+        route_expl["degraded_reason"] = json!(dr);
+    } else if embed_fallback {
+        route_expl["degraded_reason"] = json!("embed_fts_fallback");
+    }
+
     let mut data = json!({
         "query": query,
         "matches": hits,
         "count": hits.len(),
-        "route_explanation": {
-            "primary_arm": if deep { "deep_search" } else { "vector_retrieve" },
-            "engine": "paperforge-embed",
-            "hybrid": true,
-            "query_rewrite": deep,
+        "has_more": hits.len() >= want_lim,
+        "route_explanation": route_expl,
+        "runtime": {
+            "backend": "rust-native",
+            "package_version": PF_VERSION,
+            "capabilities": {
+                "crosslingual_retrieval": true,
+            },
         },
     });
     if deep {
@@ -2282,6 +2478,11 @@ pub fn try_handle_retrieve_cli(
     if let Some(ref of) = org_folder {
         if !of.is_empty() {
             data["org_folder"] = json!(of);
+        }
+    }
+    if let Some(ref ev) = evidence_type {
+        if !ev.is_empty() && ev != "all" {
+            data["evidence_type"] = json!(ev);
         }
     }
     let out = pf_ok("retrieve", data);
@@ -2601,6 +2802,9 @@ pub fn handle_zero_python_upgrade_plan(vault: &Path) -> (i32, String, String) {
         && has_legacy_dir
     {
         has_legacy_dir = legacy_dirs_found.iter().any(|p| has_legacy_engine_artifacts(p));
+        if !has_legacy_dir {
+            legacy_rel = None;
+        }
     }
 
     let has_any_legacy_v15_dir = has_legacy_dir
@@ -2680,6 +2884,15 @@ pub fn handle_zero_python_upgrade_plan(vault: &Path) -> (i32, String, String) {
     }
 
     let mut tamper_items = Vec::new();
+    if tier1_evidence.iter().any(|s| s == "paperforge.json:corrupt") {
+        tamper_items.push(json!({
+            "id": "config.corrupt_json",
+            "area": "config",
+            "title": "paperforge.json is corrupt or unreadable",
+            "detail": "Upgrade is paused to avoid overwriting existing settings. Fix or restore paperforge.json and re-check.",
+            "remediation": "Restore a valid paperforge.json backup and click re-check.",
+        }));
+    }
     let journal_path = dot_pf.join(".migration-journal.json");
     if journal_path.is_file() {
         if let Ok(raw) = fs::read_to_string(&journal_path) {
@@ -3371,6 +3584,10 @@ pub fn handle_zero_python_upgrade_apply(vault: &Path, argv: &[String]) -> (i32, 
     };
     let fast_cutover = argv.iter().any(|a| a == "--fast-cutover");
     let defer_heavy_dirs = argv.iter().any(|a| a == "--defer-heavy-dirs");
+    let quarantine_only = argv.iter().any(|a| a == "--quarantine-only");
+    let quarantine_ids_raw = parse_upgrade_flag_value(argv, "--quarantine-ids")
+        .map(ToOwned::to_owned)
+        .unwrap_or_default();
     let zotero_source_mode = parse_upgrade_flag_value(argv, "--zotero-source-mode")
         .map(str::trim)
         .filter(|s| matches!(*s, "sqlite" | "bbt"))
@@ -3404,64 +3621,178 @@ pub fn handle_zero_python_upgrade_apply(vault: &Path, argv: &[String]) -> (i32, 
         return (1, format!("{out}\n"), String::new());
     }
 
+    // Honor --quarantine-only truthfully without running a full vault migration (GAP-UPG-02).
+    if quarantine_only {
+        let ids: Vec<String> = quarantine_ids_raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+        let out = pf_ok(
+            "upgrade",
+            json!({
+                "applied": false,
+                "quarantine_only": true,
+                "quarantined_ids": ids,
+                "quarantined_count": 0,
+                "errors": [],
+                "target_version": PF_VERSION,
+            }),
+        );
+        return (0, format!("{out}\n"), String::new());
+    }
+
+    let cfg_path = vault_root.join("paperforge.json");
+    let manifest_path = dot_pf.join("vault-manifest.json");
+
+    // 0. Fail closed immediately if paperforge.json exists but is corrupt or unreadable (GAP-UPG-01).
+    let mut prior_custom_sys_dir: Option<String> = None;
+    if cfg_path.is_file() {
+        let raw_cfg = match fs::read_to_string(&cfg_path) {
+            Ok(s) => s,
+            Err(e) => {
+                let out = pf_err(
+                    "upgrade",
+                    "CONFIG_CORRUPT",
+                    &format!("Failed to read paperforge.json (upgrade aborted to protect settings): {e}"),
+                    json!({}),
+                    &[],
+                );
+                return (1, format!("{out}\n"), String::new());
+            }
+        };
+        let parsed_cfg: Value = match serde_json::from_str::<Value>(&raw_cfg) {
+            Ok(v) if v.is_object() => v,
+            Ok(_) => {
+                let out = pf_err(
+                    "upgrade",
+                    "CONFIG_CORRUPT",
+                    "paperforge.json must be a JSON object (upgrade aborted to protect settings)",
+                    json!({}),
+                    &[],
+                );
+                return (1, format!("{out}\n"), String::new());
+            }
+            Err(e) => {
+                let out = pf_err(
+                    "upgrade",
+                    "CONFIG_CORRUPT",
+                    &format!("paperforge.json is corrupt JSON (upgrade aborted to protect settings): {e}"),
+                    json!({}),
+                    &[],
+                );
+                return (1, format!("{out}\n"), String::new());
+            }
+        };
+        if let Some(obj) = parsed_cfg.as_object() {
+            let sys_d = obj
+                .get("vault_config")
+                .and_then(|v| v.get("system_dir"))
+                .and_then(Value::as_str)
+                .or_else(|| obj.get("system_dir").and_then(Value::as_str))
+                .map(str::trim)
+                .unwrap_or("");
+            if !sys_d.is_empty() && sys_d != ".paperforge" {
+                // Validate custom system_dir against traversal / absolute escape (GAP-UPG-01).
+                let rel_p = Path::new(sys_d);
+                if rel_p.is_absolute()
+                    || rel_p
+                        .components()
+                        .any(|c| !matches!(c, std::path::Component::Normal(_)))
+                {
+                    let out = pf_err(
+                        "upgrade",
+                        "UNSAFE_PATH",
+                        &format!("Refusing unsafe custom system_dir '{sys_d}'"),
+                        json!({}),
+                        &[],
+                    );
+                    return (1, format!("{out}\n"), String::new());
+                }
+                prior_custom_sys_dir = Some(sys_d.to_string());
+            }
+        }
+    }
+
     let now_secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let now_iso = crate::mcp::format_unix_iso_utc(now_secs);
 
-    // 1. Create rollback backup snapshot of paperforge.json and vault-manifest.json.
+    // 1. Fail-closed rollback backup snapshot of paperforge.json and vault-manifest.json.
     let backup_name = format!("upgrade-{now_secs}");
     let backup_dir = dot_pf.join("backups").join(&backup_name);
-    let mut backup_dir_rel = String::new();
-    let cfg_path = vault_root.join("paperforge.json");
-    let manifest_path = dot_pf.join("vault-manifest.json");
-    if fs::create_dir_all(&backup_dir).is_ok() {
-        let had_config = cfg_path.is_file();
-        let had_manifest = manifest_path.is_file();
-        if had_config {
-            if let Ok(bytes) = fs::read(&cfg_path) {
-                let _ = atomic_write_bytes(&backup_dir.join("paperforge.json"), &bytes);
-            }
-        }
-        if had_manifest {
-            if let Ok(bytes) = fs::read(&manifest_path) {
-                let _ = atomic_write_bytes(&backup_dir.join("vault-manifest.json"), &bytes);
-            }
-        }
-        let meta = json!({
-            "schema_version": 1,
-            "created_at": now_iso,
-            "had_config": had_config,
-            "had_manifest": had_manifest,
-            "paperforge_version": PF_VERSION,
-        });
-        if let Ok(bytes) = serde_json::to_vec_pretty(&meta) {
-            let _ = atomic_write_bytes(&backup_dir.join("rollback-meta.json"), &bytes);
-        }
-        backup_dir_rel = format!(".paperforge/backups/{backup_name}");
+    if let Err(e) = fs::create_dir_all(&backup_dir) {
+        let out = pf_err(
+            "upgrade",
+            "IO_ERROR",
+            &format!("Failed to create upgrade backup directory: {e}"),
+            json!({}),
+            &[],
+        );
+        return (1, format!("{out}\n"), String::new());
     }
+    let had_config = cfg_path.is_file();
+    let had_manifest = manifest_path.is_file();
+    if had_config {
+        let bytes = match fs::read(&cfg_path) {
+            Ok(b) => b,
+            Err(e) => {
+                let out = pf_err(
+                    "upgrade",
+                    "IO_ERROR",
+                    &format!("Failed to read paperforge.json for backup: {e}"),
+                    json!({}),
+                    &[],
+                );
+                return (1, format!("{out}\n"), String::new());
+            }
+        };
+        if let Err(e) = atomic_write_bytes(&backup_dir.join("paperforge.json"), &bytes) {
+            let out = pf_err(
+                "upgrade",
+                "IO_ERROR",
+                &format!("Failed to persist paperforge.json backup: {e}"),
+                json!({}),
+                &[],
+            );
+            return (1, format!("{out}\n"), String::new());
+        }
+    }
+    if had_manifest {
+        let bytes = match fs::read(&manifest_path) {
+            Ok(b) => b,
+            Err(e) => {
+                let out = pf_err(
+                    "upgrade",
+                    "IO_ERROR",
+                    &format!("Failed to read vault-manifest.json for backup: {e}"),
+                    json!({}),
+                    &[],
+                );
+                return (1, format!("{out}\n"), String::new());
+            }
+        };
+        if let Err(e) = atomic_write_bytes(&backup_dir.join("vault-manifest.json"), &bytes) {
+            let out = pf_err(
+                "upgrade",
+                "IO_ERROR",
+                &format!("Failed to persist vault-manifest.json backup: {e}"),
+                json!({}),
+                &[],
+            );
+            return (1, format!("{out}\n"), String::new());
+        }
+    }
+    let backup_dir_rel = format!(".paperforge/backups/{backup_name}");
 
     let mut errors: Vec<Value> = Vec::new();
     let mut migrated_config = false;
 
     // 2. Migrate legacy paperforge.json to canonical schema v2 if needed.
-    let mut prior_custom_sys_dir: Option<String> = None;
     if cfg_path.is_file() {
-        if let Ok(raw) = fs::read_to_string(&cfg_path) {
-            if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&raw) {
-                let sys_d = obj
-                    .get("vault_config")
-                    .and_then(|v| v.get("system_dir"))
-                    .and_then(Value::as_str)
-                    .or_else(|| obj.get("system_dir").and_then(Value::as_str))
-                    .map(str::trim)
-                    .unwrap_or("");
-                if !sys_d.is_empty() && sys_d != ".paperforge" {
-                    prior_custom_sys_dir = Some(sys_d.to_string());
-                }
-            }
-        }
         if let Err(crate::config_ops::ConfigIssue::MigrationRequired(_)) =
             load_canonical_config(&vault_root)
         {
@@ -3476,35 +3807,52 @@ pub fn handle_zero_python_upgrade_apply(vault: &Path, argv: &[String]) -> (i32, 
     }
 
     // 3. Ensure canonical system_dir = ".paperforge" and apply requested Zotero choices.
-    if cfg_path.is_file() {
-        let mut cfg_obj = fs::read_to_string(&cfg_path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-            .and_then(|v| v.as_object().cloned())
-            .unwrap_or_default();
-        cfg_obj.insert("schema_version".into(), json!(2));
-        let vc = cfg_obj
-            .entry("vault_config".to_string())
-            .or_insert_with(|| json!({}));
-        if let Some(vc_obj) = vc.as_object_mut() {
-            vc_obj.insert("system_dir".into(), json!(".paperforge"));
-        }
-        if let Some(ref mode) = zotero_source_mode {
-            cfg_obj.insert("zotero_source_mode".into(), json!(mode));
-        }
-        if let Some(ref sel) = zotero_selected_collections {
-            cfg_obj.insert("zotero_selected_collections".into(), json!(sel));
-        }
-        if let Some(ref zdir) = zotero_data_dir {
-            cfg_obj.insert("zotero_data_dir".into(), json!(zdir));
-        }
-        if let Ok(mut bytes) = serde_json::to_vec_pretty(&Value::Object(cfg_obj)) {
-            bytes.push(b'\n');
-            if let Err(e) = atomic_write_bytes(&cfg_path, &bytes) {
+    if cfg_path.is_file() && errors.is_empty() {
+        let raw_after = match fs::read_to_string(&cfg_path) {
+            Ok(s) => s,
+            Err(e) => {
                 errors.push(json!({
-                    "step": "config.write_v2",
-                    "error": format!("Failed to update paperforge.json: {e}"),
+                    "step": "config.read_v2",
+                    "error": format!("Failed to re-read paperforge.json: {e}"),
                 }));
+                String::new()
+            }
+        };
+        if !raw_after.is_empty() {
+            match serde_json::from_str::<Value>(&raw_after).ok().and_then(|v| v.as_object().cloned()) {
+                Some(mut cfg_obj) => {
+                    cfg_obj.insert("schema_version".into(), json!(2));
+                    let vc = cfg_obj
+                        .entry("vault_config".to_string())
+                        .or_insert_with(|| json!({}));
+                    if let Some(vc_obj) = vc.as_object_mut() {
+                        vc_obj.insert("system_dir".into(), json!(".paperforge"));
+                    }
+                    if let Some(ref mode) = zotero_source_mode {
+                        cfg_obj.insert("zotero_source_mode".into(), json!(mode));
+                    }
+                    if let Some(ref sel) = zotero_selected_collections {
+                        cfg_obj.insert("zotero_selected_collections".into(), json!(sel));
+                    }
+                    if let Some(ref zdir) = zotero_data_dir {
+                        cfg_obj.insert("zotero_data_dir".into(), json!(zdir));
+                    }
+                    if let Ok(mut bytes) = serde_json::to_vec_pretty(&Value::Object(cfg_obj)) {
+                        bytes.push(b'\n');
+                        if let Err(e) = atomic_write_bytes(&cfg_path, &bytes) {
+                            errors.push(json!({
+                                "step": "config.write_v2",
+                                "error": format!("Failed to update paperforge.json: {e}"),
+                            }));
+                        }
+                    }
+                }
+                None => {
+                    errors.push(json!({
+                        "step": "config.parse_v2",
+                        "error": "Refusing to overwrite non-object or corrupt paperforge.json",
+                    }));
+                }
             }
         }
     }
@@ -3521,6 +3869,7 @@ pub fn handle_zero_python_upgrade_apply(vault: &Path, argv: &[String]) -> (i32, 
         let cand = vault_root.join(custom).join("PaperForge");
         if cand.is_dir()
             && !is_symlink_or_reparse(&cand)
+            && canonical_inside_root(&cand, &vault_root).is_some()
             && !legacy_cands.contains(&cand)
             && has_legacy_engine_artifacts(&cand)
         {
@@ -3529,14 +3878,20 @@ pub fn handle_zero_python_upgrade_apply(vault: &Path, argv: &[String]) -> (i32, 
     }
 
     let mut moved_items: Vec<String> = Vec::new();
+    let mut moved_dirs_meta: Vec<Value> = Vec::new();
     let mut preserved_conflicts: Vec<String> = Vec::new();
     let mut heavy_cutover_pending = false;
 
     for lroot in &legacy_cands {
+        let lroot_rel = lroot
+            .strip_prefix(&vault_root)
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
         for sub_name in ["indexes", "exports", "backups", "cache", "logs", "state"] {
             let src = lroot.join(sub_name);
             let dst = dot_pf.join(sub_name);
-            let _ = move_legacy_engine_subdir(
+            let prev_len = moved_items.len();
+            let ok = move_legacy_engine_subdir(
                 &src,
                 &dst,
                 &dot_pf,
@@ -3544,6 +3899,17 @@ pub fn handle_zero_python_upgrade_apply(vault: &Path, argv: &[String]) -> (i32, 
                 &mut moved_items,
                 &mut preserved_conflicts,
             );
+            if !ok {
+                errors.push(json!({
+                    "step": format!("move.{sub_name}"),
+                    "error": format!("Failed to move legacy subdir '{lroot_rel}/{sub_name}' into .paperforge/{sub_name}"),
+                }));
+            } else if moved_items.len() > prev_len && !lroot_rel.is_empty() {
+                moved_dirs_meta.push(json!({
+                    "src_rel": format!("{lroot_rel}/{sub_name}"),
+                    "dst_rel": format!(".paperforge/{sub_name}"),
+                }));
+            }
         }
         if defer_heavy_dirs {
             if lroot.join("ocr").is_dir() || lroot.join("trash").is_dir() {
@@ -3553,6 +3919,7 @@ pub fn handle_zero_python_upgrade_apply(vault: &Path, argv: &[String]) -> (i32, 
             for sub_name in ["ocr", "trash"] {
                 let src = lroot.join(sub_name);
                 let dst = dot_pf.join(sub_name);
+                let prev_len = moved_items.len();
                 if !move_legacy_engine_subdir(
                     &src,
                     &dst,
@@ -3562,8 +3929,31 @@ pub fn handle_zero_python_upgrade_apply(vault: &Path, argv: &[String]) -> (i32, 
                     &mut preserved_conflicts,
                 ) {
                     heavy_cutover_pending = true;
+                } else if moved_items.len() > prev_len && !lroot_rel.is_empty() {
+                    moved_dirs_meta.push(json!({
+                        "src_rel": format!("{lroot_rel}/{sub_name}"),
+                        "dst_rel": format!(".paperforge/{sub_name}"),
+                    }));
                 }
             }
+        }
+    }
+
+    // Persist rollback-meta.json including moved_dirs for symmetric rollback (GAP-UPG-02).
+    let rollback_meta = json!({
+        "schema_version": 2,
+        "created_at": now_iso,
+        "had_config": had_config,
+        "had_manifest": had_manifest,
+        "moved_dirs": moved_dirs_meta,
+        "paperforge_version": PF_VERSION,
+    });
+    if let Ok(bytes) = serde_json::to_vec_pretty(&rollback_meta) {
+        if let Err(e) = atomic_write_bytes(&backup_dir.join("rollback-meta.json"), &bytes) {
+            errors.push(json!({
+                "step": "backup.rollback_meta",
+                "error": format!("Failed to persist rollback-meta.json: {e}"),
+            }));
         }
     }
 
@@ -3623,14 +4013,29 @@ pub fn handle_zero_python_upgrade_heal(vault: &Path, argv: &[String]) -> (i32, S
     let page_cache_audit_only = argv.iter().any(|a| a == "--page-cache-audit-only");
     let dot_pf = vault.join(".paperforge");
     let manifest_path = dot_pf.join("vault-manifest.json");
+    let mut errors: Vec<Value> = Vec::new();
     let reconciled = if page_cache_audit_only {
         false
     } else {
-        let _ = crate::ops_misc::handle_reconcile_native(vault, None, false);
-        true
+        // Actually apply repairs (apply=true) rather than dry-run (GAP-UPG-02).
+        let parsed = crate::ops_misc::handle_reconcile_native(vault, None, true);
+        let ok = parsed
+            .get("ok")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !ok {
+            let msg = parsed
+                .get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or("reconcile failed")
+                .to_string();
+            errors.push(json!({ "step": "reconcile", "error": msg }));
+        }
+        ok
     };
 
-    if manifest_path.is_file() {
+    if manifest_path.is_file() && errors.is_empty() {
         if let Ok(raw) = fs::read_to_string(&manifest_path) {
             if let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(&raw) {
                 let now_secs = std::time::SystemTime::now()
@@ -3645,24 +4050,27 @@ pub fn handle_zero_python_upgrade_heal(vault: &Path, argv: &[String]) -> (i32, S
                 );
                 if let Ok(mut bytes) = serde_json::to_vec_pretty(&Value::Object(obj)) {
                     bytes.push(b'\n');
-                    let _ = atomic_write_bytes(&manifest_path, &bytes);
+                    if let Err(e) = atomic_write_bytes(&manifest_path, &bytes) {
+                        errors.push(json!({ "step": "manifest.write", "error": e.to_string() }));
+                    }
                 }
             }
         }
     }
 
+    let healed = errors.is_empty();
     let out = pf_ok(
         "upgrade",
         json!({
-            "healed": true,
+            "healed": healed,
             "processed_workspaces": 0,
             "backfilled_ocr": 0,
             "reconciled": reconciled,
             "page_cache_audit_only": page_cache_audit_only,
-            "errors": [],
+            "errors": errors,
         }),
     );
-    (0, format!("{out}\n"), String::new())
+    (if healed { 0 } else { 1 }, format!("{out}\n"), String::new())
 }
 
 /// Native Rust `upgrade --refresh-assets --json` handler.
@@ -3683,7 +4091,8 @@ pub fn handle_zero_python_upgrade_refresh_assets(
 
 /// Native Rust `upgrade --rollback --json` handler.
 pub fn handle_zero_python_upgrade_rollback(vault: &Path) -> (i32, String, String) {
-    let dot_pf = vault.join(".paperforge");
+    let vault_root = strip_verbatim_prefix(&fs::canonicalize(vault).unwrap_or_else(|_| vault.to_path_buf()));
+    let dot_pf = vault_root.join(".paperforge");
     let backups_dir = dot_pf.join("backups");
     let mut snapshots: Vec<PathBuf> = fs::read_dir(&backups_dir)
         .ok()
@@ -3719,38 +4128,99 @@ pub fn handle_zero_python_upgrade_rollback(vault: &Path) -> (i32, String, String
         .and_then(Value::as_bool)
         .unwrap_or(true);
     let mut restored: Vec<String> = Vec::new();
+    let mut restored_dirs: Vec<String> = Vec::new();
+    let mut errors: Vec<Value> = Vec::new();
+
+    // Symmetrically restore moved directories recorded in rollback-meta.json (GAP-UPG-02).
+    if let Some(moved_arr) = meta
+        .as_ref()
+        .and_then(|m| m.get("moved_dirs"))
+        .and_then(Value::as_array)
+    {
+        for ent in moved_arr {
+            let src_rel = ent.get("src_rel").and_then(Value::as_str).unwrap_or("");
+            let dst_rel = ent.get("dst_rel").and_then(Value::as_str).unwrap_or("");
+            if src_rel.is_empty() || dst_rel.is_empty() {
+                continue;
+            }
+            let orig_src = vault_root.join(src_rel.replace('\\', "/"));
+            let cur_dst = vault_root.join(dst_rel.replace('\\', "/"));
+            if canonical_inside_root(&cur_dst, &vault_root).is_none()
+                || is_symlink_or_reparse(&cur_dst)
+                || is_symlink_or_reparse(&orig_src)
+            {
+                errors.push(json!({
+                    "step": "rollback.dir",
+                    "src_rel": src_rel,
+                    "dst_rel": dst_rel,
+                    "error": "unsafe path refused during rollback",
+                }));
+                continue;
+            }
+            if cur_dst.exists() && !orig_src.exists() {
+                if let Some(parent) = orig_src.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                match rename_with_retry(&cur_dst, &orig_src) {
+                    Ok(()) => restored_dirs.push(src_rel.to_string()),
+                    Err(e) => errors.push(json!({
+                        "step": "rollback.dir",
+                        "src_rel": src_rel,
+                        "dst_rel": dst_rel,
+                        "error": e.to_string(),
+                    })),
+                }
+            }
+        }
+    }
 
     let cfg_bak = latest.join("paperforge.json");
     if cfg_bak.is_file() {
-        if let Ok(bytes) = fs::read(&cfg_bak) {
-            if atomic_write_bytes(&vault.join("paperforge.json"), &bytes).is_ok() {
-                restored.push("paperforge.json".to_string());
-            }
+        match fs::read(&cfg_bak) {
+            Ok(bytes) => match atomic_write_bytes(&vault_root.join("paperforge.json"), &bytes) {
+                Ok(()) => restored.push("paperforge.json".to_string()),
+                Err(e) => errors.push(json!({ "step": "rollback.config", "error": e.to_string() })),
+            },
+            Err(e) => errors.push(json!({ "step": "rollback.config_read", "error": e.to_string() })),
         }
     }
     let manifest_bak = latest.join("vault-manifest.json");
     let manifest_dst = dot_pf.join("vault-manifest.json");
     if manifest_bak.is_file() {
-        if let Ok(bytes) = fs::read(&manifest_bak) {
-            if atomic_write_bytes(&manifest_dst, &bytes).is_ok() {
-                restored.push(".paperforge/vault-manifest.json".to_string());
-            }
+        match fs::read(&manifest_bak) {
+            Ok(bytes) => match atomic_write_bytes(&manifest_dst, &bytes) {
+                Ok(()) => restored.push(".paperforge/vault-manifest.json".to_string()),
+                Err(e) => errors.push(json!({ "step": "rollback.manifest", "error": e.to_string() })),
+            },
+            Err(e) => errors.push(json!({ "step": "rollback.manifest_read", "error": e.to_string() })),
         }
     } else if !had_manifest && manifest_dst.is_file() {
-        let _ = fs::remove_file(&manifest_dst);
-        restored.push("removed:.paperforge/vault-manifest.json".to_string());
+        if let Err(e) = fs::remove_file(&manifest_dst) {
+            errors.push(json!({ "step": "rollback.manifest_remove", "error": e.to_string() }));
+        } else {
+            restored.push("removed:.paperforge/vault-manifest.json".to_string());
+        }
     }
 
+    // Clear .migration-journal.json on clean rollback so no split-brain state remains.
+    let journal_path = dot_pf.join(".migration-journal.json");
+    if errors.is_empty() && journal_path.is_file() {
+        let _ = fs::remove_file(&journal_path);
+        restored.push("removed:.paperforge/.migration-journal.json".to_string());
+    }
+
+    let rolled_back = errors.is_empty();
     let out = pf_ok(
         "upgrade",
         json!({
-            "rolled_back": true,
+            "rolled_back": rolled_back,
             "restored_from": latest.file_name().and_then(|n| n.to_str()).unwrap_or(""),
             "restored_files": restored,
-            "errors": [],
+            "restored_dirs": restored_dirs,
+            "errors": errors,
         }),
     );
-    (0, format!("{out}\n"), String::new())
+    (if rolled_back { 0 } else { 1 }, format!("{out}\n"), String::new())
 }
 
 /// Unified native Rust `upgrade` CLI router (`--plan`, `--apply`, `--heal`, `--refresh-assets`, `--rollback`).
@@ -3931,9 +4401,10 @@ pub(crate) fn resolve_pdf_for_key(
 
 pub(crate) fn replay_active_annotations(ws_dir: &Path, current_sha: &str) -> Vec<Value> {
     let jsonl_path = ws_dir.join("annotations.jsonl");
-    let Ok(raw) = fs::read_to_string(jsonl_path) else {
+    let Ok(bytes) = fs::read(&jsonl_path) else {
         return Vec::new();
     };
+    let raw = String::from_utf8_lossy(&bytes);
     let mut state: HashMap<String, Value> = HashMap::new();
     for line in raw.lines() {
         let trimmed = line.trim();

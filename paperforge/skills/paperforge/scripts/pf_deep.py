@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import sys
+import tempfile
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -19,7 +20,7 @@ from typing import TypeVar
 logger = logging.getLogger(__name__)
 
 _VAULT_DEFAULTS: dict[str, str] = {
-    "system_dir": "System",
+    "system_dir": ".paperforge",
     "resources_dir": "Resources",
     "literature_dir": "Literature",
     "control_dir": "LiteratureControl",
@@ -61,6 +62,45 @@ def _is_windows_reserved_name(name: str) -> bool:
     return cleaned.split(".", 1)[0].lower() in _WIN_RESERVED_NAMES
 
 
+def _validate_zotero_key(zotero_key: str) -> str | None:
+    """Reject empty, reserved, or path-traversal zotero_key values."""
+    key = str(zotero_key or "").strip()
+    if not key or key in (".", "..") or "\x00" in key:
+        return None
+    if "/" in key or "\\" in key or ".." in key:
+        return None
+    if _is_windows_reserved_name(key):
+        return None
+    return key
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Atomically replace *path* via a same-directory temp file and os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(path.parent),
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            with contextlib.suppress(OSError):
+                os.fsync(fh.fileno())
+        os.replace(str(tmp_path), str(path))
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink()
+        raise
+
+
+def _atomic_write_text(path: Path, content: str, encoding: str = "utf-8") -> None:
+    """Atomically write UTF-8 text via a same-directory temp file and os.replace."""
+    _atomic_write_bytes(path, content.encode(encoding))
+
+
 def _safe_rglob_md(root: Path) -> list[Path]:
     """Recursively collect .md files under *root*, skipping system/asset dirs and reserved names."""
     if not root or _is_windows_reserved_name(root.name):
@@ -91,29 +131,38 @@ def _safe_rglob_md(root: Path) -> list[Path]:
 
 
 def _resolve_vault(start: Path | None = None) -> Path:
-    """Resolve vault path: PAPERFORGE_VAULT env -> nearest ancestor with paperforge.json -> start/cwd."""
+    """Resolve vault path: PAPERFORGE_VAULT env -> nearest ancestor with paperforge.json/.paperforge -> start/cwd."""
     env_vault = os.environ.get("PAPERFORGE_VAULT", "").strip()
     if env_vault:
         return Path(env_vault).expanduser().resolve()
     origin = Path(start).expanduser().resolve() if start is not None else Path.cwd().resolve()
     search = origin
-    while search != search.parent:
+    while True:
         if (search / "paperforge.json").exists():
             return search
+        if search == search.parent:
+            break
         search = search.parent
-    if (search / "paperforge.json").exists():
-        return search
+    search = origin
+    while True:
+        if (search / ".paperforge").is_dir():
+            return search
+        if search == search.parent:
+            break
+        search = search.parent
     return origin
 
 
 def _load_vault_config(vault: Path) -> dict[str, str]:
     """Load vault directory configuration from ``paperforge.json`` (stdlib-only).
 
-    Supports schema-v2 nested ``vault_config``, legacy flat keys, and
-    ``PAPERFORGE_*`` environment overrides.
+    Supports schema-v2 nested ``vault_config``, legacy flat keys, minimal v2
+    ``.paperforge`` vaults without ``paperforge.json``, and ``PAPERFORGE_*``
+    environment overrides.
     """
     vault_root = Path(vault).expanduser().resolve()
     cfg = dict(_VAULT_DEFAULTS)
+    has_explicit_system_dir = False
     pf_json = vault_root / "paperforge.json"
     if pf_json.exists():
         try:
@@ -127,12 +176,22 @@ def _load_vault_config(vault: Path) -> dict[str, str]:
                     val = nested.get(key)
                     if isinstance(val, str) and val.strip():
                         cfg[key] = val.strip()
+                        if key == "system_dir":
+                            has_explicit_system_dir = True
             for key in _VAULT_DEFAULTS:
                 val = raw.get(key)
                 if isinstance(val, str) and val.strip():
                     cfg[key] = val.strip()
-    elif (vault_root / ".paperforge").exists() and not (vault_root / "System" / "PaperForge").exists():
-        cfg["system_dir"] = ".paperforge"
+                    if key == "system_dir":
+                        has_explicit_system_dir = True
+
+    if not has_explicit_system_dir:
+        if (vault_root / ".paperforge").exists():
+            cfg["system_dir"] = ".paperforge"
+        elif (vault_root / "System" / "PaperForge").exists():
+            cfg["system_dir"] = "System"
+        else:
+            cfg["system_dir"] = ".paperforge"
 
     for key, env_name in _VAULT_ENV_OVERRIDES.items():
         env_val = os.environ.get(env_name, "").strip()
@@ -148,7 +207,7 @@ def _paperforge_paths(vault: Path) -> dict[str, Path]:
     """
     vault_root = Path(vault).expanduser().resolve()
     cfg = _load_vault_config(vault_root)
-    sys_rel = cfg.get("system_dir", "System").strip() or "System"
+    sys_rel = cfg.get("system_dir", ".paperforge").strip() or ".paperforge"
     sys_path = vault_root / sys_rel
     pf_root = sys_path if Path(sys_rel).name == ".paperforge" else sys_path / "PaperForge"
     resources = vault_root / cfg.get("resources_dir", "Resources")
@@ -1677,6 +1736,13 @@ def prepare_deep_reading(vault: Path, zotero_key: str, force: bool = False) -> d
         "chart_recommendations": [],
     }
 
+    safe_key = _validate_zotero_key(zotero_key)
+    if safe_key is None:
+        result["message"] = f"[ERROR] Invalid zotero_key {zotero_key!r}: path separators and traversal tokens are forbidden."
+        return result
+    zotero_key = safe_key
+    result["zotero_key"] = zotero_key
+
     paths = _paperforge_paths(vault)
     literature_root = paths["literature"]
     ocr_root = paths["ocr"]
@@ -1763,7 +1829,7 @@ def prepare_deep_reading(vault: Path, zotero_key: str, force: bool = False) -> d
                         continue
 
     if formal_note is None:
-        for candidate in literature_root.rglob("*.md"):
+        for candidate in _safe_rglob_md(literature_root):
             try:
                 text = candidate.read_text(encoding="utf-8")
                 if re.search(rf'^zotero_key:\s*"?{re.escape(zotero_key)}"?', text, re.MULTILINE):
@@ -1778,8 +1844,14 @@ def prepare_deep_reading(vault: Path, zotero_key: str, force: bool = False) -> d
 
     result["formal_note"] = str(formal_note)
 
-    # 4. Check OCR / fulltext availability
-    ocr_dir = ocr_root / zotero_key
+    # 4. Check OCR / fulltext availability (strictly contained under ocr_root)
+    ocr_root_resolved = ocr_root.resolve()
+    ocr_dir = (ocr_root / zotero_key).resolve()
+    try:
+        ocr_dir.relative_to(ocr_root_resolved)
+    except ValueError:
+        result["message"] = f"[ERROR] Resolved OCR directory escapes ocr_root for zotero_key={zotero_key!r}."
+        return result
     fulltext_md = ocr_dir / "fulltext.md"
     meta_path = ocr_dir / "meta.json"
 
@@ -1798,29 +1870,32 @@ def prepare_deep_reading(vault: Path, zotero_key: str, force: bool = False) -> d
 
     result["fulltext_md"] = str(fulltext_md)
 
-    # Save original note content for rollback
+    # Save original note content and JSON artifact snapshots for safe non-destructive rollback
     original_note_text = formal_note.read_text(encoding="utf-8")
+    figure_map_path = ocr_dir / "figure-map.json"
+    chart_type_map_path = ocr_dir / "chart-type-map.json"
+    original_snapshots: dict[Path, bytes | None] = {}
+    for target in (figure_map_path, chart_type_map_path):
+        original_snapshots[target] = target.read_bytes() if target.exists() else None
 
-    # Track files for rollback
+    # Track files written during this attempt for rollback
     written_paths: list[Path] = []
+    note_written = False
 
     try:
         # 6. Run figure-map
-        figure_map_path = ocr_dir / "figure-map.json"
         fulltext_text = fulltext_md.read_text(encoding="utf-8")
         figure_map = build_figure_map(fulltext_text, zotero_key=zotero_key)
         figure_map["generated_at"] = (
             __import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat()
         )
-        figure_map_path.parent.mkdir(parents=True, exist_ok=True)
-        figure_map_path.write_text(json.dumps(figure_map, ensure_ascii=False, indent=2), encoding="utf-8")
+        _atomic_write_text(figure_map_path, json.dumps(figure_map, ensure_ascii=False, indent=2))
         written_paths.append(figure_map_path)
         result["figure_map"] = str(figure_map_path)
 
         # 7. Run chart-type-scan
-        chart_type_map_path = ocr_dir / "chart-type-map.json"
         chart_type_result = build_chart_type_map(figure_map)
-        chart_type_map_path.write_text(json.dumps(chart_type_result, ensure_ascii=False, indent=2), encoding="utf-8")
+        _atomic_write_text(chart_type_map_path, json.dumps(chart_type_result, ensure_ascii=False, indent=2))
         written_paths.append(chart_type_map_path)
         result["chart_type_map"] = str(chart_type_map_path)
 
@@ -1846,7 +1921,8 @@ def prepare_deep_reading(vault: Path, zotero_key: str, force: bool = False) -> d
 
         note_text = formal_note.read_text(encoding="utf-8")
         updated = ensure_study_section(note_text, planned_figures, planned_tables)
-        formal_note.write_text(updated, encoding="utf-8")
+        _atomic_write_text(formal_note, updated)
+        note_written = True
 
         skeleton_errors = validate_callout_structure(updated, planned_figures)
         if skeleton_errors:
@@ -1868,11 +1944,19 @@ def prepare_deep_reading(vault: Path, zotero_key: str, force: bool = False) -> d
         return result
 
     except Exception as exc:
-        # Rollback: delete partial files and restore note
+        # Safe non-destructive rollback: restore pre-existing snapshots, only unlink newly created files
         for path in written_paths:
-            if path.exists():
-                path.unlink()
-        formal_note.write_text(original_note_text, encoding="utf-8")
+            prev = original_snapshots.get(path)
+            if prev is None:
+                with contextlib.suppress(OSError):
+                    if path.exists():
+                        path.unlink()
+            else:
+                with contextlib.suppress(OSError):
+                    _atomic_write_bytes(path, prev)
+        if note_written:
+            with contextlib.suppress(OSError):
+                _atomic_write_text(formal_note, original_note_text)
         result["message"] = f"[ERROR] Prepare failed for {zotero_key}: {exc}. Rolled back changes."
         return result
 
@@ -2035,18 +2119,23 @@ def main() -> int:
             )
             tables = select_entries_by_numbers(table_candidates, selected_tables) if selected_tables else []
         updated = ensure_study_section(note_text, figures, tables)
-        args.note.write_text(updated, encoding="utf-8")
+        _atomic_write_text(args.note, updated)
         return 0
 
     if args.command == "validate-selected":
         note_text = args.note.read_text(encoding="utf-8")
         fulltext = args.fulltext.read_text(encoding="utf-8")
-        figure_candidates = extract_figures_from_fulltext(fulltext)
-        table_candidates = extract_tables_from_fulltext(fulltext)
+        figure_map = None
+        figure_map_path = args.fulltext.parent / "figure-map.json"
+        if figure_map_path.exists():
+            with contextlib.suppress(json.JSONDecodeError, UnicodeDecodeError):
+                figure_map = json.loads(figure_map_path.read_text(encoding="utf-8"))
+        figure_candidates = extract_figures_from_fulltext(fulltext, figure_map)
+        table_candidates = extract_tables_from_fulltext(fulltext, figure_map)
         _rewrite_entries_for_workspace(
             figure_candidates,
             table_candidates,
-            _infer_note_key(args.note),
+            _infer_note_key(args.note, figure_map),
             args.note.parent,
         )
         selected_figures = {part.strip() for part in (args.figures or "").split(",") if part.strip()}
@@ -2073,7 +2162,7 @@ def main() -> int:
             with contextlib.suppress(json.JSONDecodeError, UnicodeDecodeError):
                 figure_map = json.loads(figure_map_path.read_text(encoding="utf-8"))
         figure_candidates = extract_figures_from_fulltext(fulltext, figure_map)
-        table_candidates = extract_tables_from_fulltext(fulltext)
+        table_candidates = extract_tables_from_fulltext(fulltext, figure_map)
         _rewrite_entries_for_workspace(
             figure_candidates,
             table_candidates,
@@ -2133,8 +2222,7 @@ def main() -> int:
         result = build_figure_map(fulltext, zotero_key=args.key)
         result["generated_at"] = __import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat()
         if args.out:
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+            _atomic_write_text(args.out, json.dumps(result, ensure_ascii=False, indent=2))
             print(f"figure-map: wrote {args.out}")
         else:
             print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -2147,8 +2235,7 @@ def main() -> int:
             return 1
         result = build_chart_type_map(figure_map)
         if args.out:
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+            _atomic_write_text(args.out, json.dumps(result, ensure_ascii=False, indent=2))
             print(f"chart-type-scan: wrote {args.out}")
         else:
             print(json.dumps(result, ensure_ascii=False, indent=2))

@@ -268,7 +268,7 @@ pub const KERNEL_ROUTES: &[KernelRoute] = &[
     KernelRoute {
         command: "skill-sync-all",
         tier: "native",
-        requires_vault: true,
+        requires_vault: false,
         description: "Sync packaged PaperForge skill files into detected agent directories.",
     },
     KernelRoute {
@@ -669,8 +669,9 @@ pub fn build_vault_runtime_state(daemon: &NativeControlDaemon, vault: Option<&Pa
 
     let jobs_payload = daemon.list_jobs(vault, false);
     let active_jobs = jobs_payload
-        .get("jobs")
+        .get("active")
         .cloned()
+        .or_else(|| jobs_payload.get("jobs").cloned())
         .or_else(|| jobs_payload.get("active_jobs").cloned())
         .unwrap_or_else(|| json!([]));
 
@@ -726,6 +727,23 @@ pub fn build_vault_runtime_state(daemon: &NativeControlDaemon, vault: Option<&Pa
     })
 }
 
+/// Compute exit code for `skill-sync-all` / `skill sync-hub` envelopes so errors are never masked as `rc=0`.
+pub fn skill_sync_exit_code(out: &Value) -> i32 {
+    if out.get("ok").and_then(Value::as_bool) == Some(false) {
+        return 1;
+    }
+    let has_errors = out
+        .get("errors")
+        .or_else(|| out.get("data").and_then(|d| d.get("errors")))
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty());
+    if has_errors {
+        1
+    } else {
+        0
+    }
+}
+
 /// Dispatch native CLI commands that do NOT require a vault (`auth`, `skill sync-hub`, `skill-sync-all`).
 pub fn try_dispatch_no_vault_native_cli(
     argv: &[String],
@@ -735,11 +753,13 @@ pub fn try_dispatch_no_vault_native_cli(
         && argv.get(1).map(|s| s.as_str()) == Some("sync-hub")
     {
         let (rc, out) = handle_skill_sync_hub();
-        return Some((rc, format!("{out}\n"), String::new()));
+        let eff_rc = if rc != 0 { rc } else { skill_sync_exit_code(&out) };
+        return Some((eff_rc, format!("{out}\n"), String::new()));
     }
     if argv.first().map(|s| s.as_str()) == Some("skill-sync-all") {
         let out = handle_skill_sync_all();
-        return Some((0, format!("{out}\n"), String::new()));
+        let rc = skill_sync_exit_code(&out);
+        return Some((rc, format!("{out}\n"), String::new()));
     }
     try_handle_auth_cli(Path::new(""), argv, stdin_text)
 }
@@ -830,12 +850,14 @@ pub fn try_dispatch_native_cli(
         && argv.get(1).map(|s| s.as_str()) == Some("sync-hub")
     {
         let (rc, out) = handle_skill_sync_hub();
-        return Some((rc, format!("{out}\n"), String::new()));
+        let eff_rc = if rc != 0 { rc } else { skill_sync_exit_code(&out) };
+        return Some((eff_rc, format!("{out}\n"), String::new()));
     }
 
     if argv.first().map(|s| s.as_str()) == Some("skill-sync-all") {
         let out = handle_skill_sync_all();
-        return Some((0, format!("{out}\n"), String::new()));
+        let rc = skill_sync_exit_code(&out);
+        return Some((rc, format!("{out}\n"), String::new()));
     }
 
     if let Some(cmd @ ("mcp-config" | "mcp-install" | "mcp-check" | "agent-onboarding")) =
@@ -999,7 +1021,20 @@ pub fn try_dispatch_native_cli(
         return Some(res);
     }
 
-    if let Some(res) = try_handle_upgrade_cli(vault, argv) {
+    if argv.first().map(|s| s.as_str()) == Some("upgrade") {
+        let is_apply = argv.iter().any(|a| a == "--apply");
+        let is_rollback = argv.iter().any(|a| a == "--rollback");
+        let _barrier = if is_apply {
+            Some(daemon.acquire_exclusive_barrier_guard(vault, "upgrade_apply"))
+        } else if is_rollback {
+            Some(daemon.acquire_exclusive_barrier_guard(vault, "upgrade_rollback"))
+        } else {
+            None
+        };
+        if let Some(res) = try_handle_upgrade_cli(vault, argv) {
+            return Some(res);
+        }
+    } else if let Some(res) = try_handle_upgrade_cli(vault, argv) {
         return Some(res);
     }
 
@@ -1207,5 +1242,24 @@ mod tests {
         assert_eq!(parsed2["data"]["platform"], "cursor");
 
         let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn skill_sync_exit_code_and_route_metadata() {
+        let route = KERNEL_ROUTES
+            .iter()
+            .find(|r| r.command == "skill-sync-all")
+            .expect("skill-sync-all route registered");
+        assert!(!route.requires_vault);
+        assert_eq!(skill_sync_exit_code(&json!({ "ok": true, "errors": [] })), 0);
+        assert_eq!(
+            skill_sync_exit_code(&json!({ "ok": true, "errors": ["perm denied"] })),
+            1
+        );
+        assert_eq!(
+            skill_sync_exit_code(&json!({ "ok": true, "data": { "errors": ["boom"] } })),
+            1
+        );
+        assert_eq!(skill_sync_exit_code(&json!({ "ok": false })), 1);
     }
 }

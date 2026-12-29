@@ -896,6 +896,27 @@ export function nativeDaemonVersionFile(
   );
 }
 
+export function envWithProxyOverride(
+  env: Record<string, string | undefined> = process.env,
+  proxyUrl?: string | null
+): Record<string, string | undefined> {
+  const trimmed = typeof proxyUrl === "string" ? proxyUrl.trim() : "";
+  if (!trimmed) return env;
+  return {
+    ...env,
+    PAPERFORGE_PROXY: trimmed,
+    HTTPS_PROXY: trimmed,
+    HTTP_PROXY: trimmed,
+  };
+}
+
+let _lastNativeDaemonError: string | null = null;
+
+/** Return the most recent actionable diagnostic from `ensureNativeDaemonDownloaded`. */
+export function getLastNativeDaemonError(): string | null {
+  return _lastNativeDaemonError;
+}
+
 /**
  * Quietly download, SHA-256 verify, and (when checkVersionUpdate=true) hot-align
  * the prebuilt native `paperforge-daemon` binary against plugin `version` AND
@@ -911,9 +932,12 @@ export async function ensureNativeDaemonDownloaded(
     arch?: string;
     checkVersionUpdate?: boolean;
     useRemoteTtl?: boolean;
+    proxyUrl?: string;
     onBeforeReplace?: () => void | Promise<void>;
     onReplace?: (swapFn: () => Promise<void> | void) => Promise<void>;
     onQuarantineSuspected?: (binDir: string) => void;
+    onDiagnostic?: (message: string) => void;
+    logger?: (level: "info" | "warn" | "error", message: string) => void;
     fetchBuffer?: (url: string) => Promise<Buffer>;
   } = {}
 ): Promise<string | null> {
@@ -925,12 +949,28 @@ export async function ensureNativeDaemonDownloaded(
   const verFile = path.join(binDir, ".daemon-version");
   const metaFile = nativeDaemonMetaFile(home, plat);
   const wantTag = normalizeDaemonTag(version);
+  const httpEnv = envWithProxyOverride(process.env, opts.proxyUrl);
+  const recordDiagnostic = (msg: string) => {
+    _lastNativeDaemonError = msg;
+    try {
+      opts.onDiagnostic?.(msg);
+    } catch {
+      // Isolate callback errors
+    }
+    try {
+      opts.logger?.("warn", msg);
+    } catch {
+      // Isolate logger errors
+    }
+  };
+  _lastNativeDaemonError = null;
   const checksumFetcher =
     opts.fetchBuffer ??
-    ((u: string) => httpsGetBuffer(u, 5, 10000, MAX_CHECKSUMS_BYTES));
+    ((u: string) => httpsGetBuffer(u, 5, 10000, MAX_CHECKSUMS_BYTES, httpEnv));
   const binaryFetcher =
     opts.fetchBuffer ??
-    ((u: string) => httpsGetBuffer(u, 5, 25000, MAX_DAEMON_BINARY_BYTES));
+    ((u: string) =>
+      httpsGetBuffer(u, 5, 25000, MAX_DAEMON_BINARY_BYTES, httpEnv));
 
   const meta = readNativeDaemonMeta(home, plat);
   const metaPathValid = Boolean(
@@ -1026,7 +1066,12 @@ export async function ensureNativeDaemonDownloaded(
 
   const assetName = nativeDaemonAssetName(plat, arch);
   const tag = wantTag;
-  if (!assetName || !tag) return existingCorrupted ? null : existingPath;
+  if (!assetName || !tag) {
+    recordDiagnostic(
+      `Unsupported target (${plat}-${arch}) or missing version tag for paperforge-daemon`
+    );
+    return existingCorrupted ? null : existingPath;
+  }
 
   const baseRelease = `https://github.com/${PAPERFORGE_GITHUB_REPO}/releases/download/${tag}`;
   const cnMirrors = [
@@ -1046,7 +1091,16 @@ export async function ensureNativeDaemonDownloaded(
       checksumBuf.toString("utf-8"),
       assetName
     );
-  } catch {
+    if (!expectedSha) {
+      recordDiagnostic(
+        `paperforge-daemon: ${assetName} missing from ${tag} checksums.txt`
+      );
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    recordDiagnostic(
+      `paperforge-daemon: checksum fetch failed for ${tag}: ${msg}`
+    );
     expectedSha = null;
   }
   if (!expectedSha) {
@@ -1095,7 +1149,12 @@ export async function ensureNativeDaemonDownloaded(
         .update(binBuf)
         .digest("hex")
         .toLowerCase();
-      if (actualSha !== expectedSha) continue;
+      if (actualSha !== expectedSha) {
+        recordDiagnostic(
+          `paperforge-daemon: SHA-256 mismatch from ${base} (expected ${expectedSha.slice(0, 12)}, got ${actualSha.slice(0, 12)})`
+        );
+        continue;
+      }
 
       fs.mkdirSync(binDir, { recursive: true });
       // Write to a content-addressed versioned filename so Windows NEVER fails
@@ -1104,6 +1163,7 @@ export async function ensureNativeDaemonDownloaded(
       tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
       fs.writeFileSync(tmpPath, binBuf, { mode: 0o755 });
       ensureExecutableMode(tmpPath, plat);
+      const replacingActiveBinary = existingPath !== null;
       const repairingSamePath =
         existingPath !== null &&
         path.resolve(existingPath) === path.resolve(targetPath);
@@ -1142,7 +1202,7 @@ export async function ensureNativeDaemonDownloaded(
         }
       };
 
-      if (repairingSamePath && opts.onReplace) {
+      if (replacingActiveBinary && opts.onReplace) {
         await opts.onReplace(promoteBinary);
       } else {
         if (repairingSamePath && opts.onBeforeReplace) {
@@ -1153,20 +1213,23 @@ export async function ensureNativeDaemonDownloaded(
           }
         }
         promoteBinary();
-      }
-
-      if (existingPath && !repairingSamePath && opts.onBeforeReplace) {
-        try {
-          await opts.onBeforeReplace();
-        } catch {
-          // Best-effort old daemon shutdown after atomic pointer flip
+        if (existingPath && !repairingSamePath && opts.onBeforeReplace) {
+          try {
+            await opts.onBeforeReplace();
+          } catch {
+            // Best-effort old daemon shutdown after atomic pointer flip
+          }
         }
       }
+      _lastNativeDaemonError = null;
       syncStableDaemonEntry(targetPath, home, plat);
       pruneObsoleteDaemonBinaries(binDir, targetPath);
       return targetPath;
-    } catch {
-      // Try next mirror or fail closed if corrupted
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      recordDiagnostic(
+        `paperforge-daemon: download failed from ${base}: ${msg}`
+      );
     } finally {
       unlinkQuiet(tmpPath);
       unlinkQuiet(metaTmp);

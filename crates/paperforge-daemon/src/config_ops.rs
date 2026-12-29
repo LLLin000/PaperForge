@@ -379,6 +379,18 @@ pub const FIELD_SPECS: &[FieldSpec] = &[
         vault_relative: false,
     },
     FieldSpec {
+        key: "mineru_api_url",
+        nested_vault_config: false,
+        value_type: "string",
+        default_str: "",
+        default_bool: None,
+        env_var: Some("MINERU_API_URL"),
+        choices: &[],
+        writable: true,
+        allow_empty: true,
+        vault_relative: false,
+    },
+    FieldSpec {
         key: "trans_default_view",
         nested_vault_config: false,
         value_type: "enum",
@@ -755,7 +767,11 @@ pub fn validate_scalar(spec: &FieldSpec, val: &Value) -> Result<Value, String> {
             if s.trim().is_empty() && !spec.allow_empty {
                 return Err("must not be empty".into());
             }
-            if matches!(spec.key, "paddleocr_job_url" | "trans_base_url") && !s.trim().is_empty() {
+            if matches!(
+                spec.key,
+                "paddleocr_job_url" | "trans_base_url" | "mineru_api_url"
+            ) && !s.trim().is_empty()
+            {
                 validate_http_url(s, spec.key)?;
             } else if spec.key == "vector_db_api_base" && !s.trim().is_empty() {
                 validate_vector_api_base(s, spec.key)?;
@@ -2147,6 +2163,7 @@ mod tests {
         let expectations: &[(&str, &str, &str, &str)] = &[
             ("ocr_provider", "enum", "paddleocr", "PAPERFORGE_OCR_PROVIDER"),
             ("mineru_ocr_mode", "enum", "auto", "MINERU_OCR_MODE"),
+            ("mineru_api_url", "string", "", "MINERU_API_URL"),
             ("trans_default_view", "enum", "original", "PAPERFORGE_TRANS_DEFAULT_VIEW"),
             ("trans_target_lang", "string", "zh", "PAPERFORGE_TRANS_TARGET_LANG"),
             ("trans_provider", "enum", "deepseek", "PAPERFORGE_TRANS_PROVIDER"),
@@ -2171,6 +2188,7 @@ mod tests {
         for (key, val) in [
             ("ocr_provider", "mineru"),
             ("mineru_ocr_mode", "ocr"),
+            ("mineru_api_url", "https://mineru.net/api/v4/extract/task"),
             ("trans_default_view", "bilingual"),
             ("trans_target_lang", "en"),
             ("trans_provider", "siliconflow"),
@@ -2194,6 +2212,7 @@ mod tests {
         for (key, bad) in [
             ("ocr_provider", "tesseract"),
             ("mineru_ocr_mode", "hybrid"),
+            ("mineru_api_url", "ftp://not-http.example/mineru"),
             ("trans_default_view", "split_invalid"),
             ("trans_provider", "unknown_llm"),
             ("trans_font_preset", "comic_sans"),

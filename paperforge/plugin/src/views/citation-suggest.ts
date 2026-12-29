@@ -16,6 +16,10 @@ export const CITATION_LOADING_KEY = "__paperforge_loading__";
  * an honest hint rather than a silent vanishing popup. */
 export const CITATION_ERROR_KEY = "__paperforge_error__";
 
+/** Sentinel row shown when the vault is empty or no paper matches the query,
+ * so the popup never silently vanishes (CITE-006). */
+export const CITATION_EMPTY_KEY = "__paperforge_empty__";
+
 const CJK_CHAR_RE = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/;
 
 function appendHighlightedCitationText(
@@ -89,8 +93,47 @@ export function citationErrorRow(app?: obsidian.App): BasePaperRowDto {
   return {
     zotero_key: CITATION_ERROR_KEY,
     title: isZh
-      ? "文献库尚未就绪，请检查后台服务或稍后重试"
-      : "Library unavailable — check background service and retry",
+      ? "文献库尚未就绪，点击或回车重试"
+      : "Library unavailable — click or press Enter to retry",
+    first_author: "",
+    year: "",
+    journal: "",
+    impact_factor: "",
+    domain: "",
+    has_pdf: false,
+    do_ocr: false,
+    analyze: false,
+    ocr_status: "",
+    deep_reading_status: "",
+    main_note_path: "",
+    user_ann_count: 0,
+    agent_ann_count: 0,
+    memory_facet_count: 0,
+    memory_updated_at: "",
+    needs_diagnostic: false,
+  };
+}
+
+export function citationEmptyRow(
+  query: string,
+  emptyVault: boolean,
+  app?: obsidian.App
+): BasePaperRowDto {
+  const isZh = getActiveLang(app) === "zh";
+  const label = emptyVault
+    ? isZh
+      ? "文献库为空，请先同步 Zotero 或导入文献"
+      : "Library is empty — sync Zotero or import papers first"
+    : query
+      ? isZh
+        ? `未找到匹配「${query}」的文献`
+        : `No matching papers for "${query}"`
+      : isZh
+        ? "未找到可引用的文献"
+        : "No matching papers";
+  return {
+    zotero_key: CITATION_EMPTY_KEY,
+    title: label,
     first_author: "",
     year: "",
     journal: "",
@@ -295,6 +338,9 @@ export class PaperForgeCitationSuggest extends BaseEditorSuggest<BasePaperRowDto
         selfReg.call(this, document, "compositionend", () => {
           this._composing = false;
         });
+        selfReg.call(this, document, "compositioncancel", () => {
+          this._composing = false;
+        });
       } else if (typeof hostReg === "function") {
         hostReg.call(plugin, document, "compositionstart", () => {
           this._composing = true;
@@ -302,7 +348,34 @@ export class PaperForgeCitationSuggest extends BaseEditorSuggest<BasePaperRowDto
         hostReg.call(plugin, document, "compositionend", () => {
           this._composing = false;
         });
+        hostReg.call(plugin, document, "compositioncancel", () => {
+          this._composing = false;
+        });
       }
+    }
+  }
+
+  private _retriggerIfOpen(): void {
+    const ctx = this.context;
+    if (!ctx) return;
+    try {
+      const anyThis = this as unknown as {
+        trigger?: (
+          editor: obsidian.Editor,
+          file: obsidian.TFile | null,
+          cursor: obsidian.EditorPosition
+        ) => void;
+        updateSuggestions?: () => void;
+      };
+      if (typeof anyThis.updateSuggestions === "function") {
+        anyThis.updateSuggestions();
+        return;
+      }
+      if (typeof anyThis.trigger === "function" && ctx.editor) {
+        anyThis.trigger(ctx.editor, ctx.file ?? null, ctx.end);
+      }
+    } catch {
+      // Ignore editor teardown races
     }
   }
 
@@ -339,6 +412,8 @@ export class PaperForgeCitationSuggest extends BaseEditorSuggest<BasePaperRowDto
    * First-use path: await the snapshot refresh, but never hang the chooser
    * on a cold daemon. Returns `"loading"` while still initializing, `"error"`
    * when daemon refresh fails with no cached snapshot, or the loaded rows.
+   * When returning `"loading"`, attaches a follow-up trigger so the chooser
+   * refreshes automatically instead of freezing on `Loading…`.
    */
   private async _awaitFirstRows(): Promise<
     BasePaperRowDto[] | "loading" | "error"
@@ -362,8 +437,11 @@ export class PaperForgeCitationSuggest extends BaseEditorSuggest<BasePaperRowDto
     const timeout = deferred<"loading">();
     timer = setTimeout(() => timeout.resolve("loading"), 500);
     const raced = await Promise.race([refreshed, timeout.promise]);
-    clearTimeout(timer);
+    if (timer !== undefined) clearTimeout(timer);
     if (raced !== "loading") return raced;
+    void refreshed.then(() => {
+      this._retriggerIfOpen();
+    });
     // Timed out: a loaded-but-empty snapshot is a genuine empty result;
     // no snapshot at all means still initializing.
     return this._snapshot() ? this._rows() : "loading";
@@ -383,6 +461,9 @@ export class PaperForgeCitationSuggest extends BaseEditorSuggest<BasePaperRowDto
     const q = this._lastQuery.toLowerCase();
 
     if (!q) {
+      if (rows.length === 0) {
+        return [citationEmptyRow("", true, this.app)];
+      }
       return [...rows]
         .sort((a, b) => {
           const yr =
@@ -393,27 +474,55 @@ export class PaperForgeCitationSuggest extends BaseEditorSuggest<BasePaperRowDto
         .slice(0, 15);
     }
 
+    if (rows.length === 0) {
+      return [citationEmptyRow(this._lastQuery, true, this.app)];
+    }
+
+    const tokens = q.split(/\s+/).filter(Boolean);
     const scored: { row: BasePaperRowDto; score: number }[] = [];
     for (const row of rows) {
       const keys = [row.citation_key || "", row.zotero_key || ""].map((k) =>
         k.toLowerCase()
       );
       let score = 0;
-      if (keys.some((k) => k === q)) score = 100;
-      else if (keys.some((k) => k.startsWith(q))) score = 90;
-      else if (keys.some((k) => k.includes(q))) score = 70;
-      else {
+      if (keys.some((k) => k === q)) {
+        score = 100;
+      } else if (keys.some((k) => k.startsWith(q))) {
+        score = 90;
+      } else if (keys.some((k) => k.includes(q))) {
+        score = 70;
+      } else {
         const fields: [string, number][] = [
+          [row.citation_key || "", 68],
+          [row.zotero_key || "", 65],
           [row.title || "", 60],
           [row.first_author || "", 55],
           [row.year || "", 50],
           [row.journal || "", 45],
         ];
-        for (const [value, weight] of fields) {
-          if (value.toLowerCase().includes(q)) score = Math.max(score, weight);
+        let allMatched = true;
+        let tokSum = 0;
+        for (const tok of tokens) {
+          let bestTok = 0;
+          for (const [value, weight] of fields) {
+            if (value.toLowerCase().includes(tok)) {
+              bestTok = Math.max(bestTok, weight);
+            }
+          }
+          if (bestTok === 0) {
+            allMatched = false;
+            break;
+          }
+          tokSum += bestTok;
+        }
+        if (allMatched) {
+          score = Math.round(tokSum / Math.max(1, tokens.length));
         }
       }
       if (score > 0) scored.push({ row, score });
+    }
+    if (scored.length === 0) {
+      return [citationEmptyRow(this._lastQuery, false, this.app)];
     }
     return scored
       .sort((a, b) => {
@@ -432,11 +541,23 @@ export class PaperForgeCitationSuggest extends BaseEditorSuggest<BasePaperRowDto
     el.classList.add("pf-cite-suggest-item");
     if (row.zotero_key === CITATION_LOADING_KEY) {
       el.classList.add("pf-cite-suggest-loading");
+      el.setAttribute("role", "status");
       el.textContent = row.title || t("ev_loading_more") || "Loading…";
       return;
     }
     if (row.zotero_key === CITATION_ERROR_KEY) {
       el.classList.add("pf-cite-suggest-loading", "pf-cite-suggest-error");
+      el.setAttribute("role", "alert");
+      el.textContent = row.title;
+      el.addEventListener("click", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        this.selectSuggestion(row, ev);
+      });
+      return;
+    }
+    if (row.zotero_key === CITATION_EMPTY_KEY) {
+      el.classList.add("pf-cite-suggest-loading", "pf-cite-suggest-empty");
       el.setAttribute("role", "status");
       el.textContent = row.title;
       return;
@@ -476,11 +597,21 @@ export class PaperForgeCitationSuggest extends BaseEditorSuggest<BasePaperRowDto
     _evt?: MouseEvent | KeyboardEvent
   ): void {
     const ctx = this.context;
+    if (row.zotero_key === CITATION_ERROR_KEY) {
+      if (typeof this.plugin.refreshBaseSnapshot === "function") {
+        void Promise.resolve(this.plugin.refreshBaseSnapshot())
+          .catch(() => undefined)
+          .finally(() => {
+            this._retriggerIfOpen();
+          });
+      }
+      return;
+    }
     this.close();
     if (
       !ctx ||
       row.zotero_key === CITATION_LOADING_KEY ||
-      row.zotero_key === CITATION_ERROR_KEY
+      row.zotero_key === CITATION_EMPTY_KEY
     ) {
       return;
     }
