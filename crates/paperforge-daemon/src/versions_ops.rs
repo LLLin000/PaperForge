@@ -9,8 +9,8 @@
 //!   symlink escape outside `<ocr_dir>/<K>`.
 
 use crate::config_ops::{load_canonical_config, pf_err, pf_ok, resolve_vault_paths};
-use crate::mcp::format_unix_iso_utc;
-use crate::platform::atomic_write_bytes;
+use crate::mcp::{bump_vault_state_seq, format_unix_iso_utc};
+use crate::platform::{acquire_advisory_lock, atomic_write_bytes};
 use crate::query_ops::resolve_engine_dir;
 use serde_json::{json, Map, Value};
 use std::fs;
@@ -278,24 +278,62 @@ fn entry_paths(paper_root: &Path, label: &str) -> Option<Value> {
     }))
 }
 
+fn read_meta_provenance_label(paper_root: &Path) -> Option<String> {
+    let meta_path = paper_root.join("meta.json");
+    if !meta_path.is_file() || !contained(paper_root, &meta_path) {
+        return None;
+    }
+    let raw = fs::read_to_string(&meta_path).ok()?;
+    let val = serde_json::from_str::<Value>(&raw).ok()?;
+    let lbl = val
+        .get("restore_provenance")
+        .and_then(|rp| rp.get("label"))
+        .and_then(Value::as_str)?
+        .trim();
+    if lbl.is_empty() {
+        None
+    } else {
+        Some(lbl.to_string())
+    }
+}
+
 fn paper_info(paper_root: &Path) -> Option<Value> {
-    let manifest = read_manifest(paper_root)?;
-    let versions_arr = manifest.get("versions")?.as_array()?;
-    let versions = with_paths(paper_root, versions_arr);
+    let manifest_opt = read_manifest(paper_root);
+    let versions: Vec<Value> = if let Some(ref manifest) = manifest_opt {
+        manifest
+            .get("versions")
+            .and_then(Value::as_array)
+            .map(|arr| with_paths(paper_root, arr))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let backups = list_backups(paper_root);
+    if manifest_opt.is_none() && backups.is_empty() {
+        return None;
+    }
     let mut total_size: u64 = 0;
     for entry in &versions {
         if let Some(p) = entry.get("source_path").and_then(Value::as_str) {
             total_size += fs::metadata(p).map(|m| m.len()).unwrap_or(0);
         }
     }
+    for entry in &backups {
+        total_size += entry
+            .get("fulltext_size")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+    }
     let key = paper_root.file_name()?.to_string_lossy().into_owned();
     let title = key.replace('_', " ");
-    let current_label = manifest
-        .get("current")
+    let manifest_current = manifest_opt
+        .as_ref()
+        .and_then(|m| m.get("current"))
         .and_then(|c| c.get("label"))
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    let current_label = read_meta_provenance_label(paper_root).unwrap_or(manifest_current);
     let current_path =
         safe_artifact_path(paper_root, &paper_root.join("render").join("fulltext.md"))
             .unwrap_or_default();
@@ -303,6 +341,8 @@ fn paper_info(paper_root: &Path) -> Option<Value> {
         "key": key,
         "title": title,
         "versions": versions,
+        "backups_count": backups.len(),
+        "has_legacy_backups_only": manifest_opt.is_none() && !backups.is_empty(),
         "current_label": current_label,
         "current_path": current_path,
         "total_size": total_size,
@@ -446,27 +486,35 @@ pub fn try_handle_versions_cli(vault: &Path, argv: &[String]) -> Option<(i32, St
                 safe_artifact_path(&root, &root.join("render").join("fulltext.md"))
                     .unwrap_or_default();
             match read_manifest(&root) {
-                None => Some(emit_ok(
-                    json!({
-                        "intent": "versions-show",
-                        "key": key,
-                        "versions": [],
-                        "current_label": "",
-                        "current_path": current_path,
-                    }),
-                    json_out,
-                )),
+                None => {
+                    let current_label = read_meta_provenance_label(&root).unwrap_or_default();
+                    Some(emit_ok(
+                        json!({
+                            "intent": "versions-show",
+                            "key": key,
+                            "versions": [],
+                            "current_label": current_label,
+                            "current_path": current_path,
+                            "restored_pinned": !current_label.is_empty(),
+                        }),
+                        json_out,
+                    ))
+                }
                 Some(manifest) => {
                     let versions_arr = manifest
                         .get("versions")
                         .and_then(Value::as_array)
                         .map(|v| v.as_slice())
                         .unwrap_or(&[]);
-                    let current_label = manifest
+                    let manifest_label = manifest
                         .get("current")
                         .and_then(|c| c.get("label"))
                         .and_then(Value::as_str)
-                        .unwrap_or("");
+                        .unwrap_or("")
+                        .to_string();
+                    let prov_label = read_meta_provenance_label(&root);
+                    let restored_pinned = prov_label.is_some();
+                    let current_label = prov_label.unwrap_or(manifest_label);
                     Some(emit_ok(
                         json!({
                             "intent": "versions-show",
@@ -474,6 +522,7 @@ pub fn try_handle_versions_cli(vault: &Path, argv: &[String]) -> Option<(i32, St
                             "versions": with_paths(&root, versions_arr),
                             "current_label": current_label,
                             "current_path": current_path,
+                            "restored_pinned": restored_pinned,
                         }),
                         json_out,
                     ))
@@ -608,6 +657,15 @@ pub fn try_handle_versions_cli(vault: &Path, argv: &[String]) -> Option<(i32, St
                 }
             }
 
+            let lock_path = root.join("versions.lock");
+            let _vlock = match acquire_advisory_lock(&lock_path, 10_000) {
+                Ok(g) => g,
+                Err(e) => {
+                    let env = pf_err("versions", "LOCK_TIMEOUT", &format!("versions.lock timed out: {e}"), Value::Null, &[]);
+                    let out = if json_out { format!("{env}\n") } else { format!("versions: {e}\n") };
+                    return Some((1, out, String::new()));
+                }
+            };
             let payload = match fs::read(&source) {
                 Ok(b) => b,
                 Err(e) => return Some(emit_err(&format!("restore failed: {e}"), json_out)),
@@ -622,6 +680,8 @@ pub fn try_handle_versions_cli(vault: &Path, argv: &[String]) -> Option<(i32, St
                 "version_created_at": version_created_at,
             });
             let provenance_persisted = update_meta_provenance(&root, Some(&provenance));
+            drop(_vlock);
+            let _ = bump_vault_state_seq(vault, "versions.restore", &[key.as_str()]);
             Some(emit_ok(
                 json!({
                     "intent": "versions-restore",
@@ -667,6 +727,15 @@ pub fn try_handle_versions_cli(vault: &Path, argv: &[String]) -> Option<(i32, St
                     json_out,
                 ));
             }
+            let lock_path = root.join("versions.lock");
+            let _vlock = match acquire_advisory_lock(&lock_path, 10_000) {
+                Ok(g) => g,
+                Err(e) => {
+                    let env = pf_err("versions", "LOCK_TIMEOUT", &format!("versions.lock timed out: {e}"), Value::Null, &[]);
+                    let out = if json_out { format!("{env}\n") } else { format!("versions: {e}\n") };
+                    return Some((1, out, String::new()));
+                }
+            };
             let payload = match fs::read(&canonical) {
                 Ok(b) => b,
                 Err(e) => return Some(emit_err(&format!("reset-live failed: {e}"), json_out)),
@@ -675,6 +744,8 @@ pub fn try_handle_versions_cli(vault: &Path, argv: &[String]) -> Option<(i32, St
                 return Some(emit_err(&format!("reset-live failed: {e}"), json_out));
             }
             let provenance_cleared = update_meta_provenance(&root, None);
+            drop(_vlock);
+            let _ = bump_vault_state_seq(vault, "versions.reset_live", &[key.as_str()]);
             Some(emit_ok(
                 json!({
                     "intent": "versions-reset-live",

@@ -1,5 +1,6 @@
-# CI — Zero-Python Rust Core & Obsidian Plugin Pipeline (ADR-024)
-# Runs on push/PR to master. All checks run independently (no early exit).
+# CI — Zero-Python Rust Core, Obsidian Plugin & Real Obsidian Desktop Pipeline
+# Runs on push/PR to master, GitHub Merge Queue (`merge_group`), weekly cron,
+# and manual dispatch. All checks run independently (no early exit).
 
 name: CI
 
@@ -11,6 +12,8 @@ on:
       - "docs/**"
   pull_request:
     branches: [main, master]
+  merge_group:
+    branches: [main, master]
   schedule:
     - cron: "0 6 * * 1"
   workflow_dispatch:
@@ -18,9 +21,12 @@ on:
 permissions:
   contents: read
 
+# SHA-scoped concurrency with cancel-in-progress: false so duplicate triggers on
+# the same SHA never cancel an active run and poison `All Checks Passed` with a
+# spurious CANCELLED failure.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.ref }}
+  cancel-in-progress: false
 
 env:
   PYTHONIOENCODING: utf-8
@@ -28,10 +34,10 @@ env:
 
 jobs:
   # ---------------------------------------------------------------------------
-  # L0 — Static gates (Zero-Python stdlib-only scripts)
+  # L0 — Static gates (Zero-Python stdlib-only scripts + workflow actionlint)
   # ---------------------------------------------------------------------------
   static:
-    name: L0 — Static (version sync + contracts + hygiene)
+    name: L0 — Static (version sync + contracts + hygiene + actionlint)
     runs-on: ubuntu-latest
     steps:
       # Full history: the evidence gate walks the commits a pull request adds,
@@ -39,9 +45,22 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.11"
+      - name: Lint GitHub Actions workflows (pinned SHA-256 actionlint)
+        shell: bash
+        run: |
+          set -euo pipefail
+          AL_VER="1.7.12"
+          AL_SHA="8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+          mkdir -p "$RUNNER_TEMP/actionlint"
+          curl -fsSL "https://github.com/rhysd/actionlint/releases/download/v${AL_VER}/actionlint_${AL_VER}_linux_amd64.tar.gz" \
+            -o "$RUNNER_TEMP/actionlint/al.tar.gz"
+          echo "${AL_SHA}  $RUNNER_TEMP/actionlint/al.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/actionlint/al.tar.gz" -C "$RUNNER_TEMP/actionlint" actionlint
+          "$RUNNER_TEMP/actionlint/actionlint" .github/workflows/*.yml
       - name: Check version consistency
         run: python -I scripts/check_version_sync.py
       - name: Product Behavior Contract L0 gate
@@ -56,18 +75,16 @@ jobs:
           --base "${{ github.event.pull_request.base.sha }}"
           --allow-baseline-bootstrap
           --pr-body-env PR_BODY
+      - name: Cross-layer consistency audit (CLI/RPC/Docs/Contracts)
+        run: python -I scripts/consistency_audit.py
       - name: Module dependency gate (Zero-Python aware)
         run: python -I scripts/check_module_graph.py --check
       - name: Verify zero-dependency skill script (pf_deep.py)
         run: python -I paperforge/skills/paperforge/scripts/pf_deep.py --help
-      # A published repo must not name the author's machine. The checker reads
-      # tracked files only, and the evidence corpus that used to be exempt is
-      # gone from history, so no path prefix is allowed.
       - name: No machine-identifying paths
         run: python -I scripts/check_machine_paths.py
-      # The corpus is gone from history; it must never come back, and
-      # `.gitignore` cannot stop `git add -f`. The second scope walks the commits
-      # a pull request adds, so an add-then-delete inside the branch still fails.
+      - name: Closed-loop development & UI hygiene gate
+        run: python -I scripts/check_closed_loop_hygiene.py
       - name: No research evidence corpus in the index
         run: python -I scripts/check_no_evidence_tracking.py
       - name: No research evidence corpus added by this pull request
@@ -75,17 +92,20 @@ jobs:
         run: python -I scripts/check_no_evidence_tracking.py --base ${{ github.event.pull_request.base.sha }}
 
   # ---------------------------------------------------------------------------
-  # L1 — Rust Core (paperforge-daemon + paperforge-reconstruct, 3 OSes)
+  # L1 + L4 + L4b — Rust Core + Live IPC Route Gate + 3-OS Real-Binary E2E
   # ---------------------------------------------------------------------------
   rust-daemon:
-    name: L1 — Rust Core (${{ matrix.os }})
+    name: L1+L4 — Rust Core & Real-Binary E2E (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: rustfmt, clippy
@@ -148,27 +168,91 @@ jobs:
       - name: Install plugin dependencies
         run: npm ci --prefer-offline --no-audit --no-fund
         working-directory: paperforge/plugin
+      - name: Live Consumer-Driven IPC Route Coverage Gate (128 frontend routes -> live daemon)
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="crates/paperforge-daemon/target/release/paperforge-daemon"
+          if [ -f "${BIN}.exe" ]; then BIN="${BIN}.exe"; fi
+          node scripts/check_ipc_route_coverage.mjs --verify-daemon "$BIN"
       - name: Run compiled Rust daemon E2E tests
         shell: bash
         working-directory: paperforge/plugin
         run: npx vitest run tests/client/native-rust-daemon.test.ts --reporter=junit --outputFile="$RUNNER_TEMP/paperforge-rust-daemon.xml"
-      - name: Preserve first-failure Rust daemon evidence
+      - name: Cache SHA-256 verified companion binaries (ocr-rs, trans+pdfium, fetch, embed)
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/pf-ci-companions
+          key: pf-companions-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('paperforge/plugin/src/services/companion-bins.ts') }}
+      - name: Install & SHA-256 verify real companion binaries via plugin companion-bins.ts
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PAPERFORGE_PREFER_CN_MIRROR: "0"
+        run: node scripts/ci_install_companions.mjs --home "$RUNNER_TEMP/pf-ci-companions"
+      - name: L4 — Run 3-OS Real-Binary E2E & Hermetic Wire-Protocol Suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="crates/paperforge-daemon/target/release/paperforge-daemon"
+          if [ -f "${BIN}.exe" ]; then BIN="${BIN}.exe"; fi
+          python scripts/ci_real_e2e.py \
+            --daemon "$BIN" \
+            --companions-home "$RUNNER_TEMP/pf-ci-companions" \
+            --artifact-dir "$RUNNER_TEMP/l4-e2e-artifacts"
+      - name: L4b — Zero-Mock Real Production PaperForgeClient -> Real Daemon & Companions E2E
+        shell: bash
+        working-directory: paperforge/plugin
+        env:
+          PF_REQUIRE_REAL_CLIENT_E2E: "1"
+          PF_COMPANIONS_HOME: ${{ runner.temp }}/pf-ci-companions
+        run: npx vitest run tests/client/real-client-e2e.test.ts --reporter=junit --outputFile="$RUNNER_TEMP/paperforge-real-client-e2e.xml"
+      - name: Audit L4b JUnit report (zero silent skips)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -I - "$RUNNER_TEMP/paperforge-real-client-e2e.xml" <<'PY'
+          import sys, xml.etree.ElementTree as ET
+          root = ET.parse(sys.argv[1]).getroot()
+          suites = [root] if root.tag == "testsuite" else list(root.findall(".//testsuite"))
+          tests = sum(int(s.attrib.get("tests", 0)) for s in suites)
+          skipped = sum(int(s.attrib.get("skipped", 0)) for s in suites)
+          failures = sum(int(s.attrib.get("failures", 0)) for s in suites)
+          errors = sum(int(s.attrib.get("errors", 0)) for s in suites)
+          print(f"L4b JUnit audit: tests={tests} skipped={skipped} failures={failures} errors={errors}")
+          assert tests >= 6, f"Expected >= 6 real-client E2E tests executed, got {tests}"
+          assert skipped == 0, f"Zero-silent-skip violated: {skipped} tests were skipped!"
+          assert failures == 0 and errors == 0, f"Unexpected failures={failures} errors={errors}"
+          PY
+      - name: Upload compiled Linux daemon binary for L3.5 & L5 jobs
+        if: ${{ matrix.os == 'ubuntu-latest' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: paperforge-daemon-linux
+          path: crates/paperforge-daemon/target/release/paperforge-daemon
+          retention-days: 1
+      - name: Preserve first-failure Rust daemon & L4 E2E evidence
         if: ${{ failure() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ci-failure-rust-daemon-${{ matrix.os }}
-          path: ${{ runner.temp }}/paperforge-rust-daemon.xml
+          path: |
+            ${{ runner.temp }}/paperforge-rust-daemon.xml
+            ${{ runner.temp }}/paperforge-real-client-e2e.xml
+            ${{ runner.temp }}/l4-e2e-artifacts/
           if-no-files-found: warn
           retention-days: 14
 
   # ---------------------------------------------------------------------------
-  # L2 — Obsidian Plugin (Build, Typecheck, Vitest, Bench, Lint)
+  # L2 — Obsidian Plugin (TS AST IPC Gate, Build, Budgets, Typecheck, Vitest, Lint)
   # ---------------------------------------------------------------------------
   plugin-tests:
-    name: L2 — Obsidian Plugin Tests & Lint
+    name: L2 — Obsidian Plugin Tests, AST IPC Gate & Budgets
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
@@ -179,6 +263,8 @@ jobs:
           python-version: "3.11"
       - run: npm ci --prefer-offline --no-audit --no-fund
         working-directory: paperforge/plugin
+      - name: Static TS AST Consumer-Driven IPC Route Coverage Gate
+        run: node scripts/check_ipc_route_coverage.mjs
       - name: Run Vitest unit & contract suite
         run: npx vitest run --reporter=junit --outputFile="$RUNNER_TEMP/paperforge-plugin-tests.xml"
         working-directory: paperforge/plugin
@@ -190,9 +276,17 @@ jobs:
       - name: Build Obsidian plugin bundle
         run: npm run build
         working-directory: paperforge/plugin
-      - name: Verify built plugin bundle and version sync
+      - name: Verify plugin bundle output & version sync
         run: |
+          set -euo pipefail
           test -s paperforge/plugin/main.js
+          test -s paperforge/plugin/styles.css
+          python -I - <<'PY'
+          from pathlib import Path
+          main_kib = Path("paperforge/plugin/main.js").stat().st_size / 1024
+          css_kib = Path("paperforge/plugin/styles.css").stat().st_size / 1024
+          print(f"Bundle sizes (informational): main.js={main_kib:.2f} KiB, styles.css={css_kib:.2f} KiB")
+          PY
           python -I scripts/check_version_sync.py
       - name: Root Obsidian build & lint verification
         run: |
@@ -220,6 +314,8 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - name: Cache Cargo registry & reconstruct target
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -251,6 +347,141 @@ jobs:
         run: python scripts/dev/run_all_ui_chaos.py
 
   # ---------------------------------------------------------------------------
+  # L3.5 — Real-Chromium + Real Production PaperForgeClient + Real Daemon Smoke
+  # ---------------------------------------------------------------------------
+  fullstack-gui-smoke:
+    name: L3.5 — Full-Stack Chromium + Real Daemon Smoke
+    needs: [rust-daemon]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: "npm"
+          cache-dependency-path: paperforge/plugin/package-lock.json
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.11"
+      - name: Download compiled Linux paperforge-daemon binary
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: paperforge-daemon-linux
+          path: ${{ runner.temp }}/daemon-bin
+      - name: Install plugin dependencies
+        working-directory: paperforge/plugin
+        run: npm ci --prefer-offline --no-audit --no-fund
+      - name: Cache SHA-256 verified companion binaries
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/pf-ci-companions
+          key: pf-companions-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('paperforge/plugin/src/services/companion-bins.ts') }}
+      - name: Ensure companion binaries present
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PAPERFORGE_PREFER_CN_MIRROR: "0"
+        run: node scripts/ci_install_companions.mjs --home "$RUNNER_TEMP/pf-ci-companions"
+      - name: Install Playwright Chromium
+        run: |
+          python -m pip install --quiet playwright
+          python -m playwright install chromium --with-deps
+      - name: Run L3.5 Full-Stack Chromium + Real Daemon Smoke (zero mocked RPCs)
+        run: |
+          chmod +x "$RUNNER_TEMP/daemon-bin/paperforge-daemon"
+          python scripts/dev/smoke_fullstack_gui_daemon.py \
+            --daemon "$RUNNER_TEMP/daemon-bin/paperforge-daemon" \
+            --companions-home "$RUNNER_TEMP/pf-ci-companions"
+
+  # ---------------------------------------------------------------------------
+  # L5 — Real Official Obsidian Desktop Electron + Playwright CDP E2E (0 Shims)
+  # ---------------------------------------------------------------------------
+  real-obsidian-e2e:
+    name: L5 — Real Official Obsidian Desktop E2E
+    needs: [rust-daemon]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      OBSIDIAN_TAG: v1.16.2
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: "npm"
+          cache-dependency-path: paperforge/plugin/package-lock.json
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.11"
+      - name: Download compiled Linux paperforge-daemon binary
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: paperforge-daemon-linux
+          path: ${{ runner.temp }}/daemon-bin
+      - name: Install plugin dependencies & build production main.js
+        working-directory: paperforge/plugin
+        run: |
+          npm ci --prefer-offline --no-audit --no-fund
+          npm run build
+      - name: Cache SHA-256 verified companion binaries
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/pf-ci-companions
+          key: pf-companions-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('paperforge/plugin/src/services/companion-bins.ts') }}
+      - name: Ensure companion binaries present
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PAPERFORGE_PREFER_CN_MIRROR: "0"
+        run: node scripts/ci_install_companions.mjs --home "$RUNNER_TEMP/pf-ci-companions"
+      - name: Cache official Obsidian Linux desktop release
+        id: cache-obsidian
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/obsidian-app
+          key: obsidian-linux-${{ env.OBSIDIAN_TAG }}
+      - name: Download & extract official Obsidian Linux desktop binary
+        if: steps.cache-obsidian.outputs.cache-hit != 'true'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          VER="${OBSIDIAN_TAG#v}"
+          mkdir -p "$RUNNER_TEMP/obsidian-app"
+          curl -fsSL -L \
+            -H "Authorization: Bearer $GITHUB_TOKEN" \
+            "https://github.com/obsidianmd/obsidian-releases/releases/download/${OBSIDIAN_TAG}/obsidian-${VER}.tar.gz" \
+            -o "$RUNNER_TEMP/obsidian.tar.gz"
+          tar -xzf "$RUNNER_TEMP/obsidian.tar.gz" -C "$RUNNER_TEMP/obsidian-app" --strip-components=1
+          rm -f "$RUNNER_TEMP/obsidian.tar.gz"
+          test -x "$RUNNER_TEMP/obsidian-app/obsidian"
+      - name: Install Playwright & Xvfb runtime libraries
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb
+          python -m pip install --quiet playwright
+          python -m playwright install-deps chromium
+      - name: Run L5 Real Official Obsidian Electron + CDP E2E
+        run: |
+          chmod +x "$RUNNER_TEMP/daemon-bin/paperforge-daemon"
+          python scripts/ci_real_obsidian_e2e.py \
+            --obsidian-bin "$RUNNER_TEMP/obsidian-app/obsidian" \
+            --daemon "$RUNNER_TEMP/daemon-bin/paperforge-daemon" \
+            --companions-home "$RUNNER_TEMP/pf-ci-companions" \
+            --artifact-dir "$RUNNER_TEMP/real-obsidian-e2e-artifacts"
+      - name: Upload real Obsidian desktop screenshots & logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: real-obsidian-e2e-screenshots
+          path: ${{ runner.temp }}/real-obsidian-e2e-artifacts/
+          if-no-files-found: warn
+          retention-days: 14
+
+  # ---------------------------------------------------------------------------
   # Merge gate
   # ---------------------------------------------------------------------------
   alls-green:
@@ -261,6 +492,8 @@ jobs:
       - rust-daemon
       - plugin-tests
       - ui-chaos
+      - fullstack-gui-smoke
+      - real-obsidian-e2e
     runs-on: ubuntu-latest
     steps:
       - uses: re-actors/alls-green@05ac9388f0aebcb5727afa17fcccfecd6f8ec5fe # v1.2.2

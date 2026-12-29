@@ -1,0 +1,36 @@
+# Code Owners — Protecting the Referees & Supply-Chain Boundaries
+#
+# Every PR modifying CI gates, test oracles, route manifests, behavior contracts,
+# dependency lockfiles, or binary download/SHA-256 verification automatically
+# requests review from @LLLin000 so no PR can weaken its own verification gate.
+
+# Default owner
+*                                                   @LLLin000
+
+# CI / Release workflows & judge scripts (referees)
+/.github/                                           @LLLin000
+/scripts/check_*.py                                 @LLLin000
+/scripts/check_*.mjs                                @LLLin000
+/scripts/ci_*.py                                    @LLLin000
+/scripts/ci_*.mjs                                   @LLLin000
+/scripts/consistency_audit.py                       @LLLin000
+/scripts/contracts_lint.py                          @LLLin000
+/scripts/fast_prerelease.py                         @LLLin000
+/scripts/preflight.py                               @LLLin000
+/scripts/dev/smoke_fullstack_gui_daemon.py          @LLLin000
+/tests/ipc_route_manifest.json                      @LLLin000
+
+# Product behavior contracts & architecture decisions
+/contracts/                                         @LLLin000
+/docs/PRODUCT-BEHAVIOR-CONTRACT.md                  @LLLin000
+/docs/ARCHITECTURE.md                               @LLLin000
+
+# Supply-chain & binary verification boundaries
+/crates/*/Cargo.toml                                @LLLin000
+/crates/*/Cargo.lock                                @LLLin000
+/paperforge/plugin/package.json                     @LLLin000
+/paperforge/plugin/package-lock.json                @LLLin000
+/paperforge/plugin/src/services/native-daemon.ts    @LLLin000
+/paperforge/plugin/src/services/companion-bins.ts   @LLLin000
+/manifest.json                                      @LLLin000
+/versions.json                                      @LLLin000

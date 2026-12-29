@@ -33,6 +33,7 @@ export interface ActivityTaskEntry {
   phase?: string;
   current?: number;
   total?: number;
+  progressPct?: number;
   startedAt?: number;
   key?: string;
   jobId?: string;
@@ -45,6 +46,9 @@ export interface ActivityFeedItem {
   level: string;
   message: string;
   at: number;
+  /** Optional originating subsystem for alert click routing. */
+  source?: "sync" | "embed" | "ocr" | "fetch" | string;
+  module?: string;
 }
 
 export interface ActivityPopoverProps {
@@ -67,6 +71,7 @@ export interface ActivityPopoverProps {
   onPauseEmbed: () => void;
   onResumeEmbed: () => void;
   onPauseOcr: (jobId: string) => void;
+  onCancelTask?: (task: ActivityTaskEntry) => void;
   onRepairOcr: () => void;
   onSyncNow: () => void;
   onClearFeed: () => void;
@@ -77,6 +82,37 @@ export interface ActivityPopoverProps {
   onOpenPaper?: (key: string) => void;
   /** Render compact orb drawer layout (minimal header, calm muted status, no 2×2 footer). */
   compact?: boolean;
+}
+
+export function resolveActivityAlertModule(
+  item: Pick<ActivityFeedItem, "id" | "message" | "source" | "module">
+): "zotero" | "ocr" | "fetch" {
+  const explicit = String(item.module || item.source || "")
+    .trim()
+    .toLowerCase();
+  if (explicit === "sync" || explicit === "zotero") return "zotero";
+  if (explicit === "fetch" || explicit === "webvpn" || explicit === "chrome")
+    return "fetch";
+  if (explicit === "embed" || explicit === "ocr" || explicit === "vector")
+    return "ocr";
+
+  const hay = `${item.id ?? ""} ${item.message ?? ""}`.toLowerCase();
+  if (
+    /\b(fetch|webvpn|doi|pmid|chrome|captcha|paywall|download)\b/.test(hay) ||
+    /抓取|下载|机构认证|反爬/.test(hay)
+  ) {
+    return "fetch";
+  }
+  if (
+    /\b(sync|zotero|sqlite|bbt|collection)\b/.test(hay) ||
+    /同步|文献库/.test(hay)
+  ) {
+    return "zotero";
+  }
+  if (/\b(embed|vector|onnx|semantic)\b/.test(hay) || /向量|语义/.test(hay)) {
+    return "ocr";
+  }
+  return "ocr";
 }
 
 function formatRelativeAge(ts: number, isZh: boolean): string {
@@ -121,15 +157,21 @@ function taskDetail(task: ActivityTaskEntry): string {
 }
 
 function paintFill(fill: HTMLElement, task: ActivityTaskEntry): void {
+  const hasPct =
+    typeof task.progressPct === "number" && Number.isFinite(task.progressPct);
   const total = task.total ?? 0;
-  fill.className =
-    total > 0
-      ? "pf-act-progress-fill"
-      : "pf-act-progress-fill is-indeterminate";
-  fill.style.width =
-    total > 0
-      ? `${Math.min(100, Math.max(0, Math.round((100 * (task.current ?? 0)) / total)))}%`
-      : "";
+  const determinate = hasPct || total > 0;
+  fill.className = determinate
+    ? "pf-act-progress-fill"
+    : "pf-act-progress-fill is-indeterminate";
+  if (hasPct) {
+    const pct = Math.min(100, Math.max(0, Math.round(task.progressPct!)));
+    fill.style.width = `${pct}%`;
+  } else if (total > 0) {
+    fill.style.width = `${Math.min(100, Math.max(0, Math.round((100 * (task.current ?? 0)) / total)))}%`;
+  } else {
+    fill.style.removeProperty("width");
+  }
 }
 
 function taskIdentity(task: ActivityTaskEntry): string {
@@ -373,6 +415,19 @@ export function renderActivityPopover(
         "pf-status-pause-all"
       )
     );
+  } else if (props.embedPaused && props.ocrPaused && props.onResumeOcr) {
+    headRight.appendChild(
+      makeActionBtn(
+        doc,
+        isZh ? "全部继续" : "Resume all",
+        "pf-kit-btn pf-kit-btn--ghost pf-act-master-btn",
+        () => {
+          props.onResumeEmbed();
+          props.onResumeOcr?.();
+        },
+        "pf-status-resume-all"
+      )
+    );
   } else if (props.embedPaused) {
     headRight.appendChild(
       makeActionBtn(
@@ -408,6 +463,7 @@ export function renderActivityPopover(
     tone?: "idle" | "busy" | "warn" | "paused";
     task?: ActivityTaskEntry;
     action?: { label: string; testId?: string; onClick: () => void };
+    secondaryAction?: { label: string; testId?: string; onClick: () => void };
   }) => {
     const row = doc.createElement("div");
     row.className = `pf-act-queue-row is-${opts.tone ?? "idle"}`;
@@ -444,7 +500,29 @@ export function renderActivityPopover(
 
     row.appendChild(copy);
 
-    if (opts.action) {
+    if (opts.action && opts.secondaryAction) {
+      const btnGroup = doc.createElement("div");
+      btnGroup.className = "pf-act-row-actions";
+      btnGroup.appendChild(
+        makeActionBtn(
+          doc,
+          opts.action.label,
+          "pf-kit-btn pf-kit-btn--ghost pf-act-row-btn",
+          opts.action.onClick,
+          opts.action.testId
+        )
+      );
+      btnGroup.appendChild(
+        makeActionBtn(
+          doc,
+          opts.secondaryAction.label,
+          "pf-kit-btn pf-kit-btn--ghost pf-act-row-btn",
+          opts.secondaryAction.onClick,
+          opts.secondaryAction.testId
+        )
+      );
+      row.appendChild(btnGroup);
+    } else if (opts.action) {
       row.appendChild(
         makeActionBtn(
           doc,
@@ -454,10 +532,29 @@ export function renderActivityPopover(
           opts.action.testId
         )
       );
+    } else if (opts.secondaryAction) {
+      row.appendChild(
+        makeActionBtn(
+          doc,
+          opts.secondaryAction.label,
+          "pf-kit-btn pf-kit-btn--ghost pf-act-row-btn",
+          opts.secondaryAction.onClick,
+          opts.secondaryAction.testId
+        )
+      );
     }
 
     queues.appendChild(row);
   };
+
+  const makeCancelAction = (task: ActivityTaskEntry | undefined) =>
+    task && props.onCancelTask
+      ? {
+          label: isZh ? "取消" : "Cancel",
+          testId: `pf-status-cancel-${task.kind}`,
+          onClick: () => props.onCancelTask?.(task),
+        }
+      : undefined;
 
   // Service 1: Zotero Library Sync
   const syncDetail = syncTask
@@ -478,7 +575,7 @@ export function renderActivityPopover(
     tone: syncTask ? "busy" : props.syncErrorMessage ? "warn" : "idle",
     task: syncTask,
     action: syncTask
-      ? undefined
+      ? makeCancelAction(syncTask)
       : {
           label: props.syncErrorMessage
             ? isZh
@@ -525,7 +622,7 @@ export function renderActivityPopover(
             }
           : props.ocrIncompleteCount > 0
             ? {
-                label: isZh ? "一键修复" : "Repair",
+                label: isZh ? "本地修复" : "Repair",
                 testId: "pf-status-ocr-repair",
                 onClick: props.onRepairOcr,
               }
@@ -533,6 +630,7 @@ export function renderActivityPopover(
                 label: isZh ? "设置" : "Config",
                 onClick: () => props.onOpenSettings("ocr"),
               },
+    secondaryAction: makeCancelAction(ocrTask),
   });
   if (ocrTask?.ocrBatch) renderOcrBatchDetails(queues, ocrTask, isZh, props);
 
@@ -572,6 +670,7 @@ export function renderActivityPopover(
               label: isZh ? "设置" : "Config",
               onClick: () => props.onOpenSettings("memory"),
             },
+    secondaryAction: makeCancelAction(embedTask),
   });
 
   // Extra active tasks (runtime update, heal, index)
@@ -582,6 +681,7 @@ export function renderActivityPopover(
       detail: taskDetail(extra),
       tone: "busy",
       task: extra,
+      action: makeCancelAction(extra),
     });
   }
 
@@ -608,24 +708,30 @@ export function renderActivityPopover(
     if (hasMixedLevels && props.onFeedFilterChange) {
       const seg = doc.createElement("div");
       seg.className = "pf-act-filter-seg";
-      seg.appendChild(
-        makeActionBtn(
-          doc,
-          isZh ? "全部" : "All",
-          `pf-act-filter-btn${activeFilter === "all" ? " is-active" : ""}`,
-          () => props.onFeedFilterChange!("all"),
-          "pf-status-filter-all"
-        )
+      const allBtn = makeActionBtn(
+        doc,
+        isZh ? "全部" : "All",
+        `pf-act-filter-btn${activeFilter === "all" ? " is-active" : ""}`,
+        () => props.onFeedFilterChange!("all"),
+        "pf-status-filter-all"
       );
-      seg.appendChild(
-        makeActionBtn(
-          doc,
-          isZh ? "仅异常" : "Alerts",
-          `pf-act-filter-btn${activeFilter === "alerts" ? " is-active" : ""}`,
-          () => props.onFeedFilterChange!("alerts"),
-          "pf-status-filter-alerts"
-        )
+      allBtn.setAttribute(
+        "aria-pressed",
+        activeFilter === "all" ? "true" : "false"
       );
+      seg.appendChild(allBtn);
+      const alertsBtn = makeActionBtn(
+        doc,
+        isZh ? "仅异常" : "Alerts",
+        `pf-act-filter-btn${activeFilter === "alerts" ? " is-active" : ""}`,
+        () => props.onFeedFilterChange!("alerts"),
+        "pf-status-filter-alerts"
+      );
+      alertsBtn.setAttribute(
+        "aria-pressed",
+        activeFilter === "alerts" ? "true" : "false"
+      );
+      seg.appendChild(alertsBtn);
       feedControls.appendChild(seg);
     }
 
@@ -654,13 +760,16 @@ export function renderActivityPopover(
       const clsLvl = item.level === "warn" ? "warning" : item.level;
       row.className = `pf-act-feed-row is-${clsLvl}${isAlertRow ? " is-clickable" : ""}`;
       if (isAlertRow) {
+        const targetModule = resolveActivityAlertModule(item);
         row.setAttribute("role", "button");
         row.setAttribute("tabindex", "0");
-        row.addEventListener("click", () => props.onOpenSettings("ocr"));
+        row.setAttribute("data-alert-module", targetModule);
+        row.addEventListener("click", () => props.onOpenSettings(targetModule));
         row.addEventListener("keydown", (e: KeyboardEvent) => {
+          if (e.isComposing || e.keyCode === 229) return;
           if (e.key === "Enter" || e.key === " ") {
             e.preventDefault();
-            props.onOpenSettings("ocr");
+            props.onOpenSettings(targetModule);
           }
         });
       }

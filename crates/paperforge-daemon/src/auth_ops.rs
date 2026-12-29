@@ -369,13 +369,13 @@ mod os_keyring {
     }
 
     pub fn get_password(service: &str, username: &str) -> Result<Option<String>, CredentialError> {
-        if let Some(c) = read_target(service)? {
+        let compound = compound_name(username, service);
+        if let Some(c) = read_target(&compound)? {
             if c.user_name == username {
                 return Ok(Some(c.secret));
             }
         }
-        let compound = compound_name(username, service);
-        if let Some(c) = read_target(&compound)? {
+        if let Some(c) = read_target(service)? {
             if c.user_name == username {
                 return Ok(Some(c.secret));
             }
@@ -384,17 +384,14 @@ mod os_keyring {
     }
 
     pub fn set_password(service: &str, username: &str, secret: &str) -> Result<(), CredentialError> {
-        if let Some(existing) = read_target(service)? {
-            if existing.user_name != username {
-                let target = compound_name(&existing.user_name, service);
-                write_target(&target, &existing.user_name, &existing.secret)?;
-            }
-        }
-        write_target(service, username, secret)?;
+        // Store each `<kind>:<profile>` under its own dedicated compound target
+        // (`<username>@paperforge`) so writing one API key NEVER moves or touches
+        // another service's key in Windows Credential Manager.
         let compound = compound_name(username, service);
-        if let Some(dup) = read_target(&compound)? {
+        write_target(&compound, username, secret)?;
+        if let Some(dup) = read_target(service)? {
             if dup.user_name == username {
-                let _ = delete_target(&compound);
+                let _ = delete_target(service);
             }
         }
         Ok(())
@@ -610,8 +607,12 @@ mod os_keyring {
 #[cfg(target_os = "linux")]
 mod os_keyring {
     use super::CredentialError;
-    use std::io::{ErrorKind, Write};
+    use std::io::{ErrorKind, Read, Write};
     use std::process::{Command, Stdio};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    const SECRET_TOOL_TIMEOUT: Duration = Duration::from_secs(5);
 
     fn map_stderr(stderr: &str, op: &str) -> CredentialError {
         let lower = stderr.to_ascii_lowercase();
@@ -643,39 +644,21 @@ mod os_keyring {
         )
     }
 
-    pub fn get_password(service: &str, username: &str) -> Result<Option<String>, CredentialError> {
-        let out = Command::new("secret-tool")
-            .args(["lookup", "service", service, "username", username])
-            .output()
-            .map_err(|e| {
-                if e.kind() == ErrorKind::NotFound {
-                    CredentialError::new(
-                        "credential.backend_unavailable",
-                        "no secure keyring backend (secret-tool not installed)",
-                    )
-                } else {
-                    CredentialError::new("credential.backend_error", format!("keyring read failed: {e}"))
-                }
-            })?;
-        if out.status.success() {
-            let val = String::from_utf8_lossy(&out.stdout)
-                .trim_end_matches(&['\r', '\n'][..])
-                .to_string();
-            return Ok(if val.is_empty() { None } else { Some(val) });
-        }
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        if stderr.trim().is_empty() {
-            return Ok(None);
-        }
-        Err(map_stderr(&stderr, "read"))
-    }
-
-    pub fn set_password(service: &str, username: &str, secret: &str) -> Result<(), CredentialError> {
-        let label = format!("paperforge:{username}");
-        let mut child = Command::new("secret-tool")
-            .args(["store", "--label", &label, "service", service, "username", username])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
+    pub(crate) fn run_cmd_with_timeout(
+        program: &str,
+        args: &[&str],
+        stdin_bytes: Option<&[u8]>,
+        timeout: Duration,
+        op: &str,
+    ) -> Result<(bool, Vec<u8>, Vec<u8>), CredentialError> {
+        let mut child = Command::new(program)
+            .args(args)
+            .stdin(if stdin_bytes.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| {
@@ -685,19 +668,111 @@ mod os_keyring {
                         "no secure keyring backend (secret-tool not installed)",
                     )
                 } else {
-                    CredentialError::new("credential.backend_error", format!("keyring write failed: {e}"))
+                    CredentialError::new(
+                        "credential.backend_error",
+                        format!("keyring {op} failed: {e}"),
+                    )
                 }
             })?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(secret.as_bytes())
-                .map_err(|e| CredentialError::new("credential.backend_error", format!("keyring stdin write failed: {e}")))?;
+
+        if let Some(bytes) = stdin_bytes {
+            if let Some(mut stdin) = child.stdin.take() {
+                if let Err(e) = stdin.write_all(bytes) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(CredentialError::new(
+                        "credential.backend_error",
+                        format!("keyring stdin write failed: {e}"),
+                    ));
+                }
+            }
         }
-        let out = child
-            .wait_with_output()
-            .map_err(|e| CredentialError::new("credential.backend_error", format!("keyring write failed: {e}")))?;
-        if !out.status.success() {
-            return Err(map_stderr(&String::from_utf8_lossy(&out.stderr), "write"));
+
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let stdout_handle = thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut r) = stdout_pipe {
+                let _ = r.read_to_end(&mut buf);
+            }
+            buf
+        });
+        let stderr_handle = thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut r) = stderr_pipe {
+                let _ = r.read_to_end(&mut buf);
+            }
+            buf
+        });
+
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        drop(stdout_handle);
+                        drop(stderr_handle);
+                        return Err(CredentialError::new(
+                            "credential.backend_locked",
+                            format!(
+                                "keyring {op} timed out after {}s (D-Bus or keyring may be locked)",
+                                timeout.as_secs()
+                            ),
+                        ));
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(CredentialError::new(
+                        "credential.backend_error",
+                        format!("keyring {op} failed: {e}"),
+                    ));
+                }
+            }
+        };
+
+        let stdout = stdout_handle.join().unwrap_or_default();
+        let stderr = stderr_handle.join().unwrap_or_default();
+        Ok((status.success(), stdout, stderr))
+    }
+
+    pub fn get_password(service: &str, username: &str) -> Result<Option<String>, CredentialError> {
+        let (ok, stdout, stderr) = run_cmd_with_timeout(
+            "secret-tool",
+            &["lookup", "service", service, "username", username],
+            None,
+            SECRET_TOOL_TIMEOUT,
+            "read",
+        )?;
+        if ok {
+            let val = String::from_utf8_lossy(&stdout)
+                .trim_end_matches(&['\r', '\n'][..])
+                .to_string();
+            return Ok(if val.is_empty() { None } else { Some(val) });
+        }
+        let stderr_str = String::from_utf8_lossy(&stderr);
+        if stderr_str.trim().is_empty() {
+            return Ok(None);
+        }
+        Err(map_stderr(&stderr_str, "read"))
+    }
+
+    pub fn set_password(service: &str, username: &str, secret: &str) -> Result<(), CredentialError> {
+        let label = format!("paperforge:{username}");
+        let (ok, _stdout, stderr) = run_cmd_with_timeout(
+            "secret-tool",
+            &["store", "--label", &label, "service", service, "username", username],
+            Some(secret.as_bytes()),
+            SECRET_TOOL_TIMEOUT,
+            "write",
+        )?;
+        if !ok {
+            return Err(map_stderr(&String::from_utf8_lossy(&stderr), "write"));
         }
         Ok(())
     }
@@ -707,26 +782,44 @@ mod os_keyring {
         if !existed {
             return Ok(false);
         }
-        let out = Command::new("secret-tool")
-            .args(["clear", "service", service, "username", username])
-            .output()
-            .map_err(|e| {
-                if e.kind() == ErrorKind::NotFound {
-                    CredentialError::new(
-                        "credential.backend_unavailable",
-                        "no secure keyring backend (secret-tool not installed)",
-                    )
-                } else {
-                    CredentialError::new("credential.backend_error", format!("keyring delete failed: {e}"))
-                }
-            })?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            if !stderr.trim().is_empty() {
-                return Err(map_stderr(&stderr, "delete"));
+        let (ok, _stdout, stderr) = run_cmd_with_timeout(
+            "secret-tool",
+            &["clear", "service", service, "username", username],
+            None,
+            SECRET_TOOL_TIMEOUT,
+            "delete",
+        )?;
+        if !ok {
+            let stderr_str = String::from_utf8_lossy(&stderr);
+            if !stderr_str.trim().is_empty() {
+                return Err(map_stderr(&stderr_str, "delete"));
             }
         }
         Ok(true)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn secret_tool_timeout_kills_and_reaps_hanging_child() {
+            let start = Instant::now();
+            let err = run_cmd_with_timeout(
+                "sh",
+                &["-c", "sleep 30"],
+                None,
+                Duration::from_millis(150),
+                "read",
+            )
+            .expect_err("hanging command must time out");
+            assert_eq!(err.code, "credential.backend_locked");
+            assert!(
+                start.elapsed() < Duration::from_secs(3),
+                "timeout took too long: {:?}",
+                start.elapsed()
+            );
+        }
     }
 }
 
@@ -821,6 +914,22 @@ pub fn read_secret(kind: &str, profile: Option<&str>) -> Option<String> {
         .ok()
         .flatten()
         .filter(|s| !s.is_empty())
+}
+
+/// Read a credential secret for `profile`, falling back to `"default"` when
+/// `profile` is custom/non-default so keys saved via the default UI slot remain
+/// resolvable even if a vault config specifies a named profile.
+pub fn read_secret_with_fallback(kind: &str, profile: Option<&str>) -> Option<String> {
+    if let Some(p) = profile.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(v) = read_secret(kind, Some(p)) {
+            return Some(v);
+        }
+        if p != DEFAULT_PROFILE {
+            return read_secret(kind, Some(DEFAULT_PROFILE));
+        }
+        return None;
+    }
+    read_secret(kind, Some(DEFAULT_PROFILE))
 }
 
 /// Build the `auth.status` entry object without ever returning the secret value.
@@ -986,6 +1095,7 @@ pub fn try_handle_auth_cli(
                     credential_status_json("ocr", Some(DEFAULT_PROFILE)),
                     credential_status_json("embedding", Some(DEFAULT_PROFILE)),
                     credential_status_json("easyscholar", Some(DEFAULT_PROFILE)),
+                    credential_status_json("trans", Some(DEFAULT_PROFILE)),
                 ]
             };
             let out = pf_ok(
@@ -1246,7 +1356,7 @@ mod tests {
             assert_eq!(st["state"], "available");
             assert_eq!(st["source"], "environment");
 
-            // Default `auth status --json` includes ocr, embedding, and easyscholar
+            // Default `auth status --json` includes ocr, embedding, easyscholar, and trans
             let (rc_all, out_all, _) = try_handle_auth_cli(
                 vault,
                 &["auth".into(), "status".into(), "--json".into()],
@@ -1261,7 +1371,11 @@ mod tests {
                 .iter()
                 .filter_map(|c| c["kind"].as_str())
                 .collect();
-            assert_eq!(kinds, vec!["ocr", "embedding", "easyscholar"]);
+            assert_eq!(kinds, vec!["ocr", "embedding", "easyscholar", "trans"]);
+            assert_eq!(
+                read_secret_with_fallback("embedding", Some("custom_profile")).as_deref(),
+                Some("env_key_xyz")
+            );
 
             let (rc, out, _) = try_handle_auth_cli(
                 vault,

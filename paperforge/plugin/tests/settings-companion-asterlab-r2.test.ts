@@ -226,7 +226,8 @@ describe("Round-2 Settings V2.1, Feedback, Companion & AsterLab C1 CSS", () => {
       },
     });
     renderV21FetchTab(root, host);
-    expect(root.textContent).toContain("PaperForge-fetch");
+    expect(root.textContent).toContain("文献抓取");
+    expect(root.textContent).not.toContain("PaperForge-fetch");
     expect(root.textContent).not.toContain("Paperforge-fetch");
     await vi.waitFor(() => {
       const pill = root.querySelector(

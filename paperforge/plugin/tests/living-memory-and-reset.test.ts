@@ -436,6 +436,13 @@ describe("Living Paper Memory interactive controls & versionsResetLive", () => {
     );
     expect(resetBtn).not.toBeNull();
     resetBtn!.click();
+    expect(resetLive).not.toHaveBeenCalled();
+
+    const confirmBtn = modal.contentEl.querySelector<HTMLButtonElement>(
+      '[data-pf-testid="version-reset-live-confirm"]'
+    );
+    expect(confirmBtn).not.toBeNull();
+    confirmBtn!.click();
 
     await vi.waitFor(() => {
       expect(resetLive).toHaveBeenCalledTimes(1);
@@ -494,11 +501,18 @@ describe("Living Paper Memory interactive controls & versionsResetLive", () => {
     const view = new PaperForgeStatusView({} as never);
     Object.assign(view, {
       app: {
-        vault: { getFiles: () => [], adapter: { getResourcePath: (p: string) => `app://${p}` } },
+        vault: {
+          getFiles: () => [],
+          adapter: { getResourcePath: (p: string) => `app://${p}` },
+        },
         workspace: { activeLeaf: null },
         plugins: {
           plugins: {
-            paperforge: { getClient: () => mockClient, openPaperPdf, settings: {} },
+            paperforge: {
+              getClient: () => mockClient,
+              openPaperPdf,
+              settings: {},
+            },
           },
         },
       },
@@ -540,7 +554,9 @@ describe("Living Paper Memory interactive controls & versionsResetLive", () => {
 
     // Living Memory Markdown bullets + bold + Fig. 2 DeepLink + Companion Figures section
     await vi.waitFor(() => {
-      expect(view._contentEl.querySelector("ul.pf-memory-md-list")).not.toBeNull();
+      expect(
+        view._contentEl.querySelector("ul.pf-memory-md-list")
+      ).not.toBeNull();
       expect(view._contentEl.querySelector("strong")?.textContent).toBe(
         "Primary finding"
       );
@@ -548,13 +564,17 @@ describe("Living Paper Memory interactive controls & versionsResetLive", () => {
         view._contentEl.querySelector('[data-pf-testid="memory-deeplink-fig2"]')
       ).not.toBeNull();
       expect(
-        view._contentEl.querySelector('[data-pf-testid="companion-figure-card"]')
+        view._contentEl.querySelector(
+          '[data-pf-testid="companion-figure-card"]'
+        )
       ).not.toBeNull();
     });
 
     // Clicking Fig. 2 DeepLink jumps directly to page 4 via cached board object
     view._contentEl
-      .querySelector<HTMLButtonElement>('[data-pf-testid="memory-deeplink-fig2"]')!
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="memory-deeplink-fig2"]'
+      )!
       .click();
     expect(openPaperPdf).toHaveBeenCalledWith(
       "PAPER99",

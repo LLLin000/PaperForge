@@ -1858,7 +1858,7 @@ pub fn refresh_papers_in_db_full(
     let now_iso = now_utc_iso();
     let canonical_hash = compute_index_hash(items);
 
-    with_foreign_keys_disabled(
+    let res = with_foreign_keys_disabled(
         &mut conn,
         |e| format!("Failed to pause foreign_keys pragma: {e}"),
         |conn| {
@@ -1868,6 +1868,7 @@ pub fn refresh_papers_in_db_full(
 
             let mut pruned_keys: Vec<String> = Vec::new();
             let mut updated = 0usize;
+            let mut org_memberships_pruned = 0usize;
 
             (|| -> rusqlite::Result<()> {
                 if prune_missing {
@@ -1885,12 +1886,42 @@ pub fn refresh_papers_in_db_full(
                         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
                         rows.filter_map(Result::ok).collect()
                     };
+                    let has_org_memberships: bool = tx
+                        .query_row(
+                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='org_memberships'",
+                            [],
+                            |_| Ok(true),
+                        )
+                        .unwrap_or(false);
                     for old_key in existing_keys {
                         if !live_keys.contains(&old_key) {
                             tx.execute("DELETE FROM paper_assets WHERE paper_id = ?1", [&old_key])?;
                             tx.execute("DELETE FROM paper_aliases WHERE paper_id = ?1", [&old_key])?;
+                            if has_org_memberships {
+                                org_memberships_pruned += tx.execute(
+                                    "DELETE FROM org_memberships WHERE paper_key = ?1",
+                                    [&old_key],
+                                )?;
+                            }
                             tx.execute("DELETE FROM papers WHERE zotero_key = ?1", [&old_key])?;
                             pruned_keys.push(old_key);
+                        }
+                    }
+                    // Also clean any pre-existing orphan memberships whose paper_key is no longer live.
+                    if has_org_memberships {
+                        let mem_keys: Vec<String> = {
+                            let mut stmt =
+                                tx.prepare("SELECT DISTINCT paper_key FROM org_memberships")?;
+                            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                            rows.filter_map(Result::ok).collect()
+                        };
+                        for mk in mem_keys {
+                            if !live_keys.contains(&mk) {
+                                org_memberships_pruned += tx.execute(
+                                    "DELETE FROM org_memberships WHERE paper_key = ?1",
+                                    [&mk],
+                                )?;
+                            }
                         }
                     }
                 }
@@ -1930,9 +1961,13 @@ pub fn refresh_papers_in_db_full(
 
             tx.commit()
                 .map_err(|e| format!("Failed to commit paperforge.db transaction: {e}"))?;
-            Ok((updated, pruned_keys))
+            Ok((updated, pruned_keys, org_memberships_pruned))
         },
-    )
+    )?;
+    if res.2 > 0 {
+        let _ = crate::org_ops::write_org_snapshot(&conn, vault);
+    }
+    Ok((res.0, res.1))
 }
 
 /// Execute native `memory build` on `vault`.
@@ -2125,6 +2160,7 @@ pub fn build_memory_db(vault: &Path, keys: Option<&[String]>) -> (i32, Value) {
                 )
             })?;
 
+            let mut org_pruned_any = false;
             (|| -> rusqlite::Result<()> {
                 if effective_full_build {
                     let live_keys: HashSet<String> = items
@@ -2141,6 +2177,14 @@ pub fn build_memory_db(vault: &Path, keys: Option<&[String]>) -> (i32, Value) {
                         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
                         rows.filter_map(Result::ok).collect()
                     };
+                    let has_org_memberships: bool = tx
+                        .query_row(
+                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='org_memberships'",
+                            [],
+                            |_| Ok(true),
+                        )
+                        .unwrap_or(false);
+                    let mut org_memberships_pruned = 0usize;
                     for old_key in existing_keys {
                         if !live_keys.contains(&old_key) {
                             tx.execute("DELETE FROM paper_assets WHERE paper_id = ?1", [&old_key])?;
@@ -2154,9 +2198,34 @@ pub fn build_memory_db(vault: &Path, keys: Option<&[String]>) -> (i32, Value) {
                                 "DELETE FROM ocr_catalog WHERE zotero_key = ?1",
                                 [&old_key],
                             )?;
+                            if has_org_memberships {
+                                org_memberships_pruned += tx.execute(
+                                    "DELETE FROM org_memberships WHERE paper_key = ?1",
+                                    [&old_key],
+                                )?;
+                            }
                             tx.execute("DELETE FROM papers WHERE zotero_key = ?1", [&old_key])?;
                             deleted_keys.push(old_key);
                         }
+                    }
+                    if has_org_memberships {
+                        let mem_keys: Vec<String> = {
+                            let mut stmt =
+                                tx.prepare("SELECT DISTINCT paper_key FROM org_memberships")?;
+                            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                            rows.filter_map(Result::ok).collect()
+                        };
+                        for mk in mem_keys {
+                            if !live_keys.contains(&mk) {
+                                org_memberships_pruned += tx.execute(
+                                    "DELETE FROM org_memberships WHERE paper_key = ?1",
+                                    [&mk],
+                                )?;
+                            }
+                        }
+                    }
+                    if org_memberships_pruned > 0 {
+                        org_pruned_any = true;
                     }
                 }
 
@@ -2250,12 +2319,20 @@ pub fn build_memory_db(vault: &Path, keys: Option<&[String]>) -> (i32, Value) {
                     ),
                 )
             })?;
-            Ok(total)
+            Ok((total, org_pruned_any))
         },
     ) {
-        Ok(total) => total,
+        Ok((total, org_pruned_any)) => {
+            if org_pruned_any {
+                let _ = crate::org_ops::write_org_snapshot(&conn, vault);
+            }
+            total
+        }
         Err(err_resp) => return err_resp,
     };
+
+    let (ann_reingested, mem_reingested, rlog_reingested, plog_reingested) =
+        reingest_sidecars_into_db(&conn, vault, &engine, &target_items, effective_full_build);
 
     let key_refs: Vec<&str> = successful_keys.iter().map(String::as_str).collect();
     bump_vault_state_seq(vault, "memory.build", &key_refs);
@@ -2269,6 +2346,10 @@ pub fn build_memory_db(vault: &Path, keys: Option<&[String]>) -> (i32, Value) {
         "body_units_built": body_units_indexed,
         "object_units_built": object_units_built,
         "ocr_catalog_indexed": ocr_catalog_indexed,
+        "annotations_reingested": ann_reingested,
+        "memory_facets_reingested": mem_reingested,
+        "reading_log_reingested": rlog_reingested,
+        "project_log_reingested": plog_reingested,
         "schema_version": CURRENT_SCHEMA_VERSION.to_string(),
         "hash_match": true,
         "successful_keys": successful_keys,
@@ -2285,6 +2366,282 @@ pub fn build_memory_db(vault: &Path, keys: Option<&[String]>) -> (i32, Value) {
         }
     }
     (0, pf_ok("memory build", data))
+}
+
+fn reingest_sidecars_into_db(
+    conn: &Connection,
+    vault: &Path,
+    engine: &Path,
+    items: &[Value],
+    full_build: bool,
+) -> (usize, usize, usize, usize) {
+    let mut ann_cnt = 0usize;
+    let mut mem_cnt = 0usize;
+    let mut rlog_cnt = 0usize;
+    let mut plog_cnt = 0usize;
+
+    let has_ann = table_exists(conn, "paper_annotations");
+    let has_mem = table_exists(conn, "paper_memory_cards");
+    let has_mem_hist = table_exists(conn, "paper_memory_history");
+    let has_rlog = table_exists(conn, "reading_log");
+    let has_plog = table_exists(conn, "project_log");
+
+    for entry in items {
+        let key = str_field(entry, "zotero_key");
+        if key.is_empty() {
+            continue;
+        }
+        let paper_root_rel = str_field(entry, "paper_root");
+        let ws_dir = if !paper_root_rel.is_empty() {
+            let p = Path::new(&paper_root_rel);
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                vault.join(paper_root_rel.replace('\\', "/"))
+            }
+        } else {
+            continue;
+        };
+        if !ws_dir.is_dir() {
+            continue;
+        }
+
+        // 1. Re-ingest <ws>/annotations.jsonl
+        if has_ann && ws_dir.join("annotations.jsonl").is_file() {
+            let active = crate::query_ops::replay_active_annotations(&ws_dir, "");
+            if !active.is_empty() {
+                let _ = conn.execute("DELETE FROM paper_annotations WHERE paper_id = ?1", [&key]);
+                for rec in active {
+                    let ann_id = rec.get("ann_id").and_then(Value::as_str).unwrap_or("");
+                    if ann_id.is_empty() {
+                        continue;
+                    }
+                    let rects_json = serde_json::to_string(rec.get("rects").unwrap_or(&json!([])))
+                        .unwrap_or_else(|_| "[]".to_string());
+                    let tags_json = serde_json::to_string(rec.get("tags").unwrap_or(&json!([])))
+                        .unwrap_or_else(|_| "[]".to_string());
+                    let style_json = serde_json::to_string(rec.get("style").unwrap_or(&json!({})))
+                        .unwrap_or_else(|_| "{}".to_string());
+                    if conn
+                        .execute(
+                            "INSERT OR REPLACE INTO paper_annotations (
+                                ann_id, paper_id, page, kind, color, intent, author, lens,
+                                grounding_tier, exact_text, comment, section_path, block_id,
+                                figure_id, rects_json, crop_asset_rel, embed_wikilink,
+                                tags_json, style_json, pdf_sha256, created_at, updated_at
+                            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
+                            params![
+                                ann_id,
+                                key,
+                                rec.get("page").and_then(Value::as_i64).unwrap_or(1),
+                                rec.get("kind").and_then(Value::as_str).unwrap_or("highlight"),
+                                rec.get("color").and_then(Value::as_str).unwrap_or("yellow"),
+                                rec.get("intent").and_then(Value::as_str).unwrap_or("general"),
+                                rec.get("author").and_then(Value::as_str).unwrap_or("user"),
+                                rec.get("lens").and_then(Value::as_str).unwrap_or(""),
+                                rec.get("grounding_tier").and_then(Value::as_str).unwrap_or("manual"),
+                                rec.get("exact_text").and_then(Value::as_str).unwrap_or(""),
+                                rec.get("comment").and_then(Value::as_str).unwrap_or(""),
+                                rec.get("section_path").and_then(Value::as_str).unwrap_or(""),
+                                rec.get("block_id").and_then(Value::as_str).unwrap_or(""),
+                                rec.get("figure_id").and_then(Value::as_str).unwrap_or(""),
+                                rects_json,
+                                rec.get("crop_asset_rel").and_then(Value::as_str).unwrap_or(""),
+                                rec.get("embed_wikilink").and_then(Value::as_str).unwrap_or(""),
+                                tags_json,
+                                style_json,
+                                rec.get("pdf_sha256").and_then(Value::as_str).unwrap_or(""),
+                                rec.get("created_at").and_then(Value::as_str).unwrap_or(""),
+                                rec.get("updated_at").and_then(Value::as_str).unwrap_or(""),
+                            ],
+                        )
+                        .is_ok()
+                    {
+                        ann_cnt += 1;
+                    }
+                }
+            }
+        }
+
+        // 2. Re-ingest <ws>/ai/memory-card.json
+        let card_path = ws_dir.join("ai").join("memory-card.json");
+        if has_mem && card_path.is_file() {
+            if let Ok(bytes) = fs::read(&card_path) {
+                if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+                    let facets: Vec<Value> = match val.get("facets") {
+                        Some(Value::Array(arr)) => arr.clone(),
+                        Some(Value::Object(obj)) => obj.values().cloned().collect(),
+                        _ => Vec::new(),
+                    };
+                    for f in facets {
+                        let slug = f.get("facet").and_then(Value::as_str).unwrap_or("").trim();
+                        let content = f.get("content").and_then(Value::as_str).unwrap_or("").trim();
+                        if slug.is_empty() || content.is_empty() {
+                            continue;
+                        }
+                        let rev = f.get("revision").and_then(Value::as_i64).unwrap_or(1);
+                        let upd = f.get("updated_at").and_then(Value::as_str).unwrap_or("");
+                        if conn
+                            .execute(
+                                "INSERT OR REPLACE INTO paper_memory_cards (zotero_key, facet, content, revision, updated_at) \
+                                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                                params![key, slug, content, rev, upd],
+                            )
+                            .is_ok()
+                        {
+                            mem_cnt += 1;
+                        }
+                    }
+                    if has_mem_hist {
+                        let existing_hist: i64 = conn
+                            .query_row(
+                                "SELECT COUNT(*) FROM paper_memory_history WHERE zotero_key = ?1",
+                                [&key],
+                                |r| r.get(0),
+                            )
+                            .unwrap_or(0);
+                        if existing_hist == 0 {
+                            if let Some(arr) = val.get("history").and_then(Value::as_array) {
+                                for h in arr {
+                                    let slug = h.get("facet").and_then(Value::as_str).unwrap_or("").trim();
+                                    let content = h.get("content").and_then(Value::as_str).unwrap_or("").trim();
+                                    if slug.is_empty() || content.is_empty() {
+                                        continue;
+                                    }
+                                    let rev = h.get("revision").and_then(Value::as_i64).unwrap_or(1);
+                                    let created = h
+                                        .get("created_at")
+                                        .or_else(|| h.get("updated_at"))
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("");
+                                    let _ = conn.execute(
+                                        "INSERT INTO paper_memory_history (zotero_key, facet, content, revision, created_at) \
+                                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                                        params![key, slug, content, rev, created],
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Re-ingest <engine>/logs/reading-log.jsonl and project-log.jsonl on full rebuild
+    if full_build {
+        let rlog_path = engine.join("logs").join("reading-log.jsonl");
+        if has_rlog && rlog_path.is_file() {
+            if let Ok(bytes) = fs::read(&rlog_path) {
+                let raw = String::from_utf8_lossy(&bytes);
+                for line in raw.lines() {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let Ok(rec) = serde_json::from_str::<Value>(trimmed) else {
+                        continue;
+                    };
+                    let id = rec.get("id").and_then(Value::as_str).unwrap_or("");
+                    let pid = rec.get("paper_id").and_then(Value::as_str).unwrap_or("");
+                    if id.is_empty() || pid.is_empty() {
+                        continue;
+                    }
+                    let has_paper = conn
+                        .query_row("SELECT 1 FROM papers WHERE zotero_key = ?1 LIMIT 1", [pid], |_| Ok(()))
+                        .is_ok();
+                    if !has_paper {
+                        continue;
+                    }
+                    let tags_json = serde_json::to_string(rec.get("tags").unwrap_or(&json!([])))
+                        .unwrap_or_else(|_| "[]".to_string());
+                    let verified_int: i64 =
+                        if rec.get("verified").and_then(Value::as_bool).unwrap_or(false) {
+                            1
+                        } else {
+                            0
+                        };
+                    if conn
+                        .execute(
+                            "INSERT OR REPLACE INTO reading_log (
+                                id, paper_id, project, section, excerpt, context, usage, note,
+                                tags_json, created_at, agent, verified
+                            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                            params![
+                                id,
+                                pid,
+                                rec.get("project").and_then(Value::as_str).unwrap_or(""),
+                                rec.get("section").and_then(Value::as_str).unwrap_or(""),
+                                rec.get("excerpt").and_then(Value::as_str).unwrap_or(""),
+                                rec.get("context").and_then(Value::as_str).unwrap_or(""),
+                                rec.get("usage").and_then(Value::as_str).unwrap_or(""),
+                                rec.get("note").and_then(Value::as_str).unwrap_or(""),
+                                tags_json,
+                                rec.get("created_at").and_then(Value::as_str).unwrap_or(""),
+                                rec.get("agent").and_then(Value::as_str).unwrap_or(""),
+                                verified_int,
+                            ],
+                        )
+                        .is_ok()
+                    {
+                        rlog_cnt += 1;
+                    }
+                }
+            }
+        }
+
+        let plog_path = engine.join("logs").join("project-log.jsonl");
+        if has_plog && plog_path.is_file() {
+            if let Ok(bytes) = fs::read(&plog_path) {
+                let raw = String::from_utf8_lossy(&bytes);
+                for line in raw.lines() {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let Ok(rec) = serde_json::from_str::<Value>(trimmed) else {
+                        continue;
+                    };
+                    let id = rec.get("id").and_then(Value::as_str).unwrap_or("");
+                    if id.is_empty() {
+                        continue;
+                    }
+                    let enc = |k: &str| {
+                        serde_json::to_string(rec.get(k).unwrap_or(&json!([])))
+                            .unwrap_or_else(|_| "[]".to_string())
+                    };
+                    if conn
+                        .execute(
+                            "INSERT OR REPLACE INTO project_log (
+                                id, project, date, type, title, decisions_json, detours_json,
+                                reusable_json, todos_json, related_papers_json, tags_json, created_at, agent
+                            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+                            params![
+                                id,
+                                rec.get("project").and_then(Value::as_str).unwrap_or(""),
+                                rec.get("date").and_then(Value::as_str).unwrap_or(""),
+                                rec.get("type").and_then(Value::as_str).unwrap_or(""),
+                                rec.get("title").and_then(Value::as_str).unwrap_or(""),
+                                enc("decisions"),
+                                enc("detours"),
+                                enc("reusable"),
+                                enc("todos"),
+                                enc("related_papers"),
+                                enc("tags"),
+                                rec.get("created_at").and_then(Value::as_str).unwrap_or(""),
+                                rec.get("agent").and_then(Value::as_str).unwrap_or(""),
+                            ],
+                        )
+                        .is_ok()
+                    {
+                        plog_cnt += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    (ann_cnt, mem_cnt, rlog_cnt, plog_cnt)
 }
 
 /// Execute native `memory status` on `vault`.
@@ -3235,6 +3592,68 @@ mod tests {
         let (rc, resp) = build_memory_db(&vault, None);
         assert_eq!(rc, 0, "build_memory_db failed: {resp}");
         assert_eq!(resp["ok"], true);
+
+        let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn refresh_papers_in_db_full_prunes_orphan_org_memberships_and_updates_snapshot() {
+        let vault = make_temp_vault("prune-orphan-org-memberships");
+        let p_keep = json!({
+            "zotero_key": "KEEP0001",
+            "title": "Kept Paper",
+            "year": "2026",
+            "domain": "Med"
+        });
+        let p_del = json!({
+            "zotero_key": "DEL00001",
+            "title": "Deleted Paper",
+            "year": "2025",
+            "domain": "Med"
+        });
+        refresh_papers_in_db_full(&vault, &[p_keep.clone(), p_del], true, "2026-01-01T00:00:00Z")
+            .unwrap();
+
+        let created = crate::org_ops::handle_org_folder_create(&vault, &json!({ "name": "Cohort" }));
+        assert_eq!(created["ok"], true, "{created}");
+        let fid = created["data"]["folder"]["id"].as_str().unwrap().to_string();
+        let assigned = crate::org_ops::handle_org_assign(
+            &vault,
+            &json!({ "folder_id": fid, "add_keys": ["KEEP0001", "DEL00001"] }),
+        );
+        assert_eq!(assigned["ok"], true, "{assigned}");
+        assert_eq!(assigned["data"]["tree"]["folders"][0]["count"], 2);
+
+        // Prune DEL00001 from papers -> its org_memberships row must be deleted too!
+        let (_updated, pruned) =
+            refresh_papers_in_db_full(&vault, &[p_keep], true, "2026-01-02T00:00:00Z").unwrap();
+        assert_eq!(pruned, vec!["DEL00001".to_string()]);
+
+        let db_path = vault.join(".paperforge").join("indexes").join("paperforge.db");
+        let conn = Connection::open(&db_path).unwrap();
+        let orphan_rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM org_memberships WHERE paper_key = 'DEL00001'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(orphan_rows, 0, "orphan org_memberships row must be deleted");
+
+        let tree = crate::org_ops::handle_org_tree(&vault);
+        assert_eq!(tree["data"]["folders"][0]["count"], 1);
+        assert!(tree["data"]["memberships"].get("DEL00001").is_none());
+        assert!(tree["data"]["memberships"].get("KEEP0001").is_some());
+
+        // Snapshot must also no longer contain DEL00001
+        let snap_raw = fs::read_to_string(
+            vault.join(".paperforge").join("config").join("org-snapshot.json"),
+        )
+        .unwrap();
+        assert!(
+            !snap_raw.contains("DEL00001"),
+            "org-snapshot.json should be refreshed without pruned orphan key"
+        );
 
         let _ = fs::remove_dir_all(&vault);
     }

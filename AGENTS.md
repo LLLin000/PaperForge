@@ -50,6 +50,12 @@ During every design and implementation decision, explicitly weigh **disk storage
 - Never commit machine-identifying paths or secrets into tracked files (`python3 -I scripts/check_machine_paths.py`, `python3 -I scripts/check_no_evidence_tracking.py`). Always use generic placeholders (`<vault>`, `<workspace>/PaperForge`, `~/.paperforge/`).
 - Follow patch-only default bumps (`X.Y.Z -> X.Y.(Z+1)`) across `PaperForge` and companion repos unless explicitly instructed otherwise.
 
+### 6. Enterprise Closed-Loop Development & Living RFC Gate (`docs/rfcs/`)
+
+- **Tiered RFC-First Gate (`docs/DEVELOPMENT-WORKFLOW.md`)**: Every non-trivial change must be triaged (`T0`–`T3`) before writing production code. `T2`/`T3` requirements MUST freeze their Outer Loop in `docs/rfcs/` (`XC-YYYY-NNN-*`, `FE/BE/FS-YYYY-NNNX-*`) using the matching template under `docs/rfcs/templates/`; `T1` defects use `hotfix-card.md` (`HF-YYYY-NNN-*`) or append a PDCA Revision to the feature's RFC.
+- **3 Mandatory Splitting Red Lines**: Never bloat a single RFC or duplicate definitions across RFCs. (1) Any mechanism shared across ≥2 domains/surfaces MUST split into `docs/rfcs/XC-YYYY-NNN-<slug>.md`; (2) any control-authority conflict over state/gestures/data MUST split into an independent `XC-YYYY-NNN` arbitration contract; (3) any complex sub-component with its own lifecycle MUST promote to its own suffixed file (e.g. `FE-2026-003A/B/C`). All `related_rfcs` MUST be strictly bidirectional (enforced by `scripts/check_closed_loop_hygiene.py`).
+- **Live Middle/Inner Loop Synchronization**: Update Middle Loop source anchors and Inner Loop evidence in the RFC during implementation. Any bug or v2 iteration MUST start from its archived RFC/`XC-` contract and complete the 4-step PDCA loop.
+
 ---
 
 ## Execution Rules
@@ -61,6 +67,7 @@ During every design and implementation decision, explicitly weigh **disk storage
    - `python3 -I scripts/check_machine_paths.py`
    - `python3 -I scripts/check_no_evidence_tracking.py`
    - `python3 -I scripts/contracts_lint.py`
+   - `python3 -I scripts/check_closed_loop_hygiene.py`
    - `python3 -I scripts/check_module_graph.py --check`
    - `python3 -I paperforge/skills/paperforge/scripts/pf_deep.py --help`
 2. **Rust Core (`crates/paperforge-daemon` & `crates/paperforge-reconstruct`)**:
@@ -68,7 +75,6 @@ During every design and implementation decision, explicitly weigh **disk storage
 3. **Obsidian Plugin (`paperforge/plugin/`)**:
    - `npm run build && npm run typecheck && npm run gallery && env -u PF_PYTHON -u PAPERFORGE_PYTHON_EXE npm run test && npm run bench`
    - From repo root: `npm run lint:css && npm run lint:obsidian-review`
-   - Keep `main.js < 1,500 KB` and `styles.css < 650 KB`.
 4. **Chromium UI Chaos** (when touching UI/reader/CSS/Base/Settings):
    - `python3 scripts/dev/run_all_ui_chaos.py`
 
@@ -99,6 +105,8 @@ The packaged `paperforge/skills/` directory is the source of the PaperForge skil
 
 | Topic                            | Location                                  |
 | -------------------------------- | ----------------------------------------- |
+| Closed-loop dev workflow (SSOT)  | `docs/DEVELOPMENT-WORKFLOW.md`            |
+| Living RFCs & XC contracts hub   | `docs/rfcs/README.md`                     |
 | Cloud dev handoff & decision log | `docs/HANDOFF.md`                         |
 | Technical reference (compiled)   | `docs/PAPERFORGE-TECHNICAL-REFERENCE.md`  |
 | Subsystem handbook (14 chapters) | `docs/handbook/`                          |
@@ -107,6 +115,7 @@ The packaged `paperforge/skills/` directory is the source of the PaperForge skil
 | Getting started                  | `docs/getting-started.md`                 |
 | Command docs                     | `docs/COMMANDS.md`                        |
 | User manual                      | `docs/user-manual.md`                     |
-| UI & Base Design                 | `docs/OBSIDIAN-UI-AND-BASE-DESIGN.md`     |
+| UI & UX Design System (SSOT)     | `docs/DESIGN-SYSTEM.md`                   |
+| Component UX Audit Matrix        | `docs/DESIGN-AUDIT-MATRIX.md`             |
 | Install & Update                 | `docs/INSTALL-AND-UPDATE-ARCHITECTURE.md` |
 | Migration guide                  | `docs/MIGRATION-v1.2.md`                  |

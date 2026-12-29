@@ -1,9 +1,15 @@
-import { App, Modal } from "obsidian";
+import { App } from "obsidian";
 import type {
   OcrPaperRow,
   PaperForgeClient,
 } from "../client/paperforge-client";
-import { t } from "../i18n";
+import { getActiveLang, t } from "../i18n";
+import { formatHumanError } from "../services/feedback";
+import { PaperForgeModal } from "./modals";
+import {
+  formatCanonicalIndexStatusLabel,
+  type CanonicalIndexStatus,
+} from "./paper-interactions";
 
 export type OcrDiagnosticPrimaryAction =
   "local_upgrade" | "local_repair" | "rerun_ocr" | "healthy";
@@ -50,23 +56,90 @@ export function resolveOcrDiagnosticAction(
   return "rerun_ocr";
 }
 
-function isZhDiag(): boolean {
-  return t("nav_close") === "关闭";
+function isZhDiag(app?: App): boolean {
+  return getActiveLang(app) === "zh";
 }
 
-const OCR_STATUS_LABELS: Record<string, [string, string]> = {
-  done: ["解析完成", "Parsed"],
-  completed: ["解析完成", "Parsed"],
-  ready: ["解析完成", "Parsed"],
-  running: ["解析中", "Parsing"],
-  processing: ["解析中", "Parsing"],
-  pending: ["待解析", "Pending"],
-  queued: ["待解析", "Pending"],
-  failed: ["解析失败", "Failed"],
-  error: ["解析失败", "Failed"],
-  no_pdf: ["无 PDF", "No PDF"],
-  nopdf: ["无 PDF", "No PDF"],
-};
+const CANONICAL_STATUS_SET = new Set<CanonicalIndexStatus>([
+  "no_pdf",
+  "pdf_only",
+  "indexing",
+  "needs_repair",
+  "indexed_text_only",
+  "indexed",
+]);
+
+/**
+ * Derive the canonical 6-state index status from an OCR diagnostic row.
+ * Never labels bare OCR `done` / `indexed_text_only` as `indexed` unless
+ * valid semantic vectors are confirmed present.
+ */
+export function resolveOcrRowCanonicalStatus(
+  row: OcrPaperRow | null | undefined
+): CanonicalIndexStatus | null {
+  if (!row) return null;
+  const idx = String(row.index_status ?? "")
+    .trim()
+    .toLowerCase();
+  const validVectors = Number(row.valid_vector_count ?? 0);
+  const semanticReady =
+    row.semantic_ready === true ||
+    (Number.isFinite(validVectors) && validVectors > 0);
+  if (CANONICAL_STATUS_SET.has(idx as CanonicalIndexStatus)) {
+    if (idx === "indexed_text_only" && semanticReady) return "indexed";
+    return idx as CanonicalIndexStatus;
+  }
+  const s = String(row.status ?? "")
+    .trim()
+    .toLowerCase();
+  if (s === "indexed") return "indexed";
+  if (s === "indexed_text_only") {
+    return semanticReady ? "indexed" : "indexed_text_only";
+  }
+  if (s === "done" || s === "completed" || s === "ready") {
+    return semanticReady ? "indexed" : "indexed_text_only";
+  }
+  if (
+    s === "done_degraded" ||
+    s === "done_incomplete" ||
+    s === "needs_repair" ||
+    s === "failed" ||
+    s === "error"
+  ) {
+    return "needs_repair";
+  }
+  if (
+    s === "indexing" ||
+    s === "running" ||
+    s === "processing" ||
+    s === "queued"
+  ) {
+    return "indexing";
+  }
+  if (s === "pdf_only" || s === "pending") {
+    return "pdf_only";
+  }
+  if (
+    s === "no_pdf" ||
+    s === "nopdf" ||
+    row.has_pdf === false ||
+    row.pdf_file_missing === true
+  ) {
+    return "no_pdf";
+  }
+  return null;
+}
+
+export function formatOcrDiagnosticStatusLabel(
+  row: OcrPaperRow,
+  isZh: boolean
+): string {
+  const canonical = resolveOcrRowCanonicalStatus(row);
+  if (canonical) {
+    return formatCanonicalIndexStatusLabel(canonical, isZh ? "zh" : "en");
+  }
+  return String(row.status ?? "").trim();
+}
 
 const OCR_HEALTH_LABELS: Record<string, [string, string]> = {
   green: ["正常", "Healthy"],
@@ -124,16 +197,6 @@ const OCR_REC_COPY: Record<string, [string, string]> = {
   ],
 };
 
-function formatOcrStatusLabel(
-  status: string | undefined,
-  isZh: boolean
-): string {
-  const s = String(status ?? "")
-    .trim()
-    .toLowerCase();
-  return s ? (OCR_STATUS_LABELS[s]?.[isZh ? 0 : 1] ?? s) : "";
-}
-
 function formatOcrHealthLabel(
   health: string | undefined,
   isZh: boolean
@@ -181,8 +244,10 @@ export interface OcrPaperDiagnosticModalOptions {
   onOpenVersions?: (paperKey: string) => void;
 }
 
-export class OcrPaperDiagnosticModal extends Modal {
+export class OcrPaperDiagnosticModal extends PaperForgeModal {
   private _opts: OcrPaperDiagnosticModalOptions;
+  private _closed = false;
+  private _loadSeq = 0;
 
   constructor(app: App, opts: OcrPaperDiagnosticModalOptions) {
     super(app);
@@ -190,6 +255,7 @@ export class OcrPaperDiagnosticModal extends Modal {
   }
 
   onOpen(): void {
+    this._closed = false;
     const { contentEl } = this;
     contentEl.empty();
     contentEl.addClass("pf-ocr-diag-modal");
@@ -198,10 +264,19 @@ export class OcrPaperDiagnosticModal extends Modal {
       cls: "pf-ocr-diag-body",
       text: t("ocr_diag_loading"),
     });
+    this.installA11y({ role: "dialog" });
     void this._loadAndRender(statusBody);
   }
 
+  onClose(): void {
+    this._closed = true;
+    this._loadSeq += 1;
+    this.cleanupA11y();
+    this.contentEl.empty();
+  }
+
   private async _loadAndRender(body: HTMLElement): Promise<void> {
+    const seq = ++this._loadSeq;
     const client = this._opts.getClient();
     const capabilityPromise =
       typeof client.sdkOcrCapability === "function"
@@ -211,18 +286,35 @@ export class OcrPaperDiagnosticModal extends Modal {
     let row: OcrPaperRow | null = null;
     try {
       const rows = await client.queryOcrPapers([this._opts.paperKey]);
+      if (this._closed || seq !== this._loadSeq) return;
       row = rows.find((r) => r.key === this._opts.paperKey) ?? rows[0] ?? null;
     } catch (err: unknown) {
+      if (this._closed || seq !== this._loadSeq) return;
+      const isZh = isZhDiag(this.app);
       body.empty();
       body.createDiv({
         cls: "pf-ocr-diag-error",
-        text: err instanceof Error ? err.message : String(err),
+        attr: { role: "alert", "data-pf-testid": "ocr-diag-error" },
+        text: formatHumanError(err),
+      });
+      const retryWrap = body.createDiv({ cls: "pf-ocr-diag-retry-row" });
+      const retryBtn = retryWrap.createEl("button", {
+        cls: "pf-btn pf-btn-secondary",
+        text: t("retry") || (isZh ? "重试" : "Retry"),
+        attr: { type: "button", "data-pf-testid": "ocr-diag-retry" },
+      });
+      retryBtn.addEventListener("click", () => {
+        body.empty();
+        body.textContent = t("ocr_diag_loading");
+        void this._loadAndRender(body);
       });
       this._renderActions(body, null);
+      this._a11yHandle?.focusInitial(retryBtn);
       return;
     }
 
     const sdkCap = await capabilityPromise;
+    if (this._closed || seq !== this._loadSeq) return;
 
     body.empty();
     if (!row) {
@@ -231,10 +323,11 @@ export class OcrPaperDiagnosticModal extends Modal {
         text: t("ocr_diag_no_record"),
       });
       this._renderActions(body, null);
+      this._a11yHandle?.focusInitial();
       return;
     }
 
-    const isZh = isZhDiag();
+    const isZh = isZhDiag(this.app);
     const card = body.createDiv({ cls: "pf-ocr-diag-card" });
     card.createDiv({
       cls: "pf-ocr-diag-title",
@@ -242,7 +335,7 @@ export class OcrPaperDiagnosticModal extends Modal {
     });
 
     const badges = card.createDiv({ cls: "pf-ocr-diag-badges" });
-    const statusText = formatOcrStatusLabel(row.status, isZh);
+    const statusText = formatOcrDiagnosticStatusLabel(row, isZh);
     const healthText = formatOcrHealthLabel(row.health, isZh);
     if (statusText) {
       badges.createSpan({
@@ -302,6 +395,14 @@ export class OcrPaperDiagnosticModal extends Modal {
       });
     }
 
+    const errReason = String(row.error_summary ?? "").trim();
+    if (errReason) {
+      card.createDiv({
+        cls: "pf-ocr-diag-error",
+        text: errReason,
+      });
+    }
+
     const action = resolveOcrDiagnosticAction(row);
     if (action === "healthy") {
       card.createDiv({
@@ -320,6 +421,7 @@ export class OcrPaperDiagnosticModal extends Modal {
     }
 
     this._renderActions(body, row);
+    this._a11yHandle?.focusInitial();
   }
 
   private _renderActions(
@@ -347,7 +449,7 @@ export class OcrPaperDiagnosticModal extends Modal {
       });
     }
 
-    if (primary !== "healthy") {
+    if (row?.can_redo !== false) {
       const rerunBtn = actions.createEl("button", {
         cls: primary === "rerun_ocr" ? "mod-cta" : "",
         text: t("ocr_diag_rerun"),
@@ -372,7 +474,7 @@ export class OcrPaperDiagnosticModal extends Modal {
 
     if (this._opts.onOpenPdf) {
       const pdfBtn = actions.createEl("button", {
-        text: isZhDiag() ? "打开 PDF" : "Open PDF",
+        text: isZhDiag(this.app) ? "打开 PDF" : "Open PDF",
         attr: { type: "button", "data-pf-testid": "ocr-diag-open-pdf" },
       });
       pdfBtn.addEventListener("click", () => {
@@ -391,9 +493,5 @@ export class OcrPaperDiagnosticModal extends Modal {
         this._opts.onOpenNote?.(this._opts.paperKey);
       });
     }
-  }
-
-  onClose(): void {
-    this.contentEl.empty();
   }
 }

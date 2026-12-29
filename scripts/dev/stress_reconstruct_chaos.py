@@ -380,7 +380,8 @@ def main() -> int:
         harness = build_reconstruct_bundle(tmp_dir, real_html)
 
         with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
+            if str(Path(__file__).resolve().parent) not in sys.path: sys.path.insert(0, str(Path(__file__).resolve().parent))
+            from _pw_browser import launch_chromium; browser = launch_chromium(p, headless=True)
             page = browser.new_page(viewport={"width": 1180, "height": 820})
             console_errors: list[str] = []
             page.on("pageerror", lambda err: console_errors.append(f"pageerror: {err}"))

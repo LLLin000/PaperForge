@@ -465,6 +465,24 @@ pub fn handle_mcp_install(
     let target_file = clean_vault.join(rel);
     let (snippet, toml_snippet) = build_mcp_entry_and_snippet(&clean_vault, &norm_plat, &bin);
 
+    if norm_plat == "codex" {
+        return (
+            1,
+            pf_err(
+                "mcp-install",
+                "UNSUPPORTED_FORMAT",
+                "Codex uses TOML config (~/.codex/config.toml); refusing to write JSON .mcp.json.",
+                json!({
+                    "platform": norm_plat,
+                    "target_relpath": ".codex/config.toml",
+                    "toml_snippet": toml_snippet,
+                    "config_snippet": snippet,
+                }),
+                &["Add the provided `toml_snippet` to `~/.codex/config.toml` manually."],
+            ),
+        );
+    }
+
     let mut created_new = true;
     let mut root_obj: Map<String, Value> = if target_file.exists() {
         created_new = false;
@@ -1084,19 +1102,54 @@ pub fn sync_skill_hub_with_paths(
         "source_dir": hub_clean,
         "updated_at": format_unix_iso_utc(now_unix_secs() as u64),
     });
-    if let Ok(mut bytes) = serde_json::to_vec_pretty(&meta_payload) {
-        bytes.push(b'\n');
-        let _ = atomic_write_bytes(meta_path, &bytes);
+    match serde_json::to_vec_pretty(&meta_payload) {
+        Ok(mut bytes) => {
+            bytes.push(b'\n');
+            if let Err(e) = atomic_write_bytes(meta_path, &bytes) {
+                return (
+                    1,
+                    pf_err(
+                        "skill sync-hub",
+                        "WRITE_FAILED",
+                        &format!("Failed to write .skill-meta.json: {e}"),
+                        json!({
+                            "hub_dir": hub_clean,
+                            "hub_updated": hub_updated,
+                            "meta_path": strip_verbatim_prefix(meta_path).to_string_lossy(),
+                        }),
+                        &["Check filesystem permissions under ~/.paperforge/skills and retry."],
+                    ),
+                );
+            }
+        }
+        Err(e) => {
+            return (
+                1,
+                pf_err(
+                    "skill sync-hub",
+                    "SERIALIZE_ERROR",
+                    &format!("Failed to serialize .skill-meta.json: {e}"),
+                    json!({ "hub_dir": hub_clean }),
+                    &[],
+                ),
+            );
+        }
     }
 
     let sync_env = sync_all_registered_installs_with_paths(hub, reg_path);
     let sync_data = sync_env.get("data").cloned().unwrap_or_else(|| json!({}));
-    let mut out = Map::new();
-    out.insert("ok".into(), json!(true));
-    out.insert("hub_dir".into(), json!(hub_clean));
-    out.insert("hub_updated".into(), json!(hub_updated));
-    out.insert("hub_exists".into(), json!(true));
-    out.insert("hub_digest".into(), json!(src_digest));
+    let errors_arr = sync_data
+        .get("errors")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let ok = errors_arr.is_empty();
+
+    let mut data_obj = Map::new();
+    data_obj.insert("hub_dir".into(), json!(hub_clean));
+    data_obj.insert("hub_updated".into(), json!(hub_updated));
+    data_obj.insert("hub_exists".into(), json!(true));
+    data_obj.insert("hub_digest".into(), json!(src_digest));
     for k in [
         "updated",
         "up_to_date",
@@ -1106,10 +1159,33 @@ pub fn sync_skill_hub_with_paths(
         "errors",
     ] {
         if let Some(v) = sync_data.get(k) {
-            out.insert(k.into(), v.clone());
+            data_obj.insert(k.into(), v.clone());
         }
     }
-    (0, Value::Object(out))
+    let data_val = Value::Object(data_obj.clone());
+
+    let mut out = if ok {
+        match pf_ok("skill sync-hub", data_val) {
+            Value::Object(m) => m,
+            _ => Map::new(),
+        }
+    } else {
+        match pf_err(
+            "skill sync-hub",
+            "SKILL_SYNC_PARTIAL_FAILURE",
+            &format!("Skill hub synced, but {} registered copy sync(s) failed.", errors_arr.len()),
+            data_val,
+            &["Inspect `errors` and verify permissions on registered agent skill directories."],
+        ) {
+            Value::Object(m) => m,
+            _ => Map::new(),
+        }
+    };
+    // Preserve top-level flat fields for existing callers alongside PFResult `data`.
+    for (k, v) in data_obj {
+        out.entry(k).or_insert(v);
+    }
+    (if ok { 0 } else { 1 }, Value::Object(out))
 }
 
 pub fn handle_skill_sync_hub() -> (i32, Value) {
@@ -1579,14 +1655,35 @@ fn probe_configured_mcp_binary(cmd_path: &Path, vault: &Path) -> (bool, usize) {
         .and_then(|t| t.as_array())
         .map(|a| a.len())
         .unwrap_or(11);
+    let wait_reap = |c: &mut std::process::Child| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        loop {
+            match c.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) => {
+                    if std::time::Instant::now() >= deadline {
+                        kill_process_tree(c);
+                        let _ = c.wait();
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => {
+                    kill_process_tree(c);
+                    let _ = c.wait();
+                    return;
+                }
+            }
+        }
+    };
     let res = match rx.recv_timeout(Duration::from_secs(5)) {
         Ok((init_ok, tool_len)) => {
-            let _ = child.wait();
+            wait_reap(&mut child);
             (init_ok && tool_len >= expected_tools, tool_len)
         }
         Err(_) => {
             kill_process_tree(&mut child);
-            let _ = child.wait();
+            wait_reap(&mut child);
             (false, 0)
         }
     };
@@ -1640,14 +1737,44 @@ pub fn handle_mcp_check_with_options(
     let hub_opt = resolve_skill_source_dir();
     let hub_digest = hub_opt.as_ref().and_then(|h| skill_tree_digest(h));
 
-    // Resolve installed skill directory: explicit -> registered -> vault-local fallback
+    // Resolve installed skill directory: explicit -> vault/platform-matched registered -> vault-local fallback
+    let clean_vault_str = clean_vault.to_string_lossy().into_owned();
     let mut resolved_skill_dir: Option<PathBuf> = skill_dir_override.and_then(normalize_installed_skill_dir);
     if resolved_skill_dir.is_none() {
+        // First pass: exact vault + platform match (if platform field present)
         for item in &existing_installs {
-            if let Some(sd) = item.get("skill_dir").and_then(|v| v.as_str()) {
-                if let Some(norm) = normalize_installed_skill_dir(Path::new(sd)) {
-                    resolved_skill_dir = Some(norm);
-                    break;
+            let v_match = item
+                .get("vault")
+                .and_then(Value::as_str)
+                .is_some_and(|v| vault_paths_equal(v, &clean_vault_str));
+            let p_match = item
+                .get("platform")
+                .and_then(Value::as_str)
+                .map(|p| normalize_platform(p) == norm_plat)
+                .unwrap_or(true);
+            if v_match && p_match {
+                if let Some(sd) = item.get("skill_dir").and_then(|v| v.as_str()) {
+                    if let Some(norm) = normalize_installed_skill_dir(Path::new(sd)) {
+                        resolved_skill_dir = Some(norm);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if resolved_skill_dir.is_none() {
+        // Second pass: vault-only match
+        for item in &existing_installs {
+            let v_match = item
+                .get("vault")
+                .and_then(Value::as_str)
+                .is_some_and(|v| vault_paths_equal(v, &clean_vault_str));
+            if v_match {
+                if let Some(sd) = item.get("skill_dir").and_then(|v| v.as_str()) {
+                    if let Some(norm) = normalize_installed_skill_dir(Path::new(sd)) {
+                        resolved_skill_dir = Some(norm);
+                        break;
+                    }
                 }
             }
         }
@@ -1682,7 +1809,16 @@ pub fn handle_mcp_check_with_options(
     let mut config_file_used = mcp_config_override.map(PathBuf::from);
     if config_file_used.is_none() {
         for item in &existing_installs {
-            if item.get("vault").and_then(|v| v.as_str()) == Some(clean_vault.to_string_lossy().as_ref()) {
+            let v_match = item
+                .get("vault")
+                .and_then(Value::as_str)
+                .is_some_and(|v| vault_paths_equal(v, &clean_vault_str));
+            let p_match = item
+                .get("platform")
+                .and_then(Value::as_str)
+                .map(|p| normalize_platform(p) == norm_plat)
+                .unwrap_or(true);
+            if v_match && p_match {
                 if let Some(mc) = item.get("mcp_config").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
                     let p = PathBuf::from(mc);
                     if p.is_file() {
@@ -1705,8 +1841,9 @@ pub fn handle_mcp_check_with_options(
             .and_then(|v| v.as_bool())
             == Some(true);
 
-    // Optional live MCP JSON-RPC handshake probe (spawns configured_cmd when configured)
+    // Optional live MCP JSON-RPC handshake probe (NEVER report fake-green when unconfigured)
     let mut mcp_handshake_ok: Option<bool> = None;
+    let mut self_test_ok: Option<bool> = None;
     let mut mcp_tool_count: Option<usize> = None;
     if probe_mcp {
         if mcp_res.configured {
@@ -1722,6 +1859,7 @@ pub fn handle_mcp_check_with_options(
                 mcp_tool_count = Some(cnt);
             }
         } else {
+            // In-process self-test is strictly separated from external MCP handshake health.
             let daemon = NativeControlDaemon::new(None, None);
             let init_r = process_mcp_message(
                 &daemon,
@@ -1746,7 +1884,8 @@ pub fn handle_mcp_check_with_options(
                 .map(|a| a.len())
                 .unwrap_or(11);
             mcp_tool_count = Some(tool_len);
-            mcp_handshake_ok = Some(init_r.is_some() && tool_len >= expected_tools);
+            self_test_ok = Some(init_r.is_some() && tool_len >= expected_tools);
+            mcp_handshake_ok = Some(false);
         }
     }
 
@@ -1788,6 +1927,7 @@ pub fn handle_mcp_check_with_options(
                 "skill_dir": sd_str,
                 "mcp_config": mc_str,
                 "vault": clean_vault.to_string_lossy(),
+                "platform": norm_plat,
                 "link_mode": skill_link_mode,
                 "last_synced_digest": reg_digest,
                 "updated_at": now_unix_secs(),
@@ -1798,13 +1938,19 @@ pub fn handle_mcp_check_with_options(
         }
     }
 
+    let skill_status = if !skill_deployed {
+        "not_installed"
+    } else if !skill_up_to_date {
+        "outdated"
+    } else {
+        "installed"
+    };
+
     let mut next_steps: Vec<String> = Vec::new();
-    let status = if !mcp_res.configured || !mcp_res.args_ok || !skill_deployed {
+    let status = if !mcp_res.configured || !mcp_res.args_ok {
+        next_steps.push("Register the `paperforge` stdio MCP entry (`--mcp --vault <VAULT>`) in your Agent MCP config.".into());
         if !skill_deployed {
-            next_steps.push("Install PaperForge Skill into your Agent skills directory (see `agent-onboarding`).".into());
-        }
-        if !mcp_res.configured || !mcp_res.args_ok {
-            next_steps.push("Register the `paperforge` stdio MCP entry (`--mcp --vault <VAULT>`) in your Agent MCP config.".into());
+            next_steps.push("Optional: install PaperForge Skill into your Agent skills directory (see `agent-onboarding`).".into());
         }
         "needs_install"
     } else if !mcp_res.binary_valid {
@@ -1813,7 +1959,7 @@ pub fn handle_mcp_check_with_options(
             bin.display()
         ));
         "stale_binary"
-    } else if !skill_up_to_date {
+    } else if skill_deployed && !skill_up_to_date {
         next_steps.push("Run `paperforge-daemon skill-sync-all --json` or re-link from Skill Hub.".into());
         "skill_outdated"
     } else if !cfg_ok || !db_exists || !brief_ok || mcp_handshake_ok == Some(false) {
@@ -1839,6 +1985,7 @@ pub fn handle_mcp_check_with_options(
         "vault_config_ok": cfg_ok,
         "memory_db_exists": db_exists,
         "skill_deployed": skill_deployed,
+        "skill_status": skill_status,
         "skill_dir": resolved_skill_dir.as_ref().map(|p| Value::String(p.to_string_lossy().into_owned())).unwrap_or(Value::Null),
         "skill_link_mode": skill_link_mode,
         "skill_up_to_date": skill_up_to_date,
@@ -1854,6 +2001,11 @@ pub fn handle_mcp_check_with_options(
     if let Some(ok) = mcp_handshake_ok {
         if let Some(obj) = data.as_object_mut() {
             obj.insert("mcp_handshake_ok".into(), json!(ok));
+        }
+    }
+    if let Some(ok) = self_test_ok {
+        if let Some(obj) = data.as_object_mut() {
+            obj.insert("self_test_ok".into(), json!(ok));
         }
     }
     if let Some(cnt) = mcp_tool_count {
@@ -3399,8 +3551,25 @@ fn execute_mcp_tool_with_meta(
                 }
             }
             let author = args.get("author").and_then(|v| v.as_str());
+            if let Some(a) = author {
+                if let Err(e) = validate_enum(a, &["all", "user", "agent"], "author") {
+                    return (Ok(tool_err(&e)), Some(vault), None);
+                }
+            }
             let lens = args.get("lens").and_then(|v| v.as_str());
+            if let Some(l) = lens {
+                if let Err(e) =
+                    validate_enum(l, &["all", "skeleton", "methods", "critique", "custom"], "lens")
+                {
+                    return (Ok(tool_err(&e)), Some(vault), None);
+                }
+            }
             let page = args.get("page").and_then(|v| v.as_i64());
+            if let Some(p) = page {
+                if p < 1 {
+                    return (Ok(tool_err("`page` must be >= 1.")), Some(vault), None);
+                }
+            }
             match pull_paper_artifacts_native(&vault, key, kind, &ids, author, lens, page) {
                 Ok(data) => Ok(tool_ok(pf_ok("pull", data))),
                 Err(msg) => Ok(tool_ok(pf_err("pull", "PATH_NOT_FOUND", &msg, json!({}), &[]))),
@@ -3673,7 +3842,7 @@ fn execute_mcp_tool_with_meta(
                 },
             };
             // 1. Prefer native hybrid embed.db retrieval via `try_handle_retrieve_cli` when available.
-            if !query.starts_with('-') {
+            {
                 let mut argv = vec!["retrieve".to_string(), "--json".to_string()];
                 if args.get("limit").is_some() {
                     argv.push("--limit".into());
@@ -3695,6 +3864,7 @@ fn execute_mcp_tool_with_meta(
                 if let Some(ref key) = paper_opt {
                     argv.push(format!("--paper={key}"));
                 }
+                argv.push("--".into());
                 argv.push(query.to_string());
                 if let Some((rc, out, err)) =
                     crate::query_ops::try_handle_retrieve_cli(daemon, &vault, &argv)
@@ -3844,6 +4014,9 @@ fn execute_mcp_tool_with_meta(
             if items.is_empty() {
                 return (Ok(tool_err("`items` must contain at least 1 annotation.")), Some(vault), reconciled_now);
             }
+            if items.len() > 25 {
+                return (Ok(tool_err("`items` must contain at most 25 annotations per batch.")), Some(vault), reconciled_now);
+            }
             let lens = args
                 .get("lens")
                 .and_then(|v| v.as_str())
@@ -3948,6 +4121,7 @@ fn execute_mcp_tool_with_meta(
                     "annotations".to_string(),
                     "list".to_string(),
                     "--json".to_string(),
+                    "--".to_string(),
                     key.to_string(),
                 ];
                 if let Some((rc, out, _err)) = try_handle_annotations_cli(&vault, &native_argv) {
@@ -4476,11 +4650,19 @@ fn execute_mcp_tool_with_meta(
                             "doctor".into(),
                             "--reconcile".into(),
                             "--apply".into(),
-                            "--json".into(),
                         ];
+                        if !paper_keys.is_empty() {
+                            argv.push("--scope".into());
+                            argv.push("papers".into());
+                            for pk in &paper_keys {
+                                argv.push("--key".into());
+                                argv.push(pk.clone());
+                            }
+                        }
                         if force {
                             argv.push("--force".into());
                         }
+                        argv.push("--json".into());
                         let out = call_native_cli_tool(daemon, &vault, &argv, None);
                         daemon.invalidate_vault(Some(&vault));
                         reconciled_now = Some(check_vault_reconciled(&vault));
@@ -4757,8 +4939,6 @@ pub fn process_mcp_message_with_session(
     let Some(id) = id_opt else {
         return None;
     };
-    let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
-
     let ok_resp = |res: Value| -> Option<Value> {
         Some(json!({
             "jsonrpc": "2.0",
@@ -4774,15 +4954,23 @@ pub fn process_mcp_message_with_session(
         }))
     };
 
+    if method.trim().is_empty() {
+        return err_resp(-32600, "Invalid Request: missing or empty 'method'".to_string());
+    }
+
+    let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+
     let guarded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match method {
         "initialize" => {
             let client_ver = params
                 .get("protocolVersion")
                 .and_then(|v| v.as_str())
-                .unwrap_or("2024-11-05");
+                .unwrap_or("2025-03-26");
             let negotiated = match client_ver {
-                "2025-03-26" | "2024-11-05" => client_ver,
-                _ => "2024-11-05",
+                "2024-11-05" => "2024-11-05",
+                "2025-03-26" => "2025-03-26",
+                other if other > "2025-03-26" => "2025-03-26",
+                _ => "2025-03-26",
             };
             if let Some(prev) = session.take() {
                 drop(prev);
@@ -4804,8 +4992,18 @@ pub fn process_mcp_message_with_session(
                 "instructions": mcp_instructions()
             }))
         }
-        "ping" => ok_resp(json!({})),
-        "tools/list" => ok_resp(mcp_tools_list()),
+        "ping" => {
+            if let Some(ref mut s) = session {
+                s.update_activity(None, None, None);
+            }
+            ok_resp(json!({}))
+        }
+        "tools/list" => {
+            if let Some(ref mut s) = session {
+                s.update_activity(None, None, None);
+            }
+            ok_resp(mcp_tools_list())
+        }
         "tools/call" => {
             let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
@@ -4822,16 +5020,32 @@ pub fn process_mcp_message_with_session(
                 Err((code, msg)) => err_resp(code, msg),
             }
         }
-        "resources/list" => ok_resp(mcp_resources_list()),
+        "resources/list" => {
+            if let Some(ref mut s) = session {
+                s.update_activity(None, None, None);
+            }
+            ok_resp(mcp_resources_list())
+        }
         "resources/read" => {
+            if let Some(ref mut s) = session {
+                s.update_activity(None, None, None);
+            }
             let uri = params.get("uri").and_then(|v| v.as_str()).unwrap_or("");
             match mcp_read_resource(uri, default_vault) {
                 Ok(res) => ok_resp(res),
                 Err((code, msg)) => err_resp(code, msg),
             }
         }
-        "prompts/list" => ok_resp(mcp_prompts_list()),
+        "prompts/list" => {
+            if let Some(ref mut s) = session {
+                s.update_activity(None, None, None);
+            }
+            ok_resp(mcp_prompts_list())
+        }
         "prompts/get" => {
+            if let Some(ref mut s) = session {
+                s.update_activity(None, None, None);
+            }
             let pname = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let pargs = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
             match mcp_prompt_get(pname, &pargs) {
@@ -4887,14 +5101,46 @@ pub fn process_mcp_message(
     process_mcp_message_with_session(daemon, default_vault, &mut tracker, req)
 }
 
-pub fn read_next_mcp_message<R: BufRead>(reader: &mut R) -> io::Result<Option<(Value, FramingMode)>> {
-    let mut line = String::new();
-    loop {
-        line.clear();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 {
-            return Ok(None);
+const MAX_MCP_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+
+fn read_mcp_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<Option<String>> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    let n = reader.by_ref().take(limit).read_until(b'\n', &mut buf)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_bytes && !buf.ends_with(b"\n") {
+        let mut drain = Vec::new();
+        loop {
+            drain.clear();
+            let got = reader.by_ref().take(64 * 1024).read_until(b'\n', &mut drain)?;
+            if got == 0 || drain.ends_with(b"\n") {
+                break;
+            }
         }
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("MCP message exceeds maximum allowed size ({max_bytes} bytes)"),
+        ));
+    }
+    if buf.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("MCP message exceeds maximum allowed size ({max_bytes} bytes)"),
+        ));
+    }
+    let line = String::from_utf8(buf)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("Invalid UTF-8 frame: {e}")))?;
+    Ok(Some(line))
+}
+
+pub fn read_next_mcp_message<R: BufRead>(reader: &mut R) -> io::Result<Option<(Value, FramingMode)>> {
+    loop {
+        let Some(line) = read_mcp_bounded_line(reader, MAX_MCP_MESSAGE_BYTES)? else {
+            return Ok(None);
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -4905,11 +5151,9 @@ pub fn read_next_mcp_message<R: BufRead>(reader: &mut R) -> io::Result<Option<(V
                 .and_then(|(_, rhs)| rhs.trim().parse::<usize>().ok())
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Invalid Content-Length header"))?;
             loop {
-                let mut hdr = String::new();
-                let hn = reader.read_line(&mut hdr)?;
-                if hn == 0 {
+                let Some(hdr) = read_mcp_bounded_line(reader, 16 * 1024)? else {
                     return Ok(None);
-                }
+                };
                 let ht = hdr.trim();
                 if ht.is_empty() {
                     break;
@@ -4920,7 +5164,6 @@ pub fn read_next_mcp_message<R: BufRead>(reader: &mut R) -> io::Result<Option<(V
                     }
                 }
             }
-            const MAX_MCP_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
             if content_len > MAX_MCP_MESSAGE_BYTES {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -4963,13 +5206,35 @@ pub fn serve_mcp_with_io<R: BufRead, W: Write>(
     let daemon = NativeControlDaemon::new(None, None);
     let mut session: Option<McpSessionTracker> = None;
 
-    while let Ok(Some((req, mode))) = read_next_mcp_message(reader) {
-        if let Some(resp) =
-            process_mcp_message_with_session(&daemon, default_vault.as_deref(), &mut session, &req)
-        {
-            if write_mcp_message(writer, &resp, mode).is_err() {
-                break;
+    loop {
+        match read_next_mcp_message(reader) {
+            Ok(Some((req, mode))) => {
+                if let Some(resp) = process_mcp_message_with_session(
+                    &daemon,
+                    default_vault.as_deref(),
+                    &mut session,
+                    &req,
+                ) {
+                    if write_mcp_message(writer, &resp, mode).is_err() {
+                        break;
+                    }
+                }
             }
+            Ok(None) => break,
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                let parse_err = json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": {
+                        "code": -32700,
+                        "message": format!("Parse error: {e}"),
+                    }
+                });
+                if write_mcp_message(writer, &parse_err, FramingMode::Ndjson).is_err() {
+                    break;
+                }
+            }
+            Err(_) => break,
         }
     }
     if let Some(mut s) = session.take() {
@@ -5084,9 +5349,30 @@ fn build_paper_context_native(
         }
     }
 
+    let ocr_paper_dir = engine.join("ocr").join(&resolved_key);
+    let mut annotations: Vec<Value> = Vec::new();
+    let anno_path = ocr_paper_dir.join("annotations.jsonl");
+    if let Ok(raw) = fs::read_to_string(&anno_path) {
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(rec) = serde_json::from_str::<Value>(trimmed) {
+                annotations.push(rec);
+            }
+        }
+    }
+    let memory_card: Value = fs::read_to_string(ocr_paper_dir.join("memory-card.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .unwrap_or(Value::Null);
+
     let mut result = json!({
         "paper": paper,
         "prior_notes": prior_notes,
+        "annotations": annotations,
+        "memory_card": memory_card,
         "corrections": [],
         "recheck_targets": [],
         "native_rust": true,
@@ -5197,5 +5483,81 @@ mod mcp_safety_tests {
         let err = read_next_mcp_message(&mut reader).expect_err("oversized frame must be rejected");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(err.to_string().contains("exceeds maximum allowed size"));
+    }
+
+    #[test]
+    fn read_mcp_bounded_line_rejects_overflow_and_resyncs() {
+        let input = b"abcdefghij\nok\n";
+        let mut reader = io::Cursor::new(&input[..]);
+        let err = read_mcp_bounded_line(&mut reader, 5).expect_err("line > 5 bytes must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let next = read_mcp_bounded_line(&mut reader, 16)
+            .expect("stream must stay readable")
+            .expect("next line must be present");
+        assert_eq!(next.trim(), "ok");
+    }
+
+    #[test]
+    fn serve_mcp_returns_parse_error_and_stays_alive() {
+        let input = "{bad json\n{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}\n";
+        let mut reader = io::Cursor::new(input.as_bytes());
+        let mut output = Vec::new();
+        serve_mcp_with_io(None, &mut reader, &mut output);
+        let text = String::from_utf8(output).unwrap();
+        let lines: Vec<Value> = text
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2, "expected parse error + ping response: {text}");
+        assert_eq!(lines[0]["error"]["code"], -32700);
+        assert_eq!(lines[1]["id"], 7);
+        assert!(lines[1]["result"].is_object());
+    }
+
+    #[test]
+    fn process_mcp_message_invalid_request_and_version_negotiation() {
+        let daemon = NativeControlDaemon::new(None, None);
+        let missing_method = process_mcp_message(&daemon, None, &json!({ "jsonrpc": "2.0", "id": 1 }))
+            .expect("missing method with id must return error");
+        assert_eq!(missing_method["error"]["code"], -32600);
+
+        let future_ver = process_mcp_message(
+            &daemon,
+            None,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "initialize",
+                "params": { "protocolVersion": "2025-06-18" }
+            }),
+        )
+        .unwrap();
+        assert_eq!(future_ver["result"]["protocolVersion"], "2025-03-26");
+    }
+
+    #[test]
+    fn codex_install_refuses_json_mcp_file_and_unconfigured_probe_is_not_fake_green() {
+        let tmp = env::temp_dir().join(format!("pf-mcp-honest-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(
+            tmp.join("paperforge.json"),
+            json!({ "schema_version": 2, "vault_config": { "system_dir": ".paperforge" } })
+                .to_string(),
+        )
+        .unwrap();
+
+        let (rc, res) = handle_mcp_install(&tmp, "codex", None);
+        assert_eq!(rc, 1, "codex install must not write JSON .mcp.json: {res}");
+        assert!(!tmp.join(".mcp.json").exists(), ".mcp.json must not be created for codex");
+        assert!(res["error"]["details"]["toml_snippet"].is_string());
+
+        let check = handle_mcp_check_with_options(&tmp, "claude", None, None, true, false, None);
+        assert_eq!(
+            check["data"]["mcp_handshake_ok"], false,
+            "unconfigured mcp-check --probe-mcp must never report fake-green: {check}"
+        );
+        assert_eq!(check["data"]["self_test_ok"], true);
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

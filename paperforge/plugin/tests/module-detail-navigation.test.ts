@@ -953,14 +953,14 @@ describe("OCR module detail (Issue #78)", () => {
     const el = dom.window.document.createElement("div");
     (tab as any)._renderOcrDetail(el);
     expect(el.textContent).toContain("3/10");
-    (el.querySelector(".mod-warning") as HTMLButtonElement).click();
+    (el.querySelector(".pf-kit-btn--danger") as HTMLButtonElement).click();
     expect(stop).toHaveBeenCalledOnce();
 
     const idle = makeTab();
     (idle as any)._capabilityState = { ocr: runningEnvelope };
     const idleEl = dom.window.document.createElement("div");
     (idle as any)._renderOcrDetail(idleEl);
-    expect(idleEl.querySelector(".mod-warning")).toBeNull();
+    expect(idleEl.querySelector(".pf-kit-btn--danger")).toBeNull();
   });
 
   it("cancels only the tracked daemon OCR job, never a local operation", () => {
@@ -982,7 +982,7 @@ describe("OCR module detail (Issue #78)", () => {
     expect(el.textContent).toContain("2/5");
     expect(el.textContent).not.toContain("9/99");
     expect(el.querySelector(".pf-asset-upgrade-card")).not.toBeNull();
-    (el.querySelector(".mod-warning") as HTMLButtonElement).click();
+    (el.querySelector(".pf-kit-btn--danger") as HTMLButtonElement).click();
     expect(cancelJob).toHaveBeenCalledOnce();
     expect(cancelJob).toHaveBeenCalledWith("job-1");
     expect(cancelLocal).not.toHaveBeenCalled();
@@ -1390,7 +1390,9 @@ describe("_dispatchModuleAction allowlist (Issue #78)", () => {
   it("foundation.update opens the external installer instead of dispatching an action", () => {
     const tab = makeTab();
     noticeCalls.length = 0;
-    const grantEngineDownloadConsent = vi.fn().mockResolvedValue("/bin/paperforge-daemon");
+    const grantEngineDownloadConsent = vi
+      .fn()
+      .mockResolvedValue("/bin/paperforge-daemon");
     (tab.plugin as any).grantEngineDownloadConsent = grantEngineDownloadConsent;
     const primary = {
       action_id: "foundation.update",
@@ -1433,7 +1435,9 @@ describe("_dispatchModuleAction allowlist (Issue #78)", () => {
   it("missing vector dependencies trigger native engine download/sync", () => {
     const tab = makeTab();
     noticeCalls.length = 0;
-    const grantEngineDownloadConsent = vi.fn().mockResolvedValue("/bin/paperforge-daemon");
+    const grantEngineDownloadConsent = vi
+      .fn()
+      .mockResolvedValue("/bin/paperforge-daemon");
     (tab.plugin as any).grantEngineDownloadConsent = grantEngineDownloadConsent;
     const primary = {
       action_id: "memory.install_vector_deps",

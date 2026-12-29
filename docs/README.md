@@ -47,9 +47,12 @@ PaperForge 的完整工程实现细节采用 **“15 篇专题源码核对分册
 
 | 文档                                                                                     | 说明                                                                    |
 | :--------------------------------------------------------------------------------------- | :---------------------------------------------------------------------- |
+| [完整开发流程与三层闭环工程规范](DEVELOPMENT-WORKFLOW.md)                                | T0–T3 需求分级、三条拆分红线、五阶段门禁、外/中/内三层嵌套闭环与 4 步 PDCA 进化铁律      |
+| [活 RFC 总台账与跨切面契约中心（Living RFCs）](rfcs/README.md)                           | 全仓 7 份 `XC-` 跨切面/仲裁契约 + 24 份原子活 RFC 台账及 5 套模板（受双向互链门禁约束）  |
 | [系统架构概览](ARCHITECTURE.md)                                                          | 控制系统控制面、数据面、检索面、统一 SQLite 课题整理 SSOT、EasyScholar 防封禁与伴随仓库生态架构 |
 | [云端开发交接指南（Cloud Dev Handoff）](HANDOFF.md)                                      | 当前发布快照、全量决策日志（Decision Log）、模块验证矩阵、云端环境一键验收命令与后续优先级清单 |
-| [Obsidian UI 与 Base 视图设计规范](OBSIDIAN-UI-AND-BASE-DESIGN.md)                       | AsterLab C1 + 混合原生 UI 交互宪法、Dedicated Literature Organizer、PDF/Reconstruct 与视觉门禁 |
+| [视觉与交互设计系统（唯一权威）](DESIGN-SYSTEM.md)                                       | AsterLab C1 + 混合原生宪法、状态→动作闭环矩阵、异步/报错/无障碍规范与 Do/Don't 门禁     |
+| [全组件 UX 规范对标与缺口追踪表](DESIGN-AUDIT-MATRIX.md)                                 | 覆盖 30+ 前端组件的实时落地状态（✅/🟡/🔴）、源码行级证据与 P0/P1/P2 持续迭代清单       |
 | [跨平台安装与热更架构设计](INSTALL-AND-UPDATE-ARCHITECTURE.md)                           | 全平台 `uv` + `python-build-standalone` 与四维解耦升级设计蓝图 |
  | [OCR 对象生命周期契约](OBJECT-LIFECYCLE-CONTRACT.md)                                     | Figure / Table / Provenance 状态迁移契约                                |
  | [Reconcile 扩展契约](RECONCILE-EXTENSION-CONTRACT.md)                                    | Reconcile 只读发现者与冻结变更通道约定                                  |

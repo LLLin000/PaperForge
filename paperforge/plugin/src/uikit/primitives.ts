@@ -241,6 +241,7 @@ export function renderInlineBanner(
     btn.type = "button";
     btn.className = "pf-kit-btn pf-kit-btn--ghost pf-kit-banner-action";
     btn.textContent = opts.actionLabel;
+    applyFocusRing(btn);
     btn.addEventListener("click", opts.onAction);
     banner.appendChild(btn);
   }
@@ -286,6 +287,7 @@ export function renderEmptyState(
     btn.type = "button";
     btn.className = "pf-kit-btn pf-kit-btn--primary";
     btn.textContent = opts.actionLabel;
+    applyFocusRing(btn);
     btn.addEventListener("click", opts.onAction);
     box.appendChild(btn);
   }
@@ -295,11 +297,7 @@ export function renderEmptyState(
 }
 
 export type KitBadgeTone =
-  | "neutral"
-  | "accent"
-  | "success"
-  | "warning"
-  | "danger";
+  "neutral" | "accent" | "success" | "warning" | "danger";
 
 export function renderBadge(
   parent: HTMLElement,
@@ -321,6 +319,7 @@ export function renderHoldToConfirm(
     label: string;
     holdingLabel?: string;
     confirmedLabel?: string;
+    ariaDescription?: string;
     durationMs?: number;
     tone?: "danger" | "accent";
     onConfirm: () => unknown;
@@ -334,6 +333,15 @@ export function renderHoldToConfirm(
   const btn = doc.createElement("button");
   btn.type = "button";
   btn.className = `pf-kit-hold-btn pf-kit-hold-btn--${tone}`;
+  const secs = (durationMs / 1000).toFixed(1).replace(/\.0$/, "");
+  const isZh = t("uikit_hold_confirmed") === "已确认";
+  const holdDesc =
+    opts.ariaDescription ??
+    (isZh
+      ? `按住 ${secs} 秒以确认操作`
+      : `Press and hold for ${secs}s to confirm`);
+  btn.setAttribute("aria-description", holdDesc);
+  applyFocusRing(btn);
 
   const setHoldScale = (el: HTMLElement, scale: number): void => {
     el.style.transform = `scaleX(${scale})`;

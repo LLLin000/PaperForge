@@ -4,7 +4,7 @@
  */
 
 import { setPfIcon, type PfIconName } from "../views/icons";
-import { applyElevation } from "./elevation";
+import { applyElevation, applyFocusRing } from "./elevation";
 import type { LayerStack } from "./layer-stack";
 import { renderKeycap } from "./primitives";
 
@@ -59,12 +59,14 @@ export function openContextMenuAt(
     if (entry.kind === "separator") {
       const sep = doc.createElement("div");
       sep.className = "pf-kit-menu-sep";
+      sep.setAttribute("role", "separator");
       menu.appendChild(sep);
       continue;
     }
     if (entry.kind === "group") {
       const grp = doc.createElement("div");
       grp.className = "pf-kit-menu-group";
+      grp.setAttribute("role", "presentation");
       grp.textContent = entry.label;
       menu.appendChild(grp);
       continue;
@@ -72,7 +74,13 @@ export function openContextMenuAt(
     const btn = doc.createElement("button");
     btn.type = "button";
     btn.className = "pf-kit-menu-item";
-    btn.setAttribute("role", "menuitem");
+    if (typeof entry.checked === "boolean") {
+      btn.setAttribute("role", "menuitemcheckbox");
+      btn.setAttribute("aria-checked", String(entry.checked));
+    } else {
+      btn.setAttribute("role", "menuitem");
+    }
+    applyFocusRing(btn);
     if (entry.danger) btn.classList.add("is-danger");
     if (entry.disabled) {
       btn.disabled = true;
@@ -150,6 +158,7 @@ export function openContextMenuAt(
   };
 
   const onKeyDown = (ev: KeyboardEvent) => {
+    if (ev.isComposing || ev.keyCode === 229) return;
     if (ev.key === "ArrowDown") {
       ev.preventDefault();
       moveFocus(1);
@@ -164,6 +173,9 @@ export function openContextMenuAt(
       ev.preventDefault();
       focusIdx = buttons.length - 1;
       buttons[focusIdx].focus();
+    } else if (ev.key === "Tab") {
+      ev.preventDefault();
+      cleanup();
     } else if (ev.key === "Escape") {
       ev.preventDefault();
       cleanup();
@@ -220,7 +232,7 @@ export function openContextMenuAt(
     }
   };
 
-  opts.layerStack?.register("pf-kit-context-menu", cleanup);
+  opts.layerStack?.register("pf-kit-context-menu", cleanup, 35);
   activeMenuCleanup = cleanup;
   menu.focus();
   return cleanup;

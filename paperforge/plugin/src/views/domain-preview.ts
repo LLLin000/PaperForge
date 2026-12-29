@@ -25,6 +25,21 @@ export interface EmbeddingProviderPreset {
   signupUrl?: string;
 }
 
+export const PROVIDER_BASE_URLS = {
+  siliconflow: "https://api.siliconflow.cn/v1",
+  dashscope: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+  zhipu: "https://open.bigmodel.cn/api/paas/v4",
+  openai: "https://api.openai.com/v1",
+  ollama: "http://127.0.0.1:11434/v1",
+} as const;
+
+export const PROVIDER_KEY_URLS = {
+  siliconflow: "https://cloud.siliconflow.cn/account/ak",
+  dashscope: "https://bailian.console.aliyun.com/?apiKey=1",
+  zhipu: "https://open.bigmodel.cn/usercenter/apikeys",
+  openai: "https://platform.openai.com/api-keys",
+} as const;
+
 export const EMBEDDING_PRESETS: readonly EmbeddingProviderPreset[] = [
   {
     id: "local_onnx",
@@ -52,7 +67,7 @@ export const EMBEDDING_PRESETS: readonly EmbeddingProviderPreset[] = [
     labelEn: "SiliconFlow (China direct · BAAI/bge-m3 · Recommended)",
     traitZh: "国内直连 · 含永久免费额度 · 中英双语文献首选",
     traitEn: "China direct · Free tier · Best for bilingual papers",
-    baseUrl: "https://api.siliconflow.cn/v1",
+    baseUrl: PROVIDER_BASE_URLS.siliconflow,
     model: "BAAI/bge-m3",
     models: [
       "BAAI/bge-m3",
@@ -60,7 +75,7 @@ export const EMBEDDING_PRESETS: readonly EmbeddingProviderPreset[] = [
       "BAAI/bge-large-zh-v1.5",
     ],
     dimensionsHint: "1024",
-    signupUrl: "https://cloud.siliconflow.cn/account/ak",
+    signupUrl: PROVIDER_KEY_URLS.siliconflow,
   },
   {
     id: "dashscope",
@@ -70,11 +85,11 @@ export const EMBEDDING_PRESETS: readonly EmbeddingProviderPreset[] = [
     labelEn: "Alibaba DashScope (text-embedding-v4)",
     traitZh: "国内直连 · 新人试用额度 · 高校/企业网络稳定",
     traitEn: "China direct · Trial credits · Reliable academic network",
-    baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    baseUrl: PROVIDER_BASE_URLS.dashscope,
     model: "text-embedding-v4",
     models: ["text-embedding-v4", "text-embedding-v3"],
     dimensionsHint: "1024",
-    signupUrl: "https://bailian.console.aliyun.com/",
+    signupUrl: PROVIDER_KEY_URLS.dashscope,
   },
   {
     id: "zhipu",
@@ -84,11 +99,11 @@ export const EMBEDDING_PRESETS: readonly EmbeddingProviderPreset[] = [
     labelEn: "Zhipu AI (embedding-3)",
     traitZh: "国内直连 · 中文科研术语表现友好",
     traitEn: "China direct · Strong CJK terminology support",
-    baseUrl: "https://open.bigmodel.cn/api/paas/v4",
+    baseUrl: PROVIDER_BASE_URLS.zhipu,
     model: "embedding-3",
     models: ["embedding-3", "embedding-2"],
     dimensionsHint: "2048",
-    signupUrl: "https://open.bigmodel.cn/",
+    signupUrl: PROVIDER_KEY_URLS.zhipu,
   },
   {
     id: "openai",
@@ -98,11 +113,11 @@ export const EMBEDDING_PRESETS: readonly EmbeddingProviderPreset[] = [
     labelEn: "OpenAI Official (text-embedding-3-small)",
     traitZh: "需海外网络与预充余额 · 英文学术表现极稳",
     traitEn: "Requires global network & prepaid billing · Gold standard",
-    baseUrl: "https://api.openai.com/v1",
+    baseUrl: PROVIDER_BASE_URLS.openai,
     model: "text-embedding-3-small",
     models: ["text-embedding-3-small", "text-embedding-3-large"],
     dimensionsHint: "1536",
-    signupUrl: "https://platform.openai.com/api-keys",
+    signupUrl: PROVIDER_KEY_URLS.openai,
   },
   {
     id: "ollama",
@@ -112,7 +127,7 @@ export const EMBEDDING_PRESETS: readonly EmbeddingProviderPreset[] = [
     labelEn: "Local Ollama (100% Offline · Zero API key)",
     traitZh: "100% 离线免费 · 无需密钥 · 需本机运行 Ollama",
     traitEn: "100% offline & free · Zero key · Local Ollama required",
-    baseUrl: "http://127.0.0.1:11434/v1",
+    baseUrl: PROVIDER_BASE_URLS.ollama,
     model: "bge-m3",
     models: ["bge-m3", "qwen3-embedding", "nomic-embed-text"],
     dimensionsHint: "1024",

@@ -173,7 +173,7 @@ describe("Settings Storage & Lifecycle panel", () => {
 
     expect(storageReport).toHaveBeenCalledWith(false);
     expect(host.textContent).toContain("页面缓存");
-    expect(host.textContent).toContain("未 OCR 2");
+    expect(host.textContent).toContain("待解析 2");
     expect(host.textContent).toContain("立即优化");
     expect(host.textContent).toContain("按住清空回收站");
     expect(host.textContent).toContain("放回原处");

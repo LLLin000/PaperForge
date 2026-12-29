@@ -1310,7 +1310,7 @@ describe("Fetch & WebVPN deep QA fixes (status allowlist, BibTeX, Orb, Settings 
         '[data-pf-testid="floating-orb-webvpn-login"]'
       );
       expect(btn).not.toBeNull();
-      expect(btn?.textContent).toContain("一键登录");
+      expect(btn?.textContent).toContain("前往登录");
     });
 
     mount
@@ -1333,10 +1333,10 @@ describe("Fetch & WebVPN deep QA fixes (status allowlist, BibTeX, Orb, Settings 
 
     await vi.waitFor(() => {
       const openBtn = mount.querySelector<HTMLButtonElement>(
-        '[data-pf-testid="floating-orb-fetch-queue"] .pf-orb-inline-link'
+        '[data-pf-testid="floating-orb-fetch-row-unlock"]'
       );
       expect(openBtn).not.toBeNull();
-      expect(openBtn?.textContent).toBe("打开原文");
+      expect(openBtn?.textContent).toBe("在 Chrome 打开");
       openBtn!.click();
     });
     expect(onOpenChrome).toHaveBeenCalledWith("https://journal.example/pdf/99");

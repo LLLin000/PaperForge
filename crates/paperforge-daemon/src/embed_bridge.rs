@@ -7,12 +7,14 @@
 //! respawns cleanly on EOF/crash, and terminates cleanly on shutdown/drop.
 
 use crate::config_ops::{pf_err, pf_ok};
-use crate::platform::{attach_child_to_job, configure_worker_command, kill_process_tree, MutexRecoverExt};
+use crate::platform::{
+    attach_child_to_job, configure_worker_command, kill_process_tree, MutexRecoverExt,
+};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -99,8 +101,11 @@ pub struct EmbedDbSnapshot {
     pub body_units: i64,
     /// Valid object units (`lower(kind) == 'object'`).
     pub object_units: i64,
-    /// Distinct `doc_id`s with at least one valid embedded unit.
+    /// Distinct `doc_id`s with at least one valid embedded unit (including Day-1 meta_abstract).
     pub doc_ids: HashSet<String>,
+    /// Distinct `doc_id`s with at least one real OCR full-text/object vector unit
+    /// (`unit_id` not ending in `:meta_abstract`).
+    pub ocr_doc_ids: HashSet<String>,
     /// Per-`doc_id` valid body unit counts.
     pub body_counts_by_doc: HashMap<String, i64>,
     /// Per-`doc_id` valid object unit counts.
@@ -126,7 +131,11 @@ impl EmbedDbSnapshot {
     /// Combined `(body + object)` valid unit count for a single paper.
     pub fn paper_unit_count(&self, paper_id: &str) -> i64 {
         self.body_counts_by_doc.get(paper_id).copied().unwrap_or(0)
-            + self.object_counts_by_doc.get(paper_id).copied().unwrap_or(0)
+            + self
+                .object_counts_by_doc
+                .get(paper_id)
+                .copied()
+                .unwrap_or(0)
     }
 }
 
@@ -174,7 +183,9 @@ pub fn read_embed_db_coverage_from_path(embed_db_path: &Path) -> EmbedDbSnapshot
         return snap;
     }
     snap.present = true;
-    let sql = "SELECT doc_id, lower(COALESCE(kind, 'body')), COUNT(DISTINCT unit_id) \
+    let sql = "SELECT doc_id, lower(COALESCE(kind, 'body')), \
+                      COUNT(DISTINCT unit_id), \
+                      COUNT(DISTINCT CASE WHEN unit_id NOT LIKE '%:meta_abstract' THEN unit_id END) \
                FROM units \
                WHERE unit_id <> '' AND doc_id <> '' AND vector IS NOT NULL AND dim > 0 \
                GROUP BY doc_id, lower(COALESCE(kind, 'body'))";
@@ -184,13 +195,17 @@ pub fn read_embed_db_coverage_from_path(embed_db_path: &Path) -> EmbedDbSnapshot
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1).unwrap_or_default(),
                 r.get::<_, i64>(2).unwrap_or(0),
+                r.get::<_, i64>(3).unwrap_or(0),
             ))
         }) {
-            for (doc_id, kind, cnt) in rows.flatten() {
+            for (doc_id, kind, cnt, ocr_cnt) in rows.flatten() {
                 if cnt <= 0 || doc_id.trim().is_empty() {
                     continue;
                 }
                 snap.doc_ids.insert(doc_id.clone());
+                if ocr_cnt > 0 {
+                    snap.ocr_doc_ids.insert(doc_id.clone());
+                }
                 snap.total_units += cnt;
                 if kind == "object" {
                     snap.object_units += cnt;
@@ -263,9 +278,9 @@ pub fn load_existing_embed_unit_ids(embed_db_path: &Path) -> (HashSet<String>, S
     if !crate::query_ops::table_exists(&conn, "units") {
         return (ids, provider);
     }
-    if let Ok(mut st) = conn.prepare(
-        "SELECT unit_id FROM units WHERE unit_id <> '' AND vector IS NOT NULL AND dim > 0",
-    ) {
+    if let Ok(mut st) = conn
+        .prepare("SELECT unit_id FROM units WHERE unit_id <> '' AND vector IS NOT NULL AND dim > 0")
+    {
         if let Ok(rows) = st.query_map([], |r| r.get::<_, String>(0)) {
             for uid in rows.flatten() {
                 if !uid.is_empty() {
@@ -341,7 +356,12 @@ pub fn format_metadata_abstract_text(entry: &Value) -> String {
         }
     }
     if !authors.is_empty() {
-        let joined = authors.iter().take(8).cloned().collect::<Vec<_>>().join(", ");
+        let joined = authors
+            .iter()
+            .take(8)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
         parts.push(format!("Authors: {joined}"));
     }
 
@@ -546,11 +566,7 @@ pub fn resolve_default_model_dir() -> Option<PathBuf> {
     let env_embed = std::env::var("PAPERFORGE_EMBED_MODEL_DIR").ok();
     let env_fast = std::env::var("PAPERFORGE_FAST_EMBED_DIR").ok();
     let root = default_models_dir();
-    resolve_default_model_dir_with(
-        env_embed.as_deref(),
-        env_fast.as_deref(),
-        root.as_deref(),
-    )
+    resolve_default_model_dir_with(env_embed.as_deref(), env_fast.as_deref(), root.as_deref())
 }
 
 /// Resolve the default `paperforge-embed` provider string for a given `model_dir`.
@@ -570,6 +586,39 @@ pub fn resolve_default_embed_provider(model_dir: Option<&Path>) -> Option<&'stat
     }
 }
 
+/// Verify that a local embedding model directory contains actual model weights on disk.
+/// Prevents false-green `available: true` status when only the binary exists (GAP-SET-02).
+pub fn has_model_files_on_disk(model_dir: &Path) -> bool {
+    if !model_dir.is_dir() {
+        return false;
+    }
+    if model_dir.join("embeddings.fp16.npy").is_file()
+        || model_dir.join("model.safetensors").is_file()
+    {
+        return true;
+    }
+    if let Ok(rd) = std::fs::read_dir(model_dir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("onnx"))
+            {
+                return true;
+            }
+            if p.is_dir()
+                && (p.join("embeddings.fp16.npy").is_file()
+                    || p.join("model.safetensors").is_file()
+                    || p.join("model.onnx").is_file())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn is_missing_or_empty_str(v: Option<&Value>) -> bool {
     match v {
         None | Some(Value::Null) => true,
@@ -578,19 +627,141 @@ fn is_missing_or_empty_str(v: Option<&Value>) -> bool {
     }
 }
 
-fn inject_default_db_and_model(body: &mut Map<String, Value>, params: &Value, inject_model: bool) {
+#[derive(Debug, Clone, Default)]
+pub struct VaultEmbedRuntimeConfig {
+    pub is_cloud_openai: bool,
+    pub base_url: Option<String>,
+    pub model: Option<String>,
+    pub api_key: Option<String>,
+    pub is_keyless_local_http: bool,
+}
+
+fn is_loopback_http_url(url: &str) -> bool {
+    let low = url.trim().to_ascii_lowercase();
+    low.contains("://127.0.0.1") || low.contains("://localhost") || low.contains("://[::1]")
+}
+
+/// Resolve whether `vault` is configured for cloud OpenAI-compatible embedding
+/// (`vector_db_provider_type == "openai_sdk"` with a non-local `vector_db_api_base`)
+/// or local offline `model2vec`.
+pub fn resolve_vault_embed_runtime_config(vault: &Path) -> VaultEmbedRuntimeConfig {
+    let Ok(cfg) = crate::config_ops::load_canonical_config(vault) else {
+        return VaultEmbedRuntimeConfig::default();
+    };
+    let doc = &cfg.doc;
+    let ptype = doc
+        .get("vector_db_provider_type")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let local_enabled = doc
+        .get("local_embedding_enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let api_base = doc
+        .get("vector_db_api_base")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let api_model = doc
+        .get("vector_db_api_model")
+        .or_else(|| doc.get("vector_db_model"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let emb_profile = doc
+        .get("embedding_profile")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default");
+
+    let is_local_url = api_base
+        .as_deref()
+        .is_some_and(|b| b.to_ascii_lowercase().starts_with("local://"));
+    let explicit_local =
+        ptype == "onnx_local" || is_local_url || (ptype.is_empty() && local_enabled);
+    if explicit_local {
+        return VaultEmbedRuntimeConfig::default();
+    }
+
+    let api_key = crate::auth_ops::read_secret_with_fallback("embedding", Some(emb_profile))
+        .or_else(|| {
+            std::env::var("PAPERFORGE_EMBED_API_KEY")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+    let is_keyless_local_http = api_base.as_deref().is_some_and(is_loopback_http_url);
+    let is_cloud_ptype = matches!(
+        ptype.as_str(),
+        "openai_sdk" | "openai" | "siliconflow" | "custom" | "ollama"
+    );
+    let wants_cloud = is_cloud_ptype && (api_base.is_some() || api_key.is_some());
+    if !wants_cloud {
+        return VaultEmbedRuntimeConfig::default();
+    }
+
+    VaultEmbedRuntimeConfig {
+        is_cloud_openai: true,
+        base_url: api_base,
+        model: api_model,
+        api_key,
+        is_keyless_local_http,
+    }
+}
+
+fn inject_default_db_and_model(
+    body: &mut Map<String, Value>,
+    params: &Value,
+    inject_model: bool,
+) -> Option<String> {
+    let vault_path_opt = params
+        .get("vault")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
     if is_missing_or_empty_str(body.get("db")) {
-        if let Some(vault_str) = params
-            .get("vault")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let db_path = resolve_embed_db_path(Path::new(vault_str));
+        if let Some(ref vp) = vault_path_opt {
+            let db_path = resolve_embed_db_path(vp);
             body.insert(
                 "db".to_string(),
                 Value::String(db_path.to_string_lossy().into_owned()),
             );
+        }
+    }
+    let mut resolved_api_key: Option<String> = None;
+    if inject_model {
+        if let Some(ref vp) = vault_path_opt {
+            let cloud_cfg = resolve_vault_embed_runtime_config(vp);
+            let explicit_openai = body
+                .get("provider")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().eq_ignore_ascii_case("openai"))
+                .unwrap_or(false);
+            if cloud_cfg.is_cloud_openai
+                && (is_missing_or_empty_str(body.get("provider")) || explicit_openai)
+            {
+                if is_missing_or_empty_str(body.get("provider")) {
+                    body.insert("provider".to_string(), Value::String("openai".to_string()));
+                }
+                if is_missing_or_empty_str(body.get("base_url")) {
+                    if let Some(ref bu) = cloud_cfg.base_url {
+                        body.insert("base_url".to_string(), Value::String(bu.clone()));
+                    }
+                }
+                if is_missing_or_empty_str(body.get("model")) {
+                    if let Some(ref m) = cloud_cfg.model {
+                        body.insert("model".to_string(), Value::String(m.clone()));
+                    }
+                }
+                resolved_api_key = cloud_cfg.api_key;
+                return resolved_api_key;
+            }
         }
     }
     if inject_model && is_missing_or_empty_str(body.get("model_dir")) {
@@ -612,6 +783,7 @@ fn inject_default_db_and_model(body: &mut Map<String, Value>, params: &Value, in
             body.insert("provider".to_string(), Value::String(provider.to_string()));
         }
     }
+    resolved_api_key
 }
 
 /// Query `paper_id`s whose `lineage(layer='vector').derived_from` lags behind
@@ -661,12 +833,18 @@ pub fn sync_paperforge_embed_state_after_run(
     if !pf_db.is_file() {
         return Ok(0);
     }
-    let mut conn = rusqlite::Connection::open(&pf_db)
-        .map_err(|e| format!("Failed to open {} for lineage writeback: {e}", pf_db.display()))?;
+    let mut conn = rusqlite::Connection::open(&pf_db).map_err(|e| {
+        format!(
+            "Failed to open {} for lineage writeback: {e}",
+            pf_db.display()
+        )
+    })?;
     let _ = conn.busy_timeout(std::time::Duration::from_millis(5000));
 
     let now_iso: String = conn
-        .query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now')", [], |r| r.get(0))
+        .query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now')", [], |r| {
+            r.get(0)
+        })
         .unwrap_or_default();
 
     let mut updated_lineage = 0usize;
@@ -692,9 +870,9 @@ pub fn sync_paperforge_embed_state_after_run(
                    AND json_extract(value, '$.retrieval_identity') IS NOT NULL
                    AND json_extract(value, '$.retrieval_identity') <> ''",
             ) {
-                if let Ok(rows) = stmt.query_map([], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                }) {
+                if let Ok(rows) =
+                    stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                {
                     for (pid, rid) in rows.flatten() {
                         if embed_snap.doc_ids.contains(&pid) && !rid.trim().is_empty() {
                             manifests.push((pid, rid));
@@ -885,23 +1063,38 @@ struct PaperMetaRow {
 
 const EMBED_BATCH_SIZE: usize = 256;
 
+fn embed_rpc_timeout() -> std::time::Duration {
+    let ms = std::env::var("PF_EMBED_RPC_TIMEOUT_MS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(30_000);
+    std::time::Duration::from_millis(ms)
+}
+
 struct WarmEmbedProcess {
     child: Child,
     stdin: ChildStdin,
-    reader: BufReader<ChildStdout>,
+    line_rx: std::sync::mpsc::Receiver<Result<String, String>>,
     program: PathBuf,
     extra_args: Vec<String>,
+    api_key: Option<String>,
     pid: u32,
 }
 
 impl WarmEmbedProcess {
-    fn spawn(program: &Path, extra_args: &[String]) -> Result<Self, String> {
+    fn spawn(program: &Path, extra_args: &[String], api_key: Option<&str>) -> Result<Self, String> {
         let mut cmd = Command::new(program);
         cmd.args(extra_args)
             .args(["serve", "--stdio"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        if let Some(k) = api_key.map(str::trim).filter(|s| !s.is_empty()) {
+            cmd.env("PAPERFORGE_EMBED_API_KEY", k);
+        } else {
+            cmd.env_remove("PAPERFORGE_EMBED_API_KEY");
+        }
         configure_worker_command(&mut cmd);
 
         let mut child = cmd
@@ -917,12 +1110,38 @@ impl WarmEmbedProcess {
             .stdout
             .take()
             .ok_or_else(|| "Failed to capture stdout for paperforge-embed".to_string())?;
+        let (tx, rx) = std::sync::mpsc::channel::<Result<String, String>>();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) => {
+                        let _ = tx.send(Err("embed stdio closed (EOF)".to_string()));
+                        break;
+                    }
+                    Ok(_) => {
+                        if tx.send(Ok(line)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(format!("embed stdio read failed: {e}")));
+                        break;
+                    }
+                }
+            }
+        });
         Ok(Self {
             child,
             stdin,
-            reader: BufReader::new(stdout),
+            line_rx: rx,
             program: program.to_path_buf(),
             extra_args: extra_args.to_vec(),
+            api_key: api_key
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
             pid,
         })
     }
@@ -940,20 +1159,29 @@ impl WarmEmbedProcess {
             .and_then(|()| self.stdin.flush())
             .map_err(|e| format!("embed stdio write failed: {e}"))?;
 
-        let mut resp_line = String::new();
-        let n = self
-            .reader
-            .read_line(&mut resp_line)
-            .map_err(|e| format!("embed stdio read failed: {e}"))?;
-        if n == 0 {
-            return Err("embed stdio closed (EOF)".to_string());
-        }
+        let timeout = embed_rpc_timeout();
+        let resp_line = match self.line_rx.recv_timeout(timeout) {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => return Err(e),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                kill_process_tree(&mut self.child);
+                return Err(format!(
+                    "embed stdio timed out after {}ms",
+                    timeout.as_millis()
+                ));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("embed stdio closed (EOF)".to_string());
+            }
+        };
         serde_json::from_str::<Value>(resp_line.trim())
             .map_err(|e| format!("Invalid embed NDJSON response: {e}"))
     }
 
     fn terminate(&mut self) {
-        let _ = self.stdin.write_all(b"{\"id\":\"shutdown\",\"op\":\"shutdown\"}\n");
+        let _ = self
+            .stdin
+            .write_all(b"{\"id\":\"shutdown\",\"op\":\"shutdown\"}\n");
         let _ = self.stdin.flush();
         for _ in 0..10 {
             if matches!(self.child.try_wait(), Ok(Some(_)) | Err(_)) {
@@ -1035,21 +1263,29 @@ impl EmbedBridge {
                 None => (false, None, None),
             }
         };
-        let available = resolved.is_some();
+        let binary_available = resolved.is_some();
         let program = resolved
             .as_ref()
             .map(|(p, _)| p.to_string_lossy().into_owned())
             .or_else(|| active_program.map(|p| p.to_string_lossy().into_owned()));
-        let model_dir = req_model_dir
+        let model_dir_path = req_model_dir
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .or_else(|| resolve_default_model_dir().map(|p| p.to_string_lossy().into_owned()));
+            .map(PathBuf::from)
+            .or_else(resolve_default_model_dir);
+        let model_ready = model_dir_path
+            .as_deref()
+            .is_some_and(has_model_files_on_disk);
+        let model_dir = model_dir_path.map(|p| p.to_string_lossy().into_owned());
+        let available = binary_available && model_ready;
 
         pf_ok(
             "native.embed.status",
             json!({
                 "available": available,
+                "binary_available": binary_available,
+                "model_ready": model_ready,
+                "model_files_present": model_ready,
                 "program": program,
                 "running": running,
                 "pid": pid,
@@ -1060,8 +1296,36 @@ impl EmbedBridge {
 
     /// Forward an NDJSON request to the warm `paperforge-embed serve --stdio` child.
     /// Automatically respawns once if the child crashed or returned EOF.
-    pub fn call(&self, op: &str, mut body: Map<String, Value>) -> Value {
+    pub fn call(&self, op: &str, body: Map<String, Value>) -> Value {
+        self.call_with_api_key(op, body, None)
+    }
+
+    pub fn call_with_api_key(
+        &self,
+        op: &str,
+        body: Map<String, Value>,
+        api_key: Option<&str>,
+    ) -> Value {
+        self.call_with_api_key_cancel(op, body, api_key, None)
+    }
+
+    pub fn call_with_api_key_cancel(
+        &self,
+        op: &str,
+        mut body: Map<String, Value>,
+        api_key: Option<&str>,
+        is_cancelled: Option<&dyn Fn() -> bool>,
+    ) -> Value {
         let cmd_name = format!("native.embed.{op}");
+        if is_cancelled.is_some_and(|f| f()) {
+            return pf_err(
+                &cmd_name,
+                "RETRIEVE_CANCELLED",
+                "Embedding request cancelled before dispatch.",
+                json!({ "cancelled": true }),
+                &[],
+            );
+        }
         let Some((program, extra_args)) = self.resolve_command() else {
             return pf_err(
                 &cmd_name,
@@ -1076,17 +1340,41 @@ impl EmbedBridge {
         body.insert("id".to_string(), Value::String(req_id));
         body.insert("op".to_string(), Value::String(op.to_string()));
         let req_val = Value::Object(body);
+        let norm_key = api_key.map(str::trim).filter(|s| !s.is_empty());
 
         let mut last_err = String::new();
         for attempt in 0..2 {
+            if is_cancelled.is_some_and(|f| f()) {
+                return pf_err(
+                    &cmd_name,
+                    "RETRIEVE_CANCELLED",
+                    "Embedding request cancelled.",
+                    json!({ "cancelled": true }),
+                    &[],
+                );
+            }
             let mut g = self.proc.lock_recover();
+            if is_cancelled.is_some_and(|f| f()) {
+                return pf_err(
+                    &cmd_name,
+                    "RETRIEVE_CANCELLED",
+                    "Embedding request cancelled while waiting for embed worker.",
+                    json!({ "cancelled": true }),
+                    &[],
+                );
+            }
             let needs_spawn = match g.as_mut() {
-                Some(p) => !p.is_alive() || p.program != program || p.extra_args != extra_args,
+                Some(p) => {
+                    !p.is_alive()
+                        || p.program != program
+                        || p.extra_args != extra_args
+                        || p.api_key.as_deref() != norm_key
+                }
                 None => true,
             };
             if needs_spawn {
                 *g = None;
-                match WarmEmbedProcess::spawn(&program, &extra_args) {
+                match WarmEmbedProcess::spawn(&program, &extra_args, norm_key) {
                     Ok(p) => *g = Some(p),
                     Err(e) => {
                         return pf_err(
@@ -1102,6 +1390,15 @@ impl EmbedBridge {
             let proc = g.as_mut().expect("warm embed process spawned");
             match proc.send_and_recv(&req_val) {
                 Ok(resp) => {
+                    if is_cancelled.is_some_and(|f| f()) {
+                        return pf_err(
+                            &cmd_name,
+                            "RETRIEVE_CANCELLED",
+                            "Embedding request superseded by a newer query.",
+                            json!({ "cancelled": true }),
+                            &[],
+                        );
+                    }
                     let is_err = resp.get("status").and_then(Value::as_str) == Some("failed")
                         || resp.get("ok").and_then(Value::as_bool) == Some(false);
                     if is_err {
@@ -1157,6 +1454,15 @@ impl EmbedBridge {
 
     /// Handle `native.embed.search`.
     pub fn handle_search(&self, params: &Value) -> Value {
+        self.handle_search_cancellable(params, None)
+    }
+
+    /// Handle `native.embed.search` with an optional cooperative cancellation predicate.
+    pub fn handle_search_cancellable(
+        &self,
+        params: &Value,
+        is_cancelled: Option<&dyn Fn() -> bool>,
+    ) -> Value {
         let mut body = Map::new();
         for key in [
             "db",
@@ -1185,8 +1491,8 @@ impl EmbedBridge {
         {
             body.insert("limit".to_string(), limit.clone());
         }
-        inject_default_db_and_model(&mut body, params, true);
-        self.call("search", body)
+        let api_key = inject_default_db_and_model(&mut body, params, true);
+        self.call_with_api_key_cancel("search", body, api_key.as_deref(), is_cancelled)
     }
 
     /// Handle `native.embed.index`.
@@ -1213,8 +1519,8 @@ impl EmbedBridge {
         {
             body.insert("input".to_string(), input.clone());
         }
-        inject_default_db_and_model(&mut body, params, true);
-        self.call("index", body)
+        let api_key = inject_default_db_and_model(&mut body, params, true);
+        self.call_with_api_key("index", body, api_key.as_deref())
     }
 
     /// Handle `native.embed.relations`.
@@ -1232,7 +1538,7 @@ impl EmbedBridge {
         {
             body.insert("limit".to_string(), limit.clone());
         }
-        inject_default_db_and_model(&mut body, params, false);
+        let _ = inject_default_db_and_model(&mut body, params, false);
         self.call("relations", body)
     }
 
@@ -1278,8 +1584,26 @@ impl EmbedBridge {
             let _ = std::fs::create_dir_all(parent);
         }
         let embed_db_str = embed_db.to_string_lossy().into_owned();
-        let model_dir_opt = resolve_default_model_dir();
-        let resolved_provider = resolve_default_embed_provider(model_dir_opt.as_deref());
+        let cloud_cfg = resolve_vault_embed_runtime_config(vault);
+        if cloud_cfg.is_cloud_openai
+            && !cloud_cfg.is_keyless_local_http
+            && cloud_cfg.api_key.is_none()
+        {
+            return Err(
+                "Cloud embedding API key not configured. Configure it in Settings → Smart Retrieval or enable Local Offline Embedding."
+                    .to_string(),
+            );
+        }
+        let model_dir_opt = if cloud_cfg.is_cloud_openai {
+            None
+        } else {
+            resolve_default_model_dir()
+        };
+        let resolved_provider = if cloud_cfg.is_cloud_openai {
+            Some("openai")
+        } else {
+            resolve_default_embed_provider(model_dir_opt.as_deref())
+        };
 
         let (raw_existing_ids, existing_provider) = if force_rebuild {
             (HashSet::new(), String::new())
@@ -1454,21 +1778,35 @@ impl EmbedBridge {
         let mut papers_meta: HashMap<String, PaperMetaRow> = HashMap::new();
         if has_papers {
             let mut stmt = conn
-                .prepare("SELECT zotero_key, title, year, first_author, journal, domain FROM papers")
+                .prepare(
+                    "SELECT zotero_key, title, year, first_author, journal, domain FROM papers",
+                )
                 .map_err(|e| format!("Failed to prepare papers query: {e}"))?;
             let rows = stmt
                 .query_map([], |r| {
                     Ok((
                         r.get::<_, String>(0).unwrap_or_default(),
                         PaperMetaRow {
-                            title: r.get::<_, Option<String>>(1).unwrap_or(None).unwrap_or_default(),
-                            year: r.get::<_, Option<String>>(2).unwrap_or(None).unwrap_or_default(),
+                            title: r
+                                .get::<_, Option<String>>(1)
+                                .unwrap_or(None)
+                                .unwrap_or_default(),
+                            year: r
+                                .get::<_, Option<String>>(2)
+                                .unwrap_or(None)
+                                .unwrap_or_default(),
                             first_author: r
                                 .get::<_, Option<String>>(3)
                                 .unwrap_or(None)
                                 .unwrap_or_default(),
-                            journal: r.get::<_, Option<String>>(4).unwrap_or(None).unwrap_or_default(),
-                            domain: r.get::<_, Option<String>>(5).unwrap_or(None).unwrap_or_default(),
+                            journal: r
+                                .get::<_, Option<String>>(4)
+                                .unwrap_or(None)
+                                .unwrap_or_default(),
+                            domain: r
+                                .get::<_, Option<String>>(5)
+                                .unwrap_or(None)
+                                .unwrap_or_default(),
                         },
                     ))
                 })
@@ -1501,15 +1839,29 @@ impl EmbedBridge {
             let count = batch_buf.len();
             let mut req = Map::new();
             req.insert("db".to_string(), Value::String(embed_db_str.clone()));
+            req.insert(
+                "vault".to_string(),
+                Value::String(vault.to_string_lossy().into_owned()),
+            );
             req.insert("units".to_string(), Value::Array(std::mem::take(batch_buf)));
-            if let Some(ref md) = model_dir_opt {
-                req.insert(
-                    "model_dir".to_string(),
-                    Value::String(md.to_string_lossy().into_owned()),
-                );
-            }
-            if let Some(p) = resolved_provider {
-                req.insert("provider".to_string(), Value::String(p.to_string()));
+            if cloud_cfg.is_cloud_openai {
+                req.insert("provider".to_string(), Value::String("openai".to_string()));
+                if let Some(ref bu) = cloud_cfg.base_url {
+                    req.insert("base_url".to_string(), Value::String(bu.clone()));
+                }
+                if let Some(ref m) = cloud_cfg.model {
+                    req.insert("model".to_string(), Value::String(m.clone()));
+                }
+            } else {
+                if let Some(ref md) = model_dir_opt {
+                    req.insert(
+                        "model_dir".to_string(),
+                        Value::String(md.to_string_lossy().into_owned()),
+                    );
+                }
+                if let Some(p) = resolved_provider {
+                    req.insert("provider".to_string(), Value::String(p.to_string()));
+                }
             }
             let resp = self.handle_index(&Value::Object(req));
             if resp.get("ok").and_then(Value::as_bool) != Some(true) {
@@ -1534,7 +1886,11 @@ impl EmbedBridge {
                 }
             }
             *indexed_units_ref = indexed_units_ref.saturating_add(count);
-            cb(*indexed_units_ref, total_units.max(*indexed_units_ref), item_id);
+            cb(
+                *indexed_units_ref,
+                total_units.max(*indexed_units_ref),
+                item_id,
+            );
             Ok(())
         };
 
@@ -1665,7 +2021,8 @@ impl EmbedBridge {
                 {
                     continue;
                 }
-                let mut text = if !object_label.trim().is_empty() && !caption_text.trim().is_empty() {
+                let mut text = if !object_label.trim().is_empty() && !caption_text.trim().is_empty()
+                {
                     format!("{}: {}", object_label.trim(), caption_text.trim())
                 } else if !caption_text.trim().is_empty() {
                     caption_text.trim().to_string()
@@ -1917,7 +2274,10 @@ impl EmbedBridge {
             let mut req = Map::new();
             req.insert("db".to_string(), Value::String(embed_db_str.clone()));
             req.insert("units".to_string(), Value::Array(chunk.to_vec()));
-            req.insert("model_dir".to_string(), Value::String(model_dir_str.clone()));
+            req.insert(
+                "model_dir".to_string(),
+                Value::String(model_dir_str.clone()),
+            );
             req.insert(
                 "provider".to_string(),
                 Value::String(embed_provider.to_string()),
@@ -1964,6 +2324,113 @@ pub fn sync_embed_metadata_abstracts_local_fail_soft(
     let res = bridge.sync_embed_metadata_abstracts_local(vault, cfg_doc, items);
     bridge.shutdown();
     res
+}
+
+static BG_META_EMBED_RUNNING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Non-blocking Day-1 local ONNX `:meta_abstract` embed trigger for interactive `sync`.
+///
+/// Evaluates cheap preconditions synchronously (`not_onnx_local`, missing binary/model)
+/// and spawns a single-flight background thread to embed pending abstracts without
+/// blocking `sync` completion or the daemon IPC loop.
+pub fn spawn_background_metadata_embed_fail_soft(
+    vault: &Path,
+    cfg_doc: &Value,
+    items: Vec<Value>,
+) -> Value {
+    let provider_type = std::env::var("VECTOR_DB_PROVIDER_TYPE")
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            cfg_doc
+                .get("vector_db_provider_type")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_default();
+    if provider_type != "onnx_local" {
+        return json!({
+            "skipped": true,
+            "reason": "not_onnx_local",
+            "embedded": 0,
+            "reused": 0,
+            "skipped_ocr": 0,
+        });
+    }
+    if items.is_empty() {
+        return json!({
+            "skipped": true,
+            "reason": "no_items",
+            "embedded": 0,
+            "reused": 0,
+            "skipped_ocr": 0,
+        });
+    }
+    let probe_bridge = EmbedBridge::new_managed();
+    if probe_bridge.resolve_command().is_none() {
+        return json!({
+            "skipped": true,
+            "reason": "embed_binary_missing",
+            "embedded": 0,
+            "reused": 0,
+            "skipped_ocr": 0,
+        });
+    }
+    let model_dir_opt = resolve_default_model_dir();
+    if model_dir_opt.is_none() || resolve_default_embed_provider(model_dir_opt.as_deref()).is_none()
+    {
+        return json!({
+            "skipped": true,
+            "reason": "local_model_missing",
+            "embedded": 0,
+            "reused": 0,
+            "skipped_ocr": 0,
+        });
+    }
+
+    if BG_META_EMBED_RUNNING
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        )
+        .is_err()
+    {
+        return json!({
+            "skipped": false,
+            "deferred": true,
+            "reason": "background_already_running",
+            "embedded": 0,
+            "reused": 0,
+            "skipped_ocr": 0,
+        });
+    }
+
+    let vault_owned = vault.to_path_buf();
+    let cfg_owned = cfg_doc.clone();
+    std::thread::spawn(move || {
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                BG_META_EMBED_RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let _guard = ResetGuard;
+        let _ = sync_embed_metadata_abstracts_local_fail_soft(&vault_owned, &cfg_owned, &items);
+    });
+
+    json!({
+        "skipped": false,
+        "deferred": true,
+        "reason": "background_async",
+        "embedded": 0,
+        "reused": 0,
+        "skipped_ocr": 0,
+    })
 }
 
 #[cfg(test)]
@@ -2127,9 +2594,20 @@ for line in sys.stdin:
 
         let st0 = bridge.handle_status(&json!({ "model_dir": "/models" }));
         assert_eq!(st0["ok"], true);
-        assert_eq!(st0["data"]["available"], true);
+        assert_eq!(st0["data"]["available"], false);
+        assert_eq!(st0["data"]["binary_available"], true);
+        assert_eq!(st0["data"]["model_ready"], false);
         assert_eq!(st0["data"]["running"], false);
         assert_eq!(st0["data"]["model_dir"], "/models");
+
+        let real_model_dir = dir.join("model_weights");
+        fs::create_dir_all(&real_model_dir).unwrap();
+        fs::write(real_model_dir.join("embeddings.fp16.npy"), b"stub").unwrap();
+        let st_ready = bridge.handle_status(&json!({ "model_dir": real_model_dir.to_string_lossy() }));
+        assert_eq!(st_ready["ok"], true);
+        assert_eq!(st_ready["data"]["available"], true);
+        assert_eq!(st_ready["data"]["binary_available"], true);
+        assert_eq!(st_ready["data"]["model_ready"], true);
 
         // Search #1 spawns warm process.
         let s1 = bridge.handle_search(&json!({
@@ -2201,9 +2679,14 @@ for line in sys.stdin:
         let dir = make_temp_dir("dbpath");
         let p = resolve_embed_db_path(&dir);
         assert_eq!(p.file_name().and_then(|s| s.to_str()), Some("embed.db"));
-        assert_ne!(p.file_name().and_then(|s| s.to_str()), Some("paperforge.db"));
+        assert_ne!(
+            p.file_name().and_then(|s| s.to_str()),
+            Some("paperforge.db")
+        );
         assert_eq!(
-            p.parent().and_then(|d| d.file_name()).and_then(|s| s.to_str()),
+            p.parent()
+                .and_then(|d| d.file_name())
+                .and_then(|s| s.to_str()),
             Some("indexes")
         );
         let _ = fs::remove_dir_all(&dir);
@@ -2541,7 +3024,10 @@ for line in sys.stdin:
         assert_eq!(r2["skipped_units"], 2);
         assert_eq!(r2["pending_units"], 0);
         assert_eq!(r2["provider"], "potion");
-        assert!(!log_path.exists(), "should not invoke embed batch when 0 pending");
+        assert!(
+            !log_path.exists(),
+            "should not invoke embed batch when 0 pending"
+        );
 
         // 3. Explicit force_rebuild=true sends ALL indexable units again.
         let r3 = bridge
@@ -2573,7 +3059,10 @@ for line in sys.stdin:
         fs::create_dir_all(&mdir).unwrap();
         assert_eq!(resolve_default_embed_provider(Some(&mdir)), None);
         fs::write(mdir.join("embeddings.fp16.npy"), b"ok").unwrap();
-        assert_eq!(resolve_default_embed_provider(Some(&mdir)), Some("model2vec"));
+        assert_eq!(
+            resolve_default_embed_provider(Some(&mdir)),
+            Some("model2vec")
+        );
 
         let indexes = dir.join(".paperforge").join("indexes");
         fs::create_dir_all(&indexes).unwrap();
@@ -2658,7 +3147,10 @@ for line in sys.stdin:
         assert_eq!(r2["auto_upgraded_from_hash"], false, "r2={r2}");
         assert_eq!(r2["indexed_units"], 0, "r2={r2}");
         assert_eq!(r2["skipped_units"], 1, "r2={r2}");
-        assert!(!seen_provider.exists(), "must not re-invoke embed after upgrade");
+        assert!(
+            !seen_provider.exists(),
+            "must not re-invoke embed after upgrade"
+        );
 
         bridge.shutdown();
         if let Some(v) = old_md {
@@ -2685,7 +3177,10 @@ for line in sys.stdin:
              Journal: Bioactive Materials (2025)\n\
              Abstract: Pulsed electrical stimulation enhances chondrogenesis."
         );
-        assert_eq!(metadata_abstract_unit_id("KEY00001"), "KEY00001:meta_abstract");
+        assert_eq!(
+            metadata_abstract_unit_id("KEY00001"),
+            "KEY00001:meta_abstract"
+        );
         assert!(is_metadata_abstract_unit_id("KEY00001:meta_abstract"));
         assert!(!is_metadata_abstract_unit_id("KEY00001:b0"));
     }
@@ -2870,7 +3365,10 @@ for line in sys.stdin:
         assert_eq!(r2["embedded"], 0, "r2={r2}");
         assert_eq!(r2["reused"], 2, "r2={r2}");
         assert_eq!(r2["skipped_ocr"], 1, "r2={r2}");
-        assert!(!sent_log.exists(), "repeat sync must not re-embed unchanged meta_abstract");
+        assert!(
+            !sent_log.exists(),
+            "repeat sync must not re-embed unchanged meta_abstract"
+        );
 
         // 3. Now OCR completes for P_NEW: add real body_units to paperforge.db and run full OCR embed!
         {
@@ -2890,13 +3388,18 @@ for line in sys.stdin:
         // while P_KEEP:meta_abstract (still awaiting OCR) survives!
         let embed_db = resolve_embed_db_path(&dir);
         let econn = rusqlite::Connection::open(&embed_db).unwrap();
-        let mut stmt = econn.prepare("SELECT unit_id FROM units ORDER BY unit_id").unwrap();
+        let mut stmt = econn
+            .prepare("SELECT unit_id FROM units ORDER BY unit_id")
+            .unwrap();
         let unit_ids: Vec<String> = stmt
             .query_map([], |r| r.get(0))
             .unwrap()
             .flatten()
             .collect();
-        assert!(unit_ids.contains(&"P_NEW:b0".to_string()), "unit_ids={unit_ids:?}");
+        assert!(
+            unit_ids.contains(&"P_NEW:b0".to_string()),
+            "unit_ids={unit_ids:?}"
+        );
         assert!(
             !unit_ids.contains(&"P_NEW:meta_abstract".to_string()),
             "P_NEW:meta_abstract must be replaced when OCR chunks arrive: {unit_ids:?}"
@@ -2981,5 +3484,87 @@ for line in sys.stdin:
         assert_eq!(derived, "rid_v1");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn warm_embed_process_send_and_recv_enforces_hard_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _g = crate::platform::env_test_lock();
+        let old_timeout = std::env::var_os("PF_EMBED_RPC_TIMEOUT_MS");
+        std::env::set_var("PF_EMBED_RPC_TIMEOUT_MS", "250");
+
+        let dir = make_temp_dir("stalled_embed");
+        let fake_embed = dir.join("paperforge-embed");
+        fs::write(&fake_embed, "#!/bin/sh\nsleep 30\n").unwrap();
+        let mut perms = fs::metadata(&fake_embed).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_embed, perms).unwrap();
+
+        let mut proc =
+            WarmEmbedProcess::spawn(&fake_embed, &[], None).expect("spawn stalled embed");
+        let started = std::time::Instant::now();
+        let err = proc
+            .send_and_recv(&json!({"id": "1", "op": "health"}))
+            .expect_err("stalled embed must time out cleanly");
+        let elapsed = started.elapsed();
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+        assert!(
+            elapsed < std::time::Duration::from_secs(3),
+            "embed read did not respect timeout: elapsed={elapsed:?}"
+        );
+
+        if let Some(v) = old_timeout {
+            std::env::set_var("PF_EMBED_RPC_TIMEOUT_MS", v);
+        } else {
+            std::env::remove_var("PF_EMBED_RPC_TIMEOUT_MS");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inject_default_db_and_model_preserves_cloud_api_key_when_provider_already_openai() {
+        let _g = crate::platform::env_test_lock();
+        let dir = make_temp_dir("cloud_embed_key_inject");
+        let keyring_path = dir.join("keyring.json");
+        fs::write(
+            &keyring_path,
+            r#"{"paperforge:embedding:default":"sk-test-cloud-embed-999"}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("paperforge.json"),
+            serde_json::to_string_pretty(&json!({
+                "schema_version": 2,
+                "vault_config": { "system_dir": ".paperforge" },
+                "vector_db_provider_type": "openai_sdk",
+                "local_embedding_enabled": false,
+                "vector_db_api_base": "http://127.0.0.1:9999/v1",
+                "vector_db_api_model": "text-embedding-3-small"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let old_kr = std::env::var_os("PAPERFORGE_TEST_KEYRING_FILE");
+        std::env::set_var("PAPERFORGE_TEST_KEYRING_FILE", &keyring_path);
+
+        let mut body = Map::new();
+        body.insert("provider".to_string(), Value::String("openai".to_string()));
+        let params = json!({ "vault": dir.to_string_lossy() });
+        let key = inject_default_db_and_model(&mut body, &params, true);
+
+        if let Some(v) = old_kr {
+            std::env::set_var("PAPERFORGE_TEST_KEYRING_FILE", v);
+        } else {
+            std::env::remove_var("PAPERFORGE_TEST_KEYRING_FILE");
+        }
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(key.as_deref(), Some("sk-test-cloud-embed-999"));
+        assert_eq!(
+            body.get("base_url").and_then(Value::as_str),
+            Some("http://127.0.0.1:9999/v1")
+        );
     }
 }

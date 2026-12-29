@@ -58,16 +58,146 @@ use platform::{lock_or_recover, panic_payload_message};
 use query_ops::finalize_heavy_cutover_native;
 use serde_json::{json, Value};
 use std::env;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 use supervisor::{NativeControlDaemon, PushSink};
 
+/// Hard maximum size for a single `--stdio` NDJSON request frame (64 MiB).
+const MAX_STDIO_LINE_BYTES: usize = 64 * 1024 * 1024;
+const DEFERRED_POOL_WORKERS: usize = 6;
+
+static IN_FLIGHT_REQUESTS: AtomicUsize = AtomicUsize::new(0);
+
+struct InFlightGuard;
+
+impl InFlightGuard {
+    fn acquire() -> Self {
+        IN_FLIGHT_REQUESTS.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        IN_FLIGHT_REQUESTS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+type DeferredTask = Box<dyn FnOnce() + Send + 'static>;
+
+fn deferred_pool_sender() -> &'static mpsc::Sender<DeferredTask> {
+    static POOL: OnceLock<mpsc::Sender<DeferredTask>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<DeferredTask>();
+        let rx_shared = Arc::new(Mutex::new(rx));
+        for idx in 0..DEFERRED_POOL_WORKERS {
+            let rx_clone = Arc::clone(&rx_shared);
+            let _ = thread::Builder::new()
+                .name(format!("pf-deferred-{idx}"))
+                .spawn(move || loop {
+                    let task = {
+                        let guard = lock_or_recover(&rx_clone);
+                        guard.recv()
+                    };
+                    match task {
+                        Ok(job) => {
+                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                        }
+                        Err(_) => break,
+                    }
+                });
+        }
+        tx
+    })
+}
+
+fn spawn_deferred_guarded<F>(sink: PushSink, id: Value, work: F) -> DispatchOutcome
+where
+    F: FnOnce() -> Value + Send + 'static,
+{
+    let guard = InFlightGuard::acquire();
+    let task: DeferredTask = Box::new(move || {
+        let _in_flight = guard;
+        let resp = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
+            Ok(val) => val,
+            Err(payload) => json_err_resp(
+                id,
+                &format!("Internal daemon panic: {}", panic_payload_message(payload)),
+                1,
+            ),
+        };
+        sink(resp);
+    });
+    if let Err(err) = deferred_pool_sender().send(task) {
+        drop(err);
+    }
+    DispatchOutcome::Deferred
+}
+
+/// Process-lifetime dedicated warmup thread so `paperforge-embed` spawned under
+/// Linux never dies when a short-lived `embed.warmup` RPC thread exits (`GAP-PROTO-03`).
+fn enqueue_embed_warmup(daemon: NativeControlDaemon, vault: Option<PathBuf>) {
+    static WARMUP_TX: OnceLock<mpsc::Sender<(NativeControlDaemon, Option<PathBuf>)>> =
+        OnceLock::new();
+    let tx = WARMUP_TX.get_or_init(|| {
+        let (sender, receiver) = mpsc::channel::<(NativeControlDaemon, Option<PathBuf>)>();
+        let _ = thread::Builder::new()
+            .name("pf-embed-warmup".to_string())
+            .spawn(move || {
+                while let Ok((d, vp)) = receiver.recv() {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let _ = d.warmup_local_worker(vp.as_deref());
+                    }));
+                }
+            });
+        sender
+    });
+    let _ = tx.send((daemon, vault));
+}
+
+/// Read a single UTF-8 line from `reader` enforcing a hard byte cap (`max_bytes`).
+/// Returns `Ok(Some(line))` on normal line, `Ok(None)` on EOF, or `Err(InvalidData)`
+/// if the line exceeds `max_bytes` (draining through the next `\n` so the stream resyncs).
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    let n = reader.by_ref().take(limit).read_until(b'\n', &mut buf)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_bytes && !buf.ends_with(b"\n") {
+        // Drain remainder of the oversized line so subsequent requests stay aligned.
+        let mut sink_buf = Vec::new();
+        loop {
+            sink_buf.clear();
+            let got = reader.by_ref().take(64 * 1024).read_until(b'\n', &mut sink_buf)?;
+            if got == 0 || sink_buf.ends_with(b"\n") {
+                break;
+            }
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Request frame exceeds maximum allowed size ({max_bytes} bytes)"),
+        ));
+    }
+    if buf.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Request frame exceeds maximum allowed size ({max_bytes} bytes)"),
+        ));
+    }
+    let line = String::from_utf8(buf)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("Invalid UTF-8 frame: {e}")))?;
+    Ok(Some(line))
+}
+
 enum DispatchOutcome {
     Immediate(Value, bool),
+    Deferred,
 }
 
 /// Guard `dispatch_request` with `catch_unwind` so a panic in any native RPC
@@ -249,11 +379,7 @@ fn dispatch_request_inner(
             );
         }
         "embed.warmup" => {
-            let d_warm = daemon.clone();
-            let vp_warm = vault_path.clone();
-            thread::spawn(move || {
-                let _ = d_warm.warmup_local_worker(vp_warm.as_deref());
-            });
+            enqueue_embed_warmup(daemon.clone(), vault_path.clone());
             return DispatchOutcome::Immediate(
                 json_ok_resp(id, json!({ "warming": true })),
                 false,
@@ -505,7 +631,8 @@ fn dispatch_request_inner(
                 );
             };
             let jid = req
-                .get("job_id")
+                .get("op_id")
+                .or_else(|| req.get("job_id"))
                 .or_else(|| req.get("activity_id"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
@@ -601,6 +728,7 @@ fn dispatch_request_inner(
                 return DispatchOutcome::Immediate(
                     json!({
                         "id": id,
+                        "ok": false,
                         "exit_code": 1,
                         "stdout": format!("{err}\n"),
                         "stderr": format!("vault_upgrade_barrier_active: {barrier}"),
@@ -608,10 +736,20 @@ fn dispatch_request_inner(
                     false,
                 );
             }
-            let scope = req.get("scope").and_then(|v| v.as_str());
+            let scope = req.get("scope").and_then(|v| v.as_str()).map(String::from);
             let apply = req.get("apply").and_then(|v| v.as_bool()).unwrap_or(true);
             let _force = req.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
-            let out = ops_misc::handle_reconcile_native(vp, scope, apply);
+            if let Some(sink) = frame_sink {
+                let d_owned = daemon.clone();
+                let vp_owned = vp.clone();
+                let id_clone = id.clone();
+                return spawn_deferred_guarded(sink, id_clone, move || {
+                    let out = ops_misc::handle_reconcile_native(&vp_owned, scope.as_deref(), apply);
+                    d_owned.invalidate_vault(Some(&vp_owned));
+                    json_ok_resp(id, out)
+                });
+            }
+            let out = ops_misc::handle_reconcile_native(vp, scope.as_deref(), apply);
             daemon.invalidate_vault(Some(vp));
             return DispatchOutcome::Immediate(json_ok_resp(id, out), false);
         }
@@ -626,11 +764,24 @@ fn dispatch_request_inner(
                 .get("legacy_dir")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
-                .filter(|s| !s.is_empty());
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            if let Some(sink) = frame_sink {
+                let d_owned = daemon.clone();
+                let vp_owned = vp.clone();
+                let id_clone = id.clone();
+                return spawn_deferred_guarded(sink, id_clone, move || {
+                    d_owned.invalidate_vault(Some(&vp_owned));
+                    let _barrier = d_owned.acquire_exclusive_barrier_guard(&vp_owned, "heavy_cutover_finalize");
+                    match finalize_heavy_cutover_native(&vp_owned, legacy_arg.as_deref()) {
+                        Ok(val) => json_ok_resp(id, val),
+                        Err(e) => json_err_resp(id, &e, 1),
+                    }
+                });
+            }
             daemon.invalidate_vault(Some(vp));
-            daemon.acquire_exclusive_barrier(vp, "heavy_cutover_finalize");
-            let native_res = finalize_heavy_cutover_native(vp, legacy_arg);
-            daemon.release_exclusive_barrier(vp);
+            let _barrier = daemon.acquire_exclusive_barrier_guard(vp, "heavy_cutover_finalize");
+            let native_res = finalize_heavy_cutover_native(vp, legacy_arg.as_deref());
             match native_res {
                 Ok(val) => {
                     return DispatchOutcome::Immediate(json_ok_resp(id, val), false);
@@ -782,7 +933,8 @@ fn dispatch_request_inner(
                     false,
                 );
             };
-            let keys_vec: Vec<String> = req
+            let clear_all = req.get("all").and_then(Value::as_bool).unwrap_or(false);
+            let mut keys_vec: Vec<String> = req
                 .get("keys")
                 .and_then(|v| v.as_array())
                 .map(|arr| {
@@ -792,8 +944,32 @@ fn dispatch_request_inner(
                         .collect()
                 })
                 .unwrap_or_default();
-            let keys_opt = req.get("keys").map(|_| keys_vec.as_slice());
-            let data = ocr_upgrade_eval::clear_ocr_upgrade_quarantine_native(vp, keys_opt);
+            let singular_present = req.get("key").is_some() || req.get("paper_key").is_some();
+            if let Some(single) = req
+                .get("key")
+                .or_else(|| req.get("paper_key"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if !keys_vec.iter().any(|k| k == single) {
+                    keys_vec.push(single.to_string());
+                }
+            }
+            let data = if !keys_vec.is_empty() {
+                ocr_upgrade_eval::clear_ocr_upgrade_quarantine_native(vp, Some(keys_vec.as_slice()))
+            } else if clear_all && !singular_present {
+                ocr_upgrade_eval::clear_ocr_upgrade_quarantine_native(vp, None)
+            } else {
+                return DispatchOutcome::Immediate(
+                    json_err_resp(
+                        id,
+                        "ocr.upgrade_clear_quarantine requires non-empty 'key'/'keys' or explicit 'all': true",
+                        2,
+                    ),
+                    false,
+                );
+            };
             return DispatchOutcome::Immediate(
                 json_ok_resp(id, config_ops::pf_ok("ocr-upgrade-clear-quarantine", data)),
                 false,
@@ -966,10 +1142,30 @@ fn dispatch_request_inner(
             return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
         }
         "native.trans.layout" => {
+            if let Some(sink) = frame_sink {
+                let req_owned = req.clone();
+                let vp_owned = vault_path.clone();
+                let id_clone = id.clone();
+                return spawn_deferred_guarded(sink, id_clone, move || {
+                    let payload =
+                        tool_bridges::TransBridge::handle_layout(vp_owned.as_deref(), &req_owned);
+                    native_rpc_resp(id, payload)
+                });
+            }
             let payload = tool_bridges::TransBridge::handle_layout(vault_path.as_deref(), req);
             return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
         }
         "native.trans.pdf" => {
+            if let Some(sink) = frame_sink {
+                let req_owned = req.clone();
+                let vp_owned = vault_path.clone();
+                let id_clone = id.clone();
+                return spawn_deferred_guarded(sink, id_clone, move || {
+                    let payload =
+                        tool_bridges::TransBridge::handle_pdf(vp_owned.as_deref(), &req_owned);
+                    native_rpc_resp(id, payload)
+                });
+            }
             let payload = tool_bridges::TransBridge::handle_pdf(vault_path.as_deref(), req);
             return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
         }
@@ -984,6 +1180,16 @@ fn dispatch_request_inner(
             return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
         }
         "native.trans.render" => {
+            if let Some(sink) = frame_sink {
+                let req_owned = req.clone();
+                let vp_owned = vault_path.clone();
+                let id_clone = id.clone();
+                return spawn_deferred_guarded(sink, id_clone, move || {
+                    let payload =
+                        tool_bridges::TransBridge::handle_render(vp_owned.as_deref(), &req_owned);
+                    native_rpc_resp(id, payload)
+                });
+            }
             let payload = tool_bridges::TransBridge::handle_render(vault_path.as_deref(), req);
             return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
         }
@@ -992,18 +1198,77 @@ fn dispatch_request_inner(
             return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
         }
         "native.fetch.run" => {
+            if let Some(sink) = frame_sink {
+                let req_owned = req.clone();
+                let vp_owned = vault_path.clone();
+                let id_clone = id.clone();
+                return spawn_deferred_guarded(sink, id_clone, move || {
+                    let payload =
+                        tool_bridges::FetchBridge::handle_run(vp_owned.as_deref(), &req_owned);
+                    native_rpc_resp(id, payload)
+                });
+            }
             let payload = tool_bridges::FetchBridge::handle_run(vault_path.as_deref(), req);
             return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
         }
+        "native.fetch.search" => {
+            if let Some(sink) = frame_sink {
+                let req_owned = req.clone();
+                let vp_owned = vault_path.clone();
+                let id_clone = id.clone();
+                return spawn_deferred_guarded(sink, id_clone, move || {
+                    let payload =
+                        tool_bridges::FetchBridge::handle_search(vp_owned.as_deref(), &req_owned);
+                    native_rpc_resp(id, payload)
+                });
+            }
+            let payload = tool_bridges::FetchBridge::handle_search(vault_path.as_deref(), req);
+            return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
+        }
+        "native.fetch.unlock" => {
+            if let Some(sink) = frame_sink {
+                let req_owned = req.clone();
+                let id_clone = id.clone();
+                return spawn_deferred_guarded(sink, id_clone, move || {
+                    let payload = tool_bridges::FetchBridge::handle_unlock(&req_owned);
+                    native_rpc_resp(id, payload)
+                });
+            }
+            let payload = tool_bridges::FetchBridge::handle_unlock(req);
+            return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
+        }
         "native.fetch.schools" => {
+            if let Some(sink) = frame_sink {
+                let req_owned = req.clone();
+                let id_clone = id.clone();
+                return spawn_deferred_guarded(sink, id_clone, move || {
+                    let payload = tool_bridges::FetchBridge::handle_schools(&req_owned);
+                    native_rpc_resp(id, payload)
+                });
+            }
             let payload = tool_bridges::FetchBridge::handle_schools(req);
             return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
         }
         "native.fetch.diagnostics" => {
+            if let Some(sink) = frame_sink {
+                let id_clone = id.clone();
+                return spawn_deferred_guarded(sink, id_clone, move || {
+                    let payload = tool_bridges::FetchBridge::handle_diagnostics();
+                    native_rpc_resp(id, payload)
+                });
+            }
             let payload = tool_bridges::FetchBridge::handle_diagnostics();
             return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
         }
         "native.fetch.configure" => {
+            if let Some(sink) = frame_sink {
+                let req_owned = req.clone();
+                let id_clone = id.clone();
+                return spawn_deferred_guarded(sink, id_clone, move || {
+                    let payload = tool_bridges::FetchBridge::handle_configure(&req_owned);
+                    native_rpc_resp(id, payload)
+                });
+            }
             let payload = tool_bridges::FetchBridge::handle_configure(req);
             return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
         }
@@ -1012,10 +1277,28 @@ fn dispatch_request_inner(
             return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
         }
         "native.provider.models" => {
+            if let Some(sink) = frame_sink {
+                let req_owned = req.clone();
+                let id_clone = id.clone();
+                return spawn_deferred_guarded(sink, id_clone, move || {
+                    let payload = tool_bridges::ProviderBridge::handle_models(&req_owned);
+                    native_rpc_resp(id, payload)
+                });
+            }
             let payload = tool_bridges::ProviderBridge::handle_models(req);
             return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
         }
         "native.provider.test" => {
+            if let Some(sink) = frame_sink {
+                let req_owned = req.clone();
+                let vp_owned = vault_path.clone();
+                let id_clone = id.clone();
+                return spawn_deferred_guarded(sink, id_clone, move || {
+                    let payload =
+                        tool_bridges::ProviderBridge::handle_test(vp_owned.as_deref(), &req_owned);
+                    native_rpc_resp(id, payload)
+                });
+            }
             let payload = tool_bridges::ProviderBridge::handle_test(vault_path.as_deref(), req);
             return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
         }
@@ -1024,6 +1307,14 @@ fn dispatch_request_inner(
             return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
         }
         "native.reconstruct.render" => {
+            if let Some(sink) = frame_sink {
+                let req_owned = req.clone();
+                let id_clone = id.clone();
+                return spawn_deferred_guarded(sink, id_clone, move || {
+                    let payload = reconstruct_ops::reconstruct_render(&req_owned);
+                    native_rpc_resp(id, payload)
+                });
+            }
             let payload = reconstruct_ops::reconstruct_render(req);
             return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
         }
@@ -1140,6 +1431,7 @@ fn dispatch_request_inner(
         return DispatchOutcome::Immediate(
             json!({
                 "id": id,
+                "ok": true,
                 "exit_code": 0,
                 "stdout": format!("paperforge {PF_VERSION}\n"),
                 "stderr": "",
@@ -1167,7 +1459,7 @@ fn dispatch_request_inner(
         }
         let (rc, out, err) = crate::query_ops::handle_zotero_detect(path_arg);
         return DispatchOutcome::Immediate(
-            json!({ "id": id, "exit_code": rc, "stdout": out, "stderr": err }),
+            json!({ "id": id, "ok": rc == 0, "exit_code": rc, "stdout": out, "stderr": err }),
             false,
         );
     }
@@ -1192,24 +1484,48 @@ fn dispatch_request_inner(
             .and_then(|p| discover_vault_from_cwd(Some(&p)).or(Some(p)));
         let out = handle_agent_sessions(target_vp.as_deref());
         return DispatchOutcome::Immediate(
-            json!({ "id": id, "exit_code": 0, "stdout": format!("{out}\n"), "stderr": "" }),
+            json!({ "id": id, "ok": true, "exit_code": 0, "stdout": format!("{out}\n"), "stderr": "" }),
             false,
         );
     }
 
     let stdin_text = req.get("stdin").and_then(|v| v.as_str()).map(String::from);
 
+    let is_deferred_cli = matches!(
+        (argv.first().map(String::as_str), argv.get(1).map(String::as_str)),
+        (Some("auth"), _)
+            | (Some("ocr"), Some("test-connection"))
+            | (Some("embed"), Some("test-connection"))
+            | (Some("embed"), Some("list-models"))
+    );
+
     // 1d. Native no-vault CLI fast-paths (`auth status|set|delete`, `skill sync-hub`, `skill-sync-all`)
+    if is_deferred_cli && argv.first().map(String::as_str) == Some("auth") {
+        if let Some(sink) = frame_sink {
+            let argv_owned = argv.clone();
+            let stdin_owned = stdin_text.clone();
+            let id_clone = id.clone();
+            return spawn_deferred_guarded(sink, id_clone, move || {
+                if let Some((rc, out, err)) =
+                    kernel_router::try_dispatch_no_vault_native_cli(&argv_owned, stdin_owned.as_deref())
+                {
+                    json!({ "id": id, "ok": rc == 0, "exit_code": rc, "stdout": out, "stderr": err })
+                } else {
+                    json_err_resp(id, "Unsupported auth command", 2)
+                }
+            });
+        }
+    }
     if let Some((rc, out, err)) =
         kernel_router::try_dispatch_no_vault_native_cli(&argv, stdin_text.as_deref())
     {
         return DispatchOutcome::Immediate(
-            json!({ "id": id, "exit_code": rc, "stdout": out, "stderr": err }),
+            json!({ "id": id, "ok": rc == 0, "exit_code": rc, "stdout": out, "stderr": err }),
             false,
         );
     }
 
-    // 2. Native `< 2ms` fast-paths when vault is supplied
+    // 2. Native `< 2ms` fast-paths (or Deferred for network probes) when vault is supplied
     if let Some(ref vp) = vault_path {
         if let Some(barrier) = daemon.has_exclusive_barrier(vp) {
             let cmd_name = argv.first().map(|s| s.as_str()).unwrap_or("cli");
@@ -1223,12 +1539,49 @@ fn dispatch_request_inner(
             return DispatchOutcome::Immediate(
                 json!({
                     "id": id,
+                    "ok": false,
                     "exit_code": 1,
                     "stdout": format!("{err}\n"),
                     "stderr": format!("vault_upgrade_barrier_active: {barrier}"),
                 }),
                 false,
             );
+        }
+        if is_deferred_cli {
+            if let Some(sink) = frame_sink {
+                let d_owned = daemon.clone();
+                let vp_owned = vp.clone();
+                let argv_owned = argv.clone();
+                let stdin_owned = stdin_text.clone();
+                let id_clone = id.clone();
+                return spawn_deferred_guarded(sink, id_clone, move || {
+                    if let Some((rc, out, err)) = kernel_router::try_dispatch_native_cli(
+                        &d_owned,
+                        &vp_owned,
+                        &argv_owned,
+                        stdin_owned.as_deref(),
+                        false,
+                    ) {
+                        json!({ "id": id, "ok": rc == 0, "exit_code": rc, "stdout": out, "stderr": err })
+                    } else {
+                        let cmd_name = argv_owned.first().map(|s| s.as_str()).unwrap_or("cli");
+                        let err = pf_err(
+                            cmd_name,
+                            "UNSUPPORTED_COMMAND",
+                            &format!("Command `{cmd_name}` is not supported by the native Rust PaperForge daemon."),
+                            json!({ "argv": argv_owned, "vault_supplied": true }),
+                            &[],
+                        );
+                        json!({
+                            "id": id,
+                            "ok": false,
+                            "exit_code": 2,
+                            "stdout": format!("{err}\n"),
+                            "stderr": format!("UNSUPPORTED_COMMAND: {cmd_name}"),
+                        })
+                    }
+                });
+            }
         }
         if let Some((rc, out, err)) = kernel_router::try_dispatch_native_cli(
             daemon,
@@ -1238,7 +1591,7 @@ fn dispatch_request_inner(
             false,
         ) {
             return DispatchOutcome::Immediate(
-                json!({ "id": id, "exit_code": rc, "stdout": out, "stderr": err }),
+                json!({ "id": id, "ok": rc == 0, "exit_code": rc, "stdout": out, "stderr": err }),
                 false,
             );
         }
@@ -1261,6 +1614,7 @@ fn dispatch_request_inner(
     DispatchOutcome::Immediate(
         json!({
             "id": id,
+            "ok": false,
             "trace_id": trace_id,
             "exit_code": 2,
             "stdout": format!("{err}\n"),
@@ -1274,6 +1628,7 @@ fn dispatch_request_inner(
 fn execute_request(daemon: &NativeControlDaemon, req: &Value) -> (Value, bool) {
     match dispatch_request(daemon, req, None) {
         DispatchOutcome::Immediate(resp, shutdown) => (resp, shutdown),
+        DispatchOutcome::Deferred => panic!("execute_request does not expect Deferred when push_sink is None"),
     }
 }
 
@@ -1435,10 +1790,15 @@ fn run_finalize_on_parent_exit(args: &[String]) {
         }
         Err(e) => Some(format!("error={e}")),
     };
-    if let Some(detail) = finalize_failure {
-        append_finalize_log(&vp, &format!("heavy-cutover finalize failed: {detail}"));
-        std::process::exit(1);
-    }
+    let had_finalize_failure = if let Some(detail) = finalize_failure {
+        append_finalize_log(
+            &vp,
+            &format!("heavy-cutover finalize failed (will still relaunch Obsidian for recovery): {detail}"),
+        );
+        true
+    } else {
+        false
+    };
 
     if let Some(exe) = relaunch_exe {
         let mut cmd = std::process::Command::new(&exe);
@@ -1463,6 +1823,9 @@ fn run_finalize_on_parent_exit(args: &[String]) {
         if let Err(err) = cmd.spawn() {
             append_finalize_log(&vp, &format!("could not reopen Obsidian: {err}"));
         }
+    }
+    if had_finalize_failure {
+        std::process::exit(1);
     }
 }
 
@@ -1494,8 +1857,9 @@ fn main() {
     }
     if subcmd == Some("skill-sync-all") {
         let out = handle_skill_sync_all();
+        let rc = kernel_router::skill_sync_exit_code(&out);
         println!("{}", serde_json::to_string_pretty(&out).unwrap());
-        std::process::exit(0);
+        std::process::exit(rc);
     }
     if subcmd == Some("skill") && args.iter().any(|a| a == "sync-hub") {
         let (rc, out) = mcp::handle_skill_sync_hub();
@@ -1686,14 +2050,20 @@ fn main() {
         .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
         .unwrap_or(false);
 
+    let stop = Arc::new(AtomicBool::new(false));
     let stdout_lock: Arc<Mutex<io::Stdout>> = Arc::new(Mutex::new(io::stdout()));
     let write_frame = {
         let out_ref = stdout_lock.clone();
+        let stop_ref = stop.clone();
         move |frame: Value| {
             if let Ok(line) = serde_json::to_string(&frame) {
                 let mut guard = lock_or_recover(&out_ref);
-                let _ = writeln!(guard, "{line}");
-                let _ = guard.flush();
+                let write_res = writeln!(guard, "{line}").and_then(|_| guard.flush());
+                if let Err(e) = write_res {
+                    if e.kind() == io::ErrorKind::BrokenPipe {
+                        stop_ref.store(true, Ordering::Release);
+                    }
+                }
             }
         }
     };
@@ -1706,7 +2076,6 @@ fn main() {
     };
 
     let daemon = NativeControlDaemon::new(parent_pid, push_sink);
-    let stop = Arc::new(AtomicBool::new(false));
     let start_instant = Instant::now();
     let last_activity_ms = Arc::new(AtomicU64::new(0));
 
@@ -1731,13 +2100,15 @@ fn main() {
                         d_watch.maybe_trigger_auto_embed(&vp);
                     }
                 }
-                let is_busy = d_watch.has_active_jobs();
+                let is_busy = d_watch.has_active_jobs()
+                    || IN_FLIGHT_REQUESTS.load(Ordering::Acquire) > 0;
                 if !is_busy {
                     let now_ms = start_instant.elapsed().as_millis() as u64;
                     let idle_secs =
                         now_ms.saturating_sub(la_watch.load(Ordering::Relaxed)) as f64 / 1000.0;
                     let _ = d_watch.trim_idle_memory(idle_secs);
                     if idle_timeout_secs > 0 && idle_secs >= idle_timeout_secs as f64 {
+                        d_watch.cancel_all_jobs(1000);
                         std::process::exit(0);
                     }
                 }
@@ -1746,8 +2117,24 @@ fn main() {
     }
 
     let stdin = io::stdin();
-    for raw_line in stdin.lock().lines() {
-        let Ok(line) = raw_line else { break };
+    let mut stdin_reader = io::BufReader::new(stdin.lock());
+    loop {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        let line = match read_bounded_line(&mut stdin_reader, MAX_STDIO_LINE_BYTES) {
+            Ok(Some(l)) => l,
+            Ok(None) => break,
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                write_frame(json_err_resp(
+                    Value::Null,
+                    &format!("Invalid daemon request: {e}"),
+                    2,
+                ));
+                continue;
+            }
+            Err(_) => break,
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -1774,9 +2161,13 @@ fn main() {
                 last_activity_ms
                     .store(start_instant.elapsed().as_millis() as u64, Ordering::Relaxed);
                 write_frame(resp);
-                if should_shutdown {
+                if should_shutdown || stop.load(Ordering::Acquire) {
                     break;
                 }
+            }
+            DispatchOutcome::Deferred => {
+                last_activity_ms
+                    .store(start_instant.elapsed().as_millis() as u64, Ordering::Relaxed);
             }
         }
     }
@@ -2079,6 +2470,7 @@ mod tests {
             status: JobStatus::Queued,
             current: 0,
             total: 0,
+            progress_pct: None,
             phase: String::new(),
             item_id: String::new(),
             priority_key: None,
@@ -4336,7 +4728,9 @@ mod tests {
             "vault": vault.to_string_lossy(),
             "relaunch_exe": outside.to_string_lossy(),
         });
-        let DispatchOutcome::Immediate(resp, _) = dispatch_request(&daemon, &req_bad, None);
+        let DispatchOutcome::Immediate(resp, _) = dispatch_request(&daemon, &req_bad, None) else {
+            panic!("expected Immediate");
+        };
         assert_eq!(resp["ok"], false);
 
         // Heavy legacy directory threshold check (>= 50 top-level dirs under legacy ocr/)
@@ -4858,4 +5252,154 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn fetch_unlock_and_configure_dispatch_deferred_off_rpc_thread() {
+        let daemon = NativeControlDaemon::new(None, None);
+        let (tx, rx) = std::sync::mpsc::channel::<Value>();
+        let sink_unlock: PushSink = {
+            let tx = tx.clone();
+            Arc::new(move |frame: Value| {
+                let _ = tx.send(frame);
+            })
+        };
+        let out_unlock = dispatch_request(
+            &daemon,
+            &json!({ "id": "u1", "op": "native.fetch.unlock" }),
+            Some(sink_unlock),
+        );
+        assert!(
+            matches!(out_unlock, DispatchOutcome::Deferred),
+            "native.fetch.unlock must dispatch as Deferred so waiting for Chrome never freezes the RPC loop"
+        );
+        let resp_unlock = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("deferred unlock response delivered");
+        assert_eq!(resp_unlock["id"], "u1");
+
+        let sink_cfg: PushSink = {
+            let tx = tx.clone();
+            Arc::new(move |frame: Value| {
+                let _ = tx.send(frame);
+            })
+        };
+        let out_cfg = dispatch_request(
+            &daemon,
+            &json!({ "id": "c1", "op": "native.fetch.configure", "institution_mode": "invalid_mode_for_fast_validation" }),
+            Some(sink_cfg),
+        );
+        assert!(
+            matches!(out_cfg, DispatchOutcome::Deferred),
+            "native.fetch.configure must dispatch as Deferred so cold preset loading never blocks the RPC loop"
+        );
+        let resp_cfg = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("deferred configure response delivered");
+        assert_eq!(resp_cfg["id"], "c1");
+    }
+
+    #[test]
+    fn provider_reconstruct_trans_and_probe_cli_dispatch_deferred() {
+        let daemon = NativeControlDaemon::new(None, None);
+        let (tx, rx) = std::sync::mpsc::channel::<Value>();
+        let make_sink = || -> PushSink {
+            let tx_c = tx.clone();
+            Arc::new(move |frame: Value| {
+                let _ = tx_c.send(frame);
+            })
+        };
+
+        let cases = vec![
+            json!({ "id": "p1", "op": "native.provider.models", "service": "trans", "base_url": "ftp://invalid" }),
+            json!({ "id": "p2", "op": "native.provider.test", "service": "easyscholar", "api_key": "" }),
+            json!({ "id": "r1", "op": "native.reconstruct.render", "paper_key": "NOPE" }),
+            json!({ "id": "t1", "op": "native.trans.render", "paper_key": "NOPE" }),
+            json!({ "id": "a1", "argv": ["auth", "status", "--json"] }),
+        ];
+        for req in cases {
+            let id = req["id"].clone();
+            let out = dispatch_request(&daemon, &req, Some(make_sink()));
+            assert!(
+                matches!(out, DispatchOutcome::Deferred),
+                "expected Deferred for {req}"
+            );
+            let resp = rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("deferred response delivered");
+            assert_eq!(resp["id"], id);
+        }
+    }
+
+    #[test]
+    fn quarantine_clear_honors_singular_key_and_refuses_implicit_wipe_and_cancel_accepts_op_id() {
+        let tmp = env::temp_dir().join(format!("pf-proto08-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let idx = tmp.join(".paperforge").join("indexes");
+        fs::create_dir_all(&idx).unwrap();
+        let db = idx.join("paperforge.db");
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE ocr_catalog (
+                    zotero_key TEXT PRIMARY KEY,
+                    upgrade_error_class TEXT,
+                    upgrade_error_code TEXT,
+                    upgrade_error_msg TEXT,
+                    upgrade_failed_sig TEXT,
+                    upgrade_retry_count INTEGER
+                );
+                INSERT INTO ocr_catalog VALUES ('K1','fatal','E1','bad','s1',2);
+                INSERT INTO ocr_catalog VALUES ('K2','fatal','E2','bad','s2',2);",
+            )
+            .unwrap();
+        }
+        let daemon = NativeControlDaemon::new(None, None);
+
+        // Missing key/keys without all=true must fail closed
+        let (bad, _) = execute_request(
+            &daemon,
+            &json!({ "id": "q0", "op": "ocr.upgrade_clear_quarantine", "vault": tmp.to_string_lossy(), "keys": [] }),
+        );
+        assert_eq!(bad["ok"], false, "empty keys without all=true must fail: {bad}");
+
+        // Singular `key` clears ONLY K1, never K2
+        let (ok_one, _) = execute_request(
+            &daemon,
+            &json!({ "id": "q1", "op": "ocr.upgrade_clear_quarantine", "vault": tmp.to_string_lossy(), "key": "K1" }),
+        );
+        assert_eq!(ok_one["ok"], true, "{ok_one}");
+        {
+            let conn = Connection::open(&db).unwrap();
+            let k1: String = conn.query_row("SELECT upgrade_error_class FROM ocr_catalog WHERE zotero_key='K1'", [], |r| r.get(0)).unwrap();
+            let k2: String = conn.query_row("SELECT upgrade_error_class FROM ocr_catalog WHERE zotero_key='K2'", [], |r| r.get(0)).unwrap();
+            assert_eq!(k1, "");
+            assert_eq!(k2, "fatal", "K2 must remain quarantined when singular key=K1 is cleared");
+        }
+
+        // storage.op.cancel accepts op_id
+        let (cancel_resp, _) = execute_request(
+            &daemon,
+            &json!({ "id": "c1", "op": "storage.op.cancel", "vault": tmp.to_string_lossy(), "op_id": "probe_0" }),
+        );
+        assert_eq!(cancel_resp["ok"], true, "{cancel_resp}");
+
+        // CLI response includes `ok` field
+        let (ver_resp, _) = execute_request(
+            &daemon,
+            &json!({ "id": "v1", "argv": ["--version"] }),
+        );
+        assert_eq!(ver_resp["ok"], true);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn read_bounded_line_rejects_oversized_stdio_line() {
+        let mut cursor = io::Cursor::new(&b"0123456789\n{\"ping\":1}\n"[..]);
+        let err = read_bounded_line(&mut cursor, 5).expect_err("line > 5 bytes must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let next = read_bounded_line(&mut cursor, 64).unwrap().unwrap();
+        assert_eq!(next.trim(), "{\"ping\":1}");
+    }
 }
+

@@ -51,6 +51,39 @@ pub struct DbStats {
     pub state_seq: i64,
 }
 
+fn backups_cleanup_blocked_reason(engine_root: &Path, barrier: Option<&str>) -> Option<&'static str> {
+    if barrier.is_some() {
+        return Some("barrier_active");
+    }
+    let journal = engine_root.join(".migration-journal.json");
+    if journal.is_file() {
+        if let Ok(raw) = fs::read_to_string(&journal) {
+            if let Ok(jv) = serde_json::from_str::<Value>(&raw) {
+                if jv.get("state").and_then(Value::as_str) == Some("in_progress") {
+                    return Some("migration_in_progress");
+                }
+            }
+        }
+    }
+    let manifest = engine_root.join("vault-manifest.json");
+    if manifest.is_file() {
+        if let Ok(raw) = fs::read_to_string(&manifest) {
+            if let Ok(mv) = serde_json::from_str::<Value>(&raw) {
+                if mv.get("heal_pending").and_then(Value::as_bool) == Some(true)
+                    || mv.get("heavy_cutover_pending").and_then(Value::as_bool) == Some(true)
+                    || mv.get("post_upgrade_sync_pending").and_then(Value::as_bool) == Some(true)
+                {
+                    return Some("upgrade_incomplete");
+                }
+            }
+        }
+    }
+    if !engine_root.join("indexes").join("paperforge.db").is_file() {
+        return Some("database_missing");
+    }
+    None
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct BackupsCleanupSummary {
     pub count: usize,
@@ -242,9 +275,11 @@ impl VaultWorldState {
             .cloned()
             .unwrap_or_else(|| json!([]));
 
+        let backups_block = backups_cleanup_blocked_reason(&self.engine_root, barrier);
         json!({
             "vault": self.vault_key,
             "vault_path": self.vault_path.to_string_lossy(),
+            "engine": "rust_native",
             "engine_dir": self.engine_root.to_string_lossy(),
             "revision": self.revision,
             "scanning": self.scanning,
@@ -278,12 +313,12 @@ impl VaultWorldState {
                 "pct_reclaimable": self.db_stats.pct_reclaimable,
             },
             "backups_cleanup": {
-                "eligible": barrier.is_none(),
+                "eligible": backups_block.is_none(),
                 "item_count": self.backups.count,
                 "total_bytes": self.backups.bytes,
                 "count": self.backups.count,
                 "bytes": self.backups.bytes,
-                "blocked_reason": barrier.unwrap_or(""),
+                "blocked_reason": backups_block.unwrap_or(""),
                 "protected_conflicts_count": self.backups.protected_conflicts_count,
                 "protected_conflicts_bytes": self.backups.protected_conflicts_bytes,
                 "versions_bytes": self.backups.versions_bytes,
@@ -1247,7 +1282,11 @@ impl VaultWorldManager {
                     moved_total = mv;
                     failed_total = fl;
                     errs_total = errs;
-                    let moved_rels: Vec<String> = targets.into_iter().take(mv as usize).map(|x| x.3).collect();
+                    let moved_rels: Vec<String> = targets
+                        .into_iter()
+                        .filter(|(p, _, _, _)| !p.exists())
+                        .map(|x| x.3)
+                        .collect();
                     if !moved_rels.is_empty() {
                         let mut st = st_bg.lock_recover();
                         st.arena.remove_rel_paths_in_place(&moved_rels);
@@ -1256,65 +1295,74 @@ impl VaultWorldManager {
                     suppressor.end_bulk(suppress_prefix);
                 }
                 "backups_quarantine" => {
-                    suppress_prefix = "backups";
-                    suppressor.begin_bulk(suppress_prefix);
-                    let mut targets: Vec<(PathBuf, String, u64, String)> = Vec::new();
-                    let bdir = eng_p.join("backups");
-                    if let Ok(rd) = fs::read_dir(&bdir) {
-                        for ent in rd.flatten() {
-                            let name = ent.file_name().to_string_lossy().into_owned();
-                            if is_os_junk_name(&name) || name == "legacy-conflicts" {
-                                continue;
-                            }
-                            let p = ent.path();
-                            if let Ok(md) = fs::symlink_metadata(&p) {
-                                if !is_reparse_or_symlink(&p, &md) {
-                                    let sz = dir_disk_bytes(&p);
-                                    targets.push((p, String::new(), sz, format!("backups/{name}")));
+                    if let Some(reason) = backups_cleanup_blocked_reason(&eng_p, None) {
+                        failed_total = 1;
+                        errs_total.push(format!("backups_cleanup_blocked:{reason}"));
+                    } else {
+                        suppress_prefix = "backups";
+                        suppressor.begin_bulk(suppress_prefix);
+                        let mut targets: Vec<(PathBuf, String, u64, String)> = Vec::new();
+                        let bdir = eng_p.join("backups");
+                        if let Ok(rd) = fs::read_dir(&bdir) {
+                            for ent in rd.flatten() {
+                                let name = ent.file_name().to_string_lossy().into_owned();
+                                if is_os_junk_name(&name) || name == "legacy-conflicts" {
+                                    continue;
+                                }
+                                let p = ent.path();
+                                if let Ok(md) = fs::symlink_metadata(&p) {
+                                    if !is_reparse_or_symlink(&p, &md) {
+                                        let sz = dir_disk_bytes(&p);
+                                        targets.push((p, String::new(), sz, format!("backups/{name}")));
+                                    }
                                 }
                             }
                         }
-                    }
-                    // Also include database backups (`indexes/*.bak`) matching recompute_backups_from_arena
-                    let idx_dir = eng_p.join("indexes");
-                    if let Ok(ird) = fs::read_dir(&idx_dir) {
-                        for ent in ird.flatten() {
-                            let name = ent.file_name().to_string_lossy().into_owned();
-                            if !name.contains(".bak") || is_os_junk_name(&name) {
-                                continue;
-                            }
-                            let p = ent.path();
-                            if let Ok(md) = fs::symlink_metadata(&p) {
-                                if !is_reparse_or_symlink(&p, &md) {
-                                    let sz = dir_disk_bytes(&p);
-                                    targets.push((p, String::new(), sz, format!("indexes/{name}")));
+                        // Also include database backups (`indexes/*.bak`) matching recompute_backups_from_arena
+                        let idx_dir = eng_p.join("indexes");
+                        if let Ok(ird) = fs::read_dir(&idx_dir) {
+                            for ent in ird.flatten() {
+                                let name = ent.file_name().to_string_lossy().into_owned();
+                                if !name.contains(".bak") || is_os_junk_name(&name) {
+                                    continue;
+                                }
+                                let p = ent.path();
+                                if let Ok(md) = fs::symlink_metadata(&p) {
+                                    if !is_reparse_or_symlink(&p, &md) {
+                                        let sz = dir_disk_bytes(&p);
+                                        targets.push((p, String::new(), sz, format!("indexes/{name}")));
+                                    }
                                 }
                             }
                         }
+                        let q_in: Vec<(PathBuf, String, u64)> =
+                            targets.iter().map(|(p, k, b, _)| (p.clone(), k.clone(), *b)).collect();
+                        let (mv, fl, errs, _) = quarantine_into_batch(
+                            &eng_p,
+                            q_in,
+                            "backups_quarantine",
+                            "backups",
+                            "历史备份清理",
+                            &cancel,
+                            |df, tf, db, tb, cur, m, f| {
+                                emit_prog(df, tf, db, tb, cur, m, f, 0, Vec::new());
+                            },
+                        );
+                        moved_total = mv;
+                        failed_total = fl;
+                        errs_total = errs;
+                        let moved_rels: Vec<String> = targets
+                            .into_iter()
+                            .filter(|(p, _, _, _)| !p.exists())
+                            .map(|x| x.3)
+                            .collect();
+                        if !moved_rels.is_empty() {
+                            let mut st = st_bg.lock_recover();
+                            st.arena.remove_rel_paths_in_place(&moved_rels);
+                            st.arena.rescan_subtree(&eng_p, "trash");
+                        }
+                        suppressor.end_bulk(suppress_prefix);
                     }
-                    let q_in: Vec<(PathBuf, String, u64)> =
-                        targets.iter().map(|(p, k, b, _)| (p.clone(), k.clone(), *b)).collect();
-                    let (mv, fl, errs, _) = quarantine_into_batch(
-                        &eng_p,
-                        q_in,
-                        "backups_quarantine",
-                        "backups",
-                        "历史备份清理",
-                        &cancel,
-                        |df, tf, db, tb, cur, m, f| {
-                            emit_prog(df, tf, db, tb, cur, m, f, 0, Vec::new());
-                        },
-                    );
-                    moved_total = mv;
-                    failed_total = fl;
-                    errs_total = errs;
-                    let moved_rels: Vec<String> = targets.into_iter().take(mv as usize).map(|x| x.3).collect();
-                    if !moved_rels.is_empty() {
-                        let mut st = st_bg.lock_recover();
-                        st.arena.remove_rel_paths_in_place(&moved_rels);
-                        st.arena.rescan_subtree(&eng_p, "trash");
-                    }
-                    suppressor.end_bulk(suppress_prefix);
                 }
                 "trash_move" => {
                     let raw_paths: Vec<String> = req_clone
@@ -1334,12 +1382,22 @@ impl VaultWorldManager {
                             continue;
                         }
                         let top = parts[0].as_str();
+                        let last = parts.last().map(String::as_str).unwrap_or("");
+                        // Protect core engine parent directories, active SQLite DBs, manifest, and OCR raw/canonical.
+                        let is_protected_parent = parts.len() == 1
+                            && matches!(top, "indexes" | "ocr" | "backups" | "trash" | "logs" | "state");
+                        let is_protected_paper_dir = top == "ocr" && parts.len() == 2;
                         if top == "trash"
+                            || is_protected_parent
+                            || is_protected_paper_dir
+                            || (parts.len() == 1 && top == "vault-manifest.json")
                             || (top == "backups" && parts.get(1).map(|s| s.as_str()) == Some("legacy-conflicts"))
                             || (top == "ocr"
                                 && parts.get(2).map(|s| matches!(s.as_str(), "raw" | "canonical" | "json")).unwrap_or(false))
                             || (top == "indexes"
-                                && parts.last().map(|s| s.starts_with("annotations.db")).unwrap_or(false))
+                                && (last.starts_with("annotations.db")
+                                    || (last.starts_with("paperforge.db") && !last.contains(".bak"))
+                                    || last == "formal-library.json"))
                         {
                             continue;
                         }
@@ -1386,7 +1444,11 @@ impl VaultWorldManager {
                     moved_total = mv;
                     failed_total = fl;
                     errs_total = errs;
-                    let moved_rels: Vec<String> = targets.into_iter().take(mv as usize).map(|x| x.3).collect();
+                    let moved_rels: Vec<String> = targets
+                        .into_iter()
+                        .filter(|(p, _, _, _)| !p.exists())
+                        .map(|x| x.3)
+                        .collect();
                     if !moved_rels.is_empty() {
                         let mut st = st_bg.lock_recover();
                         st.arena.remove_rel_paths_in_place(&moved_rels);
@@ -1519,46 +1581,36 @@ impl VaultWorldManager {
                     st.arena.rescan_subtree(&eng_p, "trash");
                 }
                 "db_compact" => {
+                    // Route through safe db_compact_native (write lock + VACUUM INTO + integrity/row-count parity + trash swap + rollback) (GAP-UPG-06).
                     emit_prog(0, 1, 0, 0, "paperforge.db", 0, 0, 0, Vec::new());
-                    let db_path = eng_p.join("indexes").join("paperforge.db");
-                    let before_sz = fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
-                    if db_path.is_file() {
-                        // Pre-backup into Trash before VACUUM if disk has >= 2x db_size free
-                        if let Some((avail, _)) = disk_space_stats(&eng_p) {
-                            if avail > before_sz.saturating_mul(2) && before_sz > 0 {
-                                let tmp_bak = eng_p.join("cache").join("paperforge.db.precompact.bak");
-                                if let Some(p) = tmp_bak.parent() {
-                                    let _ = fs::create_dir_all(p);
-                                }
-                                if fs::copy(&db_path, &tmp_bak).is_ok() {
-                                    let _ = quarantine_into_batch(
-                                        &eng_p,
-                                        vec![(tmp_bak, String::new(), before_sz)],
-                                        "db_compact_backup",
-                                        "backups",
-                                        "数据库优化前自动备份",
-                                        &cancel,
-                                        |_, _, _, _, _, _, _| {},
-                                    );
-                                }
-                            }
-                        }
-                        if let Ok(conn) = Connection::open(&db_path) {
-                            let _ = conn.busy_timeout(Duration::from_millis(5000));
-                            match conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;") {
-                                Ok(()) => {
-                                    moved_total = 1;
-                                    let after_sz = fs::metadata(&db_path).map(|m| m.len()).unwrap_or(before_sz);
-                                    freed_total = before_sz.saturating_sub(after_sz);
-                                }
-                                Err(e) => {
-                                    failed_total = 1;
-                                    errs_total.push(e.to_string());
-                                }
-                            }
+                    let force = req_clone
+                        .get("force")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let res = crate::storage_ops::db_compact_native(&vault_bg, true, force);
+                    if res.get("applied").and_then(Value::as_bool) == Some(true) {
+                        moved_total = 1;
+                        let before_sz = res
+                            .get("before")
+                            .and_then(|b| b.get("size_bytes"))
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        let after_sz = res
+                            .get("after")
+                            .and_then(|a| a.get("size_bytes"))
+                            .and_then(Value::as_u64)
+                            .unwrap_or(before_sz);
+                        freed_total = before_sz.saturating_sub(after_sz);
+                    } else {
+                        let reason = res
+                            .get("reason")
+                            .and_then(Value::as_str)
+                            .unwrap_or("compact_skipped");
+                        if reason == "below_threshold" {
+                            moved_total = 0;
                         } else {
                             failed_total = 1;
-                            errs_total.push("无法打开检索数据库".into());
+                            errs_total.push(reason.to_string());
                         }
                     }
                     let mut st = st_bg.lock_recover();

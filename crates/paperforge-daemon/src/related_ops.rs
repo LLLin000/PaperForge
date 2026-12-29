@@ -105,11 +105,16 @@ fn tokenize_title_abstract(title: &str, abstract_text: &str) -> HashMap<String, 
     weights
 }
 
+const MAX_TFIDF_CANDIDATES: usize = 300;
+const MAX_REF_FILES_SCANNED: usize = 20;
+
 /// Compute IDF-weighted Title+Abstract TF-IDF cosine similarity for pre-OCR & hybrid recall.
-/// Matches `paperforge/embedding/relations.py::_compute_title_abstract_lexical_scores`.
+/// Bounded to at most `MAX_TFIDF_CANDIDATES` rows (pre-filtered via `paper_fts` / `seed_keys` /
+/// same `domain`) to avoid unbounded full-vault RAM scans on large libraries (GAP-SEARCH-06a).
 fn compute_title_abstract_lexical_scores(
     conn: &Connection,
     center: &PaperMeta,
+    seed_keys: &HashSet<String>,
     max_candidates: usize,
 ) -> HashMap<String, f64> {
     let center_tf = tokenize_title_abstract(&center.title, &center.abstract_text);
@@ -117,21 +122,86 @@ fn compute_title_abstract_lexical_scores(
         return HashMap::new();
     }
 
-    let Ok(mut stmt) = conn.prepare(
-        "SELECT zotero_key, COALESCE(title, ''), COALESCE(abstract, '') \
-         FROM papers WHERE zotero_key <> ?1",
-    ) else {
-        return HashMap::new();
-    };
-    let Ok(rows) = stmt.query_map([&center.zotero_key], |r| {
-        Ok((
-            r.get::<_, String>(0).unwrap_or_default(),
-            r.get::<_, String>(1).unwrap_or_default(),
-            r.get::<_, String>(2).unwrap_or_default(),
-        ))
-    }) else {
-        return HashMap::new();
-    };
+    let mut cand_ids: HashSet<String> = seed_keys
+        .iter()
+        .filter(|k| !k.is_empty() && *k != &center.zotero_key)
+        .take(MAX_TFIDF_CANDIDATES)
+        .cloned()
+        .collect();
+
+    if cand_ids.len() < MAX_TFIDF_CANDIDATES && table_exists(conn, "paper_fts") {
+        let terms = extract_lexical_terms(center, 10);
+        if !terms.is_empty() {
+            let fts_q = build_fts_or_query(&terms);
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT p.zotero_key FROM paper_fts \
+                 JOIN papers p ON p.rowid = paper_fts.rowid \
+                 WHERE paper_fts MATCH ?1 AND p.zotero_key <> ?2 \
+                 ORDER BY bm25(paper_fts) ASC LIMIT ?3",
+            ) {
+                let rem = (MAX_TFIDF_CANDIDATES - cand_ids.len()) as i64;
+                if let Ok(rows) =
+                    stmt.query_map(rusqlite::params![fts_q, center.zotero_key, rem], |r| {
+                        r.get::<_, String>(0)
+                    })
+                {
+                    for k in rows.flatten() {
+                        cand_ids.insert(k);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut fetched_rows: Vec<(String, String, String)> = Vec::new();
+    if !cand_ids.is_empty() {
+        let keys_vec: Vec<String> = cand_ids.iter().cloned().collect();
+        let placeholders = vec!["?"; keys_vec.len()].join(",");
+        let sql = format!(
+            "SELECT zotero_key, COALESCE(title, ''), COALESCE(abstract, '') \
+             FROM papers WHERE zotero_key IN ({placeholders})"
+        );
+        let params: Vec<rusqlite::types::Value> = keys_vec.into_iter().map(Into::into).collect();
+        if let Ok(mut stmt) = conn.prepare(&sql) {
+            if let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(params), |r| {
+                Ok((
+                    r.get::<_, String>(0).unwrap_or_default(),
+                    r.get::<_, String>(1).unwrap_or_default(),
+                    r.get::<_, String>(2).unwrap_or_default(),
+                ))
+            }) {
+                fetched_rows.extend(rows.flatten());
+            }
+        }
+    }
+
+    if fetched_rows.len() < MAX_TFIDF_CANDIDATES {
+        let rem = (MAX_TFIDF_CANDIDATES - fetched_rows.len()) as i64;
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT zotero_key, COALESCE(title, ''), COALESCE(abstract, '') \
+             FROM papers WHERE zotero_key <> ?1 LIMIT ?2",
+        ) {
+            if let Ok(rows) =
+                stmt.query_map(rusqlite::params![center.zotero_key, rem], |r| {
+                    Ok((
+                        r.get::<_, String>(0).unwrap_or_default(),
+                        r.get::<_, String>(1).unwrap_or_default(),
+                        r.get::<_, String>(2).unwrap_or_default(),
+                    ))
+                })
+            {
+                let mut seen: HashSet<String> = fetched_rows.iter().map(|r| r.0.clone()).collect();
+                for row in rows.flatten() {
+                    if !row.0.is_empty() && seen.insert(row.0.clone()) {
+                        fetched_rows.push(row);
+                        if fetched_rows.len() >= MAX_TFIDF_CANDIDATES {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     let mut doc_tfs: Vec<(String, HashMap<String, f64>)> = Vec::new();
     let mut df: HashMap<String, usize> = HashMap::new();
@@ -139,8 +209,8 @@ fn compute_title_abstract_lexical_scores(
         *df.entry(tok.clone()).or_insert(0) += 1;
     }
 
-    for (pid, title, abs) in rows.flatten() {
-        if pid.is_empty() {
+    for (pid, title, abs) in fetched_rows {
+        if pid.is_empty() || pid == center.zotero_key {
             continue;
         }
         let tf = tokenize_title_abstract(&title, &abs);
@@ -503,6 +573,45 @@ fn load_paper_meta(conn: &Connection, zotero_key: &str) -> Option<PaperMeta> {
     .ok()
 }
 
+fn load_paper_meta_batch(conn: &Connection, keys: &[String]) -> HashMap<String, PaperMeta> {
+    let mut out = HashMap::new();
+    if keys.is_empty() {
+        return out;
+    }
+    for chunk in keys.chunks(200) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let sql = format!(
+            "SELECT zotero_key, COALESCE(citation_key,''), COALESCE(title,''), COALESCE(CAST(year AS TEXT),''), \
+                    COALESCE(doi,''), COALESCE(journal,''), COALESCE(first_author,''), COALESCE(abstract,''), \
+                    COALESCE(domain,''), COALESCE(collections_json,''), COALESCE(ocr_status,'pending') \
+             FROM papers WHERE zotero_key IN ({placeholders})"
+        );
+        let params: Vec<rusqlite::types::Value> = chunk.iter().cloned().map(Into::into).collect();
+        if let Ok(mut stmt) = conn.prepare(&sql) {
+            if let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(params), |r| {
+                Ok(PaperMeta {
+                    zotero_key: r.get(0)?,
+                    citation_key: r.get(1)?,
+                    title: r.get(2)?,
+                    year: r.get(3)?,
+                    doi: r.get(4)?,
+                    journal: r.get(5)?,
+                    first_author: r.get(6)?,
+                    abstract_text: r.get(7)?,
+                    domain: r.get(8)?,
+                    collections: parse_json_str_list(&r.get::<_, String>(9)?),
+                    ocr_status: r.get(10)?,
+                })
+            }) {
+                for pm in rows.flatten() {
+                    out.insert(pm.zotero_key.clone(), pm);
+                }
+            }
+        }
+    }
+    out
+}
+
 fn resolve_center_paper(conn: &Connection, paper_ref: &str) -> Option<PaperMeta> {
     let r = paper_ref.trim();
     if r.is_empty() {
@@ -571,13 +680,15 @@ fn classify_bridge_role(section_path: &str, is_cit_ctx: bool) -> &'static str {
     .any(|k| label.contains(k))
     {
         "methods"
+    } else if ["abstract", "摘要"].iter().any(|k| label.contains(k)) {
+        "abstract"
     } else if ["intro", "background", "引言", "背景"]
         .iter()
         .any(|k| label.contains(k))
     {
-        "background"
+        "introduction"
     } else {
-        "context"
+        "body"
     }
 }
 
@@ -632,6 +743,27 @@ fn collect_bm25_candidates(
                             serde_json::from_str(&page_json).unwrap_or_else(|_| json!([]));
                         let block_span: Value =
                             serde_json::from_str(&block_json).unwrap_or_else(|_| json!([]));
+                        let first_page = page_span
+                            .as_array()
+                            .and_then(|arr| arr.first())
+                            .and_then(Value::as_u64)
+                            .filter(|p| *p >= 1);
+                        let (pdf_anchor, loc_tier) = if let Some(p) = first_page {
+                            (
+                                json!({
+                                    "status": "page_only",
+                                    "page": p,
+                                    "rects": [],
+                                    "grounding_tier": "page",
+                                    "confidence": 0.6,
+                                }),
+                                "L2_page",
+                            )
+                        } else if !sec_path.trim().is_empty() {
+                            (Value::Null, "L1_section")
+                        } else {
+                            (Value::Null, "L0")
+                        };
                         let snippet: String = text.chars().take(480).collect();
                         bucket.push(json!({
                             "paper_id": pid,
@@ -646,9 +778,12 @@ fn collect_bm25_candidates(
                             "source_block_ids": block_span,
                             "bridge_role": classify_bridge_role(&sec_path, false),
                             "evidence_type": "text_unit",
-                            "pdf_anchor": Value::Null,
+                            "pdf_anchor": pdf_anchor,
                             "retrieval_scores": { "bm25": round4(bm25_pos), "score": round4(norm_score) },
-                            "status": "ready",
+                            "status": {
+                                "localization_tier": loc_tier,
+                                "asset_status": "ready",
+                            },
                         }));
                     }
                 }
@@ -742,31 +877,49 @@ fn discover_citations(
     ocr_root: &Path,
     center: &PaperMeta,
     bounded_candidates: &[String],
+    meta_cache: &HashMap<String, PaperMeta>,
 ) -> (HashSet<String>, HashSet<String>, HashSet<String>) {
     let mut doi_to_key = HashMap::new();
     let mut title_to_key = HashMap::new();
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT zotero_key, COALESCE(doi,''), COALESCE(title,'') FROM papers",
-    ) {
-        if let Ok(rows) = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        }) {
-            for row in rows.flatten() {
-                let (zk, doi, title) = row;
-                if zk.is_empty() || zk == center.zotero_key {
-                    continue;
-                }
-                let nd = extract_normalized_doi(&doi);
-                if !nd.is_empty() {
-                    doi_to_key.insert(nd, zk.clone());
-                }
-                let nt = normalize_title_key(&title);
-                if !nt.is_empty() {
-                    title_to_key.insert(nt, zk);
+    // Prioritize already-loaded candidate metadata first, then fill up to 500 rows with non-empty DOIs.
+    for (zk, pm) in meta_cache {
+        if zk.is_empty() || zk == &center.zotero_key {
+            continue;
+        }
+        let nd = extract_normalized_doi(&pm.doi);
+        if !nd.is_empty() {
+            doi_to_key.insert(nd, zk.clone());
+        }
+        let nt = normalize_title_key(&pm.title);
+        if !nt.is_empty() {
+            title_to_key.insert(nt, zk.clone());
+        }
+    }
+    if doi_to_key.len() < 500 {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT zotero_key, COALESCE(doi,''), COALESCE(title,'') \
+             FROM papers WHERE zotero_key <> ?1 AND COALESCE(doi,'') <> '' LIMIT 500",
+        ) {
+            if let Ok(rows) = stmt.query_map([&center.zotero_key], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            }) {
+                for row in rows.flatten() {
+                    let (zk, doi, title) = row;
+                    if zk.is_empty() || zk == center.zotero_key {
+                        continue;
+                    }
+                    let nd = extract_normalized_doi(&doi);
+                    if !nd.is_empty() {
+                        doi_to_key.entry(nd).or_insert_with(|| zk.clone());
+                    }
+                    let nt = normalize_title_key(&title);
+                    if !nt.is_empty() {
+                        title_to_key.entry(nt).or_insert(zk);
+                    }
                 }
             }
         }
@@ -784,7 +937,7 @@ fn discover_citations(
         );
     }
 
-    // 2. Incoming citations from bounded top candidates.
+    // 2. Incoming citations from bounded top candidates (hard-capped at MAX_REF_FILES_SCANNED).
     let mut incoming = HashSet::new();
     let mut center_doi_map = HashMap::new();
     let mut center_title_map = HashMap::new();
@@ -798,7 +951,7 @@ fn discover_citations(
     }
 
     if !center_doi_map.is_empty() || !center_title_map.is_empty() {
-        for cand_key in bounded_candidates.iter().take(45) {
+        for cand_key in bounded_candidates.iter().take(MAX_REF_FILES_SCANNED) {
             if cand_key == &center.zotero_key {
                 continue;
             }
@@ -835,11 +988,11 @@ fn discover_citations(
             }
         }
         if !center_texts.is_empty() {
-            for cand_key in bounded_candidates.iter().take(45) {
+            for cand_key in bounded_candidates.iter().take(MAX_REF_FILES_SCANNED) {
                 if outgoing.contains(cand_key) {
                     continue;
                 }
-                if let Some(cm) = load_paper_meta(conn, cand_key) {
+                if let Some(cm) = meta_cache.get(cand_key) {
                     let surname = extract_surname(&cm.first_author).to_lowercase();
                     let year = cm.year.trim();
                     if center_texts
@@ -870,9 +1023,17 @@ fn score_related_internal(
     let terms = extract_lexical_terms(center, 8);
     let (mut lex_map, hit_map) = collect_bm25_candidates(conn, center, &terms, limit.max(10));
 
-    // Title + Abstract IDF-weighted TF-IDF lexical similarity (crucial for freshly synced
-    // un-OCR'd papers where `body_units_fts` is empty, and boosts topical precision in hybrid mode).
-    let ta_lex_scores = compute_title_abstract_lexical_scores(conn, center, (limit * 6).max(60));
+    let mut seed_keys: HashSet<String> = HashSet::new();
+    for k in sem_map.keys() {
+        seed_keys.insert(k.clone());
+    }
+    for k in lex_map.keys() {
+        seed_keys.insert(k.clone());
+    }
+
+    // Title + Abstract IDF-weighted TF-IDF lexical similarity (bounded to MAX_TFIDF_CANDIDATES).
+    let ta_lex_scores =
+        compute_title_abstract_lexical_scores(conn, center, &seed_keys, (limit * 6).max(60));
     for (pid, score) in ta_lex_scores {
         if pid == center.zotero_key {
             continue;
@@ -883,14 +1044,11 @@ fn score_related_internal(
         }
     }
 
-    let mut candidate_keys: HashSet<String> = HashSet::new();
-    for k in sem_map.keys() {
-        candidate_keys.insert(k.clone());
-    }
+    let mut candidate_keys: HashSet<String> = seed_keys;
     for k in lex_map.keys() {
         candidate_keys.insert(k.clone());
     }
-    // Also add metadata neighbors sharing domain/collection so small vaults always find relations.
+    // Also add metadata neighbors sharing domain so small vaults always find relations.
     if !center.domain.is_empty() {
         if let Ok(mut stmt) = conn.prepare(
             "SELECT zotero_key FROM papers WHERE domain = ?1 AND zotero_key <> ?2 LIMIT 60",
@@ -909,14 +1067,23 @@ fn score_related_internal(
 
     let mut bounded: Vec<String> = candidate_keys.iter().cloned().collect();
     bounded.sort();
+    // Batch-load metadata once to eliminate N+1 SQLite queries in discover_citations & scoring.
+    let mut meta_map = load_paper_meta_batch(conn, &bounded);
+
     let (outgoing_verified, incoming_verified, suspected_outgoing) =
-        discover_citations(conn, ocr_root, center, &bounded);
+        discover_citations(conn, ocr_root, center, &bounded, &meta_map);
+    let mut extra_keys: Vec<String> = Vec::new();
     for k in outgoing_verified
         .iter()
         .chain(incoming_verified.iter())
         .chain(suspected_outgoing.iter())
     {
-        candidate_keys.insert(k.clone());
+        if candidate_keys.insert(k.clone()) && !meta_map.contains_key(k) {
+            extra_keys.push(k.clone());
+        }
+    }
+    if !extra_keys.is_empty() {
+        meta_map.extend(load_paper_meta_batch(conn, &extra_keys));
     }
 
     let has_semantic = mode != "bm25" && !sem_map.is_empty();
@@ -927,7 +1094,7 @@ fn score_related_internal(
         if zkey == center.zotero_key {
             continue;
         }
-        let Some(cand) = load_paper_meta(conn, &zkey) else {
+        let Some(cand) = meta_map.get(&zkey) else {
             continue;
         };
         let sem_score = sem_map.get(&zkey).copied().unwrap_or(0.0).clamp(0.0, 1.0);
@@ -953,7 +1120,7 @@ fn score_related_internal(
         } else {
             0.0
         };
-        let (meta_score, meta_tags) = metadata_affinity(center, &cand);
+        let (meta_score, meta_tags) = metadata_affinity(center, cand);
 
         let total = if has_semantic {
             let eff_sem = if lex_score <= 0.0 {
@@ -1001,8 +1168,12 @@ fn score_related_internal(
             rel_types[0].clone()
         };
 
-        let asset_status = if cand.ocr_status == "done" {
+        let has_on_disk_blocks = ocr_root.join(&cand.zotero_key).is_dir()
+            || hit_map.get(&zkey).is_some_and(|v| !v.is_empty());
+        let asset_status = if cand.ocr_status == "done" && has_on_disk_blocks {
             "ready"
+        } else if cand.ocr_status == "done" {
+            "indexed_only"
         } else {
             "pending"
         };
@@ -1148,6 +1319,16 @@ fn score_related_internal(
         }));
     }
 
+    let degraded = !has_semantic;
+    let degraded_reason = if has_semantic {
+        Value::Null
+    } else if mode == "bm25" {
+        json!("bm25_requested")
+    } else if resolve_embed_binary().is_none() {
+        json!("embed_binary_missing")
+    } else {
+        json!("semantic_neighbors_unavailable")
+    };
     json!({
         "center": center_node,
         "related": scored,
@@ -1157,6 +1338,8 @@ fn score_related_internal(
         },
         "summary": {
             "mode": if has_semantic { "hybrid_centroid" } else { "bm25_metadata_fallback" },
+            "degraded": degraded,
+            "degraded_reason": degraded_reason,
             "candidate_count": candidate_count,
             "returned_count": scored.len(),
             "citation_edges": citation_edges,

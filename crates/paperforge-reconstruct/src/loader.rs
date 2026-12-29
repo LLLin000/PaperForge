@@ -221,13 +221,21 @@ pub(crate) fn load_translation_lookup(opts: &LoadOptions) -> (TranslationLookup,
                     .map(String::from);
             }
         }
-        // Auto-load sibling `translation.json` if present next to `trans-cache.<lang>.json`
-        // for 100% exact block-ID + source-text bilingual matching.
+        // Auto-load sibling `translation.<lang>.json` and `translation.json` if present
+        // next to `trans-cache.<lang>.json` for 100% exact block-ID + source-text bilingual matching.
         if let Some(parent) = cp.parent() {
-            let sibling = parent.join("translation.json");
-            if sibling != *cp {
-                if let Some(sib_val) = read_json_opt(&sibling) {
-                    trans_lookup.merge_from_json(&sib_val);
+            let mut siblings = Vec::new();
+            if let Some(ref lang) = detected_lang {
+                if !lang.trim().is_empty() {
+                    siblings.push(parent.join(format!("translation.{}.json", lang.trim())));
+                }
+            }
+            siblings.push(parent.join("translation.json"));
+            for sibling in siblings {
+                if sibling != *cp {
+                    if let Some(sib_val) = read_json_opt(&sibling) {
+                        trans_lookup.merge_from_json(&sib_val);
+                    }
                 }
             }
         }

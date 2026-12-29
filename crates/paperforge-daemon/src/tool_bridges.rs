@@ -6,7 +6,7 @@
 
 use crate::auth_ops;
 use crate::config_ops::{load_canonical_config, pf_err, pf_ok, resolve_field_payload, FIELD_SPECS};
-use crate::platform::{atomic_write_bytes, configure_worker_command};
+use crate::platform::{attach_child_to_job, atomic_write_bytes, configure_worker_command, kill_pid_tree};
 use crate::query_ops::resolve_engine_dir;
 use crate::supervisor::{NativeControlDaemon, TranslateJobParams};
 use serde_json::{json, Value};
@@ -14,10 +14,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Mutex;
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn is_existing_executable(path: &Path) -> bool {
     if !path.is_file() {
@@ -86,7 +88,7 @@ pub fn resolve_companion_binary_with(
     None
 }
 
-fn resolve_trans_binary() -> Option<PathBuf> {
+pub(crate) fn resolve_trans_binary() -> Option<PathBuf> {
     let env_bin = env::var("PAPERFORGE_TRANS_BIN").ok();
     let cur = env::current_exe().ok();
     let path_env = env::var_os("PATH");
@@ -111,9 +113,7 @@ fn resolve_fetch_binary() -> Option<PathBuf> {
 }
 
 fn non_empty_env(name: &str) -> bool {
-    env::var(name)
-        .ok()
-        .is_some_and(|v| !v.trim().is_empty())
+    env::var(name).ok().is_some_and(|v| !v.trim().is_empty())
 }
 
 fn pdfium_candidate_filenames() -> &'static [&'static str] {
@@ -297,9 +297,7 @@ fn summarize_stderr(stderr: &[u8], exit_code: i32) -> String {
     }
     // 3. Otherwise fall back to the last non-help-hint line, then the final non-empty line.
     let is_help_hint = |l: &str| {
-        l.starts_with("For more information")
-            || l.starts_with("Usage:")
-            || l.starts_with("Try '")
+        l.starts_with("For more information") || l.starts_with("Usage:") || l.starts_with("Try '")
     };
     lines
         .iter()
@@ -1010,8 +1008,12 @@ impl TransBridge {
 
         let mut cmd = Command::new(&bin);
         cmd.arg("translate").arg(&source_pdf);
-        if let Some(bundle_dir) = crate::ocr_artifact::resolve_trans_bundle_dir(&ocr_dir) {
+        if let Some(bundle_dir) = crate::ocr_artifact::resolve_trans_ready_bundle_dir(&ocr_dir) {
             cmd.arg("-b").arg(bundle_dir);
+        }
+        if let Some(ocr_rs_bin) = crate::sdk_bridge::resolve_standalone_ocr_rs_bin() {
+            cmd.env("PAPERFORGE_OCR_BIN", &ocr_rs_bin);
+            inject_ocr_companion_env(&mut cmd, &ocr_rs_bin);
         }
         cmd.arg("-o")
             .arg(&work_dir)
@@ -1102,24 +1104,43 @@ impl TransBridge {
         cmd.env("PAPERFORGE_TRANS_NO_PROMPT", "1");
         configure_worker_command(&mut cmd);
 
-        let output = match cmd.output() {
-            Ok(out) => out,
-            Err(e) => {
-                let _ = fs::remove_dir_all(&work_dir);
-                return pf_err(
-                    "native.trans.pdf",
-                    "TRANS_SPAWN_FAILED",
-                    &format!("failed to invoke paperforge-trans: {e}"),
-                    json!({ "program": bin.to_string_lossy().into_owned() }),
-                    &[],
-                );
-            }
-        };
+        let trans_pdf_timeout = resolve_timeout_with_env_ms(
+            "PAPERFORGE_TRANS_PDF_TIMEOUT_MS",
+            Duration::from_secs(1800),
+        );
+        let (status, _stdout_bytes, stderr_bytes) =
+            match run_command_with_timeout(&mut cmd, trans_pdf_timeout) {
+                Ok(BoundedCommandResult::Exited {
+                    status,
+                    stdout,
+                    stderr,
+                }) => (status, stdout, stderr),
+                Ok(BoundedCommandResult::TimedOut { .. }) => {
+                    let _ = fs::remove_dir_all(&work_dir);
+                    return pf_err(
+                        "native.trans.pdf",
+                        "TRANS_TIMEOUT",
+                        "paperforge-trans timed out while translating PDF",
+                        json!({ "paper_key": paper_key, "target_lang": target_lang }),
+                        &[],
+                    );
+                }
+                Err(e) => {
+                    let _ = fs::remove_dir_all(&work_dir);
+                    return pf_err(
+                        "native.trans.pdf",
+                        "TRANS_SPAWN_FAILED",
+                        &format!("failed to invoke paperforge-trans: {e}"),
+                        json!({ "program": bin.to_string_lossy().into_owned() }),
+                        &[],
+                    );
+                }
+            };
 
-        if !output.status.success() {
+        if !status.success() {
             let _ = fs::remove_dir_all(&work_dir);
-            let rc = output.status.code().unwrap_or(1);
-            let reason = summarize_stderr(&output.stderr, rc);
+            let rc = status.code().unwrap_or(1);
+            let reason = summarize_stderr(&stderr_bytes, rc);
             return pf_err(
                 "native.trans.pdf",
                 "TRANS_PDF_FAILED",
@@ -1320,10 +1341,7 @@ impl TransBridge {
             if let Some(ref cj) = cache_json {
                 let explicit_incomplete =
                     cj.get("complete").and_then(Value::as_bool) == Some(false);
-                let cj_missing = cj
-                    .get("missing_units")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
+                let cj_missing = cj.get("missing_units").and_then(Value::as_u64).unwrap_or(0);
                 let cj_hit = cj
                     .get("tasks_hit")
                     .or_else(|| cj.get("units_done"))
@@ -1800,8 +1818,29 @@ impl TransBridge {
         inject_trans_companion_env(&mut cmd, &bin);
         configure_worker_command(&mut cmd);
 
-        let output = match cmd.output() {
-            Ok(out) => out,
+        let trans_render_timeout = resolve_timeout_with_env_ms(
+            "PAPERFORGE_TRANS_RENDER_TIMEOUT_MS",
+            Duration::from_secs(300),
+        );
+        let output = match run_command_with_timeout(&mut cmd, trans_render_timeout) {
+            Ok(BoundedCommandResult::Exited {
+                status,
+                stdout,
+                stderr,
+            }) => std::process::Output {
+                status,
+                stdout,
+                stderr,
+            },
+            Ok(BoundedCommandResult::TimedOut { .. }) => {
+                return pf_err(
+                    "native.trans.render",
+                    "TRANS_TIMEOUT",
+                    "paperforge-trans render timed out",
+                    json!({ "paper_key": paper_key, "target_lang": target_lang }),
+                    &[],
+                );
+            }
             Err(e) => {
                 return pf_err(
                     "native.trans.render",
@@ -2011,24 +2050,249 @@ fn get_env_map_or_proc(cfg_map: &BTreeMap<String, String>, names: &[&str]) -> Op
     None
 }
 
+enum BoundedCommandResult {
+    Exited {
+        status: ExitStatus,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+    },
+    TimedOut,
+}
+
+fn resolve_timeout_with_env_ms(env_name: &str, default_dur: Duration) -> Duration {
+    if let Ok(raw) = env::var(env_name) {
+        if let Ok(ms) = raw.trim().parse::<u64>() {
+            if ms >= 50 {
+                return Duration::from_millis(ms);
+            }
+        }
+    }
+    default_dur
+}
+
+fn resolve_widget_lang(params: &Value) -> String {
+    for key in ["lang", "widget_lang", "locale"] {
+        if let Some(raw) = params.get(key).and_then(Value::as_str) {
+            let clean = raw.trim().to_ascii_lowercase();
+            if !clean.is_empty() {
+                if clean.starts_with("en") {
+                    return "en".to_string();
+                }
+                if clean.starts_with("zh") {
+                    return "zh".to_string();
+                }
+                return clean;
+            }
+        }
+    }
+    if let Ok(raw) = env::var("PAPERFORGE_WIDGET_LANG") {
+        let clean = raw.trim().to_ascii_lowercase();
+        if !clean.is_empty() {
+            return clean;
+        }
+    }
+    for env_key in ["LC_ALL", "LANG"] {
+        if let Ok(raw) = env::var(env_key) {
+            let clean = raw.trim().to_ascii_lowercase();
+            if clean.starts_with("zh") {
+                return "zh".to_string();
+            }
+            if clean.starts_with("en") {
+                return "en".to_string();
+            }
+        }
+    }
+    "zh".to_string()
+}
+
+/// Spawn `cmd` with piped stdout/stderr drained concurrently and wait up to `timeout`.
+/// If the deadline expires, terminates the entire child process tree and reaps the child
+/// so no zombie or orphaned process remains.
+fn run_command_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+) -> std::io::Result<BoundedCommandResult> {
+    let mut child = cmd.spawn()?;
+    attach_child_to_job(&child);
+    let pid = child.id();
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut p) = stdout_pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut p) = stderr_pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            let stdout = stdout_handle.join().unwrap_or_default();
+            let stderr = stderr_handle.join().unwrap_or_default();
+            return Ok(BoundedCommandResult::Exited {
+                status,
+                stdout,
+                stderr,
+            });
+        }
+        if Instant::now() >= deadline {
+            kill_pid_tree(pid);
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stdout_handle.join();
+            let _ = stderr_handle.join();
+            return Ok(BoundedCommandResult::TimedOut);
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn json_session_entry_active(entry: &Value, now_secs: u64) -> bool {
+    let Some(obj) = entry.as_object() else {
+        return false;
+    };
+    if obj.is_empty() {
+        return false;
+    }
+    if obj.get("expired").and_then(Value::as_bool) == Some(true)
+        || obj.get("webvpn_expired").and_then(Value::as_bool) == Some(true)
+        || obj.get("valid").and_then(Value::as_bool) == Some(false)
+        || obj.get("session_valid").and_then(Value::as_bool) == Some(false)
+        || obj.get("webvpn_valid").and_then(Value::as_bool) == Some(false)
+    {
+        return false;
+    }
+    for ts_key in ["expires_at", "expiry", "expires_at_unix", "expired_at"] {
+        if let Some(ts) = obj.get(ts_key).and_then(Value::as_u64) {
+            if ts > 0 && ts <= now_secs {
+                return false;
+            }
+        }
+    }
+    if let Some(cookies) = obj.get("cookies").and_then(Value::as_array) {
+        if cookies.is_empty() {
+            return false;
+        }
+    }
+    true
+}
+
+fn evaluate_session_metadata_json(val: &Value, now_secs: u64) -> bool {
+    match val {
+        Value::Array(arr) => arr.iter().any(|e| json_session_entry_active(e, now_secs)),
+        Value::Object(map) => {
+            if map.is_empty() {
+                return false;
+            }
+            if map.get("expired").and_then(Value::as_bool) == Some(true)
+                || map.get("webvpn_expired").and_then(Value::as_bool) == Some(true)
+                || map.get("valid").and_then(Value::as_bool) == Some(false)
+                || map.get("session_valid").and_then(Value::as_bool) == Some(false)
+                || map.get("chrome_session_ready").and_then(Value::as_bool) == Some(false)
+            {
+                return false;
+            }
+            if let Some(sessions) = map.get("sessions") {
+                return match sessions {
+                    Value::Array(arr) => arr.iter().any(|e| json_session_entry_active(e, now_secs)),
+                    Value::Object(m) => {
+                        !m.is_empty() && m.values().any(|e| json_session_entry_active(e, now_secs))
+                    }
+                    _ => false,
+                };
+            }
+            if let Some(cookies) = map.get("cookies").and_then(Value::as_array) {
+                return !cookies.is_empty();
+            }
+            if map.get("valid").and_then(Value::as_bool) == Some(true)
+                || map.get("session_valid").and_then(Value::as_bool) == Some(true)
+                || map.get("webvpn_valid").and_then(Value::as_bool) == Some(true)
+                || map.get("chrome_session_ready").and_then(Value::as_bool) == Some(true)
+            {
+                return true;
+            }
+            // Map of domain/publisher -> session object
+            if map.values().all(Value::is_object) {
+                return map
+                    .values()
+                    .any(|e| json_session_entry_active(e, now_secs));
+            }
+            json_session_entry_active(val, now_secs)
+        }
+        _ => false,
+    }
+}
+
+fn has_initialized_chrome_profile(profile_dir: &Path) -> bool {
+    if !profile_dir.is_dir() {
+        return false;
+    }
+    let markers = [
+        profile_dir.join("Default").join("Cookies"),
+        profile_dir.join("Default").join("Network").join("Cookies"),
+        profile_dir.join("Cookies"),
+        profile_dir.join("Default").join("Preferences"),
+        profile_dir.join("Local State"),
+    ];
+    markers
+        .iter()
+        .any(|p| fs::metadata(p).map(|m| m.is_file() && m.len() > 0).unwrap_or(false))
+}
+
+fn detect_chrome_session_ready_in_dir(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let mut saw_json_metadata = false;
+    let mut json_metadata_ready = false;
+    for name in ["session_vault.json", "session-vault.json", "sessions.json"] {
+        let p = dir.join(name);
+        if p.is_file() {
+            saw_json_metadata = true;
+            if let Ok(raw) = fs::read_to_string(&p) {
+                if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
+                    if evaluate_session_metadata_json(&parsed, now_secs) {
+                        json_metadata_ready = true;
+                    }
+                }
+            }
+        }
+    }
+    if saw_json_metadata {
+        return json_metadata_ready;
+    }
+
+    let dpapi = dir.join("session_vault.dpapi");
+    if fs::metadata(&dpapi)
+        .map(|m| m.is_file() && m.len() > 0)
+        .unwrap_or(false)
+    {
+        return true;
+    }
+
+    has_initialized_chrome_profile(&dir.join("browser_profile"))
+        || has_initialized_chrome_profile(&dir.join("browser-profile"))
+}
+
 fn detect_chrome_session_ready() -> bool {
     let Some(dir) = resolve_fetch_data_dir() else {
         return false;
     };
-    if !dir.is_dir() {
-        return false;
-    }
-    for name in [
-        "session_vault.dpapi",
-        "session_vault.json",
-        "session-vault.json",
-        "sessions.json",
-    ] {
-        if dir.join(name).is_file() {
-            return true;
-        }
-    }
-    dir.join("browser_profile").is_dir() || dir.join("browser-profile").is_dir()
+    detect_chrome_session_ready_in_dir(&dir)
 }
 
 /// Process-lifetime cache of raw `paperforge-fetch schools --json` presets.
@@ -2073,26 +2337,46 @@ fn load_raw_school_presets(refresh: bool) -> Result<(Vec<Value>, bool), Value> {
         .stderr(Stdio::piped());
     configure_worker_command(&mut cmd);
 
-    let output = cmd.output().map_err(|e| {
-        pf_err(
-            "native.fetch.schools",
-            "FETCH_SPAWN_FAILED",
-            &format!("failed to invoke paperforge-fetch schools: {e}"),
-            json!({ "program": bin.to_string_lossy().into_owned() }),
-            &[],
-        )
-    })?;
-    if !output.status.success() {
-        let rc = output.status.code().unwrap_or(1);
+    let timeout = resolve_timeout_with_env_ms(
+        "PAPERFORGE_FETCH_SCHOOLS_TIMEOUT_MS",
+        Duration::from_secs(20),
+    );
+    let (status, stdout, stderr) = match run_command_with_timeout(&mut cmd, timeout) {
+        Ok(BoundedCommandResult::Exited {
+            status,
+            stdout,
+            stderr,
+        }) => (status, stdout, stderr),
+        Ok(BoundedCommandResult::TimedOut) => {
+            return Err(pf_err(
+                "native.fetch.schools",
+                "TIMEOUT",
+                &format!("paperforge-fetch schools timed out after {}s", timeout.as_secs().max(1)),
+                json!({ "timeout_ms": timeout.as_millis() as u64 }),
+                &[],
+            ));
+        }
+        Err(e) => {
+            return Err(pf_err(
+                "native.fetch.schools",
+                "FETCH_SPAWN_FAILED",
+                &format!("failed to invoke paperforge-fetch schools: {e}"),
+                json!({ "program": bin.to_string_lossy().into_owned() }),
+                &[],
+            ));
+        }
+    };
+    if !status.success() {
+        let rc = status.code().unwrap_or(1);
         return Err(pf_err(
             "native.fetch.schools",
             "FETCH_SCHOOLS_FAILED",
-            &summarize_stderr(&output.stderr, rc),
+            &summarize_stderr(&stderr, rc),
             json!({ "exit_code": rc }),
             &[],
         ));
     }
-    let parsed = parse_json_stdout(&output.stdout).unwrap_or_else(|| json!([]));
+    let parsed = parse_json_stdout(&stdout).unwrap_or_else(|| json!([]));
     let list = parsed
         .as_array()
         .cloned()
@@ -2113,10 +2397,7 @@ impl IsolatedTempCwd {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let dir = env::temp_dir().join(format!(
-            "pf_fetch_{tag}_{}_{nanos}",
-            std::process::id()
-        ));
+        let dir = env::temp_dir().join(format!("pf_fetch_{tag}_{}_{nanos}", std::process::id()));
         fs::create_dir_all(&dir).ok()?;
         Some(Self(dir))
     }
@@ -2189,8 +2470,7 @@ fn spawn_detached_fetch_login(
                 match pipe.read(&mut chunk) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        let mut guard =
-                            stderr_buf_bg.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut guard = stderr_buf_bg.lock().unwrap_or_else(|e| e.into_inner());
                         if guard.len() < 8192 {
                             let take = n.min(8192 - guard.len());
                             guard.extend_from_slice(&chunk[..take]);
@@ -2210,10 +2490,7 @@ fn spawn_detached_fetch_login(
                     return Ok(DetachedLoginOutcome::Launched(pid));
                 }
                 let rc = status.code().unwrap_or(1);
-                let raw = stderr_buf
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
+                let raw = stderr_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let stderr = summarize_stderr(&raw, rc);
                 return Ok(DetachedLoginOutcome::FailedEarly {
                     exit_code: rc,
@@ -2238,7 +2515,11 @@ fn spawn_detached_fetch_login(
 }
 
 fn detect_host_chrome_available() -> bool {
-    for env_key in ["PAPERFORGE_FETCH_BROWSER_BIN", "CHROME_PATH", "CHROMIUM_PATH"] {
+    for env_key in [
+        "PAPERFORGE_FETCH_BROWSER_BIN",
+        "CHROME_PATH",
+        "CHROMIUM_PATH",
+    ] {
         if let Ok(raw) = env::var(env_key) {
             let trimmed = raw.trim();
             if !trimmed.is_empty() && is_existing_executable(Path::new(trimmed)) {
@@ -2423,7 +2704,9 @@ fn normalize_doi_for_lookup(raw: &str) -> Option<String> {
 
 fn is_real_zotero_key(k: &str) -> bool {
     let t = k.trim();
-    t.len() == 8 && t.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+    t.len() == 8
+        && t.bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
 }
 
 fn normalize_pmid_for_lookup(raw: &str) -> Option<String> {
@@ -2482,7 +2765,9 @@ fn lookup_zotero_key_by_doi(vault: &Path, doi_raw: &str) -> Option<String> {
         return None;
     }
     let mut stmt = conn
-        .prepare("SELECT zotero_key, COALESCE(doi, '') FROM papers WHERE doi IS NOT NULL AND doi <> ''")
+        .prepare(
+            "SELECT zotero_key, COALESCE(doi, '') FROM papers WHERE doi IS NOT NULL AND doi <> ''",
+        )
         .ok()?;
     let rows = stmt
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
@@ -2660,6 +2945,17 @@ impl FetchBridge {
             .get("browser")
             .and_then(Value::as_bool)
             .unwrap_or_else(|| detect_chrome_session_ready() || detect_host_chrome_available());
+        let has_gui_display = if cfg!(any(target_os = "windows", target_os = "macos")) {
+            true
+        } else {
+            env::var("DISPLAY").is_ok_and(|v| !v.trim().is_empty())
+                || env::var("WAYLAND_DISPLAY").is_ok_and(|v| !v.trim().is_empty())
+        };
+        let interactive = params
+            .get("interactive")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            && has_gui_display;
 
         let Some(bin) = resolve_fetch_binary() else {
             return pf_err(
@@ -2690,8 +2986,12 @@ impl FetchBridge {
         if ensure_pdf {
             cmd.arg("--ensure-pdf");
         }
-        if browser {
+        if browser || interactive {
             cmd.arg("--browser");
+        }
+        if interactive {
+            cmd.arg("--interactive");
+            cmd.env("PAPERFORGE_WIDGET_LANG", resolve_widget_lang(params));
         }
         cmd.arg("--jsonl")
             .arg("--")
@@ -2704,25 +3004,55 @@ impl FetchBridge {
         }
         configure_worker_command(&mut cmd);
 
-        let output = match cmd.output() {
-            Ok(out) => out,
-            Err(e) => {
-                return pf_err(
-                    "native.fetch.run",
-                    "FETCH_SPAWN_FAILED",
-                    &format!("failed to invoke paperforge-fetch: {e}"),
-                    json!({ "program": bin.to_string_lossy().into_owned() }),
-                    &[],
-                );
-            }
-        };
+        let default_run_timeout = Duration::from_secs(
+            params
+                .get("timeout_secs")
+                .and_then(Value::as_u64)
+                .map(|s| s.clamp(15, 600))
+                .unwrap_or(180),
+        );
+        let run_timeout =
+            resolve_timeout_with_env_ms("PAPERFORGE_FETCH_RUN_TIMEOUT_MS", default_run_timeout);
+        let (proc_status, proc_stdout, proc_stderr) =
+            match run_command_with_timeout(&mut cmd, run_timeout) {
+                Ok(BoundedCommandResult::Exited {
+                    status,
+                    stdout,
+                    stderr,
+                }) => (status, stdout, stderr),
+                Ok(BoundedCommandResult::TimedOut) => {
+                    return pf_err(
+                        "native.fetch.run",
+                        "TIMEOUT",
+                        &format!(
+                            "paperforge-fetch timed out after {}s",
+                            run_timeout.as_secs().max(1)
+                        ),
+                        json!({
+                            "query": query,
+                            "timeout_ms": run_timeout.as_millis() as u64,
+                        }),
+                        &[],
+                    );
+                }
+                Err(e) => {
+                    return pf_err(
+                        "native.fetch.run",
+                        "FETCH_SPAWN_FAILED",
+                        &format!("failed to invoke paperforge-fetch: {e}"),
+                        json!({ "program": bin.to_string_lossy().into_owned() }),
+                        &[],
+                    );
+                }
+            };
 
-        let parsed_stdout = parse_last_jsonl_object(&output.stdout)
-            .or_else(|| parse_json_stdout(&output.stdout));
-        let proc_ok = output.status.success();
+        let parsed_stdout =
+            parse_last_jsonl_object(&proc_stdout).or_else(|| parse_json_stdout(&proc_stdout));
+        let proc_ok = proc_status.success();
+        let proc_exit_code = proc_status.code().unwrap_or(if proc_ok { 0 } else { 1 });
         if !proc_ok && parsed_stdout.is_none() {
-            let rc = output.status.code().unwrap_or(1);
-            let reason = summarize_stderr(&output.stderr, rc);
+            let rc = proc_status.code().unwrap_or(1);
+            let reason = summarize_stderr(&proc_stderr, rc);
             return pf_err(
                 "native.fetch.run",
                 "FETCH_FAILED",
@@ -2853,9 +3183,7 @@ impl FetchBridge {
                             .and_then(|p| lookup_zotero_key_by_pmid(vp, p))
                     })
                     .or_else(|| lookup_zotero_key_by_pmid(vp, query))
-                    .or_else(|| {
-                        title_cand.and_then(|t| lookup_zotero_key_by_title(vp, t))
-                    })
+                    .or_else(|| title_cand.and_then(|t| lookup_zotero_key_by_title(vp, t)))
                     .or_else(|| lookup_zotero_key_by_title(vp, query))
             });
 
@@ -2907,7 +3235,7 @@ impl FetchBridge {
                 "local_pdf_archived": local_pdf_archived,
                 "local_pdf_path": local_pdf_path,
                 "assigned_folder_id": assigned_folder_id,
-                "exit_code": output.status.code().unwrap_or(if proc_ok { 0 } else { 1 }),
+                "exit_code": proc_exit_code,
                 "fetch": fetch_val,
                 "sync": sync_val,
             }),
@@ -2991,6 +3319,10 @@ impl FetchBridge {
         if let Some(ref exe) = bin {
             // Isolate CWD so read-only `doctor`/`sessions` never pollute daemon CWD with `./out/`.
             let _iso_cwd = IsolatedTempCwd::new("diag");
+            let diag_timeout = resolve_timeout_with_env_ms(
+                "PAPERFORGE_FETCH_DIAG_TIMEOUT_MS",
+                Duration::from_secs(15),
+            );
 
             let mut dcmd = Command::new(exe);
             if let Some(ref iso) = _iso_cwd {
@@ -3001,8 +3333,10 @@ impl FetchBridge {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
             configure_worker_command(&mut dcmd);
-            if let Ok(out) = dcmd.output() {
-                doctor_val = parse_json_stdout(&out.stdout);
+            if let Ok(BoundedCommandResult::Exited { stdout, .. }) =
+                run_command_with_timeout(&mut dcmd, diag_timeout)
+            {
+                doctor_val = parse_json_stdout(&stdout);
             }
 
             let mut scmd = Command::new(exe);
@@ -3014,8 +3348,10 @@ impl FetchBridge {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
             configure_worker_command(&mut scmd);
-            if let Ok(out) = scmd.output() {
-                sessions_val = parse_json_stdout(&out.stdout);
+            if let Ok(BoundedCommandResult::Exited { stdout, .. }) =
+                run_command_with_timeout(&mut scmd, diag_timeout)
+            {
+                sessions_val = parse_json_stdout(&stdout);
             }
         }
 
@@ -3146,10 +3482,8 @@ impl FetchBridge {
             .and_then(|p| p.get("session_valid"))
             .and_then(Value::as_bool)
             == Some(false);
-        let campus_direct_verified = ses
-            .get("campus_direct_verified")
-            .and_then(Value::as_bool)
-            == Some(true);
+        let campus_direct_verified =
+            ses.get("campus_direct_verified").and_then(Value::as_bool) == Some(true);
         // Brand-new / unconfigured institution (`school_id` empty AND `institution_enabled == false`,
         // or `webvpn_state == "unconfigured"`): NEVER report `webvpn_expired: true` or
         // `network_mode: "webvpn_expired"` — return calm `direct` (when available) / `oa_only` (when absent).
@@ -3410,10 +3744,8 @@ impl FetchBridge {
                     if !cleaned.is_empty()
                         && preset_webvpn_base.as_deref() != Some(cleaned.as_str())
                     {
-                        updates.push((
-                            "PAPERFORGE_FETCH_WEBVPN_BASE".into(),
-                            Some(cleaned.clone()),
-                        ));
+                        updates
+                            .push(("PAPERFORGE_FETCH_WEBVPN_BASE".into(), Some(cleaned.clone())));
                     }
                 }
             } else {
@@ -3424,10 +3756,8 @@ impl FetchBridge {
                 }
                 match cleaned_explicit_webvpn_base.as_deref() {
                     Some(url) if !url.is_empty() => {
-                        updates.push((
-                            "PAPERFORGE_FETCH_WEBVPN_BASE".into(),
-                            Some(url.to_string()),
-                        ));
+                        updates
+                            .push(("PAPERFORGE_FETCH_WEBVPN_BASE".into(), Some(url.to_string())));
                         updates.push((
                             "PAPERFORGE_FETCH_INSTITUTION_ENABLED".into(),
                             Some("1".into()),
@@ -3621,6 +3951,359 @@ impl FetchBridge {
             ),
         }
     }
+
+    /// Handle `native.fetch.search`:
+    /// `{ vault?, query, limit?: 8, oa_only?: false, year_from?, year_to?, sort? }`
+    /// Delegates directly to standalone `paperforge-fetch search --json` (6-source federated
+    /// search + availability prediction) so PaperForge stays 100% parity with standalone fetch.
+    pub fn handle_search(vault: Option<&Path>, params: &Value) -> Value {
+        let query = params
+            .get("query")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if query.is_empty() {
+            return pf_err(
+                "native.fetch.search",
+                "VALIDATION_ERROR",
+                "native.fetch.search requires non-empty 'query'",
+                json!({}),
+                &[],
+            );
+        }
+        let limit = params
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(8)
+            .clamp(1, 25);
+        let oa_only = params
+            .get("oa_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let year_from = params.get("year_from").and_then(Value::as_u64);
+        let year_to = params.get("year_to").and_then(Value::as_u64);
+        let sort = params
+            .get("sort")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let sources = params
+            .get("sources")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let Some(bin) = resolve_fetch_binary() else {
+            return pf_err(
+                "native.fetch.search",
+                "FETCH_UNAVAILABLE",
+                "paperforge-fetch binary not found",
+                json!({ "available": false, "query": query }),
+                &["Install paperforge-fetch or set PAPERFORGE_FETCH_BIN."],
+            );
+        };
+
+        let unpaywall_email = resolve_canonical_string(vault, "fetch_unpaywall_email", "");
+        let mut cmd = Command::new(&bin);
+        cmd.arg("search")
+            .arg(query)
+            .arg("--limit")
+            .arg(limit.to_string());
+        if let Some(src) = sources {
+            cmd.arg("--sources").arg(src);
+        }
+        cmd.arg("--json");
+        if oa_only {
+            cmd.arg("--oa");
+        }
+        if let Some(yf) = year_from {
+            cmd.arg("--year-from").arg(yf.to_string());
+        }
+        if let Some(yt) = year_to {
+            cmd.arg("--year-to").arg(yt.to_string());
+        }
+        if let Some(s) = sort {
+            cmd.arg("--sort").arg(s);
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if !unpaywall_email.trim().is_empty() {
+            cmd.env("UNPAYWALL_EMAIL", unpaywall_email.trim());
+        }
+        configure_worker_command(&mut cmd);
+
+        let default_search_timeout = Duration::from_secs(
+            params
+                .get("timeout_secs")
+                .and_then(Value::as_u64)
+                .map(|s| s.clamp(5, 120))
+                .unwrap_or(30),
+        );
+        let search_timeout = resolve_timeout_with_env_ms(
+            "PAPERFORGE_FETCH_SEARCH_TIMEOUT_MS",
+            default_search_timeout,
+        );
+        let (proc_status, proc_stdout, proc_stderr) =
+            match run_command_with_timeout(&mut cmd, search_timeout) {
+                Ok(BoundedCommandResult::Exited {
+                    status,
+                    stdout,
+                    stderr,
+                }) => (status, stdout, stderr),
+                Ok(BoundedCommandResult::TimedOut) => {
+                    return pf_err(
+                        "native.fetch.search",
+                        "TIMEOUT",
+                        &format!(
+                            "paperforge-fetch search timed out after {}s",
+                            search_timeout.as_secs().max(1)
+                        ),
+                        json!({
+                            "query": query,
+                            "timeout_ms": search_timeout.as_millis() as u64,
+                        }),
+                        &[],
+                    );
+                }
+                Err(e) => {
+                    return pf_err(
+                        "native.fetch.search",
+                        "FETCH_SEARCH_SPAWN_FAILED",
+                        &format!("failed to invoke paperforge-fetch search: {e}"),
+                        json!({ "query": query }),
+                        &[],
+                    );
+                }
+            };
+
+        let parsed =
+            parse_json_stdout(&proc_stdout).or_else(|| parse_last_jsonl_object(&proc_stdout));
+        if !proc_status.success() && parsed.is_none() {
+            let rc = proc_status.code().unwrap_or(1);
+            let reason = summarize_stderr(&proc_stderr, rc);
+            return pf_err(
+                "native.fetch.search",
+                "FETCH_SEARCH_FAILED",
+                &reason,
+                json!({ "exit_code": rc, "query": query }),
+                &[],
+            );
+        }
+
+        let resp = parsed.unwrap_or_else(|| json!({ "hits": [] }));
+        let hits = resp
+            .get("hits")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let total_estimated = resp
+            .get("total_estimated")
+            .and_then(Value::as_u64)
+            .unwrap_or(hits.len() as u64);
+        let elapsed_ms = resp.get("elapsed_ms").and_then(Value::as_u64).unwrap_or(0);
+        let source_stats = resp
+            .get("source_stats")
+            .cloned()
+            .unwrap_or_else(|| json!([]));
+
+        pf_ok(
+            "native.fetch.search",
+            json!({
+                "query": query,
+                "count": hits.len(),
+                "total_estimated": total_estimated,
+                "elapsed_ms": elapsed_ms,
+                "hits": hits,
+                "source_stats": source_stats,
+            }),
+        )
+    }
+
+    /// Handle `native.fetch.unlock`:
+    /// `{ url?, doi?, action_id?, channel? }`
+    /// Spawns standalone `paperforge-fetch unlock` detached so interactive browser verification
+    /// saves publisher cookies back into the vault without blocking the daemon.
+    pub fn handle_unlock(params: &Value) -> Value {
+        let url = params
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let doi = params
+            .get("doi")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let action_id = params
+            .get("action_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let channel = params
+            .get("channel")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        if url.is_none() && doi.is_none() && action_id.is_none() && channel.is_none() {
+            return pf_err(
+                "native.fetch.unlock",
+                "VALIDATION_ERROR",
+                "native.fetch.unlock requires at least one of 'url', 'doi', 'action_id', or 'channel'",
+                json!({}),
+                &[],
+            );
+        }
+        if let Some(u) = url {
+            if !validate_http_url_basic(u) {
+                return pf_err(
+                    "native.fetch.unlock",
+                    "VALIDATION_ERROR",
+                    "unlock url must be a valid http(s) URL",
+                    json!({}),
+                    &[],
+                );
+            }
+        }
+
+        let Some(bin) = resolve_fetch_binary() else {
+            return pf_err(
+                "native.fetch.unlock",
+                "FETCH_UNAVAILABLE",
+                "paperforge-fetch binary not found",
+                json!({ "available": false }),
+                &["Install paperforge-fetch or set PAPERFORGE_FETCH_BIN."],
+            );
+        };
+
+        let wait = params.get("wait").and_then(Value::as_bool).unwrap_or(false);
+        let timeout_secs = params
+            .get("timeout_secs")
+            .and_then(Value::as_u64)
+            .map(|s| s.clamp(15, 300));
+
+        let mut args = vec!["unlock".to_string()];
+        if let Some(u) = url {
+            args.push("--url".to_string());
+            args.push(u.to_string());
+        }
+        if let Some(d) = doi {
+            args.push("--doi".to_string());
+            args.push(d.to_string());
+        }
+        if let Some(aid) = action_id {
+            args.push("--action-id".to_string());
+            args.push(aid.to_string());
+        }
+        if let Some(ch) = channel {
+            args.push("--channel".to_string());
+            args.push(ch.to_string());
+        }
+        if let Some(secs) = timeout_secs {
+            args.push("--timeout-secs".to_string());
+            args.push(secs.to_string());
+        }
+
+        if wait {
+            args.push("--json".to_string());
+            let mut cmd = Command::new(&bin);
+            let _iso_cwd = IsolatedTempCwd::new("unlock");
+            if let Some(ref iso) = _iso_cwd {
+                cmd.current_dir(iso.path());
+            }
+            cmd.args(&args)
+                .env("PAPERFORGE_WIDGET_LANG", resolve_widget_lang(params))
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            configure_worker_command(&mut cmd);
+            let default_unlock_timeout = Duration::from_secs(timeout_secs.unwrap_or(180) + 15);
+            let unlock_timeout = resolve_timeout_with_env_ms(
+                "PAPERFORGE_FETCH_UNLOCK_TIMEOUT_MS",
+                default_unlock_timeout,
+            );
+            return match run_command_with_timeout(&mut cmd, unlock_timeout) {
+                Ok(BoundedCommandResult::Exited {
+                    status,
+                    stdout,
+                    stderr,
+                }) => {
+                    let parsed =
+                        parse_last_jsonl_object(&stdout).or_else(|| parse_json_stdout(&stdout));
+                    let ok = status.success();
+                    let rc = status.code().unwrap_or(1);
+                    let err_text = if ok {
+                        String::new()
+                    } else {
+                        summarize_stderr(&stderr, rc)
+                    };
+                    pf_ok(
+                        "native.fetch.unlock",
+                        json!({
+                            "launched": true,
+                            "completed": true,
+                            "unlocked": ok,
+                            "exit_code": rc,
+                            "result": parsed.unwrap_or(Value::Null),
+                            "error": err_text,
+                        }),
+                    )
+                }
+                Ok(BoundedCommandResult::TimedOut) => pf_err(
+                    "native.fetch.unlock",
+                    "TIMEOUT",
+                    &format!(
+                        "unlock browser wait timed out after {}s",
+                        unlock_timeout.as_secs().max(1)
+                    ),
+                    json!({
+                        "launched": true,
+                        "completed": true,
+                        "unlocked": false,
+                        "timeout_ms": unlock_timeout.as_millis() as u64,
+                    }),
+                    &[],
+                ),
+                Err(e) => pf_err(
+                    "native.fetch.unlock",
+                    "FETCH_UNLOCK_SPAWN_FAILED",
+                    &format!("failed to launch unlock browser: {e}"),
+                    json!({}),
+                    &[],
+                ),
+            };
+        }
+
+        match spawn_detached_fetch_login(&bin, &args) {
+            Ok(DetachedLoginOutcome::Launched(pid)) => pf_ok(
+                "native.fetch.unlock",
+                json!({
+                    "launched": true,
+                    "completed": false,
+                    "pid": pid,
+                }),
+            ),
+            Ok(DetachedLoginOutcome::FailedEarly { exit_code, stderr }) => pf_ok(
+                "native.fetch.unlock",
+                json!({
+                    "launched": false,
+                    "completed": true,
+                    "unlocked": false,
+                    "exit_code": exit_code,
+                    "error": stderr,
+                }),
+            ),
+            Err(e) => pf_err(
+                "native.fetch.unlock",
+                "FETCH_UNLOCK_SPAWN_FAILED",
+                &format!("failed to launch unlock browser: {e}"),
+                json!({}),
+                &[],
+            ),
+        }
+    }
 }
 
 const EMBED_INCLUDE_KEYWORDS: &[&str] = &[
@@ -3723,9 +4406,7 @@ fn fetch_models_http(
     api_key: Option<&str>,
 ) -> Result<Vec<String>, (Option<u16>, String)> {
     let base = normalize_provider_base_url(base_url);
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(8))
-        .build();
+    let agent = crate::platform::http_agent_builder(Duration::from_secs(8), Some(&base)).build();
 
     let call_url = |url: &str| -> Result<Vec<String>, (Option<u16>, String)> {
         let mut req = agent.get(url).set("Accept", "application/json");
@@ -3788,7 +4469,7 @@ pub struct ProviderBridge;
 
 impl ProviderBridge {
     /// Handle `native.provider.models`:
-    /// `{ base_url, service ("trans"|"embed"), api_key? }`.
+    /// `{ base_url, service ("trans"|"embed"), api_key?, profile? }`.
     pub fn handle_models(params: &Value) -> Value {
         let started = Instant::now();
         let service = params
@@ -3825,13 +4506,18 @@ impl ProviderBridge {
         } else {
             "trans"
         };
+        let profile = params
+            .get("profile")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let api_key = params
             .get("api_key")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
-            .or_else(|| auth_ops::read_secret(keyring_kind, None));
+            .or_else(|| auth_ops::read_secret_with_fallback(keyring_kind, profile));
 
         match fetch_models_http(base_url, api_key.as_deref()) {
             Ok(all_models) => {
@@ -3917,12 +4603,37 @@ impl ProviderBridge {
                     && (provider.eq_ignore_ascii_case("onnx_local")
                         || base_url.starts_with("local://"))
                 {
+                    let embed_bin = crate::embed_bridge::resolve_embed_binary();
+                    let models_dir = crate::probe_ops::default_models_dir();
+                    let has_models = models_dir
+                        .as_deref()
+                        .is_some_and(crate::probe_ops::has_local_model_files);
+                    let latency_ms = started.elapsed().as_millis() as u64;
+                    if embed_bin.is_some() && has_models {
+                        return pf_ok(
+                            "native.provider.test",
+                            json!({
+                                "reachable": true,
+                                "latency_ms": latency_ms,
+                                "local_ready": true,
+                                "message": "Local embedding binary and model files ready",
+                            }),
+                        );
+                    }
+                    let msg = if embed_bin.is_none() {
+                        "paperforge-embed binary not found for local embedding"
+                    } else {
+                        "Local embedding model files not found under ~/.paperforge/models"
+                    };
                     return pf_ok(
                         "native.provider.test",
                         json!({
-                            "reachable": true,
-                            "latency_ms": started.elapsed().as_millis() as u64,
-                            "message": "Local embedding mode configured",
+                            "reachable": false,
+                            "latency_ms": latency_ms,
+                            "local_ready": false,
+                            "embed_binary_available": embed_bin.is_some(),
+                            "local_model_ready": has_models,
+                            "message": msg,
                         }),
                     );
                 }
@@ -3941,6 +4652,19 @@ impl ProviderBridge {
                 } else {
                     "trans"
                 };
+                let emb_profile = if service == "embed" {
+                    params
+                        .get("profile")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| {
+                            resolve_canonical_string(vault, "embedding_profile", "default")
+                        })
+                } else {
+                    "default".to_string()
+                };
                 let keyless = if service == "trans" {
                     is_trans_provider_keyless(provider, base_url)
                 } else {
@@ -3957,7 +4681,7 @@ impl ProviderBridge {
                         } else if service == "trans" {
                             resolve_trans_api_key()
                         } else {
-                            auth_ops::read_secret(keyring_kind, None)
+                            auth_ops::read_secret_with_fallback(keyring_kind, Some(&emb_profile))
                         }
                     })
                 };
@@ -3984,21 +4708,22 @@ impl ProviderBridge {
                         let latency_ms = started.elapsed().as_millis() as u64;
                         let count = models.len();
                         let model_found = req_model.map(|m| {
-                            models.iter().any(|x| {
-                                x == m || x.strip_suffix(":latest") == Some(m)
-                            })
+                            models
+                                .iter()
+                                .any(|x| x == m || x.strip_suffix(":latest") == Some(m))
                         });
                         // Never return green `reachable: true` when the user explicitly
                         // requested a model that is missing from the endpoint's model list (CN-08).
                         let missing_requested = matches!(model_found, Some(false));
                         let (reachable, message) = match (req_model, model_found) {
-                            (Some(m), Some(true)) => (
-                                true,
-                                format!("Connected ({count} models; '{m}' available)"),
-                            ),
+                            (Some(m), Some(true)) => {
+                                (true, format!("Connected ({count} models; '{m}' available)"))
+                            }
                             (Some(m), Some(false)) => (
                                 false,
-                                format!("Model '{m}' not found on endpoint ({count} models available)"),
+                                format!(
+                                    "Model '{m}' not found on endpoint ({count} models available)"
+                                ),
                             ),
                             _ => (true, format!("Connected ({count} models)")),
                         };
@@ -4032,7 +4757,7 @@ impl ProviderBridge {
                 let api_key = if explicit_empty_key {
                     None
                 } else {
-                    override_key.or_else(|| auth_ops::read_secret("easyscholar", None))
+                    override_key.or_else(|| auth_ops::read_secret_with_fallback("easyscholar", None))
                 };
                 let Some(key) = api_key else {
                     return pf_ok(
@@ -4048,9 +4773,8 @@ impl ProviderBridge {
                     "https://www.easyscholar.cc/open/getPublicationRank?secretKey={}&publicationName=Nature",
                     url_encode_query(&key)
                 );
-                let agent = ureq::AgentBuilder::new()
-                    .timeout(Duration::from_secs(8))
-                    .build();
+                let agent =
+                    crate::platform::http_agent_builder(Duration::from_secs(8), Some(&url)).build();
                 match agent.get(&url).set("Accept", "application/json").call() {
                     Ok(resp) => {
                         let latency_ms = started.elapsed().as_millis() as u64;
@@ -4069,7 +4793,7 @@ impl ProviderBridge {
                                     "message": "EasyScholar returned non-JSON response",
                                 }),
                             )
-                        } else if api_code == Some(200) || api_code.is_none() {
+                        } else if api_code == Some(200) {
                             pf_ok(
                                 "native.provider.test",
                                 json!({
@@ -4082,7 +4806,7 @@ impl ProviderBridge {
                             let api_msg = parsed
                                 .as_ref()
                                 .and_then(|v| v.get("msg").and_then(Value::as_str))
-                                .unwrap_or("API rejected key");
+                                .unwrap_or("API rejected key or returned unexpected response");
                             pf_ok(
                                 "native.provider.test",
                                 json!({
@@ -4123,26 +4847,62 @@ impl ProviderBridge {
                     .filter(|s| !s.is_empty())
                     .unwrap_or(cfg_provider);
                 if provider == "native_pdf" {
-                    return pf_ok(
-                        "native.provider.test",
-                        json!({
-                            "reachable": true,
-                            "latency_ms": 0,
-                            "message": "Native PDF extraction requires no remote endpoint",
-                        }),
-                    );
+                    let ocr_bin = resolve_sibling_ocr_rs_bin(None);
+                    return if let Some(bin_path) = ocr_bin {
+                        pf_ok(
+                            "native.provider.test",
+                            json!({
+                                "reachable": true,
+                                "latency_ms": started.elapsed().as_millis() as u64,
+                                "binary": bin_path.to_string_lossy(),
+                                "message": "Native PDF extraction binary ready — no remote endpoint required",
+                            }),
+                        )
+                    } else {
+                        pf_ok(
+                            "native.provider.test",
+                            json!({
+                                "reachable": false,
+                                "latency_ms": started.elapsed().as_millis() as u64,
+                                "message": "paperforge-ocr-rs binary not found for native_pdf OCR",
+                            }),
+                        )
+                    };
                 }
-                let default_url = resolve_canonical_string(
-                    vault,
-                    "paddleocr_job_url",
-                    "https://paddleocr.aistudio-app.com/api/v2/ocr/jobs",
-                );
-                let endpoint = params
-                    .get("base_url")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(&default_url);
+                let is_mineru = provider == "mineru";
+                let endpoint_owned = if is_mineru {
+                    let explicit_url = params
+                        .get("base_url")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| {
+                            let cfg_url = resolve_canonical_string(vault, "mineru_api_url", "");
+                            if !cfg_url.is_empty() {
+                                cfg_url
+                            } else {
+                                env::var("MINERU_API_URL")
+                                    .or_else(|_| env::var("MINERU_API_BASE_URL"))
+                                    .unwrap_or_default()
+                            }
+                        });
+                    crate::probe_ops::resolve_mineru_probe_endpoint(&explicit_url)
+                } else {
+                    let default_url = resolve_canonical_string(
+                        vault,
+                        "paddleocr_job_url",
+                        "https://paddleocr.aistudio-app.com/api/v2/ocr/jobs",
+                    );
+                    params
+                        .get("base_url")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                        .unwrap_or(default_url)
+                };
+                let endpoint = endpoint_owned.as_str();
                 if !validate_http_url_basic(endpoint) {
                     return pf_ok(
                         "native.provider.test",
@@ -4157,7 +4917,22 @@ impl ProviderBridge {
                 let api_key = if explicit_empty_key {
                     None
                 } else {
-                    override_key.or_else(|| auth_ops::read_secret("ocr", Some(&ocr_profile)))
+                    override_key
+                        .or_else(|| {
+                            if is_mineru {
+                                ["MINERU_API_KEY", "MINERU_TOKEN", "PAPERFORGE_OCR_API_KEY"]
+                                    .iter()
+                                    .find_map(|k| {
+                                        env::var(k)
+                                            .ok()
+                                            .map(|v| v.trim().to_string())
+                                            .filter(|v| !v.is_empty())
+                                    })
+                            } else {
+                                None
+                            }
+                        })
+                        .or_else(|| auth_ops::read_secret_with_fallback("ocr", Some(&ocr_profile)))
                 };
                 let Some(token) = api_key else {
                     return pf_ok(
@@ -4165,23 +4940,31 @@ impl ProviderBridge {
                         json!({
                             "reachable": false,
                             "latency_ms": 0,
-                            "message": "OCR API token not configured",
+                            "message": if is_mineru {
+                                "MinerU API token not configured"
+                            } else {
+                                "OCR API token not configured"
+                            },
                         }),
                     );
                 };
-                let ocr_model = params
-                    .get("model")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToOwned::to_owned)
-                    .unwrap_or_else(|| {
-                        resolve_canonical_string(vault, "paddleocr_model", "PaddleOCR-VL-1.6")
-                    });
-                let agent = ureq::AgentBuilder::new()
-                    .timeout(Duration::from_secs(8))
-                    .build();
-                let body = json!({ "model": ocr_model }).to_string();
+                let agent =
+                    crate::platform::http_agent_builder(Duration::from_secs(8), Some(endpoint))
+                        .build();
+                let body = if is_mineru {
+                    "{}".to_string()
+                } else {
+                    let ocr_model = params
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| {
+                            resolve_canonical_string(vault, "paddleocr_model", "PaddleOCR-VL-1.6")
+                        });
+                    json!({ "model": ocr_model }).to_string()
+                };
                 let resp = agent
                     .post(endpoint)
                     .set("Authorization", &format!("Bearer {token}"))
@@ -4191,24 +4974,79 @@ impl ProviderBridge {
                 match resp {
                     Ok(r) => {
                         let status = r.status();
-                        pf_ok(
-                            "native.provider.test",
-                            json!({
-                                "reachable": status < 400,
-                                "latency_ms": latency_ms,
-                                "message": format!("OCR endpoint reachable (HTTP {status})"),
-                            }),
-                        )
+                        let body_text = r.into_string().unwrap_or_default();
+                        if status >= 400 {
+                            return pf_ok(
+                                "native.provider.test",
+                                json!({
+                                    "reachable": false,
+                                    "latency_ms": latency_ms,
+                                    "message": format!("OCR endpoint returned HTTP {status}"),
+                                }),
+                            );
+                        }
+                        let parsed = serde_json::from_str::<Value>(&body_text).ok();
+                        let api_code = parsed
+                            .as_ref()
+                            .and_then(|v| v.get("code").or_else(|| v.get("errorCode")))
+                            .and_then(Value::as_i64);
+                        let api_msg = parsed
+                            .as_ref()
+                            .and_then(|v| {
+                                v.get("msg")
+                                    .or_else(|| v.get("message"))
+                                    .or_else(|| v.get("error"))
+                                    .or_else(|| v.get("errorMsg"))
+                            })
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let is_ok_msg = matches!(
+                            api_msg.trim().to_ascii_lowercase().as_str(),
+                            "" | "ok" | "success"
+                        );
+                        if parsed.is_none() {
+                            pf_ok(
+                                "native.provider.test",
+                                json!({
+                                    "reachable": false,
+                                    "latency_ms": latency_ms,
+                                    "message": "OCR endpoint returned non-JSON HTTP 200 response",
+                                }),
+                            )
+                        } else if (is_mineru && !matches!(api_code, Some(0) | Some(200)))
+                            || (!is_mineru
+                                && (api_code.is_some_and(|c| c != 0 && c != 200)
+                                    || (api_code.is_none() && !is_ok_msg)))
+                        {
+                            pf_ok(
+                                "native.provider.test",
+                                json!({
+                                    "reachable": false,
+                                    "latency_ms": latency_ms,
+                                    "api_code": api_code,
+                                    "message": redact_secret(
+                                        &format!(
+                                            "{} API error (code {:?}): {}",
+                                            if is_mineru { "MinerU" } else { "OCR" },
+                                            api_code,
+                                            if api_msg.is_empty() { "rejected probe" } else { api_msg }
+                                        ),
+                                        Some(&token),
+                                    ),
+                                }),
+                            )
+                        } else {
+                            pf_ok(
+                                "native.provider.test",
+                                json!({
+                                    "reachable": true,
+                                    "latency_ms": latency_ms,
+                                    "message": format!("OCR endpoint reachable (HTTP {status})"),
+                                }),
+                            )
+                        }
                     }
                     Err(ureq::Error::Status(code, _)) => match code {
-                        400 => pf_ok(
-                            "native.provider.test",
-                            json!({
-                                "reachable": true,
-                                "latency_ms": latency_ms,
-                                "message": "OCR endpoint reachable and token accepted (HTTP 400 on empty probe)",
-                            }),
-                        ),
                         401 | 403 => pf_ok(
                             "native.provider.test",
                             json!({
@@ -4974,13 +5812,34 @@ mod tests {
         assert!(!test_401.to_string().contains(secret));
 
         // 5. EasyScholar missing key + OCR native_pdf
-        let es_missing = ProviderBridge::handle_test(
-            None,
-            &json!({ "service": "easyscholar", "api_key": "" }),
-        );
+        let es_missing =
+            ProviderBridge::handle_test(None, &json!({ "service": "easyscholar", "api_key": "" }));
         assert_eq!(es_missing["ok"], true);
         assert_eq!(es_missing["data"]["reachable"], false);
         assert_eq!(es_missing["data"]["latency_ms"], 0);
+
+        let old_ocr_bin = env::var_os("PAPERFORGE_OCR_BIN");
+        let old_emb_bin = env::var_os("PAPERFORGE_EMBED_BIN");
+        let old_pf_home = env::var_os("PAPERFORGE_HOME");
+        let fake_dir = make_temp_dir("provider_honesty");
+        env::remove_var("PAPERFORGE_OCR_BIN");
+        env::remove_var("PAPERFORGE_EMBED_BIN");
+        env::set_var("PAPERFORGE_HOME", &fake_dir);
+
+        let ocr_native_missing = ProviderBridge::handle_test(
+            None,
+            &json!({ "service": "ocr", "provider": "native_pdf" }),
+        );
+        assert_eq!(ocr_native_missing["ok"], true);
+        assert_eq!(ocr_native_missing["data"]["reachable"], false);
+
+        let fake_ocr_bin = fake_dir.join(if cfg!(windows) {
+            "paperforge-ocr-rs.exe"
+        } else {
+            "paperforge-ocr-rs"
+        });
+        write_dummy_exec(&fake_ocr_bin);
+        env::set_var("PAPERFORGE_OCR_BIN", &fake_ocr_bin);
 
         let ocr_native = ProviderBridge::handle_test(
             None,
@@ -4988,6 +5847,18 @@ mod tests {
         );
         assert_eq!(ocr_native["ok"], true);
         assert_eq!(ocr_native["data"]["reachable"], true);
+
+        let embed_local_missing = ProviderBridge::handle_test(
+            None,
+            &json!({ "service": "embed", "provider": "onnx_local", "base_url": "local://model2vec" }),
+        );
+        assert_eq!(embed_local_missing["ok"], true);
+        assert_eq!(embed_local_missing["data"]["reachable"], false);
+
+        if let Some(v) = old_ocr_bin { env::set_var("PAPERFORGE_OCR_BIN", v); } else { env::remove_var("PAPERFORGE_OCR_BIN"); }
+        if let Some(v) = old_emb_bin { env::set_var("PAPERFORGE_EMBED_BIN", v); } else { env::remove_var("PAPERFORGE_EMBED_BIN"); }
+        if let Some(v) = old_pf_home { env::set_var("PAPERFORGE_HOME", v); } else { env::remove_var("PAPERFORGE_HOME"); }
+        let _ = fs::remove_dir_all(&fake_dir);
 
         let _ = handle.join();
     }
@@ -5532,10 +6403,18 @@ mod tests {
     fn persist_generated_trans_ocr_bundle_copies_atomically_before_cleanup() {
         let root = make_temp_dir("persist_ocr_bundle");
         let work_dir = root.join("work");
-        let ocr_dir = root.join("vault").join(".paperforge").join("ocr").join("KEY01");
+        let ocr_dir = root
+            .join("vault")
+            .join(".paperforge")
+            .join("ocr")
+            .join("KEY01");
         let generated = work_dir.join("ocr_bundle");
         fs::create_dir_all(generated.join("derived")).unwrap();
-        fs::write(generated.join("bundle.manifest.json"), r#"{"schema_version":2}"#).unwrap();
+        fs::write(
+            generated.join("bundle.manifest.json"),
+            r#"{"schema_version":2}"#,
+        )
+        .unwrap();
         fs::write(
             generated.join("derived").join("resolved_document.json"),
             r#"{"blocks":[]}"#,
@@ -5725,10 +6604,7 @@ mod tests {
         );
 
         let anyhow_err = b"INFO starting worker\nError: missing OCR bundle\nFor more information, try '--help'.\n";
-        assert_eq!(
-            summarize_stderr(anyhow_err, 1),
-            "Error: missing OCR bundle"
-        );
+        assert_eq!(summarize_stderr(anyhow_err, 1), "Error: missing OCR bundle");
 
         let plain_err = b"connection refused\n";
         assert_eq!(summarize_stderr(plain_err, 1), "connection refused");
@@ -5753,7 +6629,11 @@ mod tests {
         } else {
             "fake_trans"
         });
-        fs::write(&fake_trans, b"#!/bin/sh\necho SHOULD_NOT_RUN >&2\nexit 99\n").unwrap();
+        fs::write(
+            &fake_trans,
+            b"#!/bin/sh\necho SHOULD_NOT_RUN >&2\nexit 99\n",
+        )
+        .unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -5903,7 +6783,10 @@ mod tests {
                 exit 0\n";
             fs::write(&fake_fetch, script_ok).unwrap();
             let diag_ok = FetchBridge::handle_diagnostics();
-            assert_eq!(diag_ok["data"]["network_mode"], "campus_direct", "{diag_ok}");
+            assert_eq!(
+                diag_ok["data"]["network_mode"], "campus_direct",
+                "{diag_ok}"
+            );
         }
 
         if let Some(v) = old_fetch {
@@ -5962,16 +6845,51 @@ mod tests {
         assert_eq!(r1["ok"], true, "{r1}");
         let env_path = fetch_config_env_path(&data_dir);
         let m1 = read_config_env_map(&env_path);
-        assert_eq!(m1.get("PAPERFORGE_FETCH_SCHOOL_ID").map(String::as_str), Some("zju"));
-        assert_eq!(m1.get("PAPERFORGE_FETCH_SCHOOL_NAME").map(String::as_str), Some("Zhejiang University"));
-        assert_eq!(m1.get("PAPERFORGE_FETCH_WEBVPN_BASE").map(String::as_str), Some("https://webvpn.zju.edu.cn"));
-        assert_eq!(m1.get("PAPERFORGE_FETCH_WEBVPN_KIND").map(String::as_str), Some("wrdvpn"));
-        assert_eq!(m1.get("PAPERFORGE_FETCH_WEBVPN_URL_STYLE").map(String::as_str), Some("wrdvpn_aes"));
-        assert_eq!(m1.get("PAPERFORGE_FETCH_WEBVPN_REWRITE_KEY").map(String::as_str), Some("wrdvpnisthebest!"));
-        assert_eq!(m1.get("PAPERFORGE_FETCH_WEBVPN_REWRITE_IV").map(String::as_str), Some("wrdvpnisthebest!"));
-        assert_eq!(m1.get("PAPERFORGE_FETCH_WEBVPN_LOGIN_URL").map(String::as_str), Some("https://zjuam.zju.edu.cn/cas/login"));
-        assert_eq!(m1.get("PAPERFORGE_FETCH_CARSI_IDP").map(String::as_str), Some("https://idp.zju.edu.cn/idp/shibboleth"));
-        assert_eq!(m1.get("PAPERFORGE_FETCH_INSTITUTION_ENABLED").map(String::as_str), Some("1"));
+        assert_eq!(
+            m1.get("PAPERFORGE_FETCH_SCHOOL_ID").map(String::as_str),
+            Some("zju")
+        );
+        assert_eq!(
+            m1.get("PAPERFORGE_FETCH_SCHOOL_NAME").map(String::as_str),
+            Some("Zhejiang University")
+        );
+        assert_eq!(
+            m1.get("PAPERFORGE_FETCH_WEBVPN_BASE").map(String::as_str),
+            Some("https://webvpn.zju.edu.cn")
+        );
+        assert_eq!(
+            m1.get("PAPERFORGE_FETCH_WEBVPN_KIND").map(String::as_str),
+            Some("wrdvpn")
+        );
+        assert_eq!(
+            m1.get("PAPERFORGE_FETCH_WEBVPN_URL_STYLE")
+                .map(String::as_str),
+            Some("wrdvpn_aes")
+        );
+        assert_eq!(
+            m1.get("PAPERFORGE_FETCH_WEBVPN_REWRITE_KEY")
+                .map(String::as_str),
+            Some("wrdvpnisthebest!")
+        );
+        assert_eq!(
+            m1.get("PAPERFORGE_FETCH_WEBVPN_REWRITE_IV")
+                .map(String::as_str),
+            Some("wrdvpnisthebest!")
+        );
+        assert_eq!(
+            m1.get("PAPERFORGE_FETCH_WEBVPN_LOGIN_URL")
+                .map(String::as_str),
+            Some("https://zjuam.zju.edu.cn/cas/login")
+        );
+        assert_eq!(
+            m1.get("PAPERFORGE_FETCH_CARSI_IDP").map(String::as_str),
+            Some("https://idp.zju.edu.cn/idp/shibboleth")
+        );
+        assert_eq!(
+            m1.get("PAPERFORGE_FETCH_INSTITUTION_ENABLED")
+                .map(String::as_str),
+            Some("1")
+        );
 
         // 2. Passing school_id + custom overriding webvpn_base keeps all preset fields and overrides ONLY base.
         let r2 = FetchBridge::handle_configure(&json!({
@@ -5980,10 +6898,25 @@ mod tests {
         }));
         assert_eq!(r2["ok"], true, "{r2}");
         let m2 = read_config_env_map(&env_path);
-        assert_eq!(m2.get("PAPERFORGE_FETCH_WEBVPN_BASE").map(String::as_str), Some("https://vpn2.zju.edu.cn"));
-        assert_eq!(m2.get("PAPERFORGE_FETCH_WEBVPN_REWRITE_KEY").map(String::as_str), Some("wrdvpnisthebest!"));
-        assert_eq!(m2.get("PAPERFORGE_FETCH_WEBVPN_URL_STYLE").map(String::as_str), Some("wrdvpn_aes"));
-        assert_eq!(m2.get("PAPERFORGE_FETCH_INSTITUTION_ENABLED").map(String::as_str), Some("1"));
+        assert_eq!(
+            m2.get("PAPERFORGE_FETCH_WEBVPN_BASE").map(String::as_str),
+            Some("https://vpn2.zju.edu.cn")
+        );
+        assert_eq!(
+            m2.get("PAPERFORGE_FETCH_WEBVPN_REWRITE_KEY")
+                .map(String::as_str),
+            Some("wrdvpnisthebest!")
+        );
+        assert_eq!(
+            m2.get("PAPERFORGE_FETCH_WEBVPN_URL_STYLE")
+                .map(String::as_str),
+            Some("wrdvpn_aes")
+        );
+        assert_eq!(
+            m2.get("PAPERFORGE_FETCH_INSTITUTION_ENABLED")
+                .map(String::as_str),
+            Some("1")
+        );
 
         // 3. Switching to Custom (school_id: "") with a custom URL clears ALL stale preset keys and keeps enabled=1.
         let r3 = FetchBridge::handle_configure(&json!({
@@ -6001,8 +6934,15 @@ mod tests {
         assert!(!m3.contains_key("PAPERFORGE_FETCH_WEBVPN_REWRITE_IV"));
         assert!(!m3.contains_key("PAPERFORGE_FETCH_WEBVPN_LOGIN_URL"));
         assert!(!m3.contains_key("PAPERFORGE_FETCH_WEBVPN_KIND"));
-        assert_eq!(m3.get("PAPERFORGE_FETCH_WEBVPN_BASE").map(String::as_str), Some("https://custom.uni.edu"));
-        assert_eq!(m3.get("PAPERFORGE_FETCH_INSTITUTION_ENABLED").map(String::as_str), Some("1"));
+        assert_eq!(
+            m3.get("PAPERFORGE_FETCH_WEBVPN_BASE").map(String::as_str),
+            Some("https://custom.uni.edu")
+        );
+        assert_eq!(
+            m3.get("PAPERFORGE_FETCH_INSTITUTION_ENABLED")
+                .map(String::as_str),
+            Some("1")
+        );
 
         // 4. Clearing school_id: "" with empty webvpn_base clears base and disables institution_enabled=0.
         let r4 = FetchBridge::handle_configure(&json!({
@@ -6012,7 +6952,11 @@ mod tests {
         assert_eq!(r4["ok"], true, "{r4}");
         let m4 = read_config_env_map(&env_path);
         assert!(!m4.contains_key("PAPERFORGE_FETCH_WEBVPN_BASE"));
-        assert_eq!(m4.get("PAPERFORGE_FETCH_INSTITUTION_ENABLED").map(String::as_str), Some("0"));
+        assert_eq!(
+            m4.get("PAPERFORGE_FETCH_INSTITUTION_ENABLED")
+                .map(String::as_str),
+            Some("0")
+        );
 
         {
             let mut c = SCHOOLS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -6103,7 +7047,10 @@ mod tests {
             assert_eq!(res_new["data"]["resolved_zotero_key"], "EXISTKEY1");
             let logged = fs::read_to_string(&args_log).unwrap();
             assert!(logged.contains("--zotero-attach"), "args={logged}");
-            assert!(logged.contains("--zotero-collection\npf-inbox"), "args={logged}");
+            assert!(
+                logged.contains("--zotero-collection\npf-inbox"),
+                "args={logged}"
+            );
             assert!(logged.contains("--ensure-pdf"), "args={logged}");
             assert!(logged.contains("--browser"), "args={logged}");
 
@@ -6129,7 +7076,10 @@ mod tests {
                 .join(".paperforge")
                 .join("fetched-pdfs")
                 .join("EXISTKEY1.pdf");
-            assert!(archived.is_file(), "archived PDF must exist at {archived:?}");
+            assert!(
+                archived.is_file(),
+                "archived PDF must exist at {archived:?}"
+            );
             let logged2 = fs::read_to_string(&args_log).unwrap();
             assert!(logged2.contains("--zotero-attach"), "args2={logged2}");
             assert!(!logged2.contains("--zotero-collection"), "args2={logged2}");
@@ -6138,7 +7088,9 @@ mod tests {
             // Verify org_memberships in SQLite contains EXISTKEY1 -> folder_id!
             let conn = rusqlite::Connection::open(&db_path).unwrap();
             let map = crate::org_ops::read_all_org_project_paths(&conn);
-            let (_paths, fids) = map.get("EXISTKEY1").expect("EXISTKEY1 assigned to org folder");
+            let (_paths, fids) = map
+                .get("EXISTKEY1")
+                .expect("EXISTKEY1 assigned to org folder");
             assert!(fids.contains(&folder_id), "fids={fids:?}");
         }
 
@@ -6167,7 +7119,8 @@ mod tests {
     }
 
     #[test]
-    fn fetch_run_ignores_connector_synthetic_key_resolves_pmid_sets_zotero_offline_and_handles_nonzero_jsonl() {
+    fn fetch_run_ignores_connector_synthetic_key_resolves_pmid_sets_zotero_offline_and_handles_nonzero_jsonl(
+    ) {
         let _g = crate::platform::env_test_lock();
         let old_fetch = env::var_os("PAPERFORGE_FETCH_BIN");
         let old_data = env::var_os("PAPERFORGE_FETCH_DATA_DIR");
@@ -6205,7 +7158,8 @@ mod tests {
             Some("PM8KEY01")
         );
         assert_eq!(
-            lookup_zotero_key_by_title(&vault, "Deep Learning for Lumbar Disc Herniation!").as_deref(),
+            lookup_zotero_key_by_title(&vault, "Deep Learning for Lumbar Disc Herniation!")
+                .as_deref(),
             Some("TT8KEY02")
         );
 
@@ -6241,11 +7195,17 @@ mod tests {
                 }),
             );
             assert_eq!(res_conn["ok"], true, "{res_conn}");
-            assert_eq!(res_conn["data"]["resolved_zotero_key"], "PM8KEY01", "{res_conn}");
+            assert_eq!(
+                res_conn["data"]["resolved_zotero_key"], "PM8KEY01",
+                "{res_conn}"
+            );
             assert_eq!(res_conn["data"]["zotero_offline"], false, "{res_conn}");
             assert_eq!(res_conn["data"]["local_pdf_archived"], false, "{res_conn}");
             let logged = fs::read_to_string(&args_log).unwrap();
-            assert!(logged.contains("--\nPMID:38123456"), "expected `--` separator before query: {logged}");
+            assert!(
+                logged.contains("--\nPMID:38123456"),
+                "expected `--` separator before query: {logged}"
+            );
 
             // Case 2: non-zero exit with structured JSONL payload -> preserves `fetch` JSON instead of throwing generic FETCH_FAILED.
             let script2 = "#!/bin/sh\n\
@@ -6263,7 +7223,10 @@ mod tests {
             );
             assert_eq!(res_nz["ok"], true, "{res_nz}");
             assert_eq!(res_nz["data"]["exit_code"], 2, "{res_nz}");
-            assert_eq!(res_nz["data"]["fetch"]["status"], "MANUAL_REQUIRED", "{res_nz}");
+            assert_eq!(
+                res_nz["data"]["fetch"]["status"], "MANUAL_REQUIRED",
+                "{res_nz}"
+            );
             assert_eq!(
                 res_nz["data"]["fetch"]["manual_download"]["open_url"],
                 "https://publisher.example/pdf/1"
@@ -6421,4 +7384,205 @@ mod tests {
             env::remove_var("USERPROFILE");
         }
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn fetch_search_and_unlock_bridges_delegate_to_standalone_cli_and_validate_inputs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _g = crate::platform::env_test_lock();
+        let old_fetch = env::var_os("PAPERFORGE_FETCH_BIN");
+
+        let root = env::temp_dir().join(format!("pf_fetch_search_unlock_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let fake_bin = root.join("paperforge-fetch");
+        let log_file = root.join("args.log");
+        fs::write(
+            &fake_bin,
+            format!(
+                "#!/bin/sh\necho \"$@\" >> \"{}\"\nif [ \"$1\" = \"search\" ]; then\n  cat <<'EOF'\n{{\"hits\":[{{\"doi\":\"10.1002/adma.202501234\",\"title\":\"Disrupting Biofilm Tolerance by Ionic Microbubble-Mediated Copper Ion Surge\",\"authors\":[\"Zhang Y\"],\"year\":2025,\"journal\":\"Advanced Materials\",\"is_oa\":true,\"availability\":\"oa_pdf\"}}],\"total_estimated\":1,\"elapsed_ms\":42,\"source_stats\":[]}}\nEOF\n  exit 0\nfi\nif [ \"$1\" = \"unlock\" ]; then\n  sleep 0.5\n  exit 0\nfi\nexit 1\n",
+                log_file.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&fake_bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_bin, perms).unwrap();
+        env::set_var("PAPERFORGE_FETCH_BIN", &fake_bin);
+
+        // 1. handle_search rejects empty query
+        let bad_search = FetchBridge::handle_search(None, &json!({ "query": "  " }));
+        assert_eq!(bad_search["ok"], false);
+
+        // 2. handle_search delegates to `paperforge-fetch search <q> --limit 5 --json`
+        let res = FetchBridge::handle_search(
+            None,
+            &json!({ "query": "Disrupting Biofilm Tolerance", "limit": 5, "oa_only": true }),
+        );
+        assert_eq!(res["ok"], true, "res={res}");
+        assert_eq!(res["data"]["count"], 1);
+        assert_eq!(res["data"]["hits"][0]["doi"], "10.1002/adma.202501234");
+        assert_eq!(res["data"]["hits"][0]["availability"], "oa_pdf");
+
+        // 3. handle_unlock validates http(s) URL and launches detached unlock
+        let bad_unlock = FetchBridge::handle_unlock(&json!({ "url": "javascript:alert(1)" }));
+        assert_eq!(bad_unlock["ok"], false);
+
+        let ok_unlock = FetchBridge::handle_unlock(&json!({
+            "url": "https://onlinelibrary.wiley.com/doi/10.1002/adma.202501234",
+            "doi": "10.1002/adma.202501234"
+        }));
+        assert_eq!(ok_unlock["ok"], true, "ok_unlock={ok_unlock}");
+        assert_eq!(ok_unlock["data"]["launched"], true);
+
+        let logged = fs::read_to_string(&log_file).unwrap_or_default();
+        assert!(logged.contains("search Disrupting Biofilm Tolerance --limit 5 --json --oa"), "logged={logged}");
+        assert!(!logged.contains("--sources openalex,crossref,europepmc"), "default search must not truncate to 3 sources: logged={logged}");
+        assert!(logged.contains("unlock --url https://onlinelibrary.wiley.com/doi/10.1002/adma.202501234 --doi 10.1002/adma.202501234"), "logged={logged}");
+
+        // Explicit --sources override is still forwarded verbatim
+        let res_explicit = FetchBridge::handle_search(
+            None,
+            &json!({ "query": "Custom Sources", "limit": 3, "sources": "openalex,pubmed" }),
+        );
+        assert_eq!(res_explicit["ok"], true, "res_explicit={res_explicit}");
+        let logged2 = fs::read_to_string(&log_file).unwrap_or_default();
+        assert!(logged2.contains("search Custom Sources --limit 3 --sources openalex,pubmed --json"), "logged2={logged2}");
+
+        if let Some(v) = old_fetch {
+            env::set_var("PAPERFORGE_FETCH_BIN", v);
+        } else {
+            env::remove_var("PAPERFORGE_FETCH_BIN");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fetch_bridge_enforces_bounded_timeout_and_passes_widget_lang() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _g = crate::platform::env_test_lock();
+        let old_fetch = env::var_os("PAPERFORGE_FETCH_BIN");
+        let old_search_to = env::var_os("PAPERFORGE_FETCH_SEARCH_TIMEOUT_MS");
+        let old_unlock_to = env::var_os("PAPERFORGE_FETCH_UNLOCK_TIMEOUT_MS");
+        let old_lang = env::var_os("PAPERFORGE_WIDGET_LANG");
+
+        let root = env::temp_dir().join(format!("pf_fetch_timeout_lang_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let fake_bin = root.join("paperforge-fetch");
+        let lang_log = root.join("lang.log");
+        fs::write(
+            &fake_bin,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"search\" ]; then\n  sleep 10\n  exit 0\nfi\nif [ \"$1\" = \"unlock\" ]; then\n  printf '%s' \"$PAPERFORGE_WIDGET_LANG\" > \"{}\"\n  echo '{{\"unlocked\":true}}'\n  exit 0\nfi\nexit 0\n",
+                lang_log.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&fake_bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_bin, perms).unwrap();
+        env::set_var("PAPERFORGE_FETCH_BIN", &fake_bin);
+        env::set_var("PAPERFORGE_FETCH_SEARCH_TIMEOUT_MS", "150");
+
+        // 1. Hanging search process is bounded and reaped cleanly with TIMEOUT
+        let started = Instant::now();
+        let res = FetchBridge::handle_search(None, &json!({ "query": "hanging query" }));
+        let elapsed = started.elapsed();
+        assert_eq!(res["ok"], false, "{res}");
+        assert_eq!(res["error"]["code"], "TIMEOUT", "{res}");
+        assert!(elapsed < Duration::from_secs(3), "timeout took too long: {elapsed:?}");
+
+        // 2. unlock(wait=true) honors explicit lang param (not hardcoded zh)
+        env::set_var("PAPERFORGE_FETCH_UNLOCK_TIMEOUT_MS", "5000");
+        let unlock_res = FetchBridge::handle_unlock(&json!({
+            "url": "https://example.org/paper",
+            "wait": true,
+            "lang": "en-US"
+        }));
+        assert_eq!(unlock_res["ok"], true, "{unlock_res}");
+        assert_eq!(unlock_res["data"]["unlocked"], true);
+        assert_eq!(fs::read_to_string(&lang_log).unwrap_or_default(), "en");
+
+        // 3. Fallback to PAPERFORGE_WIDGET_LANG env var when param omitted
+        env::set_var("PAPERFORGE_WIDGET_LANG", "ja");
+        let unlock_env = FetchBridge::handle_unlock(&json!({
+            "url": "https://example.org/paper",
+            "wait": true
+        }));
+        assert_eq!(unlock_env["ok"], true, "{unlock_env}");
+        assert_eq!(fs::read_to_string(&lang_log).unwrap_or_default(), "ja");
+
+        for (k, old) in [
+            ("PAPERFORGE_FETCH_BIN", old_fetch),
+            ("PAPERFORGE_FETCH_SEARCH_TIMEOUT_MS", old_search_to),
+            ("PAPERFORGE_FETCH_UNLOCK_TIMEOUT_MS", old_unlock_to),
+            ("PAPERFORGE_WIDGET_LANG", old_lang),
+        ] {
+            if let Some(v) = old {
+                env::set_var(k, v);
+            } else {
+                env::remove_var(k);
+            }
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn detect_chrome_session_ready_rejects_empty_profile_and_expired_metadata() {
+        let root = env::temp_dir().join(format!("pf_fetch_chrome_ready_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        // 1. Bare empty browser_profile directory must NOT report ready
+        fs::create_dir_all(root.join("browser_profile")).unwrap();
+        assert!(
+            !detect_chrome_session_ready_in_dir(&root),
+            "empty browser_profile dir alone must not claim chrome_session_ready=true"
+        );
+
+        // 2. Initialized Chrome profile with non-empty Cookies reports ready
+        fs::create_dir_all(root.join("browser_profile").join("Default")).unwrap();
+        fs::write(
+            root.join("browser_profile").join("Default").join("Cookies"),
+            b"SQLite format 3\0",
+        )
+        .unwrap();
+        assert!(detect_chrome_session_ready_in_dir(&root));
+
+        // 3. Explicit expired session metadata overrides profile directory and reports false
+        fs::write(
+            root.join("sessions.json"),
+            r#"{"webvpn_expired":true,"sessions":[]}"#,
+        )
+        .unwrap();
+        assert!(
+            !detect_chrome_session_ready_in_dir(&root),
+            "expired sessions.json must report chrome_session_ready=false"
+        );
+
+        // 4. Past-expiry entry also reports false
+        fs::write(
+            root.join("sessions.json"),
+            r#"{"sessions":[{"domain":"wiley.com","expires_at":1000}]}"#,
+        )
+        .unwrap();
+        assert!(!detect_chrome_session_ready_in_dir(&root));
+
+        // 5. Active non-expired session reports true
+        fs::write(
+            root.join("sessions.json"),
+            r#"{"sessions":[{"domain":"wiley.com","expires_at":4102444800,"cookies":[{"name":"sid"}]}]}"#,
+        )
+        .unwrap();
+        assert!(detect_chrome_session_ready_in_dir(&root));
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }
+

@@ -376,7 +376,8 @@ def main() -> int:
         clean_html = pathlib.Path(html_res["html"]).read_text(encoding="utf-8")
 
         with sync_playwright() as p:
-            browser = p.chromium.launch()
+            if str(pathlib.Path(__file__).resolve().parent) not in sys.path: sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+            from _pw_browser import launch_chromium; browser = launch_chromium(p)
             verify_reconstruct_html(browser, "Native-JATS-XML+ZH", jats_html, has_zh=True)
             verify_reconstruct_html(browser, "Clean-Academic-HTML", clean_html, has_zh=False)
 

@@ -525,7 +525,7 @@ describe("Real-Time Poki Agent Presence & 4-State Onboarding UI", () => {
       '[data-pf-testid="agent-copy-onboarding-btn"]'
     );
     expect(copyBtn).not.toBeNull();
-    expect(copyBtn!.textContent).toContain("一键复制接入指令");
+    expect(copyBtn!.textContent).toContain("复制接入指令");
 
     copyBtn!.click();
     await new Promise((r) => setTimeout(r, 20));

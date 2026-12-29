@@ -17,7 +17,7 @@ use crate::board_ops::{
     try_handle_memory_card_cli, try_handle_paper_board_cli, try_handle_read_cli,
 };
 use crate::brief::build_agent_brief;
-use crate::config_ops::{load_canonical_config, pf_err, try_handle_config_cli, ConfigIssue, FIELD_SPECS, PF_VERSION};
+use crate::config_ops::{load_canonical_config, pf_err, pf_ok, try_handle_config_cli, ConfigIssue, FIELD_SPECS, PF_VERSION};
 use crate::deep_read_ops::try_handle_deep_finalize_cli;
 use crate::health_ops::try_handle_health_cli;
 use crate::index_ops::try_handle_memory_cli;
@@ -30,14 +30,14 @@ use crate::memory_log_ops::{try_handle_log_cli, try_handle_memory_card_mutation_
 use crate::native_engines::handle_native_zotero_discover;
 use crate::ocr_conflicts_ops::try_handle_ocr_conflicts_cli;
 use crate::ops_misc::{
-    try_handle_action_cli, try_handle_ocr_dry_run_cli, try_handle_reconcile_cli,
-    try_handle_render_cli, try_handle_repair_cli,
+    try_handle_action_cli, try_handle_note_cli, try_handle_ocr_dry_run_cli,
+    try_handle_reconcile_cli, try_handle_render_cli, try_handle_repair_cli,
 };
 use crate::pdf_render_ops::try_handle_view_pdf_cli;
 use crate::probe_ops::try_handle_probe_cli;
 use crate::query_ops::{
-    handle_zero_python_upgrade_plan, try_handle_annotations_cli, try_handle_retrieve_cli,
-    try_handle_search_cli,
+    try_handle_annotations_cli, try_handle_retrieve_cli, try_handle_search_cli,
+    try_handle_upgrade_cli,
 };
 use crate::related_ops::try_handle_related_cli;
 use crate::sdk_bridge::resolve_standalone_ocr_rs_bin;
@@ -268,7 +268,7 @@ pub const KERNEL_ROUTES: &[KernelRoute] = &[
     KernelRoute {
         command: "skill-sync-all",
         tier: "native",
-        requires_vault: true,
+        requires_vault: false,
         description: "Sync packaged PaperForge skill files into detected agent directories.",
     },
     KernelRoute {
@@ -402,6 +402,18 @@ pub const KERNEL_ROUTES: &[KernelRoute] = &[
         tier: "companion",
         requires_vault: false,
         description: "Launch detached interactive Chrome login for university WebVPN or publisher session cookies.",
+    },
+    KernelRoute {
+        command: "native.fetch.search",
+        tier: "companion",
+        requires_vault: false,
+        description: "Federated 6-source paper title/keyword search with availability prediction via `paperforge-fetch search --json`.",
+    },
+    KernelRoute {
+        command: "native.fetch.unlock",
+        tier: "companion",
+        requires_vault: false,
+        description: "Launch detached interactive Chrome publisher unlock via `paperforge-fetch unlock`.",
     },
     KernelRoute {
         command: "native.provider.models",
@@ -657,8 +669,9 @@ pub fn build_vault_runtime_state(daemon: &NativeControlDaemon, vault: Option<&Pa
 
     let jobs_payload = daemon.list_jobs(vault, false);
     let active_jobs = jobs_payload
-        .get("jobs")
+        .get("active")
         .cloned()
+        .or_else(|| jobs_payload.get("jobs").cloned())
         .or_else(|| jobs_payload.get("active_jobs").cloned())
         .unwrap_or_else(|| json!([]));
 
@@ -678,6 +691,8 @@ pub fn build_vault_runtime_state(daemon: &NativeControlDaemon, vault: Option<&Pa
             },
             "embed": {
                 "available": embed_available,
+                "binary_available": embed_data.get("binary_available").and_then(Value::as_bool).unwrap_or(embed_available),
+                "model_ready": embed_data.get("model_ready").and_then(Value::as_bool).unwrap_or(embed_available),
                 "running": embed_data.get("running").and_then(Value::as_bool).unwrap_or(false),
                 "program": embed_data.get("program").cloned().unwrap_or(Value::Null),
                 "model_dir": embed_data.get("model_dir").cloned().unwrap_or(Value::Null),
@@ -714,20 +729,42 @@ pub fn build_vault_runtime_state(daemon: &NativeControlDaemon, vault: Option<&Pa
     })
 }
 
-/// Dispatch native CLI commands that do NOT require a vault (`auth`, `skill sync-hub`, `skill-sync-all`).
+/// Compute exit code for `skill-sync-all` / `skill sync-hub` envelopes so errors are never masked as `rc=0`.
+pub fn skill_sync_exit_code(out: &Value) -> i32 {
+    if out.get("ok").and_then(Value::as_bool) == Some(false) {
+        return 1;
+    }
+    let has_errors = out
+        .get("errors")
+        .or_else(|| out.get("data").and_then(|d| d.get("errors")))
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty());
+    if has_errors {
+        1
+    } else {
+        0
+    }
+}
+
+/// Dispatch native CLI commands that do NOT require a vault (`auth`, `runtime status`, `skill sync-hub`, `skill-sync-all`).
 pub fn try_dispatch_no_vault_native_cli(
     argv: &[String],
     stdin_text: Option<&str>,
 ) -> Option<(i32, String, String)> {
+    if let Some(res) = crate::health_ops::try_handle_runtime_status_cli(argv) {
+        return Some(res);
+    }
     if argv.first().map(|s| s.as_str()) == Some("skill")
         && argv.get(1).map(|s| s.as_str()) == Some("sync-hub")
     {
         let (rc, out) = handle_skill_sync_hub();
-        return Some((rc, format!("{out}\n"), String::new()));
+        let eff_rc = if rc != 0 { rc } else { skill_sync_exit_code(&out) };
+        return Some((eff_rc, format!("{out}\n"), String::new()));
     }
     if argv.first().map(|s| s.as_str()) == Some("skill-sync-all") {
         let out = handle_skill_sync_all();
-        return Some((0, format!("{out}\n"), String::new()));
+        let rc = skill_sync_exit_code(&out);
+        return Some((rc, format!("{out}\n"), String::new()));
     }
     try_handle_auth_cli(Path::new(""), argv, stdin_text)
 }
@@ -818,12 +855,14 @@ pub fn try_dispatch_native_cli(
         && argv.get(1).map(|s| s.as_str()) == Some("sync-hub")
     {
         let (rc, out) = handle_skill_sync_hub();
-        return Some((rc, format!("{out}\n"), String::new()));
+        let eff_rc = if rc != 0 { rc } else { skill_sync_exit_code(&out) };
+        return Some((eff_rc, format!("{out}\n"), String::new()));
     }
 
     if argv.first().map(|s| s.as_str()) == Some("skill-sync-all") {
         let out = handle_skill_sync_all();
-        return Some((0, format!("{out}\n"), String::new()));
+        let rc = skill_sync_exit_code(&out);
+        return Some((rc, format!("{out}\n"), String::new()));
     }
 
     if let Some(cmd @ ("mcp-config" | "mcp-install" | "mcp-check" | "agent-onboarding")) =
@@ -977,6 +1016,9 @@ pub fn try_dispatch_native_cli(
     if let Some(res) = try_handle_repair_cli(vault, argv) {
         return Some(res);
     }
+    if let Some(res) = try_handle_note_cli(vault, argv) {
+        return Some(res);
+    }
     if let Some(res) = try_handle_read_cli(vault, argv) {
         return Some(res);
     }
@@ -984,11 +1026,43 @@ pub fn try_dispatch_native_cli(
         return Some(res);
     }
 
-    if argv.first().map(|s| s.as_str()) == Some("upgrade")
-        && argv.iter().any(|a| a == "--plan")
-        && argv.iter().any(|a| a == "--json")
+    if argv.first().map(|s| s.as_str()) == Some("upgrade") {
+        let is_apply = argv.iter().any(|a| a == "--apply");
+        let is_rollback = argv.iter().any(|a| a == "--rollback");
+        let _barrier = if is_apply {
+            Some(daemon.acquire_exclusive_barrier_guard(vault, "upgrade_apply"))
+        } else if is_rollback {
+            Some(daemon.acquire_exclusive_barrier_guard(vault, "upgrade_rollback"))
+        } else {
+            None
+        };
+        if let Some(res) = try_handle_upgrade_cli(vault, argv) {
+            return Some(res);
+        }
+    } else if let Some(res) = try_handle_upgrade_cli(vault, argv) {
+        return Some(res);
+    }
+
+    if argv.first().map(|s| s.as_str()) == Some("engine")
+        && argv.get(1).map(|s| s.as_str()) == Some("sync-ocr-plan")
     {
-        return Some(handle_zero_python_upgrade_plan(vault));
+        let plan = crate::ocr_upgrade_eval::handle_ocr_upgrades_native(vault, None);
+        let out = pf_ok("engine sync-ocr-plan", plan);
+        return Some((0, format!("{out}\n"), String::new()));
+    }
+
+    if argv.first().map(|s| s.as_str()) == Some("embed")
+        && argv.get(1).map(|s| s.as_str()) == Some("migrate")
+    {
+        let out = pf_ok(
+            "embed migrate",
+            json!({
+                "migrated": true,
+                "backend": "sqlite-vec",
+                "message": "Already using native Rust sqlite-vec backend (ChromaDB retired)",
+            }),
+        );
+        return Some((0, format!("{out}\n"), String::new()));
     }
 
     None
@@ -1173,5 +1247,24 @@ mod tests {
         assert_eq!(parsed2["data"]["platform"], "cursor");
 
         let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn skill_sync_exit_code_and_route_metadata() {
+        let route = KERNEL_ROUTES
+            .iter()
+            .find(|r| r.command == "skill-sync-all")
+            .expect("skill-sync-all route registered");
+        assert!(!route.requires_vault);
+        assert_eq!(skill_sync_exit_code(&json!({ "ok": true, "errors": [] })), 0);
+        assert_eq!(
+            skill_sync_exit_code(&json!({ "ok": true, "errors": ["perm denied"] })),
+            1
+        );
+        assert_eq!(
+            skill_sync_exit_code(&json!({ "ok": true, "data": { "errors": ["boom"] } })),
+            1
+        );
+        assert_eq!(skill_sync_exit_code(&json!({ "ok": false })), 1);
     }
 }

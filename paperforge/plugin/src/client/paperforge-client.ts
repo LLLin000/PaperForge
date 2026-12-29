@@ -408,6 +408,8 @@ export interface KernelStateDto {
     };
     embed: {
       available: boolean;
+      binary_available?: boolean;
+      model_ready?: boolean;
       running?: boolean;
       program?: string | null;
       model_dir?: string | null;
@@ -478,6 +480,7 @@ export interface NativeEmbedSearchResultDto {
   mode: string;
   expanded_variants: string[];
   hits: NativeEmbedHitDto[];
+  fallback?: boolean;
   duration_ms?: number;
   duration_us?: number;
   mode_requested?: string;
@@ -729,12 +732,16 @@ export interface NativeFetchRunOptions {
   orgFolderId?: string;
   targetZoteroKey?: string;
   browser?: boolean;
+  interactive?: boolean;
   ensurePdf?: boolean;
   vault?: string;
   timeoutMs?: number;
 }
 
 export interface NativeFetchRunDto {
+  ok?: boolean;
+  error_code?: string;
+  error_message?: string;
   query: string;
   zotero_collection?: string | null;
   auto_sync: boolean;
@@ -754,6 +761,9 @@ export interface NativeProviderModelsDto {
   models: string[];
   total: number;
   elapsed_ms: number;
+  ok?: boolean;
+  error_code?: string;
+  error?: string;
 }
 
 export interface NativeProviderTestDto {
@@ -832,6 +842,83 @@ function unwrapNativeRpcObject(raw: string): Record<string, unknown> | null {
     return data;
   }
   return top;
+}
+
+type UnwrappedNativeRpcResult =
+  | { ok: true; data: Record<string, unknown> }
+  | {
+      ok: false;
+      error_code: string;
+      error_message: string;
+      details?: Record<string, unknown>;
+    };
+
+function extractRpcErrorFields(obj: Record<string, unknown>): {
+  error_code: string;
+  error_message: string;
+} {
+  const errField = obj.error;
+  const errObj =
+    errField && typeof errField === "object" && !Array.isArray(errField)
+      ? (errField as Record<string, unknown>)
+      : null;
+  const rawCode =
+    (typeof obj.error_code === "string" && obj.error_code.trim()) ||
+    (typeof errObj?.code === "string" && errObj.code.trim()) ||
+    (typeof obj.code === "string" && obj.code.trim()) ||
+    (typeof obj.reason === "string" && obj.reason.trim()) ||
+    "RPC_ERROR";
+  const rawMsg =
+    (typeof obj.error_message === "string" && obj.error_message.trim()) ||
+    (typeof errObj?.message === "string" && errObj.message.trim()) ||
+    (typeof errField === "string" && errField.trim()) ||
+    (typeof obj.message === "string" && obj.message.trim()) ||
+    rawCode;
+  return {
+    error_code: rawCode.toUpperCase(),
+    error_message: rawMsg,
+  };
+}
+
+/**
+ * Unwrap a daemon RPC JSON envelope while preserving structured `{ ok: false, error_code, error_message }`
+ * responses instead of collapsing them to `null`. Unparseable non-JSON strings still return `null`.
+ */
+function unwrapNativeRpcWithError(
+  raw: string
+): UnwrappedNativeRpcResult | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return null;
+  }
+  const top = parsed as Record<string, unknown>;
+  if (top.ok === false || top.status === "failed") {
+    const { error_code, error_message } = extractRpcErrorFields(top);
+    const details =
+      top.data && typeof top.data === "object" && !Array.isArray(top.data)
+        ? (top.data as Record<string, unknown>)
+        : undefined;
+    return { ok: false, error_code, error_message, details };
+  }
+  if (
+    top.ok === true &&
+    top.data &&
+    typeof top.data === "object" &&
+    !Array.isArray(top.data)
+  ) {
+    const data = top.data as Record<string, unknown>;
+    if (data.ok === false || data.status === "failed") {
+      const { error_code, error_message } = extractRpcErrorFields(data);
+      return { ok: false, error_code, error_message, details: data };
+    }
+    return { ok: true, data };
+  }
+  return { ok: true, data: top };
 }
 
 function unwrapNativeEmbedEnvelope(raw: string): {
@@ -1026,6 +1113,7 @@ export interface BasePaperRowDto {
   doi?: string;
   pmid?: string;
   has_pdf: boolean;
+  pdf_file_missing?: boolean;
   do_ocr: boolean;
   analyze: boolean;
   ocr_status: string;
@@ -1404,6 +1492,7 @@ export interface DaemonJobDto {
     | string;
   current: number;
   total: number;
+  progress_pct?: number | null;
   phase: string;
   item_id: string;
   priority_key?: string | null;
@@ -2418,16 +2507,31 @@ export function parseRetrievalMeta(raw: unknown): RetrievalMetaDto {
     obj.route_explanation && typeof obj.route_explanation === "object"
       ? (obj.route_explanation as Record<string, unknown>)
       : null;
-  const reason = route?.degraded_reason;
+  const modeStr = String(
+    obj.mode_effective ?? obj.mode ?? route?.mode ?? ""
+  ).toLowerCase();
+  const isFtsFallback =
+    obj.fallback === true ||
+    route?.fallback === true ||
+    modeStr === "fts_fallback";
+  const reason = route?.degraded_reason ?? obj.degraded_reason;
+  const trimmedReason =
+    typeof reason === "string" && reason.trim()
+      ? reason.trim()
+      : isFtsFallback
+        ? "fts_fallback"
+        : undefined;
   return {
     runtimeVersion:
       typeof runtime?.package_version === "string" && runtime.package_version
         ? runtime.package_version
-        : undefined,
-    crosslingualRetrieval: caps?.crosslingual_retrieval === true,
-    degraded: route?.degraded === true,
-    degradedReason:
-      typeof reason === "string" && reason.trim() ? reason.trim() : undefined,
+        : typeof obj.version === "string" && obj.version && runtime !== null
+          ? obj.version
+          : undefined,
+    crosslingualRetrieval:
+      !isFtsFallback && caps?.crosslingual_retrieval === true,
+    degraded: route?.degraded === true || isFtsFallback,
+    degradedReason: trimmedReason,
   };
 }
 
@@ -3460,7 +3564,7 @@ export class PaperForgeClient {
   /** Credential presence from the authority (`auth status`), never from
    * SecretStorage or settings flags (#173/C1). */
   async credentialAvailable(
-    service: "embedding" | "ocr" | "easyscholar"
+    service: "embedding" | "ocr" | "easyscholar" | "trans"
   ): Promise<boolean> {
     return this._cachedRead(
       `auth-status:${service}`,
@@ -3475,6 +3579,66 @@ export class PaperForgeClient {
     );
   }
 
+  /** Fetch OS keyring presence for all 4 credential kinds (`ocr`, `embedding`, `easyscholar`, `trans`).
+   * Preserves `"unknown"` in `states` (and omits boolean key so callers checking
+   * `typeof authMap[kind] === "boolean"` never wipe saved flags) when the keyring
+   * reports `backend_locked`, `permission_denied`, `backend_unavailable`, or `backend_error`. */
+  async authStatusAll(): Promise<
+    Record<
+      string,
+      boolean | Record<string, "configured" | "missing" | "unknown"> | undefined
+    > & {
+      states?: Record<string, "configured" | "missing" | "unknown">;
+      backendLocked?: boolean;
+    }
+  > {
+    return this._cachedRead(
+      "auth-status:all",
+      15000,
+      async () => {
+        const data = await this._executePfResult<{
+          credentials?: Array<{ kind?: string; state?: string }>;
+        }>(["auth", "status", "--json"]);
+        const states: Record<string, "configured" | "missing" | "unknown"> = {};
+        let backendLocked = false;
+        const out: Record<
+          string,
+          | boolean
+          | Record<string, "configured" | "missing" | "unknown">
+          | undefined
+        > & {
+          states?: Record<string, "configured" | "missing" | "unknown">;
+          backendLocked?: boolean;
+        } = {};
+        for (const c of data.credentials ?? []) {
+          if (typeof c?.kind !== "string" || !c.kind) continue;
+          const st = String(c.state ?? "").toLowerCase();
+          if (st === "available") {
+            out[c.kind] = true;
+            states[c.kind] = "configured";
+          } else if (st === "missing") {
+            out[c.kind] = false;
+            states[c.kind] = "missing";
+          } else if (
+            st === "backend_locked" ||
+            st === "permission_denied" ||
+            st === "backend_unavailable" ||
+            st === "backend_error"
+          ) {
+            states[c.kind] = "unknown";
+            backendLocked = true;
+          } else {
+            states[c.kind] = "unknown";
+          }
+        }
+        out.states = states;
+        out.backendLocked = backendLocked;
+        return out;
+      },
+      ["auth"]
+    );
+  }
+
   /** #173/C1: `paperforge auth set <kind> --stdin` — the secret travels
    * only via child stdin, never argv, env, files, or settings; the
    * NodeProcessTransport owns the sanitized env. Mutation: bumps the
@@ -3484,7 +3648,7 @@ export class PaperForgeClient {
    * migration passes `{replace: false}` so a stale host copy can never
    * overwrite a live keyring value. */
   async authSetSecret(
-    kind: "ocr" | "embedding" | "easyscholar",
+    kind: "ocr" | "embedding" | "easyscholar" | "trans",
     secret: string,
     options?: { replace?: boolean }
   ): Promise<boolean> {
@@ -3493,6 +3657,18 @@ export class PaperForgeClient {
     argv.push("--json");
     try {
       await this._executePfResult(argv, { stdin: secret + "\n" });
+      return true;
+    } finally {
+      this.invalidateCache();
+    }
+  }
+
+  /** Delete a credential slot from the OS keyring (`paperforge auth delete <slot> --yes --json`). */
+  async authDeleteSecret(
+    slot: "ocr" | "embedding" | "easyscholar" | "trans"
+  ): Promise<boolean> {
+    try {
+      await this._executePfResult(["auth", "delete", slot, "--yes", "--json"]);
       return true;
     } finally {
       this.invalidateCache();
@@ -3517,11 +3693,19 @@ export class PaperForgeClient {
           { op: "storage.snapshot", refresh },
           120000
         );
-        const parsed = JSON.parse(raw) as Record<string, unknown>;
+        const parsed = JSON.parse(raw) as Record<string, unknown> | null;
+        const hasBuckets =
+          Boolean(parsed) &&
+          typeof parsed === "object" &&
+          parsed!.buckets !== null &&
+          typeof parsed!.buckets === "object";
         if (
           parsed &&
           typeof parsed === "object" &&
-          parsed.engine === "rust_native"
+          (parsed.engine === "rust_native" ||
+            parsed.native_engine === true ||
+            parsed.native_engine_v2 === true ||
+            hasBuckets)
         ) {
           return parsed;
         }
@@ -3768,8 +3952,14 @@ export class PaperForgeClient {
   }
 
   /** Dry-run preflight plan for native Rust `ocr` pipeline (OCR -> Memory -> Auto-Embed). */
-  async planIndexRun(keys?: string[]): Promise<IndexPlanDto> {
+  async planIndexRun(
+    keys?: string[],
+    opts?: { force?: boolean }
+  ): Promise<IndexPlanDto> {
     const argv = ["ocr", "--dry-run", "--json"];
+    if (opts?.force) {
+      argv.push("--force");
+    }
     if (Array.isArray(keys) && keys.length > 0) {
       for (const k of keys) {
         const clean = String(k || "").trim();
@@ -3787,9 +3977,12 @@ export class PaperForgeClient {
    */
   async runOcrIndex(
     scope: ActionScope = { kind: "all" },
-    options?: StreamOptions & { planToken?: string }
+    options?: StreamOptions & { planToken?: string; force?: boolean }
   ): Promise<ActionRunResult> {
     const argv = ["ocr", "--stream"];
+    if (options?.force) {
+      argv.push("--force");
+    }
     if (scope.kind === "papers" && Array.isArray(scope.keys)) {
       for (const k of scope.keys) {
         const clean = String(k || "").trim();
@@ -4405,7 +4598,40 @@ export class PaperForgeClient {
     const argv = ["sync", "--json"];
     if (dryRun) argv.push("--dry-run");
     try {
-      return await this._executePfResult(argv, { timeoutMs: 300_000 }, false);
+      if (
+        !dryRun &&
+        typeof this._transport.getDaemonStderrTail === "function"
+      ) {
+        const handle = this.streamOperation("sync", argv);
+        let timedOut = false;
+        const timer = setTimeout(() => {
+          timedOut = true;
+          handle.stop();
+        }, 120_000);
+        const outcome = await handle.outcome.finally(() => clearTimeout(timer));
+        const term = outcome.events.find((ev) =>
+          ["result", "error", "cancelled"].includes(ev.event)
+        );
+        const payload =
+          (term?.result as Record<string, unknown> | null) ?? null;
+        if (timedOut) {
+          throw new Error("Sync timed out after 120s");
+        }
+        if (outcome.cancelled) {
+          throw new Error("Sync cancelled");
+        }
+        if (!outcome.ok) {
+          const errObj = payload?.error as
+            { message?: string; code?: string } | undefined;
+          throw new Error(
+            errObj?.message ||
+              outcome.protocolFailure ||
+              `Sync failed (exit ${outcome.exitCode ?? 1})`
+          );
+        }
+        return payload ?? { ok: true };
+      }
+      return await this._executePfResult(argv, { timeoutMs: 120_000 }, false);
     } finally {
       if (!dryRun) {
         this.invalidateTags([
@@ -4569,16 +4795,25 @@ export class PaperForgeClient {
             cleanQuery &&
             typeof this._transport.rpc === "function"
           ) {
-            const native = await this.nativeEmbedSearch(cleanQuery, {
-              limit,
-              offset: offset > 0 ? offset : undefined,
-              kind: evidenceType !== "all" ? evidenceType : undefined,
-              rewrite: expand,
-              mode: "hybrid",
-            });
+            let native: NativeEmbedSearchResultDto | null = null;
+            try {
+              native = await this.nativeEmbedSearch(cleanQuery, {
+                limit,
+                offset: offset > 0 ? offset : undefined,
+                kind: evidenceType !== "all" ? evidenceType : undefined,
+                rewrite: expand,
+                mode: "hybrid",
+              });
+            } catch {
+              native = null;
+            }
             if (native && native.hits.length > 0) {
-              const effMode = native.mode_effective ?? native.mode;
-              const isBm25Only = effMode === "bm25";
+              const effMode = String(
+                native.mode_effective ?? native.mode ?? ""
+              ).toLowerCase();
+              const isFtsFallback =
+                native.fallback === true || effMode === "fts_fallback";
+              const isBm25Only = effMode === "bm25" || isFtsFallback;
               return {
                 matches: native.hits.map(mapNativeEmbedHitToEvidence),
                 meta: {
@@ -4586,7 +4821,11 @@ export class PaperForgeClient {
                   crosslingualRetrieval: !isBm25Only,
                   degraded: isBm25Only,
                   ...(isBm25Only
-                    ? { degradedReason: "bm25_only_fallback" }
+                    ? {
+                        degradedReason: isFtsFallback
+                          ? "fts_fallback"
+                          : "bm25_only_fallback",
+                      }
                     : {}),
                 } satisfies RetrievalMetaDto,
               };
@@ -6017,6 +6256,35 @@ export class PaperForgeClient {
     if (typeof opts.rerank === "boolean") payload.rerank = opts.rerank;
     try {
       const raw = await this._transport.rpc(payload, opts.timeoutMs ?? 8000);
+      let topParsed: Record<string, unknown> | null = null;
+      try {
+        const p = JSON.parse(raw) as unknown;
+        if (p && typeof p === "object" && !Array.isArray(p)) {
+          topParsed = p as Record<string, unknown>;
+        }
+      } catch {
+        // Handled by unwrapNativeEmbedEnvelope below
+      }
+      if (
+        topParsed &&
+        (topParsed.ok === false || topParsed.status === "failed")
+      ) {
+        const errObj =
+          topParsed.error && typeof topParsed.error === "object"
+            ? (topParsed.error as Record<string, unknown>)
+            : null;
+        const msg =
+          typeof errObj?.message === "string" && errObj.message.trim()
+            ? errObj.message.trim()
+            : typeof topParsed.error === "string" && topParsed.error.trim()
+              ? topParsed.error.trim()
+              : "native.embed.search failed";
+        const err = new Error(msg) as Error & { code?: string };
+        if (typeof errObj?.code === "string" && errObj.code.trim()) {
+          err.code = errObj.code.trim();
+        }
+        throw err;
+      }
       const unwrapped = unwrapNativeEmbedEnvelope(raw);
       if (!unwrapped) {
         return null;
@@ -6072,21 +6340,29 @@ export class PaperForgeClient {
             ? { metadata: h.metadata as Record<string, unknown> }
             : {}),
         }));
+      const modeVal =
+        typeof data.mode === "string"
+          ? data.mode
+          : typeof metrics.mode_effective === "string"
+            ? metrics.mode_effective
+            : String(opts.mode ?? "hybrid");
+      const fallbackVal =
+        data.fallback === true ||
+        metrics.fallback === true ||
+        modeVal.toLowerCase() === "fts_fallback";
       return {
         query: typeof data.query === "string" ? data.query : cleanQuery,
-        mode:
-          typeof data.mode === "string"
-            ? data.mode
-            : typeof metrics.mode_effective === "string"
-              ? metrics.mode_effective
-              : String(opts.mode ?? "hybrid"),
+        mode: modeVal,
         expanded_variants: Array.isArray(data.expanded_variants)
           ? data.expanded_variants.map((v) => String(v))
           : [],
         hits,
+        ...(fallbackVal ? { fallback: true } : {}),
         ...(typeof metrics.duration_ms === "number"
           ? { duration_ms: metrics.duration_ms }
-          : {}),
+          : typeof data.duration_ms === "number"
+            ? { duration_ms: data.duration_ms }
+            : {}),
         ...(typeof metrics.duration_us === "number"
           ? { duration_us: metrics.duration_us }
           : {}),
@@ -6097,8 +6373,8 @@ export class PaperForgeClient {
           ? { mode_effective: metrics.mode_effective }
           : {}),
       };
-    } catch {
-      return null;
+    } catch (err) {
+      throw err instanceof Error ? err : new Error(String(err));
     }
   }
 
@@ -6714,13 +6990,35 @@ export class PaperForgeClient {
     if (typeof opts.browser === "boolean") {
       payload.browser = opts.browser;
     }
+    if (typeof opts.interactive === "boolean") {
+      payload.interactive = opts.interactive;
+    }
     if (typeof opts.ensurePdf === "boolean") {
       payload.ensure_pdf = opts.ensurePdf;
     }
     try {
       const raw = await this._transport.rpc(payload, opts.timeoutMs ?? 180000);
-      const data = unwrapNativeRpcObject(raw);
-      if (!data) return null;
+      const unwrapped = unwrapNativeRpcWithError(raw);
+      if (!unwrapped) return null;
+      if (!unwrapped.ok) {
+        return {
+          ok: false,
+          error_code: unwrapped.error_code,
+          error_message: unwrapped.error_message,
+          query: cleanQuery,
+          zotero_collection: opts.zoteroCollection?.trim() ?? null,
+          auto_sync: opts.autoSync ?? true,
+          synced: false,
+          fetch: {
+            ok: false,
+            status: unwrapped.error_code,
+            code: unwrapped.error_code,
+            error: unwrapped.error_message,
+            ...(unwrapped.details ?? {}),
+          },
+        };
+      }
+      const data = unwrapped.data;
       const fetchObj =
         data.fetch &&
         typeof data.fetch === "object" &&
@@ -6777,8 +7075,30 @@ export class PaperForgeClient {
         fetch: fetchObj,
         ...(syncObj ? { sync: syncObj } : {}),
       };
-    } catch {
-      return null;
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : String(err || "RPC error");
+      const rawCode = rejectionCode(err);
+      const code = rawCode
+        ? rawCode.toUpperCase()
+        : /timed?\s*out|timeout/i.test(msg)
+          ? "TIMEOUT"
+          : "RPC_ERROR";
+      return {
+        ok: false,
+        error_code: code,
+        error_message: msg,
+        query: cleanQuery,
+        zotero_collection: opts.zoteroCollection?.trim() ?? null,
+        auto_sync: opts.autoSync ?? true,
+        synced: false,
+        fetch: {
+          ok: false,
+          status: code,
+          code,
+          error: msg,
+        },
+      };
     }
   }
 
@@ -6801,14 +7121,42 @@ export class PaperForgeClient {
     }
   }
 
-  /** Fetch live model list via daemon `native.provider.models` (zero CORS). */
+  private async _rpcDataWithError(
+    op: string,
+    extra: Record<string, unknown> = {},
+    timeoutMs = 10000
+  ): Promise<UnwrappedNativeRpcResult | null> {
+    if (typeof this._transport.rpc !== "function") return null;
+    const payload: Record<string, unknown> = { op };
+    for (const [k, v] of Object.entries(extra)) {
+      if (v !== undefined) payload[k] = v;
+    }
+    try {
+      const raw = await this._transport.rpc(payload, timeoutMs);
+      return unwrapNativeRpcWithError(raw);
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : String(err || "RPC error");
+      const rawCode = rejectionCode(err);
+      const code = rawCode
+        ? rawCode.toUpperCase()
+        : /timed?\s*out|timeout/i.test(msg)
+          ? "TIMEOUT"
+          : "RPC_ERROR";
+      return { ok: false, error_code: code, error_message: msg };
+    }
+  }
+
+  /** Fetch live model list via daemon `native.provider.models` (zero CORS).
+   * Returns structured `{ ok: false, error_code, error, models: [], total: 0, elapsed_ms: 0 }`
+   * when the RPC fails instead of silently collapsing errors to `null`. */
   async nativeProviderModels(opts: {
     baseUrl: string;
     service: "trans" | "embed";
     apiKey?: string;
     timeoutMs?: number;
   }): Promise<NativeProviderModelsDto | null> {
-    const d = await this._rpcData(
+    const res = await this._rpcDataWithError(
       "native.provider.models",
       {
         base_url: opts.baseUrl.trim(),
@@ -6817,12 +7165,34 @@ export class PaperForgeClient {
       },
       opts.timeoutMs ?? 12000
     );
-    if (!d || !Array.isArray(d.models)) return null;
+    if (!res) return null;
+    if (!res.ok) {
+      return {
+        models: [],
+        total: 0,
+        elapsed_ms: 0,
+        ok: false,
+        error_code: res.error_code ?? "RPC_ERROR",
+        error: res.error_message ?? "Failed to fetch provider models",
+      };
+    }
+    const d = res.data;
+    if (!d || !Array.isArray(d.models)) {
+      return {
+        models: [],
+        total: 0,
+        elapsed_ms: 0,
+        ok: false,
+        error_code: "MALFORMED_RESPONSE",
+        error: "Provider models response did not include a models list",
+      };
+    }
     const models = d.models.filter((m): m is string => typeof m === "string");
     return {
       models,
       total: typeof d.total === "number" ? d.total : models.length,
       elapsed_ms: typeof d.elapsed_ms === "number" ? d.elapsed_ms : 0,
+      ok: true,
     };
   }
 
@@ -6892,6 +7262,153 @@ export class PaperForgeClient {
     return {
       launched: d.launched,
       kind: typeof d.kind === "string" ? d.kind : kind,
+      ...(typeof d.error === "string" && d.error.trim()
+        ? { error: d.error.trim() }
+        : {}),
+    };
+  }
+
+  /** Federated 6-source fuzzy paper search (`native.fetch.search`) via standalone paperforge-fetch. */
+  async nativeFetchSearch(
+    query: string,
+    opts?: {
+      limit?: number;
+      oaOnly?: boolean;
+      sort?: string;
+      timeoutMs?: number;
+    }
+  ): Promise<{
+    ok?: boolean;
+    error_code?: string;
+    error_message?: string;
+    query: string;
+    count: number;
+    elapsed_ms: number;
+    hits: Array<{
+      doi?: string;
+      pmid?: string;
+      pmcid?: string;
+      arxiv_id?: string;
+      title: string;
+      authors?: string[];
+      year?: number;
+      journal?: string;
+      venue?: string;
+      is_oa?: boolean;
+      availability?: string;
+      landing_url?: string;
+      oa_pdf_url?: string;
+      sources?: string[];
+    }>;
+  } | null> {
+    const q = String(query ?? "").trim();
+    if (!q) return null;
+    const payload: Record<string, unknown> = {
+      query: q,
+      limit: opts?.limit ?? 6,
+    };
+    const v = this._orgVaultParam();
+    if (v) payload.vault = v;
+    if (opts?.oaOnly) payload.oa_only = true;
+    if (opts?.sort) payload.sort = opts.sort;
+    const unwrapped = await this._rpcDataWithError(
+      "native.fetch.search",
+      payload,
+      opts?.timeoutMs ?? 20000
+    );
+    if (!unwrapped) return null;
+    if (!unwrapped.ok) {
+      return {
+        ok: false,
+        error_code: unwrapped.error_code,
+        error_message: unwrapped.error_message,
+        query: q,
+        count: 0,
+        elapsed_ms: 0,
+        hits: [],
+      };
+    }
+    const d = unwrapped.data;
+    if (!Array.isArray(d.hits)) return null;
+    return {
+      ok: true,
+      query: typeof d.query === "string" ? d.query : q,
+      count: Number(d.count ?? d.hits.length),
+      elapsed_ms: Number(d.elapsed_ms ?? 0),
+      hits: d.hits as Array<{
+        doi?: string;
+        pmid?: string;
+        pmcid?: string;
+        arxiv_id?: string;
+        title: string;
+        authors?: string[];
+        year?: number;
+        journal?: string;
+        venue?: string;
+        is_oa?: boolean;
+        availability?: string;
+        landing_url?: string;
+        oa_pdf_url?: string;
+        sources?: string[];
+      }>,
+    };
+  }
+
+  /** Launch detached Chrome one-shot publisher unlock (`native.fetch.unlock`). */
+  async nativeFetchUnlock(opts: {
+    url?: string;
+    doi?: string;
+    actionId?: string;
+    channel?: string;
+    wait?: boolean;
+    timeoutSecs?: number;
+  }): Promise<{
+    ok?: boolean;
+    error_code?: string;
+    error_message?: string;
+    launched: boolean;
+    completed?: boolean;
+    unlocked?: boolean;
+    error?: string;
+    result?: Record<string, unknown>;
+  } | null> {
+    const payload: Record<string, unknown> = {};
+    if (opts.url?.trim()) payload.url = opts.url.trim();
+    if (opts.doi?.trim()) payload.doi = opts.doi.trim();
+    if (opts.actionId?.trim()) payload.action_id = opts.actionId.trim();
+    if (opts.channel?.trim()) payload.channel = opts.channel.trim();
+    if (typeof opts.wait === "boolean") payload.wait = opts.wait;
+    if (typeof opts.timeoutSecs === "number")
+      payload.timeout_secs = opts.timeoutSecs;
+    if (Object.keys(payload).length === 0) return null;
+    const rpcTimeout = opts.wait
+      ? Math.max(30000, (opts.timeoutSecs ?? 180) * 1000 + 15000)
+      : 10000;
+    const unwrapped = await this._rpcDataWithError(
+      "native.fetch.unlock",
+      payload,
+      rpcTimeout
+    );
+    if (!unwrapped) return null;
+    if (!unwrapped.ok) {
+      return {
+        ok: false,
+        launched: false,
+        error_code: unwrapped.error_code,
+        error_message: unwrapped.error_message,
+        error: unwrapped.error_message,
+      };
+    }
+    const d = unwrapped.data;
+    if (typeof d.launched !== "boolean") return null;
+    return {
+      ok: true,
+      launched: d.launched,
+      ...(typeof d.completed === "boolean" ? { completed: d.completed } : {}),
+      ...(typeof d.unlocked === "boolean" ? { unlocked: d.unlocked } : {}),
+      ...(d.result && typeof d.result === "object"
+        ? { result: d.result as Record<string, unknown> }
+        : {}),
       ...(typeof d.error === "string" && d.error.trim()
         ? { error: d.error.trim() }
         : {}),

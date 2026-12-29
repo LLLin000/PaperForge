@@ -28,7 +28,9 @@ import * as path from "path";
 import * as zlib from "zlib";
 import {
   MAX_CHECKSUMS_BYTES,
+  PAPERFORGE_GITHUB_REPO,
   ensureExecutableMode,
+  envWithProxyOverride,
   httpsGetBuffer,
   isValidSha256Hex,
   managedNativeDaemonPath,
@@ -335,6 +337,93 @@ function normalizeCompanionTag(raw: string): string {
   return String(raw || "").trim();
 }
 
+function isRetryableReplaceError(err: unknown): boolean {
+  const code =
+    err && typeof err === "object" && "code" in err
+      ? String((err as { code?: unknown }).code ?? "")
+      : "";
+  return code === "EPERM" || code === "EBUSY" || code === "EACCES";
+}
+
+function sleepSyncMs(ms: number): void {
+  if (ms <= 0) return;
+  try {
+    const arr = new Int32Array(new SharedArrayBuffer(4));
+    Atomics.wait(arr, 0, 0, ms);
+  } catch {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      // Fallback busy-wait for environments without SharedArrayBuffer
+    }
+  }
+}
+
+/**
+ * Atomically replace `destPath` with `srcTmp`, safely handling Windows
+ * `EPERM`/`EBUSY`/`EACCES` locks by renaming the live target aside to a `.old`
+ * sibling (which Windows permits on running `.exe`/`.dll` images) before
+ * swapping the staged file into place.
+ */
+export function replaceFileAtomicWithRetry(
+  srcTmp: string,
+  destPath: string,
+  opts?: {
+    maxRetries?: number;
+    retryDelayMs?: number;
+    renameFn?: (oldPath: string, newPath: string) => void;
+  }
+): void {
+  const maxRetries = Math.max(0, opts?.maxRetries ?? 3);
+  const retryDelayMs = Math.max(0, opts?.retryDelayMs ?? 30);
+  const rename =
+    opts?.renameFn ?? ((a: string, b: string) => fs.renameSync(a, b));
+  let lastErr: unknown = null;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      rename(srcTmp, destPath);
+      return;
+    } catch (err) {
+      lastErr = err;
+      if (!isRetryableReplaceError(err)) {
+        throw err;
+      }
+      if (fs.existsSync(destPath)) {
+        const backupOld = `${destPath}.${process.pid}.${Date.now()}.${attempt}.old`;
+        let movedAside = false;
+        try {
+          rename(destPath, backupOld);
+          movedAside = true;
+          rename(srcTmp, destPath);
+          unlinkQuiet(backupOld);
+          return;
+        } catch (swapErr) {
+          lastErr = swapErr;
+          if (
+            movedAside &&
+            !fs.existsSync(destPath) &&
+            fs.existsSync(backupOld)
+          ) {
+            try {
+              rename(backupOld, destPath);
+            } catch {
+              // Preserve backupOld for manual/next-pass recovery if rollback fails
+            }
+          }
+          if (!isRetryableReplaceError(swapErr)) {
+            throw swapErr;
+          }
+        }
+      }
+      if (attempt < maxRetries) {
+        sleepSyncMs(retryDelayMs * (attempt + 1));
+      }
+    }
+  }
+
+  throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
+}
+
 export function sweepStaleCompanionTempFiles(
   home?: string,
   maxAgeMs = 60 * 60 * 1000,
@@ -345,8 +434,10 @@ export function sweepStaleCompanionTempFiles(
   let removed = 0;
   try {
     for (const entry of fs.readdirSync(dir)) {
-      if (!entry.startsWith(".") || !entry.toLowerCase().endsWith(".tmp"))
-        continue;
+      const lower = entry.toLowerCase();
+      const isStaleTmp = entry.startsWith(".") && lower.endsWith(".tmp");
+      const isStaleOld = lower.endsWith(".old");
+      if (!isStaleTmp && !isStaleOld) continue;
       const full = path.join(dir, entry);
       try {
         const st = fs.statSync(full);
@@ -767,7 +858,7 @@ function extractCompanionZip(
             preserveExec ? { mode: 0o755 } : undefined
           );
           if (preserveExec) applyExecutablePerms(tmpRoot, plat);
-          fs.renameSync(tmpRoot, destRoot);
+          replaceFileAtomicWithRetry(tmpRoot, destRoot);
           if (preserveExec) applyExecutablePerms(destRoot, plat);
           extractedRootDepth.set(rootFileMatch, rootDepth);
         } finally {
@@ -788,7 +879,7 @@ function extractCompanionZip(
             preserveExec ? { mode: 0o755 } : undefined
           );
           if (preserveExec) applyExecutablePerms(tmpBundle, plat);
-          fs.renameSync(tmpBundle, destBundle);
+          replaceFileAtomicWithRetry(tmpBundle, destBundle);
           if (preserveExec) applyExecutablePerms(destBundle, plat);
         } finally {
           unlinkQuiet(tmpBundle);
@@ -801,7 +892,7 @@ function extractCompanionZip(
         `Executable '${targetExeName}' not found inside ZIP archive`
       );
     }
-    fs.renameSync(stagedExeTmp, destExePath);
+    replaceFileAtomicWithRetry(stagedExeTmp, destExePath);
     stagedExeTmp = null;
     applyExecutablePerms(destExePath, plat);
     return destExePath;
@@ -895,7 +986,7 @@ async function extractCompanionTarGz(
               activePreserveExec ? { mode: 0o755 } : undefined
             );
             if (activePreserveExec) applyExecutablePerms(activeTmpPath, plat);
-            fs.renameSync(activeTmpPath, activeTargetPath);
+            replaceFileAtomicWithRetry(activeTmpPath, activeTargetPath);
             if (activePreserveExec)
               applyExecutablePerms(activeTargetPath, plat);
           } finally {
@@ -1051,7 +1142,7 @@ async function extractCompanionTarGz(
         `Executable '${targetExeName}' not found inside tar.gz archive`
       );
     }
-    fs.renameSync(stagedExeTmp, destExePath);
+    replaceFileAtomicWithRetry(stagedExeTmp, destExePath);
     stagedExeTmp = null;
     ensureExecutableMode(destExePath, plat);
     return destExePath;
@@ -1126,6 +1217,52 @@ export interface EnsureCompanionBinaryOptions {
   onDiagnostic?: (message: string) => void;
 }
 
+function platformBundleRootCandidates(
+  bundleRootFiles: readonly string[],
+  plat: NodeJS.Platform
+): string[] {
+  if (!bundleRootFiles.length) return [];
+  const ext = plat === "win32" ? ".dll" : plat === "darwin" ? ".dylib" : ".so";
+  const matched = bundleRootFiles.filter((f) => f.toLowerCase().endsWith(ext));
+  return matched.length > 0 ? matched : [...bundleRootFiles];
+}
+
+function hasRequiredBundleAssets(
+  binDir: string,
+  spec: CompanionBinarySpec,
+  plat: NodeJS.Platform
+): boolean {
+  for (const sub of spec.bundleSubdirs ?? []) {
+    const dir = path.join(binDir, sub);
+    try {
+      if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) {
+        return false;
+      }
+      if (fs.readdirSync(dir).length === 0) {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+  const rootCandidates = platformBundleRootCandidates(
+    spec.bundleRootFiles ?? [],
+    plat
+  );
+  if (rootCandidates.length > 0) {
+    const ok = rootCandidates.some((name) => {
+      const full = path.join(binDir, name);
+      try {
+        return fs.existsSync(full) && fs.statSync(full).size > 0;
+      } catch {
+        return false;
+      }
+    });
+    if (!ok) return false;
+  }
+  return true;
+}
+
 /**
  * Ensure a pinned companion Rust binary is installed in `~/.paperforge/bin/`
  * right next to `paperforge-daemon`, verified via SHA-256 against the official
@@ -1144,6 +1281,15 @@ export async function ensureCompanionBinary(
     return null;
   }
   _lastCompanionErrors.delete(name);
+  const recordDiagnostic = (msg: string) => {
+    _lastCompanionErrors.set(name, msg);
+    try {
+      opts.onDiagnostic?.(msg);
+    } catch {
+      // Isolate callback errors
+    }
+    log("warn", `companion-bins: ${msg}`);
+  };
 
   if (process.env.PAPERFORGE_DISABLE_COMPANION_DOWNLOAD === "1") {
     return locateCompanionBinary(name, {
@@ -1190,13 +1336,15 @@ export async function ensureCompanionBinary(
       !installedSha ||
       installedSha !== meta.sha256.toLowerCase())
   );
+  const bundleAssetsIntact = hasRequiredBundleAssets(binDir, spec, plat);
 
-  // Zero-network fast path when tag + SHA-256 match and remote check TTL is fresh.
+  // Zero-network fast path when tag + SHA-256 + bundle assets match and TTL is fresh.
   if (
     !opts.forceCheck &&
     (!opts.fetchBuffer || opts.useRemoteTtl === true) &&
     existingPath &&
     !existingCorrupted &&
+    bundleAssetsIntact &&
     meta &&
     meta.tag === wantTag &&
     installedSha &&
@@ -1211,9 +1359,7 @@ export async function ensureCompanionBinary(
     const diag =
       diagnoseCompanionBinaryTarget(name, plat, arch, wantTag) ??
       `Unsupported architecture (${plat}-${arch}) for ${name}`;
-    _lastCompanionErrors.set(name, diag);
-    opts.onDiagnostic?.(diag);
-    log("warn", `companion-bins: ${diag}`);
+    recordDiagnostic(diag);
     return existingCorrupted ? null : existingPath;
   }
 
@@ -1241,17 +1387,13 @@ export async function ensureCompanionBinary(
       assetName
     );
     if (!expectedSha) {
-      log(
-        "warn",
-        `companion-bins: ${assetName} missing from ${spec.repo} ${wantTag} ${checksumFile}`
+      recordDiagnostic(
+        `${assetName} missing from ${spec.repo} ${wantTag} ${checksumFile}`
       );
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    log(
-      "warn",
-      `companion-bins: checksum fetch failed for ${name} (${wantTag}): ${msg}`
-    );
+    recordDiagnostic(`checksum fetch failed for ${name} (${wantTag}): ${msg}`);
     expectedSha = null;
   }
 
@@ -1259,14 +1401,19 @@ export async function ensureCompanionBinary(
     return existingCorrupted ? null : existingPath;
   }
 
-  // Content-addressed short-circuit: skip download when live bytes match the
-  // official published SHA-256 (or matching recorded archiveSha256 for archives).
+  // Content-addressed short-circuit: skip download when live bytes and bundle
+  // sibling assets match the official published SHA-256.
   const matchedExisting = archiveKind
     ? meta?.archiveSha256 === expectedSha &&
       installedSha &&
       installedSha === meta.sha256
     : installedSha && installedSha === expectedSha;
-  if (existingPath && matchedExisting && meta?.tag === wantTag) {
+  if (
+    existingPath &&
+    matchedExisting &&
+    bundleAssetsIntact &&
+    meta?.tag === wantTag
+  ) {
     try {
       writeMetaAtomic(metaFile, {
         tag: wantTag,
@@ -1300,10 +1447,7 @@ export async function ensureCompanionBinary(
         } else if (opts.fetchBuffer) {
           const archBuf = await opts.fetchBuffer(url);
           if (archBuf.length === 0) {
-            log(
-              "warn",
-              `companion-bins: empty archive for ${name} from ${base}`
-            );
+            recordDiagnostic(`empty archive for ${name} from ${base}`);
             continue;
           }
           if (archBuf.length > spec.maxBinaryBytes) {
@@ -1317,9 +1461,8 @@ export async function ensureCompanionBinary(
             .digest("hex")
             .toLowerCase();
           if (actualArchiveSha !== expectedSha) {
-            log(
-              "warn",
-              `companion-bins: SHA-256 mismatch for ${name} from ${base} (expected ${expectedSha.slice(0, 12)}, got ${actualArchiveSha.slice(0, 12)})`
+            recordDiagnostic(
+              `SHA-256 mismatch for ${name} from ${base} (expected ${expectedSha.slice(0, 12)}, got ${actualArchiveSha.slice(0, 12)})`
             );
             continue;
           }
@@ -1332,9 +1475,8 @@ export async function ensureCompanionBinary(
           );
         }
         if (actualArchiveSha !== expectedSha) {
-          log(
-            "warn",
-            `companion-bins: SHA-256 mismatch for ${name} from ${base} (expected ${expectedSha.slice(0, 12)}, got ${actualArchiveSha.slice(0, 12)})`
+          recordDiagnostic(
+            `SHA-256 mismatch for ${name} from ${base} (expected ${expectedSha.slice(0, 12)}, got ${actualArchiveSha.slice(0, 12)})`
           );
           continue;
         }
@@ -1383,6 +1525,7 @@ export async function ensureCompanionBinary(
             );
           }
         }
+        _lastCompanionErrors.delete(name);
         return destPath;
       }
 
@@ -1392,7 +1535,7 @@ export async function ensureCompanionBinary(
         ((u: string) => httpsGetBuffer(u, 5, 30000, spec.maxBinaryBytes));
       const binBuf = await binaryFetcher(url);
       if (binBuf.length === 0) {
-        log("warn", `companion-bins: empty payload for ${name} from ${base}`);
+        recordDiagnostic(`empty payload for ${name} from ${base}`);
         continue;
       }
       const actualSha = crypto
@@ -1401,9 +1544,8 @@ export async function ensureCompanionBinary(
         .digest("hex")
         .toLowerCase();
       if (actualSha !== expectedSha) {
-        log(
-          "warn",
-          `companion-bins: SHA-256 mismatch for ${name} from ${base} (expected ${expectedSha.slice(0, 12)}, got ${actualSha.slice(0, 12)})`
+        recordDiagnostic(
+          `SHA-256 mismatch for ${name} from ${base} (expected ${expectedSha.slice(0, 12)}, got ${actualSha.slice(0, 12)})`
         );
         continue;
       }
@@ -1411,7 +1553,7 @@ export async function ensureCompanionBinary(
       tmpPath = `${destPath}.${process.pid}.${Date.now()}.tmp`;
       fs.writeFileSync(tmpPath, binBuf, { mode: 0o755 });
       ensureExecutableMode(tmpPath, plat);
-      fs.renameSync(tmpPath, destPath);
+      replaceFileAtomicWithRetry(tmpPath, destPath);
       tmpPath = null;
       ensureExecutableMode(destPath, plat);
 
@@ -1430,13 +1572,11 @@ export async function ensureCompanionBinary(
         );
       }
 
+      _lastCompanionErrors.delete(name);
       return destPath;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      log(
-        "warn",
-        `companion-bins: download failed for ${name} from ${base}: ${msg}`
-      );
+      recordDiagnostic(`download failed for ${name} from ${base}: ${msg}`);
     } finally {
       unlinkQuiet(tmpPath);
     }
@@ -1527,4 +1667,547 @@ export async function ensureAllCompanionBinaries(
     }
   }
   return results;
+}
+
+// ── Zero-Python Release Skills Bundle Consumer (GAP-PROTO-01) ───────────────
+
+const MAX_SKILLS_ARCHIVE_BYTES = 16 * 1024 * 1024;
+const MAX_SKILLS_EXTRACTED_TOTAL_BYTES = 32 * 1024 * 1024;
+const MAX_SKILLS_ENTRY_BYTES = 8 * 1024 * 1024;
+
+export interface SkillsBundleMeta {
+  tag: string;
+  sha256: string;
+  extractedDir: string;
+  fileCount: number;
+  checkedAt: number;
+}
+
+export interface EnsureSkillsBundleOptions {
+  home?: string;
+  platform?: NodeJS.Platform;
+  force?: boolean;
+  proxyUrl?: string;
+  fetchBuffer?: (url: string) => Promise<Buffer>;
+  fetchChecksumBuffer?: (url: string) => Promise<Buffer>;
+  downloadToFile?: (
+    url: string,
+    destFile: string,
+    maxBytes: number
+  ) => Promise<string>;
+  logger?: CompanionLogger;
+}
+
+export interface EnsureSkillsBundleResult {
+  ok: boolean;
+  dir: string | null;
+  downloaded: boolean;
+  tag: string;
+  fileCount?: number;
+  errorCode?:
+    | "SKILL_BUNDLE_NOT_DOWNLOADED"
+    | "CHECKSUM_FAILED"
+    | "EXTRACT_FAILED"
+    | "INVALID_VERSION";
+  error?: string;
+}
+
+/** Daemon-adjacent directory scanned by `mcp.rs::resolve_packaged_skill_source_dir`. */
+export function skillsBundleDir(
+  home?: string,
+  platform: NodeJS.Platform = process.platform
+): string {
+  return path.join(companionBinDir(home, platform), "skills", "paperforge");
+}
+
+function skillsBundleMetaFile(
+  home?: string,
+  platform: NodeJS.Platform = process.platform
+): string {
+  return path.join(
+    companionBinDir(home, platform),
+    "skills",
+    ".skills-bundle-meta.json"
+  );
+}
+
+function normalizeSkillsTag(version: string): string {
+  return String(version || "")
+    .trim()
+    .replace(/^[vV]/, "");
+}
+
+function readSkillsBundleMeta(
+  home?: string,
+  platform: NodeJS.Platform = process.platform
+): SkillsBundleMeta | null {
+  try {
+    const raw = fs.readFileSync(skillsBundleMetaFile(home, platform), "utf-8");
+    const parsed = JSON.parse(raw) as Partial<SkillsBundleMeta>;
+    if (
+      typeof parsed?.tag === "string" &&
+      typeof parsed?.sha256 === "string" &&
+      typeof parsed?.extractedDir === "string"
+    ) {
+      return {
+        tag: normalizeSkillsTag(parsed.tag),
+        sha256: parsed.sha256.toLowerCase(),
+        extractedDir: parsed.extractedDir,
+        fileCount: typeof parsed.fileCount === "number" ? parsed.fileCount : 0,
+        checkedAt: typeof parsed.checkedAt === "number" ? parsed.checkedAt : 0,
+      };
+    }
+  } catch {
+    // Missing or unreadable metadata
+  }
+  return null;
+}
+
+function writeSkillsMetaAtomic(metaFile: string, meta: SkillsBundleMeta): void {
+  fs.mkdirSync(path.dirname(metaFile), { recursive: true });
+  const tmp = `${metaFile}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(meta, null, 2), "utf-8");
+    replaceFileAtomicWithRetry(tmp, metaFile);
+  } finally {
+    unlinkQuiet(tmp);
+  }
+}
+
+function removeDirQuiet(dirPath: string | null | undefined): void {
+  if (!dirPath) return;
+  try {
+    fs.rmSync(dirPath, { recursive: true, force: true });
+  } catch {
+    // Best-effort cleanup
+  }
+}
+
+/**
+ * Pure Node.js streaming extractor for `paperforge-skills-<tag>.tar.gz`.
+ * Validates every entry against path traversal, skips symlinks and Python
+ * bytecode caches, enforces strict byte limits, and verifies `SKILL.md` exists.
+ */
+async function extractSkillsBundleTarGz(
+  archivePath: string,
+  stageDir: string,
+  plat: NodeJS.Platform
+): Promise<number> {
+  fs.mkdirSync(stageDir, { recursive: true });
+  let totalExtracted = 0;
+  let fileCount = 0;
+
+  await new Promise<void>((resolve, reject) => {
+    const rs = fs.createReadStream(archivePath);
+    const gunzip = zlib.createGunzip();
+    let buf: Buffer = Buffer.alloc(0);
+    let state: "header" | "body" | "skip" | "done" = "header";
+    let entryRemaining = 0;
+    let entryPad = 0;
+    let activeType: "file" | "longname" | null = null;
+    let activeChunks: Buffer[] = [];
+    let activeTargetPath = "";
+    let activeExec = false;
+    let pendingLongName: string | null = null;
+    let failed = false;
+
+    const fail = (err: unknown) => {
+      if (failed) return;
+      failed = true;
+      rs.destroy();
+      gunzip.destroy();
+      reject(err instanceof Error ? err : new Error(String(err)));
+    };
+
+    const finishEntry = () => {
+      if (activeType === "longname") {
+        pendingLongName = Buffer.concat(activeChunks)
+          .toString("utf-8")
+          .replace(/\0+$/, "");
+      } else if (activeType === "file" && activeTargetPath) {
+        fs.mkdirSync(path.dirname(activeTargetPath), { recursive: true });
+        fs.writeFileSync(
+          activeTargetPath,
+          Buffer.concat(activeChunks),
+          activeExec ? { mode: 0o755 } : undefined
+        );
+        if (activeExec) applyExecutablePerms(activeTargetPath, plat);
+        fileCount += 1;
+      }
+      activeType = null;
+      activeChunks = [];
+      activeTargetPath = "";
+      activeExec = false;
+    };
+
+    const processBuffer = () => {
+      while (!failed && state !== "done") {
+        if (state === "header") {
+          if (buf.length < 512) return;
+          const hdr = buf.subarray(0, 512);
+          buf = buf.subarray(512);
+          if (hdr.every((b) => b === 0)) {
+            state = "done";
+            return;
+          }
+          const namePart = readTarString(hdr, 0, 100);
+          const prefix = readTarString(hdr, 345, 155);
+          const mode = readTarOctal(hdr, 100, 8);
+          const size = readTarOctal(hdr, 124, 12);
+          const typeFlag = String.fromCharCode(hdr[156] || 48);
+          const fullRaw =
+            pendingLongName ?? (prefix ? `${prefix}/${namePart}` : namePart);
+          pendingLongName = null;
+          entryRemaining = size;
+          entryPad = (512 - (size % 512)) % 512;
+
+          if (typeFlag === "L") {
+            activeType = "longname";
+            activeChunks = [];
+            state = size > 0 ? "body" : "skip";
+          } else if (typeFlag === "0" || typeFlag === "\0") {
+            const clean = sanitizeArchiveEntryPath(fullRaw);
+            const parts = clean ? clean.split("/") : [];
+            const relParts =
+              parts.length > 1 && parts[0].toLowerCase() === "paperforge"
+                ? parts.slice(1)
+                : parts;
+            const skip =
+              relParts.length === 0 ||
+              relParts.some((p) => p === "__pycache__" || p === "..") ||
+              relParts[relParts.length - 1].endsWith(".pyc") ||
+              relParts[relParts.length - 1].endsWith(".pyo");
+            if (skip) {
+              activeType = null;
+              state = size > 0 ? "skip" : "header";
+            } else {
+              if (size > MAX_SKILLS_ENTRY_BYTES) {
+                fail(new Error(`Skill entry ${clean} exceeds size cap`));
+                return;
+              }
+              if (totalExtracted + size > MAX_SKILLS_EXTRACTED_TOTAL_BYTES) {
+                fail(new Error("Skills bundle extraction exceeds size cap"));
+                return;
+              }
+              const dest = path.join(stageDir, ...relParts);
+              const resolvedStage = path.resolve(stageDir);
+              const resolvedDest = path.resolve(dest);
+              if (!resolvedDest.startsWith(resolvedStage + path.sep)) {
+                fail(new Error(`Blocked path traversal entry: ${clean}`));
+                return;
+              }
+              totalExtracted += size;
+              activeType = "file";
+              activeTargetPath = dest;
+              activeChunks = [];
+              activeExec = plat !== "win32" && (mode & 0o111) !== 0;
+              state = size > 0 ? "body" : "skip";
+              if (size === 0) finishEntry();
+            }
+          } else {
+            activeType = null;
+            state = size > 0 ? "skip" : "header";
+          }
+        } else if (state === "body") {
+          if (buf.length === 0) return;
+          const take = Math.min(buf.length, entryRemaining);
+          activeChunks.push(Buffer.from(buf.subarray(0, take)));
+          buf = buf.subarray(take);
+          entryRemaining -= take;
+          if (entryRemaining === 0) {
+            finishEntry();
+            entryRemaining = entryPad;
+            entryPad = 0;
+            state = entryRemaining > 0 ? "skip" : "header";
+          }
+        } else if (state === "skip") {
+          if (entryRemaining === 0) {
+            state = "header";
+            continue;
+          }
+          if (buf.length === 0) return;
+          const take = Math.min(buf.length, entryRemaining + entryPad);
+          buf = buf.subarray(take);
+          if (take <= entryRemaining) {
+            entryRemaining -= take;
+          } else {
+            entryPad -= take - entryRemaining;
+            entryRemaining = 0;
+          }
+          if (entryRemaining === 0 && entryPad === 0) {
+            state = "header";
+          }
+        }
+      }
+    };
+
+    rs.on("error", fail);
+    gunzip.on("error", fail);
+    gunzip.on("data", (chunk: Buffer) => {
+      buf = buf.length === 0 ? chunk : Buffer.concat([buf, chunk]);
+      try {
+        processBuffer();
+      } catch (err) {
+        fail(err);
+      }
+    });
+    gunzip.on("end", () => {
+      if (!failed) resolve();
+    });
+    rs.pipe(gunzip);
+  });
+
+  if (fileCount === 0 || !fs.existsSync(path.join(stageDir, "SKILL.md"))) {
+    throw new Error("Skills bundle archive missing paperforge/SKILL.md");
+  }
+  return fileCount;
+}
+
+/**
+ * Download, SHA-256 verify (PF-SEC-001: official `github.com` checksums only),
+ * and atomically extract `paperforge-skills-<tag>.tar.gz` into
+ * `<daemon_dir>/skills/paperforge` so `paperforge-daemon`'s `skill sync-hub`
+ * works on Zero-Python machines without a repo checkout.
+ * Never throws.
+ */
+export async function ensureSkillsBundleDownloaded(
+  version: string,
+  opts: EnsureSkillsBundleOptions = {}
+): Promise<EnsureSkillsBundleResult> {
+  const log = opts.logger ?? defaultLogger;
+  const plat = opts.platform ?? process.platform;
+  const home = opts.home;
+  const tag = normalizeSkillsTag(version);
+  if (!tag) {
+    return {
+      ok: false,
+      dir: null,
+      downloaded: false,
+      tag: "",
+      errorCode: "INVALID_VERSION",
+      error: "Missing release version tag for skills bundle download",
+    };
+  }
+
+  const targetDir = skillsBundleDir(home, plat);
+  const metaFile = skillsBundleMetaFile(home, plat);
+  const skillsParent = path.dirname(targetDir);
+  const skillMdPath = path.join(targetDir, "SKILL.md");
+  const meta = readSkillsBundleMeta(home, plat);
+
+  if (!opts.force && fs.existsSync(skillMdPath) && meta && meta.tag === tag) {
+    return {
+      ok: true,
+      dir: targetDir,
+      downloaded: false,
+      tag,
+      fileCount: meta.fileCount,
+    };
+  }
+
+  if (process.env.PAPERFORGE_DISABLE_COMPANION_DOWNLOAD === "1") {
+    return fs.existsSync(skillMdPath)
+      ? { ok: true, dir: targetDir, downloaded: false, tag }
+      : {
+          ok: false,
+          dir: null,
+          downloaded: false,
+          tag,
+          errorCode: "SKILL_BUNDLE_NOT_DOWNLOADED",
+          error: "Skills bundle download disabled and bundle is missing",
+        };
+  }
+
+  const assetName = `paperforge-skills-${tag}.tar.gz`;
+  const baseRelease = `https://github.com/${PAPERFORGE_GITHUB_REPO}/releases/download/${tag}`;
+  const cnMirrors = [
+    `https://ghfast.top/${baseRelease}`,
+    `https://gh-proxy.com/${baseRelease}`,
+  ];
+  const bases = preferCnGithubMirrors()
+    ? [...cnMirrors, baseRelease]
+    : [baseRelease, ...cnMirrors];
+  const httpEnv = envWithProxyOverride(process.env, opts.proxyUrl);
+
+  const checksumFetcher =
+    opts.fetchChecksumBuffer ??
+    opts.fetchBuffer ??
+    ((u: string) => httpsGetBuffer(u, 5, 10000, MAX_CHECKSUMS_BYTES, httpEnv));
+
+  let expectedSha: string | null = null;
+  let lastError = `Failed to fetch ${assetName}`;
+  try {
+    const checksumBuf = await checksumFetcher(`${baseRelease}/checksums.txt`);
+    expectedSha = parseChecksumForAsset(
+      checksumBuf.toString("utf-8"),
+      assetName
+    );
+    if (!expectedSha) {
+      lastError = `${assetName} missing from ${tag} checksums.txt`;
+      log("warn", `companion-bins: ${lastError}`);
+      return {
+        ok: false,
+        dir: null,
+        downloaded: false,
+        tag,
+        errorCode: "CHECKSUM_FAILED",
+        error: lastError,
+      };
+    }
+  } catch (err) {
+    lastError = err instanceof Error ? err.message : String(err);
+    log(
+      "warn",
+      `companion-bins: skills checksum fetch failed for ${tag}: ${lastError}`
+    );
+    return {
+      ok: false,
+      dir: null,
+      downloaded: false,
+      tag,
+      errorCode: "SKILL_BUNDLE_NOT_DOWNLOADED",
+      error: lastError,
+    };
+  }
+
+  for (const base of bases) {
+    let tmpArchive: string | null = null;
+    let stageDir: string | null = null;
+    let backupDir: string | null = null;
+    try {
+      fs.mkdirSync(skillsParent, { recursive: true });
+      const url = `${base}/${assetName}`;
+      tmpArchive = path.join(
+        skillsParent,
+        `.paperforge-skills-${process.pid}-${Date.now()}.tar.gz.tmp`
+      );
+      let actualSha: string;
+      if (opts.downloadToFile) {
+        actualSha = (
+          await opts.downloadToFile(url, tmpArchive, MAX_SKILLS_ARCHIVE_BYTES)
+        ).toLowerCase();
+      } else if (opts.fetchBuffer) {
+        const buf = await opts.fetchBuffer(url);
+        if (buf.length === 0) {
+          lastError = `Empty skills archive from ${base}`;
+          continue;
+        }
+        if (buf.length > MAX_SKILLS_ARCHIVE_BYTES) {
+          throw new Error(
+            `Skills archive size ${buf.length} exceeds cap ${MAX_SKILLS_ARCHIVE_BYTES}`
+          );
+        }
+        actualSha = crypto
+          .createHash("sha256")
+          .update(buf)
+          .digest("hex")
+          .toLowerCase();
+        if (actualSha !== expectedSha) {
+          lastError = `SHA-256 mismatch for ${assetName} from ${base} (expected ${expectedSha.slice(0, 12)}, got ${actualSha.slice(0, 12)})`;
+          log("warn", `companion-bins: ${lastError}`);
+          continue;
+        }
+        fs.writeFileSync(tmpArchive, buf, { mode: 0o600 });
+      } else {
+        actualSha = await httpsDownloadToFile(
+          url,
+          tmpArchive,
+          MAX_SKILLS_ARCHIVE_BYTES,
+          5,
+          60_000,
+          httpEnv
+        );
+      }
+
+      if (actualSha !== expectedSha) {
+        lastError = `SHA-256 mismatch for ${assetName} from ${base} (expected ${expectedSha.slice(0, 12)}, got ${actualSha.slice(0, 12)})`;
+        log("warn", `companion-bins: ${lastError}`);
+        continue;
+      }
+
+      stageDir = path.join(
+        skillsParent,
+        `.paperforge-stage-${process.pid}-${Date.now()}`
+      );
+      const fileCount = await extractSkillsBundleTarGz(
+        tmpArchive,
+        stageDir,
+        plat
+      );
+      unlinkQuiet(tmpArchive);
+      tmpArchive = null;
+
+      if (fs.existsSync(targetDir)) {
+        backupDir = path.join(
+          skillsParent,
+          `.paperforge-old-${process.pid}-${Date.now()}`
+        );
+        fs.renameSync(targetDir, backupDir);
+      }
+      try {
+        fs.renameSync(stageDir, targetDir);
+        stageDir = null;
+      } catch (swapErr) {
+        if (
+          backupDir &&
+          fs.existsSync(backupDir) &&
+          !fs.existsSync(targetDir)
+        ) {
+          try {
+            fs.renameSync(backupDir, targetDir);
+          } catch {
+            // Preserve backupDir if rollback fails
+          }
+        }
+        throw swapErr;
+      }
+      removeDirQuiet(backupDir);
+      backupDir = null;
+
+      try {
+        writeSkillsMetaAtomic(metaFile, {
+          tag,
+          sha256: actualSha,
+          extractedDir: targetDir,
+          fileCount,
+          checkedAt: Date.now(),
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        log("warn", `companion-bins: failed to write skills meta: ${msg}`);
+      }
+
+      return {
+        ok: true,
+        dir: targetDir,
+        downloaded: true,
+        tag,
+        fileCount,
+      };
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : String(err);
+      log(
+        "warn",
+        `companion-bins: skills bundle failed from ${base}: ${lastError}`
+      );
+    } finally {
+      unlinkQuiet(tmpArchive);
+      removeDirQuiet(stageDir);
+    }
+  }
+
+  return {
+    ok: false,
+    dir: fs.existsSync(skillMdPath) ? targetDir : null,
+    downloaded: false,
+    tag,
+    errorCode: /checksum|sha-256/i.test(lastError)
+      ? "CHECKSUM_FAILED"
+      : /extract|missing paperforge\/SKILL\.md|traversal|size cap/i.test(
+            lastError
+          )
+        ? "EXTRACT_FAILED"
+        : "SKILL_BUNDLE_NOT_DOWNLOADED",
+    error: lastError,
+  };
 }

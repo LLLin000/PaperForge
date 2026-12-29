@@ -122,7 +122,7 @@ export function formatProviderConnectionError(
   }
   if (lower.includes("no_python") || lower.includes("python")) {
     return isZh
-      ? "请先点击第 1 步「一键启用引擎」，完成后再测通"
+      ? "请先点击第 1 步「启用计算引擎」，完成后再测通"
       : "Enable the Compute Engine in Step 1 first, then test connection.";
   }
   const compact = String(rawErr || "")
@@ -386,6 +386,17 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   private _setupExpressAiTab: "ocr" | "embed" | "easyscholar" = "ocr";
   private _expressCustomMode = false;
   private _expressFetchedModels: string[] = [];
+  private _expressAiDraftKeys: {
+    ocr: string;
+    embed: string;
+    easyscholar: string;
+  } = {
+    ocr: "",
+    embed: "",
+    easyscholar: "",
+  };
+  private _showPostSetupLanding = false;
+  private _v21CleanupFns: Array<() => void> = [];
   private _detectedFolderCollisionMsg: string | null = null;
   private _nativeEngineDownloading = false;
   private _setupPhase:
@@ -916,6 +927,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       ? containerEl.scrollTop || containerEl.parentElement?.scrollTop || 0
       : 0;
     this._lastRenderedTab = this.activeTab;
+    this._runV21Cleanups();
     containerEl.empty();
     containerEl.classList?.add("pf-settings-shell", "pf-settings-scope");
     if (!this.plugin?.settings) {
@@ -930,7 +942,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       brand.createSpan({ cls: "pf-set-brand-name", text: "PaperForge" });
       brand.createSpan({
         cls: "pf-set-brand-ver",
-        text: `v${this.plugin?.manifest?.version ?? "2.1.13"}`,
+        text: `v${this.plugin?.manifest?.version ?? "2.1.14"}`,
       });
       containerEl.createEl("p", {
         cls: "pf-set-note",
@@ -943,6 +955,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       if (this._initialDisplay) {
         this._restoreNavMemory();
         this._initialDisplay = false;
+        this._hydrateAllCredentialFlags();
       }
       this._initCapabilityState();
     } catch {
@@ -964,7 +977,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         this._configMigrationRequired ||
         this._pluginNeedsConfigMigration());
     if (
-      this.plugin.settings._setup_complete === false &&
+      (this.plugin.settings._setup_complete === false ||
+        this._setupJourneyExplicitlyOpened) &&
       !this._setupJourneyDismissedForSession &&
       !legacyVaultBypass
     ) {
@@ -1011,7 +1025,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     );
     const v21Host: V21SettingsHost = {
       isZh,
-      version: this.plugin.manifest?.version ?? "2.1.13",
+      version: this.plugin.manifest?.version ?? "2.1.14",
       settings: this.plugin.settings,
       getClient: () => {
         try {
@@ -1101,6 +1115,10 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         this._runManualSync();
       },
       authSetSecret: (kind, value) => this._authSetSecret(kind, value),
+      authDeleteSecret: (kind) => this._authDeleteSecret(kind),
+      registerCleanup: (fn) => {
+        this._v21CleanupFns.push(fn);
+      },
       renderOverviewBody: (el) => this._renderOverviewTab(el),
       renderAppearanceBody: (el) => this._renderAppearanceTab(el),
       renderStorageBody: (el) => this._renderStorageTab(el, true),
@@ -1760,8 +1778,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     this._setupCompleteBeforeJourney =
       this.plugin.settings._setup_complete !== false;
     this._setupOpenStep = null;
-    this.plugin.settings._setup_complete = false;
-    void this.plugin.saveSettings().then(() => this.display());
+    this.display();
   }
 
   /** One bounded line naming the real install failure (never the whole log). */
@@ -1944,7 +1961,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       this._setupOperation = "failed";
       this._setupPhase = "idle";
       this._setupOpenStep = "scope";
-      const isZhScope = t("nav_close") === "关闭";
+      const isZhScope = getActiveLang(this.app) === "zh";
       this._setupFeedback = !setupScopeEval.collectionsKnown
         ? isZhScope
           ? "尚未确认 Zotero 文件夹列表（检测中或检测失败），已保留你之前的选择，不会扩大到全库。请重新检测文件夹，或等检测完成后勾选要同步的文件夹（或「导入整个 Zotero 文库」）。"
@@ -2281,12 +2298,12 @@ export class PaperForgeSettingTab extends PluginSettingTab {
 
         this._setupOperation = "running";
         this._setupFeedback =
-          t("nav_close") === "关闭"
+          getActiveLang(this.app) === "zh"
             ? "同步完成，正在确认文献库状态…"
             : "Sync finished — verifying library readiness…";
         this._scheduleDisplay();
         const probeEnv = await this._waitForVerifiedLibraryProbe();
-        const isZhReady = t("nav_close") === "关闭";
+        const isZhReady = getActiveLang(this.app) === "zh";
         const rawPaperCount = probeEnv?.details?.["paper_count"];
         const paperCount =
           typeof rawPaperCount === "number" ? rawPaperCount : null;
@@ -2333,6 +2350,9 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         } else if (opts?.stayInPlace) {
           this.activeTab = "module-detail";
           this._selectedDetailModule = "library";
+        } else if (opts?.autoCompleteOnSuccess) {
+          this._showPostSetupLanding = true;
+          this.activeTab = "overview";
         }
         await pluginCtl.refreshBaseSnapshot?.([]).catch(() => undefined);
         pluginCtl._emitStateChanged?.();
@@ -2361,12 +2381,82 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     })();
   }
 
+  /** Post-sync landing card surfaced after Express Setup finishes (works in production builds). */
+  private _renderPostSetupDataCard(containerEl: HTMLElement): void {
+    const facts = this._libraryLandingFacts();
+    const dataCard = containerEl.createDiv({
+      cls: "pf-setup-first-index-card",
+      attr: { "data-pf-testid": "setup-data-card" },
+    });
+    dataCard.createEl("div", {
+      cls: "pf-setup-first-index-title",
+      text: t("setup_data_title"),
+    });
+    const countsText =
+      facts.imported !== null &&
+      facts.pdfReadable !== null &&
+      facts.pdfMissing !== null
+        ? t("setup_data_counts")
+            .replace("{imported}", String(facts.imported))
+            .replace("{pdf}", String(facts.pdfReadable))
+            .replace("{missing}", String(facts.pdfMissing))
+        : facts.imported !== null
+          ? t("setup_data_counts_partial").replace(
+              "{imported}",
+              String(facts.imported)
+            )
+          : null;
+    dataCard.createEl("p", {
+      cls: "pf-setup-first-index-desc",
+      text: countsText
+        ? `${countsText} ${t("setup_data_body")}`
+        : t("setup_data_body"),
+    });
+    const actions = dataCard.createDiv({ cls: "pf-setup-nav" });
+    renderActionButton(actions, {
+      label: t("dt_btn_open_library"),
+      onClick: () => {
+        const host = this.plugin as unknown as {
+          openLiteratureBase?: () => Promise<void>;
+        };
+        void host.openLiteratureBase?.();
+      },
+    });
+    if (facts.firstPdfKey) {
+      renderActionButton(actions, {
+        label: t("setup_data_open_first_pdf"),
+        variant: "secondary",
+        onClick: () => {
+          const host = this.plugin as unknown as {
+            openPaperSplitReading?: (key: string) => Promise<void>;
+          };
+          void host.openPaperSplitReading?.(facts.firstPdfKey as string);
+        },
+      });
+    }
+    const dismissBtn = actions.createEl("button", {
+      cls: "pf-btn pf-btn-ghost",
+      text: t("base_missing_pdf_dismiss"),
+      attr: {
+        type: "button",
+        "data-pf-testid": "setup-data-card-dismiss",
+      },
+    });
+    dismissBtn.addEventListener("click", () => {
+      this._showPostSetupLanding = false;
+      dataCard.remove();
+    });
+  }
+
   /** Render the serene Overview tab (Decision-Tree Hero + 1-line module directory). */
   _renderOverviewTab(containerEl: HTMLElement) {
     const vaultPath = this._getVaultBasePath();
     if (!this.plugin.settings.vault_path) {
       this.plugin.settings.vault_path = vaultPath;
       this._debouncedSave();
+    }
+    if (this._showPostSetupLanding) {
+      this._renderPostSetupDataCard(containerEl);
     }
 
     // Coalesce startup checks into ONE background refresh without flashing cached cards to "Checking...".
@@ -2511,8 +2601,10 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     const host = this.plugin as unknown as {
       grantEngineDownloadConsent?: (o?: {
         triggerDownload?: boolean;
+        proxyUrl?: string;
       }) => Promise<string | null>;
     };
+    const proxyUrl = this._setupProxyUrl.trim() || undefined;
     this._nativeEngineDownloading = true;
     this._setupOperation = "running";
     this._setupPhase = "installing_engine";
@@ -2523,7 +2615,10 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       try {
         const bin =
           typeof host.grantEngineDownloadConsent === "function"
-            ? await host.grantEngineDownloadConsent({ triggerDownload: true })
+            ? await host.grantEngineDownloadConsent({
+                triggerDownload: true,
+                ...(proxyUrl ? { proxyUrl } : {}),
+              })
             : null;
         this._nativeEngineDownloading = false;
         this._setupPhase = "idle";
@@ -2904,7 +2999,11 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       void this.plugin
         .refreshUpgradePlan({ full: true })
         .then(() => {
-          if (this._isOpen && this.activeTab === "storage") {
+          if (
+            this._isOpen &&
+            (this.activeTab === "storage" ||
+              this.activeTab === "kernel_storage")
+          ) {
             renderMaint(this.plugin.getUpgradePlanCache?.() ?? null);
           }
         })
@@ -2922,7 +3021,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       reconcileClient &&
       typeof reconcileClient.reconcileVault === "function"
     ) {
-      const isZhReconcile = t("nav_close") === "关闭";
+      const isZhReconcile = getActiveLang(this.app) === "zh";
       const reconcileSection = wrap.createDiv({
         cls: "pf-upgrade-maint-section",
         attr: { "data-pf-testid": "reconcile-local-cache-section" },
@@ -2933,8 +3032,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         )
         .setDesc(
           isZhReconcile
-            ? "非破坏性同步 workspace_registry、衍生索引路径与默认视图模板，绝不修改您的笔记正文、批注或阅读记录。"
-            : "Non-destructively reconcile workspace_registry, derived index paths, and canonical Base views without modifying note bodies, annotations, or reading logs."
+            ? "非破坏性同步本地文献索引、衍生索引路径与默认视图模板，绝不修改您的笔记正文、批注或阅读记录。"
+            : "Non-destructively reconcile local library index, derived index paths, and canonical Base views without modifying note bodies, annotations, or reading logs."
         )
         .addButton((btn) =>
           btn
@@ -3761,7 +3860,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       Boolean(activeOcrTask) ||
       autoUpgrading;
 
-    const isZhOcr = t("nav_close") === "关闭";
+    const isZhOcr = getActiveLang(this.app) === "zh";
     const onCurrentCount = Number(
       env.pipeline_version_summary?.on_current ?? 0
     );
@@ -4260,7 +4359,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           ? `仅 ${incompleteCount} 篇已解析论文的本地结构产物中断未完成，点击修复仅在本地重算（零 OCR 费用，不会重新识别 PDF）。`
           : `${incompleteCount} already-parsed paper(s) have interrupted local derived artifacts. Repair recomputes locally at zero OCR cost.`,
         actionLabel: isZhOcr
-          ? "一键本地修复（零 OCR 费用）"
+          ? "本地修复（零 OCR 费用）"
           : "Repair locally (Zero OCR cost)",
         onAction: () => this._dispatchOcrAction("rebuild"),
       });
@@ -4342,7 +4441,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
             const batchBtn = rHead.createEl("button", {
               cls: "pf-btn pf-btn-ghost pf-ocr-conflict-batch",
               text: isZhOcr
-                ? `一键保留全部同名同页项 (${driftItems.length})`
+                ? `保留全部同名同页项 (${driftItems.length})`
                 : `Keep all same-file (${driftItems.length})`,
               attr: { type: "button" },
             });
@@ -5832,7 +5931,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     copyInfo.createEl("div", {
       cls: "pf-agent-copy-card-title",
       text: isZh
-        ? "一键连接你的 AI 编程助手"
+        ? "连接你的 AI 编程助手"
         : "Connect Your AI Research Assistant in 1 Click",
     });
     copyInfo.createEl("div", {
@@ -6274,7 +6373,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     this._lastRenderedMemorySig = `${env.user_state}|${env.reason?.code ?? ""}|${env.activity_state ?? ""}|${this.plugin?.settings?.vector_db_provider_type ?? ""}|${Boolean(this.plugin?.settings?.local_embedding_enabled)}`;
     const body = containerEl.createDiv({ cls: "pf-module-body" });
     const reasonCode = env.reason?.code ?? "";
-    const isZhMem = t("nav_close") === "关闭";
+    const isZhMem = getActiveLang(this.app) === "zh";
     const isLocalMem =
       Boolean(this.plugin.settings.local_embedding_enabled) &&
       (this.plugin.settings.vector_db_provider_type || "").toLowerCase() ===
@@ -7272,6 +7371,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   }
 
   private _scheduleOcrProgressRefresh(): void {
+    if (process.env.PF_INCLUDE_GALLERY === "0") return;
     const now = Date.now();
     if (now - this._lastOcrProgressRefreshAt >= 200) {
       this._lastOcrProgressRefreshAt = now;
@@ -7295,6 +7395,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   }
 
   private _isOcrBlockedByActiveOp(): string | null {
+    if (process.env.PF_INCLUDE_GALLERY === "0") return null;
     const client = this.getClient();
     const activeOp =
       typeof client?.activeOperationId === "string"
@@ -7315,6 +7416,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   }
 
   _runOcrForKeys(keys: string[], opts?: { mode?: "run" | "redo" }): void {
+    if (process.env.PF_INCLUDE_GALLERY === "0") return;
     if (keys.length === 0) return;
     const runMode = opts?.mode ?? "redo";
     const report = this.plugin?._ocrUpgradesReport;
@@ -7421,7 +7523,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     const client = this.getClient();
     const blockedOp = this._isOcrBlockedByActiveOp();
     if (blockedOp) {
-      const isZhBusy = t("nav_close") === "关闭";
+      const isZhBusy = getActiveLang(this.app) === "zh";
       if (blockedOp.startsWith("ocr.rebuild")) {
         new Notice(
           isZhBusy
@@ -8764,7 +8866,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     if (!caps?.daemon?.available) return false;
     const isZh = getActiveLang(this.app) === "zh";
     const ver =
-      caps.daemon.version || this.plugin.manifest?.version || "2.1.13";
+      caps.daemon.version || this.plugin.manifest?.version || "2.1.14";
     const now = new Date().toISOString();
     const zoteroDir = (this.plugin.settings.zotero_data_dir || "").trim();
     const snapRows = (
@@ -10108,7 +10210,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         badgeEl.setAttribute(
           "title",
           isZhRow
-            ? "文献库元数据或索引已变化，点击进入详情页一键刷新元数据索引。"
+            ? "文献库元数据或索引已变化，点击进入详情页刷新元数据索引。"
             : "Library metadata changed since last index build; click to refresh."
         );
       }
@@ -10430,7 +10532,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     });
 
     // Advanced visual & accessibility tweaks tucked inside collapsed details (zero clutter)
-    const isZhApp = t("nav_close") === "关闭";
+    const isZhApp = getActiveLang(this.app) === "zh";
     const moreDet = page.createEl("details", {
       cls: "pf-adv-inline-details pf-appearance-more",
       attr: { "data-pf-testid": "settings-appearance-more" },
@@ -11020,7 +11122,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       s.resources_dir = "PaperForge/Resources";
       s.base_dir = "PaperForge/Bases";
       this._detectedFolderCollisionMsg =
-        t("nav_close") === "关闭"
+        getActiveLang(this.app) === "zh"
           ? `检测到库内已存在原有 ${collided.join(" / ")} 文件夹：已自动为你改为存入 PaperForge/ 隔离目录，绝不会混入你的个人笔记。`
           : `Detected existing ${collided.join(" / ")} folder(s): isolated PaperForge notes inside PaperForge/ so your existing files stay untouched.`;
       void this.plugin.saveSettings();
@@ -11040,7 +11142,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     }
 
     const wrapper = containerEl.createDiv({ cls: "pf-setup-journey" });
-    const isZh = t("nav_close") === "关闭";
+    const isZh = getActiveLang(this.app) === "zh";
 
     if (
       process.env.PF_INCLUDE_GALLERY === "0" ||
@@ -11301,12 +11403,10 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     const zoteroReady =
       Boolean(this._zoteroDetectData?.found) ||
       Boolean(zoteroDir && fs.existsSync(zoteroDir));
-    const aiConfiguredCount =
+    const getAiConfiguredCount = () =>
       (settings._paddleocr_configured ? 1 : 0) +
       (settings._vector_db_configured ? 1 : 0) +
       (settings._easyscholar_configured ? 1 : 0);
-    const reqDone = (rtReady ? 1 : 0) + (zoteroReady ? 1 : 0);
-    const progressPct = reqDone === 2 ? 100 : reqDone === 1 ? 56 : 16;
 
     /** Shared helper: password input + crisp Show/Hide Eye toggle. */
     const appendSecretInput = (
@@ -11350,7 +11450,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     brandRow.createSpan({ cls: "pf-set-brand-name", text: "PaperForge" });
     brandRow.createSpan({
       cls: "pf-set-brand-ver",
-      text: `v${this.plugin?.manifest?.version ?? "2.1.13"}`,
+      text: `v${this.plugin?.manifest?.version ?? "2.1.14"}`,
     });
     headCopy.createDiv({
       cls: "pf-express-title",
@@ -11970,12 +12070,11 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     const c2 = wrapper.createDiv({
       cls: "pf-express-card pf-express-optional-card",
     });
-    const aiExpanded = this._setupExpressAiOpen;
     const c2HeadBtn = c2.createEl("button", {
       cls: "pf-express-ai-head-btn",
       attr: {
         type: "button",
-        "aria-expanded": aiExpanded ? "true" : "false",
+        "aria-expanded": this._setupExpressAiOpen ? "true" : "false",
         "data-pf-testid": "express-ai-toggle",
       },
     });
@@ -11988,24 +12087,27 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         ? "科研计算服务（全部可选 · 按需配置，可跳过）"
         : "Research Compute Services (Optional · Skip anytime)",
     });
-    c2Head.createEl("span", {
-      cls: `pf-express-pill ${aiConfiguredCount > 0 ? "is-ok" : "is-warn"}`,
-      text: isZh
-        ? aiConfiguredCount > 0
-          ? `已保存 ${aiConfiguredCount}/3 项凭据`
-          : aiExpanded
+    const c2Pill = c2Head.createEl("span", {
+      cls: "pf-express-pill is-optional",
+    });
+    const syncC2Header = () => {
+      const cnt = getAiConfiguredCount();
+      const open = this._setupExpressAiOpen;
+      c2HeadBtn.setAttribute("aria-expanded", open ? "true" : "false");
+      c2Pill.className = `pf-express-pill ${cnt > 0 ? "is-ok" : "is-optional"}`;
+      c2Pill.textContent = isZh
+        ? cnt > 0
+          ? `已保存 ${cnt}/3 项凭据`
+          : open
             ? "收起"
-            : "提前配置 ▾"
-        : aiConfiguredCount > 0
-          ? `${aiConfiguredCount}/3 credentials saved`
-          : aiExpanded
+            : "可选 · 展开配置 ▾"
+        : cnt > 0
+          ? `${cnt}/3 credentials saved`
+          : open
             ? "Collapse"
-            : "Configure ▾",
-    });
-    c2HeadBtn.addEventListener("click", () => {
-      this._setupExpressAiOpen = !aiExpanded;
-      this.display();
-    });
+            : "Optional · Configure ▾";
+    };
+    syncC2Header();
     c2.createEl("p", {
       cls: "pf-express-card-sub",
       text: isZh
@@ -12013,10 +12115,23 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         : "Skipping does not affect Zotero sync, PDF reading, or annotations; configure when you want to Index papers for structured outlines and semantic search.",
     });
 
-    if (aiExpanded) {
-      const tabBar = c2.createDiv({
+    const c2BodyHost = c2.createDiv({ cls: "pf-express-c2-body" });
+    c2HeadBtn.addEventListener("click", () => {
+      this._setupExpressAiOpen = !this._setupExpressAiOpen;
+      syncC2Header();
+      renderC2Body();
+    });
+
+    const renderC2Body = (): void => {
+      c2BodyHost.empty();
+      if (!this._setupExpressAiOpen) return;
+      const tabBar = c2BodyHost.createDiv({
         cls: "pf-express-ai-tabs",
-        attr: { "data-pf-testid": "express-ai-tabs" },
+        attr: {
+          role: "tablist",
+          "aria-label": isZh ? "可选科研计算服务" : "Optional compute services",
+          "data-pf-testid": "express-ai-tabs",
+        },
       });
       const aiTabDefs: Array<{
         id: "ocr" | "embed" | "easyscholar";
@@ -12042,22 +12157,28 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         },
       ];
       for (const tb of aiTabDefs) {
+        const isTabActive = this._setupExpressAiTab === tb.id;
         const b = tabBar.createEl("button", {
-          cls: `pf-express-ai-tab${this._setupExpressAiTab === tb.id ? " is-active" : ""}`,
+          cls: `pf-express-ai-tab${isTabActive ? " is-active" : ""}`,
           text:
             tb.label + (tb.ok ? (isZh ? " · 密钥已保存" : " · Key saved") : ""),
           attr: {
             type: "button",
+            role: "tab",
+            "aria-selected": String(isTabActive),
             "data-pf-testid": `express-ai-tab-${tb.id}`,
           },
         });
         b.addEventListener("click", () => {
           this._setupExpressAiTab = tb.id;
-          this.display();
+          renderC2Body();
         });
       }
 
-      const pane = c2.createDiv({ cls: "pf-express-ai-pane" });
+      const pane = c2BodyHost.createDiv({
+        cls: "pf-express-ai-pane",
+        attr: { role: "tabpanel" },
+      });
       if (this._setupExpressAiTab === "ocr") {
         const lblRow = pane.createDiv({ cls: "pf-express-label-row" });
         lblRow.createEl("strong", {
@@ -12086,6 +12207,12 @@ export class PaperForgeSettingTab extends PluginSettingTab {
             : t("settings_ocr_key_placeholder"),
           "express-ocr"
         );
+        if (this._expressAiDraftKeys.ocr) {
+          ocrKeyIn.value = this._expressAiDraftKeys.ocr;
+        }
+        ocrKeyIn.addEventListener("input", () => {
+          this._expressAiDraftKeys.ocr = ocrKeyIn.value;
+        });
         const ocrBtn = ocrRow.createEl("button", {
           cls: "pf-btn pf-btn-secondary",
           text: rtReady
@@ -12095,8 +12222,19 @@ export class PaperForgeSettingTab extends PluginSettingTab {
             : isZh
               ? "保存密钥"
               : "Save Key",
-          attr: { type: "button", "data-pf-testid": "express-ocr-save" },
+          attr: {
+            type: "button",
+            "data-pf-testid": "express-ocr-save",
+            ...(rtReady
+              ? {}
+              : {
+                  title: isZh
+                    ? "请先安装并启动本地引擎后再保存密钥"
+                    : "Install and start the local engine before saving keys",
+                }),
+          },
         });
+        ocrBtn.disabled = !rtReady;
         const ocrMsg = pane.createEl("span", {
           cls: "pf-test-conn-status",
           attr: { role: "status" },
@@ -12129,6 +12267,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
                   throw new SecretSaveError(isZh ? "保存失败" : "Save failed");
                 }
                 ocrKeyIn.value = "";
+                this._expressAiDraftKeys.ocr = "";
+                syncC2Header();
               }
               if (!rtReady) {
                 ocrMsg.className = "pf-test-conn-status is-ok";
@@ -12208,7 +12348,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
               if (p.id !== "custom" && !(await this._switchVector(p))) return;
               this._expressCustomMode = p.id === "custom";
               this._expressFetchedModels = [];
-              this.display();
+              renderC2Body();
             })();
           });
         }
@@ -12317,7 +12457,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
                     : `✓ Found ${res.embedding_models.length} embedding models`;
                   pullHint.classList.add("pf-is-hidden");
                   void this.plugin.saveSettings();
-                  this.display();
+                  renderC2Body();
                 } else {
                   olMsg.className = "pf-test-conn-status is-err";
                   olMsg.textContent = isZh
@@ -12485,6 +12625,12 @@ export class PaperForgeSettingTab extends PluginSettingTab {
               : t("settings_embed_key_placeholder"),
             "express-embed"
           );
+          if (this._expressAiDraftKeys.embed) {
+            memKeyIn.value = this._expressAiDraftKeys.embed;
+          }
+          memKeyIn.addEventListener("input", () => {
+            this._expressAiDraftKeys.embed = memKeyIn.value;
+          });
           const memBtn = memRow.createEl("button", {
             cls: "pf-btn pf-btn-secondary",
             text: rtReady
@@ -12494,8 +12640,19 @@ export class PaperForgeSettingTab extends PluginSettingTab {
               : isZh
                 ? "保存密钥"
                 : "Save Key",
-            attr: { type: "button", "data-pf-testid": "express-embed-save" },
+            attr: {
+              type: "button",
+              "data-pf-testid": "express-embed-save",
+              ...(rtReady
+                ? {}
+                : {
+                    title: isZh
+                      ? "请先安装并启动本地引擎后再保存密钥"
+                      : "Install and start the local engine before saving keys",
+                  }),
+            },
           });
+          memBtn.disabled = !rtReady;
           const memMsg = pane.createEl("span", {
             cls: "pf-test-conn-status",
             attr: { role: "status" },
@@ -12530,6 +12687,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
                     );
                   }
                   memKeyIn.value = "";
+                  this._expressAiDraftKeys.embed = "";
+                  syncC2Header();
                 }
                 if (!rtReady) {
                   memMsg.className = "pf-test-conn-status is-ok";
@@ -12586,11 +12745,28 @@ export class PaperForgeSettingTab extends PluginSettingTab {
             : t("settings_easyscholar_placeholder"),
           "express-es"
         );
+        if (this._expressAiDraftKeys.easyscholar) {
+          esKeyIn.value = this._expressAiDraftKeys.easyscholar;
+        }
+        esKeyIn.addEventListener("input", () => {
+          this._expressAiDraftKeys.easyscholar = esKeyIn.value;
+        });
         const esSaveBtn = esRow.createEl("button", {
           cls: "pf-btn pf-btn-secondary",
           text: t("config_save"),
-          attr: { type: "button", "data-pf-testid": "express-es-save" },
+          attr: {
+            type: "button",
+            "data-pf-testid": "express-es-save",
+            ...(rtReady
+              ? {}
+              : {
+                  title: isZh
+                    ? "请先安装并启动本地引擎后再保存密钥"
+                    : "Install and start the local engine before saving keys",
+                }),
+          },
         });
+        esSaveBtn.disabled = !rtReady;
         const esMsg = pane.createEl("span", { cls: "pf-test-conn-status" });
         esSaveBtn.addEventListener("click", () => {
           const val = esKeyIn.value.trim();
@@ -12611,8 +12787,10 @@ export class PaperForgeSettingTab extends PluginSettingTab {
               settings._easyscholar_configured = true;
               settings.journal_metrics_mode = "auto";
               esKeyIn.value = "";
+              this._expressAiDraftKeys.easyscholar = "";
               esMsg.className = "pf-test-conn-status is-ok";
               esMsg.textContent = t("credential_saved_untested");
+              syncC2Header();
               void this.plugin.saveSettings();
             })
             .finally(() => {
@@ -12620,7 +12798,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
             });
         });
       }
-    }
+    };
+    renderC2Body();
 
     if (this._setupFeedback) {
       wrapper.createEl("p", {
@@ -12871,9 +13050,9 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         this._zoteroDetectData = res;
         if (!res?.found && hint && fs.existsSync(hint)) {
           this._zoteroDetectError =
-            t("nav_close") === "关闭"
-              ? "未在该目录检测到 zotero.sqlite"
-              : "No zotero.sqlite found in this folder";
+            getActiveLang(this.app) === "zh"
+              ? "未在该目录检测到 Zotero 数据库"
+              : "No Zotero database found in this folder";
         }
       })
       .catch((err) => {
@@ -12940,7 +13119,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       : zoteroOk && !scopeEval.requiresFolderChoice;
     const libReady = env.user_state === "ready";
     const running = this._setupOperation === "running";
-    const isZh = t("nav_close") === "关闭";
+    const isZh = getActiveLang(this.app) === "zh";
 
     new Setting(containerEl).setName(t("setup_library_title")).setHeading();
     containerEl.createEl("p", {
@@ -13508,7 +13687,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   private async _migrateLegacyCredentials(
     btn: HTMLButtonElement
   ): Promise<void> {
-    if (process.env.PF_INCLUDE_GALLERY === "0") return;
+    if (process.env.PF_ENABLE_LEGACY_MIGRATION === "0") return;
     // Host responsibility: where the legacy SecretStorage value lives and
     // how to clear it.  Backend responsibility: the credential write goes
     // through the shared client — `{replace: false}` so a stale host copy
@@ -13517,6 +13696,16 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     const deps = {
       writeCredential: (kind: "ocr" | "embedding", value: string) =>
         client.authSetSecret(kind, value, { replace: false }),
+      verifyCredential: async (kind: "ocr" | "embedding"): Promise<boolean> => {
+        if (typeof client.authStatusAll !== "function") return true;
+        try {
+          const st = await client.authStatusAll();
+          if (st?.states?.[kind] === "configured") return true;
+          return st?.[kind] === true;
+        } catch {
+          return false;
+        }
+      },
     };
     btn.disabled = true;
     const results: string[] = [];
@@ -13542,10 +13731,11 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         kind: "ocr" | "embedding",
         value: string
       ) => Promise<boolean>;
+      verifyCredential?: (kind: "ocr" | "embedding") => Promise<boolean>;
     },
     results: string[]
   ): Promise<void> {
-    if (process.env.PF_INCLUDE_GALLERY === "0") return;
+    if (process.env.PF_ENABLE_LEGACY_MIGRATION === "0") return;
     for (const kind of ["ocr", "embedding"] as const) {
       const r = await migrateLegacySecret(
         kind,
@@ -13572,6 +13762,21 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       }
       for (const w of r.warnings) results.push(w);
     }
+  }
+
+  private _hydrateAllCredentialFlags(): void {
+    const fn = (
+      this.plugin as unknown as {
+        syncCredentialFlagsFromKeyring?: () => Promise<boolean>;
+      }
+    )?.syncCredentialFlagsFromKeyring;
+    if (typeof fn !== "function") return;
+    void fn
+      .call(this.plugin)
+      .then((changed) => {
+        if (changed) this.refreshIfOpen();
+      })
+      .catch(() => undefined);
   }
 
   private _refreshVectorDbCredentialStatus(): void {
@@ -13710,10 +13915,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     // passes it through ExecuteOptions.stdin; never argv, env, files, or
     // settings. The transport owns the sanitized env.
     try {
-      const ok = await this.getClient().authSetSecret(
-        kind as "ocr" | "embedding" | "easyscholar",
-        value
-      );
+      const ok = await this.getClient().authSetSecret(kind, value);
       if (ok) {
         const ws = this.app?.workspace as unknown as {
           trigger?: (name: string, payload?: unknown) => void;
@@ -13746,6 +13948,51 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           code: rawCode || "config.migration_required",
         };
       }
+      return {
+        ok: false,
+        error: formatHumanError(err),
+        ...(rawCode ? { code: rawCode } : {}),
+      };
+    }
+  }
+
+  private async _authDeleteSecret(
+    kind: "ocr" | "embedding" | "easyscholar" | "trans"
+  ): Promise<{ ok: boolean; error?: string; code?: string }> {
+    try {
+      const cli = this.getClient() as unknown as {
+        authDeleteSecret?: (k: string) => Promise<boolean>;
+        _executePfResult?: (argv: string[]) => Promise<unknown>;
+        invalidateCache?: () => void;
+      };
+      if (typeof cli.authDeleteSecret === "function") {
+        const ok = await cli.authDeleteSecret(kind);
+        if (!ok) {
+          return {
+            ok: false,
+            error: t("settings_save_failed"),
+            code: "delete_false",
+          };
+        }
+      } else if (typeof cli._executePfResult === "function") {
+        await cli._executePfResult(["auth", "delete", kind, "--yes", "--json"]);
+        cli.invalidateCache?.();
+      }
+      const ws = this.app?.workspace as unknown as {
+        trigger?: (name: string, payload?: unknown) => void;
+      };
+      try {
+        ws?.trigger?.("paperforge:config-changed", {
+          source: "secret",
+          kind,
+          deleted: true,
+        });
+      } catch {
+        // Non-fatal
+      }
+      return { ok: true };
+    } catch (err) {
+      const rawCode = String((err as { code?: unknown })?.code ?? "").trim();
       return {
         ok: false,
         error: formatHumanError(err),
@@ -13983,7 +14230,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           this.plugin.settings.vector_db_api_base || "",
           this.plugin.settings.vector_db_api_model || ""
         );
-        const isZhOpt = t("nav_close") === "关闭";
+        const isZhOpt = getActiveLang(this.app) === "zh";
         for (const p of EMBEDDING_PRESETS) {
           const o = presetSelect.createEl("option", {
             text: isZhOpt ? p.labelZh : p.labelEn,
@@ -14372,10 +14619,23 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     this._setupView = "overview";
   }
 
+  private _runV21Cleanups(): void {
+    const fns = this._v21CleanupFns.splice(0);
+    for (const fn of fns) {
+      try {
+        fn();
+      } catch {
+        // Non-fatal cleanup guard
+      }
+    }
+  }
+
   /** RC UX Seam P1: closing Settings ends the session — the next open must
    * resume the Setup Journey at the stage the user left. */
   hide(): void {
     this._isOpen = false;
+    this._expressAiDraftKeys = { ocr: "", embed: "", easyscholar: "" };
+    this._runV21Cleanups();
     this._cancelScheduledDisplay();
     this._storageSnapshotCache = null;
     this._storageSnapshotInflight = null;

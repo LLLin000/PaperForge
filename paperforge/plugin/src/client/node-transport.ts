@@ -155,18 +155,41 @@ export function hardKill(child: ChildProcess): void {
   } else {
     try {
       // Process-group kill (detached children live in their own group).
-      process.kill(-child.pid, "SIGKILL");
+      if (child.pid > 0) {
+        process.kill(-child.pid, "SIGKILL");
+      } else {
+        child.kill("SIGKILL");
+      }
     } catch {
-      child.kill("SIGKILL");
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // Already exited (ESRCH)
+      }
     }
   }
 }
 
+export const DAEMON_GRACEFUL_SHUTDOWN_TIMEOUT_MS = 2500;
 const MAX_RETAINED_STREAM_EVENTS = 512;
 const DAEMON_STDERR_RING_MAX_CHARS = 8192;
 const DEFAULT_DAEMON_BACKOFF_DELAYS_MS: readonly number[] = [
   5_000, 15_000, 45_000,
 ];
+
+function sanitizeForwardedEnv(
+  env?: Record<string, string | undefined>
+): Record<string, string> | undefined {
+  if (!env) return undefined;
+  const stripped = stripCredentialEnv(env);
+  delete stripped.PYTHONPATH;
+  delete stripped.PYTHONHOME;
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(stripped)) {
+    if (typeof v === "string") out[k] = v;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
 
 /** Bounded O(1)-amortized diagnostic stderr ring buffer. */
 class BoundedTextRing {
@@ -241,6 +264,7 @@ export function runLongTask(
       cwd: vaultPath,
       shell: false,
       windowsHide: true,
+      detached: process.platform !== "win32",
       env,
       stdio: ["pipe", "pipe", "pipe"],
     }
@@ -762,6 +786,7 @@ export class NodeProcessTransport implements Transport {
       cwd: os.tmpdir(),
       shell: false,
       windowsHide: true,
+      detached: process.platform !== "win32",
       env,
       stdio: ["pipe", "pipe", "pipe"],
     });
@@ -826,7 +851,11 @@ export class NodeProcessTransport implements Transport {
                 st.terminalEvent = ev;
               }
               st.eventsRing.push(ev);
-              st.onEvent(ev);
+              try {
+                st.onEvent(ev);
+              } catch {
+                // Isolate UI listener errors so shared stdout demuxer stays alive.
+              }
             }
           }
           continue;
@@ -1059,6 +1088,13 @@ export class NodeProcessTransport implements Transport {
     if (this._swapInFlight) {
       await this._swapInFlight.catch(() => undefined);
     }
+    if (!this._canAttemptDaemon()) {
+      const err = new Error(
+        "PaperForge native daemon is temporarily in backoff; please retry shortly."
+      ) as Error & { daemonUnavailable: boolean };
+      err.daemonUnavailable = true;
+      throw err;
+    }
     try {
       return await this._rpcOnce(payload, timeoutMs);
     } catch (err: unknown) {
@@ -1069,6 +1105,14 @@ export class NodeProcessTransport implements Transport {
       ) {
         await this._swapInFlight.catch(() => undefined);
         return await this._rpcOnce(payload, timeoutMs);
+      }
+      const unavailable =
+        err !== null &&
+        typeof err === "object" &&
+        "daemonUnavailable" in err &&
+        Boolean((err as { daemonUnavailable?: unknown }).daemonUnavailable);
+      if (unavailable) {
+        this._recordDaemonUnavailable();
       }
       throw err;
     }
@@ -1261,7 +1305,7 @@ export class NodeProcessTransport implements Transport {
           ) {
             hardKill(active.child);
           }
-        }, 600);
+        }, DAEMON_GRACEFUL_SHUTDOWN_TIMEOUT_MS);
         killer.unref?.();
       } else {
         hardKill(active.child);
@@ -1294,7 +1338,7 @@ export class NodeProcessTransport implements Transport {
           hardKill(child);
         }
         done();
-      }, 1500);
+      }, DAEMON_GRACEFUL_SHUTDOWN_TIMEOUT_MS + 300);
       fallbackTimer.unref?.();
       this.shutdownDaemon(force);
     }).finally(() => {
@@ -1348,12 +1392,14 @@ export class NodeProcessTransport implements Transport {
     const session = this._ensureDaemonSession(target);
     const id = session.nextId++;
     const timeout = options?.timeoutMs ?? 120000;
+    const forwardedEnv = sanitizeForwardedEnv(options?.env);
     const payload =
       JSON.stringify({
         id,
         vault: this._vaultPath,
         argv,
         stdin: options?.stdin ?? null,
+        ...(forwardedEnv ? { env: forwardedEnv } : {}),
       }) + "\n";
 
     return new Promise<string>((resolve, reject) => {
@@ -1476,7 +1522,34 @@ export class NodeProcessTransport implements Transport {
     };
     session.streams.set(streamId, entry);
 
+    const sendBestEffortCancel = () => {
+      entry.stopRequested = true;
+      if (
+        session.child.exitCode == null &&
+        session.child.signalCode == null &&
+        session.child.stdin &&
+        !session.child.stdin.destroyed
+      ) {
+        const cancelId = session.nextId++;
+        try {
+          session.child.stdin.write(
+            JSON.stringify({
+              id: cancelId,
+              op: "job.cancel",
+              vault: this._vaultPath,
+              stream_id: streamId,
+              grace_ms: options?.graceMs ?? 4000,
+              wait: false,
+            }) + "\n"
+          );
+        } catch {
+          // Daemon already closed; failPending settles the stream.
+        }
+      }
+    };
+
     const rpcId = session.nextId++;
+    const forwardedEnv = sanitizeForwardedEnv(options?.env);
     const reqLine =
       JSON.stringify({
         id: rpcId,
@@ -1485,6 +1558,7 @@ export class NodeProcessTransport implements Transport {
         argv,
         stream_id: streamId,
         close_stdin: argv[0] === "setup",
+        ...(forwardedEnv ? { env: forwardedEnv } : {}),
       }) + "\n";
 
     let rawAck: string;
@@ -1492,36 +1566,13 @@ export class NodeProcessTransport implements Transport {
       rawAck = await new Promise<string>((resolve, reject) => {
         const timer = setTimeout(() => {
           session.pending.delete(rpcId);
+          sendBestEffortCancel();
           reject(new Error("PaperForge job.stream RPC timed out"));
         }, 15000);
         session.pending.set(rpcId, { resolve, reject, timer });
         try {
           session.child.stdin?.write(reqLine);
-          registerCancel(() => {
-            entry.stopRequested = true;
-            if (
-              session.child.exitCode == null &&
-              session.child.signalCode == null &&
-              session.child.stdin &&
-              !session.child.stdin.destroyed
-            ) {
-              const cancelId = session.nextId++;
-              try {
-                session.child.stdin.write(
-                  JSON.stringify({
-                    id: cancelId,
-                    op: "job.cancel",
-                    vault: this._vaultPath,
-                    stream_id: streamId,
-                    grace_ms: options?.graceMs ?? 4000,
-                    wait: false,
-                  }) + "\n"
-                );
-              } catch {
-                // Daemon already closed; failPending settles the stream.
-              }
-            }
-          });
+          registerCancel(sendBestEffortCancel);
         } catch (err) {
           session.pending.delete(rpcId);
           clearTimeout(timer);

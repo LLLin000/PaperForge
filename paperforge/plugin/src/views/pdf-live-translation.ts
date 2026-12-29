@@ -17,6 +17,9 @@
  */
 
 import * as fs from "fs";
+import { getActiveLang } from "../i18n";
+import { LAYER_PRIORITY, type LayerStack } from "../uikit/layer-stack";
+import { extractPageImagePreserveRects } from "./pdf-dark-mode";
 
 export type LiveTransMode = "original" | "translated" | "side_by_side";
 
@@ -185,10 +188,20 @@ export type TransPdfLoader = (opts: {
 export interface PdfLiveTranslationOptions {
   initialMode?: LiveTransMode | string;
   targetLang?: string;
-  isZh?: boolean;
+  isZh?: boolean | (() => boolean);
   maxCanvasPixels?: number;
+  layerStack?: LayerStack | null;
+  getLayerStack?: () => LayerStack | null;
+  getCurrentRenderContext?: () => {
+    visiblePages: number[];
+    scale: number;
+  } | null;
   onModeChange?: (mode: LiveTransMode, prevMode: LiveTransMode) => void;
-  onCanvasRendered?: (canvas: HTMLCanvasElement, pageNumber: number) => void;
+  onCanvasRendered?: (
+    canvas: HTMLCanvasElement,
+    pageNumber: number,
+    imageRects?: number[][]
+  ) => void;
   onScrollPage?: (pageNumber: number) => void;
   onStatusChange?: (status: {
     state: "idle" | "loading" | "ready" | "error";
@@ -249,11 +262,11 @@ export function openTransSettings(app: unknown, plugin: unknown): void {
     settings?: { _navMemory?: { destination: string } };
     saveSettings?: () => Promise<void>;
   };
-  s?.openTabById?.("paperforge");
   if (p?._settingTab) p._settingTab.activeTab = "reading_trans";
   if (p?.settings) p.settings._navMemory = { destination: "reading_trans" };
   void p?.saveSettings?.();
   s?.open?.();
+  s?.openTabById?.("paperforge");
 }
 
 export interface TransBarAction {
@@ -308,11 +321,11 @@ export function buildTransConfirmModel(
     return {
       msg: isIncomplete
         ? z
-          ? `${incompleteZh}；未检测到 PaperForge-trans 伴生组件`
-          : `${incompleteEn}; PaperForge-trans missing`
+          ? `${incompleteZh}；尚未安装翻译引擎组件`
+          : `${incompleteEn}; translation engine not installed`
         : z
-          ? "未检测到 PaperForge-trans 伴生组件"
-          : "PaperForge-trans missing",
+          ? "尚未安装翻译引擎组件"
+          : "Translation engine not installed",
       actions: [t, s],
     };
   if (!st.has_api_key)
@@ -331,8 +344,8 @@ export function buildTransConfirmModel(
   if (st.status === "stale") {
     const msg = ocrMissing
       ? z
-        ? "缺少 OCR 文本包，需重新生成"
-        : "OCR bundle missing — regenerate needed"
+        ? "缺少全文解析数据，需重新生成"
+        : "Parsed full-text data missing — regenerate needed"
       : isIncomplete
         ? z
           ? `${incompleteZh}，请继续补全`
@@ -357,10 +370,27 @@ export function buildTransConfirmModel(
       actions: [a("start", "重试翻译", "Retry", true), s],
     };
   const p = st.page_count ?? opts.pageCount;
+  const rawLang = String(st.target_lang ?? "zh").trim().toLowerCase();
+  const langNames: Record<string, { zh: string; en: string }> = {
+    zh: { zh: "中文", en: "Chinese" },
+    "zh-cn": { zh: "中文", en: "Chinese" },
+    "zh-hans": { zh: "中文", en: "Chinese" },
+    "zh-tw": { zh: "繁体中文", en: "Traditional Chinese" },
+    "zh-hant": { zh: "繁体中文", en: "Traditional Chinese" },
+    en: { zh: "英文", en: "English" },
+    ja: { zh: "日文", en: "Japanese" },
+    ko: { zh: "韩文", en: "Korean" },
+    fr: { zh: "法文", en: "French" },
+    de: { zh: "德文", en: "German" },
+    es: { zh: "西班牙文", en: "Spanish" },
+  };
+  const mapped = langNames[rawLang];
+  const langZh = mapped ? mapped.zh : rawLang ? rawLang.toUpperCase() : "目标语言";
+  const langEn = mapped ? mapped.en : rawLang ? rawLang.toUpperCase() : "";
   return {
     msg: z
-      ? `本文尚未生成中文译文${p ? `（${p} 页）` : ""} · 仅存约 40 KB 缓存，不生成重复 PDF`
-      : `Not translated${p ? ` (${p}p)` : ""} · ~40 KB cache`,
+      ? `本文尚未生成${langZh}译文${p ? `（${p} 页）` : ""} · 仅存约 40 KB 缓存，不生成重复 PDF`
+      : `Not translated${langEn ? ` (${langEn})` : ""}${p ? ` · ${p}p` : ""} · ~40 KB cache`,
     actions: [a("start", "开始翻译", "Translate", true), s],
   };
 }
@@ -481,26 +511,37 @@ export async function readLocalPdfBytes(
   }
 }
 
+let liveTransLayerSeq = 0;
+
 export class PdfLiveTranslationController {
   private _mode: LiveTransMode;
   private _key = "";
   private _src = "";
   private _lang: string;
-  private _isZh: boolean;
+  private _isZhOpt: boolean | (() => boolean) | undefined;
   private _maxPx: number;
   private _alt = false;
   private _scale = 1.25;
+  private _layerPrefix = `pf-live-trans-${++liveTransLayerSeq}`;
+  private _layerStackOpt: LayerStack | null = null;
+  private _getLayerStack?: () => LayerStack | null;
+  private _getRenderCtx?: () => {
+    visiblePages: number[];
+    scale: number;
+  } | null;
 
   private _rootEl: HTMLElement | null = null;
   private _pageEls: Map<number, HTMLElement> = new Map();
   private _srcS: HTMLElement | null = null;
   private _sbH: HTMLElement | null = null;
   private _sbS: HTMLElement | null = null;
+  private _sbStage: HTMLElement | null = null;
   private _sbW = new Map<number, HTMLElement>();
   private _pillEl: HTMLElement | null = null;
 
   private _dc = new Map<string, CachedTransDocEntry>();
   private _df = new Map<string, Promise<CachedTransDocEntry | null>>();
+  private _trImgRects = new Map<string, number[][]>();
   private _ov = new Map<number, string>();
   private _sb = new Map<number, string>();
   private _ovT = new Map<number, TransPdfRenderTaskLike>();
@@ -512,6 +553,7 @@ export class PdfLiveTranslationController {
   private _cancellingTasks = new Map<number, Promise<unknown>>();
   private _sbsLayoutRaf: number | null = null;
   private _lastSbsScaleKey = "";
+  private _sbsBurstOrigin: { x: number; y: number } | null = null;
   private _ovS = new Map<number, number>();
   private _nbT: ReturnType<typeof setTimeout> | null = null;
   private _ep = 0;
@@ -519,9 +561,18 @@ export class PdfLiveTranslationController {
   private _sH: (() => void) | null = null;
   private _bH: (() => void) | null = null;
   private _sync = false;
+  private _syncSource: "src" | "sbs" | null = null;
+  private _syncLockUntil = 0;
+  private _syncUnlockRaf: number | null = null;
+  private _syncUnlockTimer: ReturnType<typeof setTimeout> | null = null;
+  private _zoomLocked = false;
 
   private _onM?: (mode: LiveTransMode, prevMode: LiveTransMode) => void;
-  private _onR?: (canvas: HTMLCanvasElement, pageNumber: number) => void;
+  private _onR?: (
+    canvas: HTMLCanvasElement,
+    pageNumber: number,
+    imageRects?: number[][]
+  ) => void;
   private _onSp?: (pageNumber: number) => void;
   private _onS?: (status: {
     state: "idle" | "loading" | "ready" | "error";
@@ -531,12 +582,33 @@ export class PdfLiveTranslationController {
   constructor(opts: PdfLiveTranslationOptions = {}) {
     this._mode = normalizeLiveTransMode(opts.initialMode ?? "original");
     this._lang = (opts.targetLang ?? "zh").trim() || "zh";
-    this._isZh = opts.isZh ?? true;
+    this._isZhOpt = opts.isZh;
     this._maxPx = opts.maxCanvasPixels ?? DEFAULT_MAX_CANVAS_PIXELS;
+    this._layerStackOpt = opts.layerStack ?? null;
+    this._getLayerStack = opts.getLayerStack;
+    this._getRenderCtx = opts.getCurrentRenderContext;
     this._onM = opts.onModeChange;
     this._onR = opts.onCanvasRendered;
     this._onSp = opts.onScrollPage;
     this._onS = opts.onStatusChange;
+  }
+
+  private get _isZh(): boolean {
+    if (typeof this._isZhOpt === "function") return Boolean(this._isZhOpt());
+    if (typeof this._isZhOpt === "boolean") return this._isZhOpt;
+    try {
+      return getActiveLang() === "zh";
+    } catch {
+      return true;
+    }
+  }
+
+  private _resolveLayerStack(): LayerStack | null {
+    return this._getLayerStack?.() ?? this._layerStackOpt;
+  }
+
+  setLayerStack(layerStack: LayerStack | null): void {
+    this._layerStackOpt = layerStack;
   }
 
   getMode(): LiveTransMode {
@@ -575,6 +647,10 @@ export class PdfLiveTranslationController {
       this._dc.delete(key);
     }
     this._df.delete(key);
+    const imgPrefix = `${key}#`;
+    for (const k of Array.from(this._trImgRects.keys())) {
+      if (k.startsWith(imgPrefix)) this._trImgRects.delete(k);
+    }
     if (key === this._cacheKey()) {
       this._ep += 1;
       this._cAll();
@@ -602,12 +678,165 @@ export class PdfLiveTranslationController {
     void this._sbP(entry.doc, pages);
   }
 
+  setZoomSyncLocked(locked: boolean): void {
+    this._zoomLocked = locked;
+  }
+
+  private _computeSbsBurstOrigin(origin?: {
+    x?: number;
+    y?: number;
+    pageNumber?: number;
+    pageRelX?: number;
+    pageRelY?: number;
+    relViewportX?: number;
+    relViewportY?: number;
+  }): { x: number; y: number } | null {
+    const stage = this._sbStage;
+    const scroller = this._sbS;
+    if (!stage) return null;
+
+    // 1. Prefer right stage's own matching page coordinates when available
+    if (
+      typeof origin?.pageNumber === "number" &&
+      Number.isFinite(origin.pageNumber)
+    ) {
+      const wrap = this._sbW.get(Math.round(origin.pageNumber));
+      if (wrap) {
+        const sr = stage.getBoundingClientRect();
+        const wr = wrap.getBoundingClientRect();
+        const relX =
+          typeof origin.pageRelX === "number" && Number.isFinite(origin.pageRelX)
+            ? Math.max(0, Math.min(1, origin.pageRelX))
+            : 0.5;
+        const relY =
+          typeof origin.pageRelY === "number" && Number.isFinite(origin.pageRelY)
+            ? Math.max(0, Math.min(1, origin.pageRelY))
+            : 0.5;
+        if (sr.width > 0 && sr.height > 0 && wr.width > 0 && wr.height > 0) {
+          const x = Math.max(
+            0,
+            Math.min(sr.width, wr.left - sr.left + relX * wr.width)
+          );
+          const y = Math.max(
+            0,
+            Math.min(sr.height, wr.top - sr.top + relY * wr.height)
+          );
+          return { x, y };
+        }
+        const ww = wrap.offsetWidth || parseFloat(wrap.style.width) || 0;
+        const wh = wrap.offsetHeight || parseFloat(wrap.style.height) || 0;
+        if (ww > 0 && wh > 0) {
+          return {
+            x: Math.max(0, (wrap.offsetLeft || 0) + relX * ww),
+            y: Math.max(0, (wrap.offsetTop || 0) + relY * wh),
+          };
+        }
+      }
+    }
+
+    // 2. Compute right stage's own viewport center / relative viewport fraction
+    if (scroller) {
+      const vx =
+        typeof origin?.relViewportX === "number" &&
+        Number.isFinite(origin.relViewportX)
+          ? Math.max(0, Math.min(1, origin.relViewportX))
+          : 0.5;
+      const vy =
+        typeof origin?.relViewportY === "number" &&
+        Number.isFinite(origin.relViewportY)
+          ? Math.max(0, Math.min(1, origin.relViewportY))
+          : 0.5;
+      const scRect = scroller.getBoundingClientRect();
+      const stRect = stage.getBoundingClientRect();
+      if (
+        scRect.width > 0 &&
+        scRect.height > 0 &&
+        stRect.width > 0 &&
+        stRect.height > 0
+      ) {
+        const cx = scRect.left + scRect.width * vx;
+        const cy = scRect.top + scRect.height * vy;
+        return {
+          x: Math.max(0, Math.min(stRect.width, cx - stRect.left)),
+          y: Math.max(0, Math.min(stRect.height, cy - stRect.top)),
+        };
+      }
+      const viewW = scroller.clientWidth || stage.clientWidth || 0;
+      const viewH = scroller.clientHeight || stage.clientHeight || 0;
+      if (viewW > 0 || viewH > 0 || scroller.scrollTop > 0) {
+        return {
+          x: Math.max(0, scroller.scrollLeft + viewW * vx),
+          y: Math.max(0, scroller.scrollTop + viewH * vy),
+        };
+      }
+    }
+
+    // 3. Fallback to explicit coordinates only when right scroller has no geometry
+    if (
+      origin &&
+      typeof origin.x === "number" &&
+      Number.isFinite(origin.x) &&
+      typeof origin.y === "number" &&
+      Number.isFinite(origin.y)
+    ) {
+      return { x: origin.x, y: origin.y };
+    }
+    return null;
+  }
+
+  previewSbsScale(
+    ratio: number,
+    origin?: {
+      x?: number;
+      y?: number;
+      dx?: number;
+      dy?: number;
+      pageNumber?: number;
+      pageRelX?: number;
+      pageRelY?: number;
+      relViewportX?: number;
+      relViewportY?: number;
+    }
+  ): void {
+    const stage = this._sbStage;
+    if (!stage || this._mode !== "side_by_side") return;
+    if (!Number.isFinite(ratio) || Math.abs(ratio - 1) < 0.001) {
+      this._sbsBurstOrigin = null;
+      stage.classList.remove("is-zoom-burst");
+      stage.style.removeProperty("transform");
+      stage.style.removeProperty("transform-origin");
+      return;
+    }
+    stage.classList.add("is-zoom-burst");
+    if (!this._sbsBurstOrigin) {
+      this._sbsBurstOrigin = this._computeSbsBurstOrigin(origin);
+    }
+    if (this._sbsBurstOrigin) {
+      stage.style.transformOrigin = `${Math.round(this._sbsBurstOrigin.x)}px ${Math.round(this._sbsBurstOrigin.y)}px`;
+    }
+    const dx = origin?.dx ?? 0;
+    const dy = origin?.dy ?? 0;
+    stage.style.transform =
+      Math.abs(dx) > 0.5 || Math.abs(dy) > 0.5
+        ? `translate3d(${dx.toFixed(1)}px, ${dy.toFixed(1)}px, 0) scale(${ratio.toFixed(4)})`
+        : `scale(${ratio.toFixed(4)})`;
+  }
+
+  /** Synchronously resize right-pane page slots + lock Darkline-style page/frac scroll before crisp rerender. */
+  syncSbsLayoutAndScroll(): void {
+    if (this._mode !== "side_by_side") return;
+    const entry = this._dc.get(this._cacheKey());
+    if (!entry) return;
+    this._sbB(entry.doc);
+    if (this._srcS && this._sbS) {
+      this._sRat(this._srcS, this._sbS);
+    }
+  }
+
   private _sbFit(page?: TransPdfPageLike, pageNumber?: number): number {
     const baseW = page
       ? Math.max(1, page.getViewport({ scale: 1 }).width)
       : 595;
-    const paneW = this._sbS?.clientWidth || this._sbH?.clientWidth || 0;
-    const rightInner = paneW > 0 ? Math.max(200, paneW - 32) : 0;
     const lc =
       (pageNumber
         ? this._srcS?.querySelector<HTMLElement>(
@@ -617,11 +846,7 @@ export class PdfLiveTranslationController {
       this._srcS?.querySelector<HTMLElement>(".pf-pdf-canvas") ??
       this._srcS?.querySelector<HTMLElement>(".pf-pdf-page");
     const leftW = lc ? parseFloat(lc.style.width) || lc.clientWidth || 0 : 0;
-    if (leftW > 0 && rightInner > 0) {
-      return Math.min(leftW, rightInner) / baseW;
-    }
     if (leftW > 0) return leftW / baseW;
-    if (rightInner > 0) return Math.min(this._scale, rightInner / baseW);
     return this._scale;
   }
 
@@ -660,33 +885,73 @@ export class PdfLiveTranslationController {
     this._syncR();
   }
 
+  private _pagesAlreadyRenderedAtScale(pages: number[], scale: number): boolean {
+    const cachePrefix = this._cacheKey();
+    if (this._mode === "translated") {
+      const targetSig = `${cachePrefix}@${this._scaleKey(scale)}`;
+      return pages.every((p) => {
+        const pageEl = this._pageEls.get(p);
+        const canvas = pageEl?.querySelector<HTMLCanvasElement>(
+          ".pf-trans-pdf-canvas"
+        );
+        return Boolean(
+          canvas &&
+            canvas.width > 0 &&
+            canvas.height > 0 &&
+            this._ov.get(p) === targetSig
+        );
+      });
+    }
+    if (this._mode === "side_by_side") {
+      const targetScaleKey = this._scaleKey(this._sbFit(undefined, pages[0]));
+      const targetSig = `${cachePrefix}@${targetScaleKey}`;
+      return pages.every((p) => {
+        const wrap = this._sbW.get(p);
+        const canvas = wrap?.querySelector<HTMLCanvasElement>(
+          ".pf-trans-sbs-canvas"
+        );
+        return Boolean(
+          canvas &&
+            canvas.width > 0 &&
+            canvas.height > 0 &&
+            this._sb.get(p) === targetSig
+        );
+      });
+    }
+    return true;
+  }
+
   setScale(scale: number, visiblePages = [1]): void {
     if (!Number.isFinite(scale) || scale <= 0) return;
-    if (Math.abs(scale - this._scale) < 0.001) return;
+    const pages = visiblePages.length ? visiblePages : [1];
+    const sameScale = Math.abs(scale - this._scale) < 0.001;
     this._scale = scale;
+    this.previewSbsScale(1);
     if (this._mode === "original") {
-      this._cAll();
+      if (!sameScale) this._cAll();
       return;
     }
     const entry = this._dc.get(this._cacheKey());
     if (!entry) {
-      this._cAll();
+      if (!sameScale) this._cAll();
       return;
     }
-    const pages = visiblePages.length ? visiblePages : [1];
+    if (sameScale && this._pagesAlreadyRenderedAtScale(pages, scale)) {
+      return;
+    }
     if (this._mode === "translated") {
       this._cAll();
       void this._ovP(entry.doc, pages);
     } else if (this._mode === "side_by_side") {
-      // Do NOT cancel in-flight SBS renders unconditionally: _sbFit is capped by
-      // right-pane width, so _sb1 itself checks whether Math.round(sbsScale*1000)
-      // actually changed and reuses identical in-flight renders with zero duplicate work.
       this._cancelSbsLayoutRaf();
       if (this._nbT) {
         clearTimeout(this._nbT);
         this._nbT = null;
       }
       this._sbB(entry.doc);
+      if (this._srcS && this._sbS) {
+        this._sRat(this._srcS, this._sbS);
+      }
       void this._sbP(entry.doc, pages);
     }
   }
@@ -877,10 +1142,28 @@ export class PdfLiveTranslationController {
         return false;
       }
       if (!entry) {
+        const failedMode = this._mode;
         const msg = this._isZh
-          ? "暂未生成译文 PDF（请检查 paperforge-trans 与翻译 API 配置）"
-          : "Translated PDF unavailable (check paperforge-trans config)";
-        this._pill(msg, "error");
+          ? "暂未生成译文（请检查翻译引擎与服务配置）"
+          : "Translation unavailable — check translation settings";
+        // Roll back out of blank translated/side_by_side state to original, then show actionable error pill
+        this.setMode("original");
+        this._pill(msg, "error", {
+          onRetry: () => {
+            this.setMode(failedMode);
+            const fresh = this._getRenderCtx?.();
+            const retryPages = fresh?.visiblePages?.length
+              ? fresh.visiblePages
+              : visiblePages;
+            const retryScale =
+              typeof fresh?.scale === "number" &&
+              Number.isFinite(fresh.scale) &&
+              fresh.scale > 0
+                ? fresh.scale
+                : this._scale || scale;
+            void this.ensureLoadedAndRender(loader, retryPages, retryScale);
+          },
+        });
         this._onS?.({ state: "error", message: msg });
         return false;
       }
@@ -941,6 +1224,31 @@ export class PdfLiveTranslationController {
     }
   }
 
+  public getTranslatedPageImageRects(
+    pageNumber: number
+  ): number[][] | undefined {
+    return this._trImgRects.get(`${this._cacheKey()}#${pageNumber}`);
+  }
+
+  public async ensureTranslatedPageImageRects(
+    pageNumber: number,
+    pageHandle?: TransPdfPageLike | null
+  ): Promise<number[][] | undefined> {
+    const imgKey = `${this._cacheKey()}#${pageNumber}`;
+    const cached = this._trImgRects.get(imgKey);
+    if (cached !== undefined) return cached;
+    const page = pageHandle ?? (await this.getTranslatedPage(pageNumber));
+    if (!page || typeof page.getOperatorList !== "function") return undefined;
+    try {
+      const vp = page.getViewport({ scale: 1 });
+      const rects = await extractPageImagePreserveRects(page, vp);
+      this._trImgRects.set(imgKey, rects);
+      return rects;
+    } catch {
+      return undefined;
+    }
+  }
+
   public getSideBySidePageEl(pageNumber: number): HTMLElement | null {
     return this._sbW.get(pageNumber) ?? null;
   }
@@ -956,16 +1264,17 @@ export class PdfLiveTranslationController {
   /**
    * Called by `PaperForgePdfView` whenever a source PDF page finishes rendering
    * (or after zoom/theme changes) so its stacked translated canvas stays synced.
+   * Does not overwrite target `this._scale` so subsequent `setScale()` calls
+   * cannot short-circuit and skip crisp re-rendering of other visible pages.
    */
   syncPageRender(pageNumber: number, scale: number): void {
     if (this._mode === "original") return;
-    if (Number.isFinite(scale) && scale > 0) {
-      this._scale = scale;
-    }
+    const renderScale =
+      Number.isFinite(scale) && scale > 0 ? scale : this._scale;
     const entry = this._dc.get(this._cacheKey());
     if (!entry) return;
     if (this._mode === "translated") {
-      void this._ov1(entry.doc, pageNumber);
+      void this._ov1(entry.doc, pageNumber, renderScale);
     } else if (this._mode === "side_by_side") {
       void this._sb1(entry.doc, pageNumber);
     }
@@ -1051,7 +1360,11 @@ export class PdfLiveTranslationController {
     }
   }
 
-  private _pill(text: string, state: "loading" | "error"): void {
+  private _pill(
+    text: string,
+    state: "loading" | "error",
+    opts?: { onRetry?: () => void }
+  ): void {
     const host = this._rootEl;
     if (!host) return;
     const doc = host.ownerDocument;
@@ -1061,14 +1374,65 @@ export class PdfLiveTranslationController {
       host.appendChild(pill);
       this._pillEl = pill;
     }
-    this._pillEl.textContent = text;
+    this._pillEl.textContent = "";
+    this._pillEl.setAttribute("role", state === "error" ? "alert" : "status");
+    this._pillEl.appendChild(
+      createEl(doc, "span", "pf-trans-status-pill-text", text)
+    );
+    if (state === "error") {
+      const actions = createEl(doc, "div", "pf-trans-status-pill-actions");
+      if (opts?.onRetry) {
+        const retryBtn = createEl(
+          doc,
+          "button",
+          "pf-trans-status-pill-btn is-retry",
+          this._isZh ? "重试翻译" : "Retry"
+        ) as HTMLButtonElement;
+        retryBtn.type = "button";
+        retryBtn.setAttribute("data-pf-testid", "pdf-trans-pill-retry");
+        retryBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          this._noPill();
+          opts.onRetry?.();
+        });
+        actions.appendChild(retryBtn);
+      }
+      const closeBtn = createEl(
+        doc,
+        "button",
+        "pf-trans-status-pill-btn is-close",
+        "×"
+      ) as HTMLButtonElement;
+      closeBtn.type = "button";
+      closeBtn.setAttribute("data-pf-testid", "pdf-trans-pill-close");
+      closeBtn.setAttribute("aria-label", this._isZh ? "关闭提示" : "Dismiss");
+      closeBtn.title = this._isZh ? "关闭提示" : "Dismiss";
+      closeBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        this._noPill();
+      });
+      actions.appendChild(closeBtn);
+      this._pillEl.appendChild(actions);
+    }
     this._pillEl.setAttribute("data-state", state);
     this._pillEl.classList.toggle("is-error", state === "error");
     this._pillEl.classList.toggle("is-ready", false);
     this._pillEl.classList.remove("pf-is-hidden");
+    if (state === "error") {
+      this._resolveLayerStack()?.register(
+        `${this._layerPrefix}:error-pill`,
+        () => {
+          this._noPill();
+        },
+        { priority: LAYER_PRIORITY.inline, element: this._pillEl }
+      );
+    } else {
+      this._resolveLayerStack()?.unregister(`${this._layerPrefix}:error-pill`);
+    }
   }
 
   private _noPill(): void {
+    this._resolveLayerStack()?.unregister(`${this._layerPrefix}:error-pill`);
     if (this._pillEl) {
       this._pillEl.classList.add("pf-is-hidden");
     }
@@ -1206,13 +1570,29 @@ export class PdfLiveTranslationController {
       canvas.width = canvas.height = 0;
       return null;
     }
-    this._onR?.(canvas, pageNumber);
+    let transImageRects: number[][] | undefined;
+    if (isDark) {
+      transImageRects = await this.ensureTranslatedPageImageRects(
+        pageNumber,
+        page
+      );
+      if (epoch !== this._ep || this._mode !== mode) {
+        canvas.width = canvas.height = 0;
+        return null;
+      }
+    } else if (typeof page.getOperatorList === "function") {
+      // Pre-warm image XObject rects in background so toggling Paper -> Dark
+      // applies Oklab synchronously without any CSS invert flash.
+      void this.ensureTranslatedPageImageRects(pageNumber, page);
+    }
+    this._onR?.(canvas, pageNumber, transImageRects);
     return canvas;
   }
 
   private async _ov1(
     pdfDoc: TransPdfDocumentLike,
-    pageNumber: number
+    pageNumber: number,
+    renderScale?: number
   ): Promise<void> {
     if (
       this._mode !== "translated" ||
@@ -1222,7 +1602,13 @@ export class PdfLiveTranslationController {
       return;
     const pageEl = this._pageEls.get(pageNumber);
     if (!pageEl) return;
-    const sig = `${this._cacheKey()}@${this._scaleKey()}`;
+    const targetScale =
+      typeof renderScale === "number" &&
+      Number.isFinite(renderScale) &&
+      renderScale > 0
+        ? renderScale
+        : this._scale;
+    const sig = `${this._cacheKey()}@${this._scaleKey(targetScale)}`;
     const existing = pageEl.querySelector<HTMLCanvasElement>(
       ".pf-trans-pdf-canvas"
     );
@@ -1234,8 +1620,8 @@ export class PdfLiveTranslationController {
       existing &&
       prevKeyOk &&
       prevScale > 0 &&
-      this._scale / prevScale >= 0.72 &&
-      this._scale / prevScale <= 1.06;
+      targetScale / prevScale >= 0.72 &&
+      targetScale / prevScale <= 1.06;
     if (existing && (this._ov.get(pageNumber) === sig || reuseSharp)) {
       existing.classList.add("is-active");
       existing.classList.remove("pf-is-hidden");
@@ -1254,7 +1640,7 @@ export class PdfLiveTranslationController {
     const canvas = await this._rc(
       page,
       pageNumber,
-      this._scale,
+      targetScale,
       pageEl,
       "pf-trans-pdf-canvas is-active",
       "pdf-trans-canvas",
@@ -1279,7 +1665,7 @@ export class PdfLiveTranslationController {
         }
       });
     this._ov.set(pageNumber, sig);
-    this._ovS.set(pageNumber, this._scale);
+    this._ovS.set(pageNumber, targetScale);
   }
 
   private _sbPageSize(pageNumber: number): { w: number; h: number } {
@@ -1291,10 +1677,7 @@ export class PdfLiveTranslationController {
       ? parseFloat(srcEl.style.height) || srcEl.clientHeight || 0
       : 0;
     if (sw > 40 && sh > 40) {
-      const paneW = this._sbS?.clientWidth || this._sbH?.clientWidth || 0;
-      const maxW = paneW > 0 ? Math.max(200, paneW - 32) : sw;
-      const ratio = sw > maxW ? maxW / sw : 1;
-      return { w: Math.round(sw * ratio), h: Math.round(sh * ratio) };
+      return { w: Math.round(sw), h: Math.round(sh) };
     }
     const fitScale = this._sbFit(undefined, pageNumber);
     return { w: Math.round(595 * fitScale), h: Math.round(842 * fitScale) };
@@ -1315,6 +1698,11 @@ export class PdfLiveTranslationController {
         const nextH = `${sz.h}px`;
         if (wrap.style.width !== nextW) wrap.style.width = nextW;
         if (wrap.style.height !== nextH) wrap.style.height = nextH;
+        const c = wrap.querySelector<HTMLCanvasElement>(".pf-trans-sbs-canvas");
+        if (c) {
+          if (c.style.width !== nextW) c.style.width = nextW;
+          if (c.style.height !== nextH) c.style.height = nextH;
+        }
       }
       return;
     }
@@ -1323,12 +1711,14 @@ export class PdfLiveTranslationController {
     host.innerHTML = "";
     this._sbW.clear();
     this._sb.clear();
+    this._sbStage = null;
     this._lastSbsScaleKey = "";
 
     const doc = host.ownerDocument;
     const scroller = createEl(doc, "div", "pf-trans-sbs-scroll");
     scroller.setAttribute("data-pf-testid", "pdf-trans-sbs-scroll");
     scroller.setAttribute("data-doc-key", expectedKey);
+    const stage = createEl(doc, "div", "pf-trans-sbs-stage");
 
     for (let p = 1; p <= pdfDoc.numPages; p++) {
       const wrap = createEl(doc, "div", "pf-trans-sbs-page-wrap");
@@ -1336,12 +1726,14 @@ export class PdfLiveTranslationController {
       const sz = this._sbPageSize(p);
       wrap.style.width = `${sz.w}px`;
       wrap.style.height = `${sz.h}px`;
-      scroller.appendChild(wrap);
+      stage.appendChild(wrap);
       this._sbW.set(p, wrap);
     }
 
+    scroller.appendChild(stage);
     host.appendChild(scroller);
     this._sbS = scroller;
+    this._sbStage = stage;
     this._bOn(pdfDoc);
   }
 
@@ -1665,15 +2057,142 @@ export class PdfLiveTranslationController {
     }
   }
 
+  private _syncExpectedTop = 0;
+  private _syncExpectedLeft = 0;
+
+  private _nowMs(): number {
+    return typeof performance !== "undefined" &&
+      typeof performance.now === "function"
+      ? performance.now()
+      : Date.now();
+  }
+
+  private _clearSyncLock(): void {
+    const win =
+      this._sbH?.ownerDocument?.defaultView ??
+      this._srcS?.ownerDocument?.defaultView ??
+      (typeof window !== "undefined" ? window : null);
+    if (this._syncUnlockRaf !== null) {
+      win?.cancelAnimationFrame?.(this._syncUnlockRaf);
+      this._syncUnlockRaf = null;
+    }
+    if (this._syncUnlockTimer !== null) {
+      clearTimeout(this._syncUnlockTimer);
+      this._syncUnlockTimer = null;
+    }
+    this._sync = false;
+    this._syncSource = null;
+    this._syncLockUntil = 0;
+  }
+
+  private _armSyncEchoLock(
+    sourcePane: "src" | "sbs",
+    targetEl: HTMLElement
+  ): void {
+    const win =
+      this._sbH?.ownerDocument?.defaultView ??
+      this._srcS?.ownerDocument?.defaultView ??
+      (typeof window !== "undefined" ? window : null);
+    if (this._syncUnlockRaf !== null) {
+      win?.cancelAnimationFrame?.(this._syncUnlockRaf);
+      this._syncUnlockRaf = null;
+    }
+    if (this._syncUnlockTimer !== null) {
+      clearTimeout(this._syncUnlockTimer);
+      this._syncUnlockTimer = null;
+    }
+    this._sync = true;
+    this._syncSource = sourcePane;
+    this._syncExpectedTop = targetEl.scrollTop;
+    this._syncExpectedLeft = targetEl.scrollLeft;
+    this._syncLockUntil = this._nowMs() + 120;
+    const clearSyncFlag = () => {
+      this._syncUnlockRaf = null;
+      this._sync = false;
+    };
+    if (typeof win?.requestAnimationFrame === "function") {
+      this._syncUnlockRaf = win.requestAnimationFrame(clearSyncFlag);
+    } else {
+      this._syncUnlockTimer = setTimeout(() => {
+        this._syncUnlockTimer = null;
+        this._sync = false;
+      }, 32);
+    }
+  }
+
+  private _isEchoBlockedFor(
+    pane: "src" | "sbs",
+    scroller: HTMLElement
+  ): boolean {
+    if (!this._syncSource || this._syncSource === pane) {
+      return false;
+    }
+    const active = this._sync || this._nowMs() < this._syncLockUntil;
+    if (!active) {
+      this._syncSource = null;
+      this._syncLockUntil = 0;
+      return false;
+    }
+    const isEchoPosition =
+      Math.abs(scroller.scrollTop - this._syncExpectedTop) <= 2 &&
+      Math.abs(scroller.scrollLeft - this._syncExpectedLeft) <= 2;
+    if (!isEchoPosition) {
+      // User deliberately moved the opposite pane away from our programmatic target
+      this._clearSyncLock();
+      return false;
+    }
+    return true;
+  }
+
   private _sRat(from: HTMLElement, to: HTMLElement): number {
     const fm = Math.max(0, from.scrollHeight - from.clientHeight);
     const tm = Math.max(0, to.scrollHeight - to.clientHeight);
     const fromIsSrc = from === this._srcS;
+    const sourcePane: "src" | "sbs" = fromIsSrc ? "src" : "sbs";
     const fromPages = fromIsSrc ? this._pageEls : this._sbW;
     const toPages = fromIsSrc ? this._sbW : this._pageEls;
     const maxToPage = toPages.size > 0 ? Math.max(...toPages.keys()) : 1;
     let resolvedSrcPage = 1;
-    if (!fm || !tm) return resolvedSrcPage;
+    const fmx = Math.max(0, from.scrollWidth - from.clientWidth);
+    const tmx = Math.max(0, to.scrollWidth - to.clientWidth);
+    const computeTargetLeft = (): number | null => {
+      if (fmx > 0 && tmx > 0) {
+        return Math.round(
+          Math.max(0, Math.min(1, from.scrollLeft / fmx)) * tmx
+        );
+      }
+      if (tmx === 0 && to.scrollLeft !== 0) {
+        return 0;
+      }
+      return null;
+    };
+    const applyTargetScroll = (
+      nextTop: number | null,
+      nextLeft: number | null
+    ) => {
+      const topChanged =
+        nextTop !== null && Math.abs(to.scrollTop - nextTop) >= 1;
+      const leftChanged =
+        nextLeft !== null && Math.abs(to.scrollLeft - nextLeft) >= 1;
+      if (!topChanged && !leftChanged) return;
+      // Set sync flag before mutating to guard synchronous scroll listeners too,
+      // then arm async RAF + 120ms echo lock with exact post-clamp coordinates.
+      this._sync = true;
+      this._syncSource = sourcePane;
+      if (topChanged && nextTop !== null) {
+        to.scrollTop = nextTop;
+      }
+      if (leftChanged && nextLeft !== null) {
+        to.scrollLeft = nextLeft;
+      }
+      this._armSyncEchoLock(sourcePane, to);
+    };
+    if (!fm || !tm) {
+      if (fmx > 0 || tmx > 0) {
+        applyTargetScroll(null, computeTargetLeft());
+      }
+      return resolvedSrcPage;
+    }
 
     let targetTop: number | null = null;
     if (fromPages.size > 0 && toPages.size > 0) {
@@ -1748,12 +2267,7 @@ export class PdfLiveTranslationController {
         )
       );
     }
-    this._sync = true;
-    try {
-      to.scrollTop = targetTop;
-    } finally {
-      this._sync = false;
-    }
+    applyTargetScroll(targetTop, computeTargetLeft());
     return resolvedSrcPage;
   }
 
@@ -1762,7 +2276,13 @@ export class PdfLiveTranslationController {
     const src = this._srcS;
     if (!src) return;
     this._sH = () => {
-      if (this._sync || this._mode !== "side_by_side" || !this._sbS) return;
+      if (
+        this._isEchoBlockedFor("src", src) ||
+        this._zoomLocked ||
+        this._mode !== "side_by_side" ||
+        !this._sbS
+      )
+        return;
       const srcPage = this._sRat(src, this._sbS);
       this._onSp?.(srcPage);
       const entry = this._dc.get(this._cacheKey());
@@ -1783,7 +2303,12 @@ export class PdfLiveTranslationController {
     const dst = this._sbS;
     if (!dst) return;
     this._bH = () => {
-      if (this._sync || this._mode !== "side_by_side") return;
+      if (
+        this._isEchoBlockedFor("sbs", dst) ||
+        this._zoomLocked ||
+        this._mode !== "side_by_side"
+      )
+        return;
       if (this._srcS) {
         const srcPage = this._sRat(dst, this._srcS);
         this._onSp?.(srcPage);
@@ -1842,6 +2367,8 @@ export class PdfLiveTranslationController {
 
   private _cSb(): void {
     this._cancelSbsLayoutRaf();
+    this._clearSyncLock();
+    this._sbsBurstOrigin = null;
     this._bOff();
     if (this._sbH) {
       this._sbH.querySelectorAll<HTMLCanvasElement>("canvas").forEach((c) => {
@@ -1850,6 +2377,7 @@ export class PdfLiveTranslationController {
       this._sbH.innerHTML = "";
     }
     this._sbS = null;
+    this._sbStage = null;
     this._sbW.clear();
     this._sb.clear();
     this._sbInFlight.clear();
@@ -1859,10 +2387,12 @@ export class PdfLiveTranslationController {
   destroy(): void {
     this._ep += 1;
     this._cAll();
+    this._clearSyncLock();
     this._sOff();
     this._cOv();
     this._cSb();
     this._cancellingTasks.clear();
+    this._noPill();
     if (this._pillEl) {
       this._pillEl.remove();
       this._pillEl = null;
@@ -1876,6 +2406,7 @@ export class PdfLiveTranslationController {
     }
     this._dc.clear();
     this._df.clear();
+    this._trImgRects.clear();
     this._rootEl = null;
     this._srcS = null;
     this._sbH = null;

@@ -948,7 +948,7 @@ describe("Scheme A: Zero-duplicate-PDF in-RAM render & non-blocking confirmation
       status: "none",
       has_trans_bin: false,
     });
-    expect(missingBin.msg).toContain("PaperForge-trans");
+    expect(missingBin.msg).toContain("翻译引擎");
     expect(missingBin.actions.map((a) => a.label)).toEqual([
       "去设置",
       "暂不翻译",
@@ -1059,7 +1059,7 @@ describe("Scheme A: Zero-duplicate-PDF in-RAM render & non-blocking confirmation
     expect(nativeTransPdf).not.toHaveBeenCalled();
   });
 
-  it("PdfLiveTranslationController matches left rendered canvas width in side_by_side (clamped by rightInnerWidth) and invalidates cache on re-translate", async () => {
+  it("PdfLiveTranslationController matches left rendered canvas width 1:1 in side_by_side (including zoom > pane width) and invalidates cache on re-translate", async () => {
     const { root, sourceScroll, pageEls, sbs } = makePageHost([1]);
     Object.defineProperty(sbs, "clientWidth", {
       value: 480,
@@ -1079,14 +1079,15 @@ describe("Scheme A: Zero-duplicate-PDF in-RAM render & non-blocking confirmation
     await ctrl.ensureLoadedAndRender(async () => null, [1], 1.25);
 
     const wrap = sbs.querySelector<HTMLElement>(".pf-trans-sbs-page-wrap")!;
-    // Matches left rendered canvas width (420px < 448px right inner width)
     expect(parseInt(wrap.style.width, 10)).toBe(420);
 
-    // When left canvas exceeds right inner width, clamp to rightInnerWidth (480 - 32 = 448)
+    // When left canvas zooms wider than right pane (e.g. 212%), right Chinese page zooms 1:1 (600px)
     srcCanvas.style.width = "600px";
+    pageEls.get(1)!.style.width = "600px";
+    pageEls.get(1)!.style.height = "850px";
     ctrl.refreshSbsFit();
     await vi.waitFor(() => {
-      expect(parseInt(wrap.style.width, 10)).toBeLessThanOrEqual(480 - 32);
+      expect(parseInt(wrap.style.width, 10)).toBe(600);
     });
 
     ctrl.invalidatePaperCache("FIT1", "zh");

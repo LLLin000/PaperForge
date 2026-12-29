@@ -12,60 +12,41 @@ Output (JSON to stdout):
         "vault_root": "D:\\...",
         "paths": {
             "literature_dir": "D:\\...\\Resources\\Literature",
-            "index_path": "D:\\...\\System\\PaperForge\\indexes\\formal-library.json",
-            "ocr_dir": "D:\\...\\System\\PaperForge\\ocr",
-            "exports_dir": "D:\\...\\System\\PaperForge\\exports"
+            "paperforge_dir": "D:\\...\\.paperforge",
+            "index_path": "D:\\...\\.paperforge\\indexes\\formal-library.json",
+            "ocr_dir": "D:\\...\\.paperforge\\ocr",
+            "exports_dir": "D:\\...\\.paperforge\\exports"
         },
         "domains": ["domain1", "domain2"],
         "index_summary": {"domain1": 120, "domain2": 80},
-        "python_candidate": "D:\\...\\python.exe",
         "methodology_index": [
             {"id": "parameter-window-audit", "description": "比较多个研究的参数和剂量反应"},
             ...
         ]
     }
 
-If anything fails: ok=false, error explains why.
+If anything fails: ok=false, error explains why, and exits non-zero (1).
 """
 
 from __future__ import annotations
 
 import json
-import re
+import os
+import shutil
 import subprocess
 import sys
 from contextlib import suppress
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parents[4]
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
 
-
-POINTER_SCHEMA_VERSION = 1
-
-def _read_plugin_version() -> str:
-    # Deployed location first: the skill runs inside the vault
-    # (.opencode/skills/paperforge/scripts/), where parents[4] is the vault,
-    # not the source tree. The installed package is the ground truth.
-    try:
-        import paperforge  # noqa: PLC0415 - import after sys.path setup
-
-        return getattr(paperforge, "__version__", "unknown")
-    except Exception:
-        pass
-    init_py = REPO_ROOT / "paperforge" / "__init__.py"
-    if not init_py.exists():
-        return "unknown"
-    try:
-        text = init_py.read_text(encoding="utf-8")
-    except Exception:
-        return "unknown"
-    match = re.search(r'__version__\s*=\s*["\']([^"\']+)["\']', text)
-    return match.group(1) if match else "unknown"
-
-
-PLUGIN_VERSION = _read_plugin_version()
+def _paperforge_home(home: Path | None = None) -> Path:
+    """Resolve PaperForge home honoring PAPERFORGE_HOME (defaults to ~/.paperforge)."""
+    if home is not None:
+        return Path(home).expanduser().resolve()
+    env_home = os.environ.get("PAPERFORGE_HOME", "").strip()
+    if env_home:
+        return Path(env_home).expanduser().resolve()
+    return Path.home() / ".paperforge"
 
 
 def _parse_skill_metadata() -> tuple[str, int | None]:
@@ -115,108 +96,21 @@ def _find_paperforge_json(start: Path) -> Path | None:
     return None
 
 
+def _find_v2_vault(start: Path) -> Path | None:
+    current = start.resolve()
+    for _ in range(10):
+        if (current / ".paperforge").is_dir():
+            return current
+        parent = current.parent
+        if parent == current:
+            break
+        current = parent
+    return None
+
+
 def _read_pf_config(pf_json: Path) -> dict:
     with open(pf_json, encoding="utf-8") as f:
         return json.load(f)
-
-
-def _runtime_pointer_path(home: Path | None = None) -> Path:
-    return (home or Path.home()) / ".paperforge" / "runtime" / "pointer.json"
-
-
-def _read_runtime_pointer(home: Path | None = None) -> tuple[dict | None, str]:
-    """Read the Python-owned runtime pointer without importing PaperForge."""
-    path = _runtime_pointer_path(home)
-    if not path.exists():
-        return None, "missing"
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None, "invalid"
-    if not isinstance(raw, dict) or raw.get("schema_version") != POINTER_SCHEMA_VERSION:
-        return None, "invalid"
-    for key in ("python_path", "environment_root", "paperforge_version"):
-        value = raw.get(key)
-        if not isinstance(value, str) or not value:
-            return None, "invalid"
-    if not Path(raw["python_path"]).is_absolute() or not Path(raw["environment_root"]).is_absolute():
-        return None, "invalid"
-    return raw, "valid"
-
-
-def _verify_python(candidate: str | Path, expected_version: str | None = None) -> tuple[bool, str, str]:
-    """Verify the candidate imports PaperForge in an isolated child process."""
-    try:
-        result = subprocess.run(
-            [
-                str(candidate),
-                "-I",
-                "-c",
-                "import paperforge; print(paperforge.__version__)",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=20,
-            encoding="utf-8",
-            errors="replace",
-        )
-    except Exception as exc:
-        return False, "", f"{type(exc).__name__}: {exc}"
-    version = result.stdout.strip()
-    if result.returncode != 0 or not version:
-        detail = (result.stderr or result.stdout).strip().splitlines()
-        return False, version, (detail[-1] if detail else "PaperForge import failed")[:240]
-    if expected_version and version != expected_version:
-        return False, version, f"runtime version {version!r} != pointer {expected_version!r}"
-    return True, version, ""
-
-
-def _find_python_with_paperforge(
-    vault: Path, pf_cfg: dict, *, home: Path | None = None
-) -> tuple[str | None, bool, str, str]:
-    """Find the authoritative PaperForge interpreter.
-
-    A valid published pointer is authoritative. Legacy config/local venv
-    candidates are only considered when no pointer exists; an invalid pointer
-    must not silently fall back to a different runtime.
-    """
-    pointer, pointer_status = _read_runtime_pointer(home)
-    if pointer_status == "invalid":
-        return None, False, "", "managed runtime pointer is invalid"
-    if pointer is not None:
-        candidate = pointer["python_path"]
-        verified, version, error = _verify_python(candidate, pointer["paperforge_version"])
-        return candidate, verified, version, error
-
-    candidates: list[str | Path] = []
-    configured = pf_cfg.get("python_path")
-    if isinstance(configured, str) and configured:
-        candidates.append(configured)
-
-    venv_names = [".venv", ".paperforge-test-venv", "venv"]
-    exe_paths = ["Scripts/python.exe", "bin/python3"]
-    for vn in venv_names:
-        for ep in exe_paths:
-            candidate = vault / vn / ep
-            if candidate.exists():
-                candidates.append(candidate)
-
-    for candidate in candidates:
-        verified, version, _error = _verify_python(candidate)
-        if verified:
-            return str(candidate), True, version, ""
-
-    if candidates:
-        return None, False, "", "configured PaperForge runtime failed verification"
-
-    last_error = "no PaperForge interpreter found"
-    for fallback in ("python", "python3"):
-        verified, version, error = _verify_python(fallback)
-        if verified:
-            return fallback, True, version, ""
-        if error:
-            last_error = error
-    return None, False, "", last_error
 
 
 def _scan_methodology_archive(pf_root: Path) -> list[dict]:
@@ -253,7 +147,7 @@ def _scan_methodology_archive(pf_root: Path) -> list[dict]:
 
 
 DEFAULTS = {
-    "system_dir": "System",
+    "system_dir": ".paperforge",
     "resources_dir": "Resources",
     "literature_dir": "Literature",
     "control_dir": "LiteratureControl",
@@ -261,21 +155,34 @@ DEFAULTS = {
 }
 
 
-def resolve_cfg(raw: dict) -> dict:
-    """Resolve config with vault_config nested support and legacy flat keys."""
+def resolve_cfg(raw: dict, vault: Path | None = None) -> dict:
+    """Resolve config with vault_config nested support, legacy flat keys, and v2 .paperforge default."""
     cfg = DEFAULTS.copy()
+    has_explicit_system_dir = False
     nested = raw.get("vault_config", {})
     if isinstance(nested, dict):
-        cfg.update({k: v for k, v in nested.items() if v})
-    cfg.update({k: raw[k] for k in DEFAULTS if raw.get(k)})
+        for k, v in nested.items():
+            if v:
+                cfg[k] = v
+                if k == "system_dir":
+                    has_explicit_system_dir = True
+    for k in DEFAULTS:
+        if raw.get(k):
+            cfg[k] = raw[k]
+            if k == "system_dir":
+                has_explicit_system_dir = True
+    if not has_explicit_system_dir and vault is not None:
+        if (vault / ".paperforge").exists():
+            cfg["system_dir"] = ".paperforge"
+        elif (vault / "System" / "PaperForge").exists():
+            cfg["system_dir"] = "System"
+        else:
+            cfg["system_dir"] = ".paperforge"
     return cfg
 
 
-def _find_paperforge_daemon(home: Path | None = None) -> tuple[str | None, str | None]:
+def _find_paperforge_daemon(pf_home: Path | None = None) -> tuple[str | None, str | None]:
     """Locate the native Rust `paperforge-daemon` binary and query its version."""
-    import os
-    import shutil
-
     candidates: list[Path] = []
     env_bin = os.environ.get("PAPERFORGE_DAEMON_BIN", "").strip()
     if env_bin:
@@ -283,7 +190,7 @@ def _find_paperforge_daemon(home: Path | None = None) -> tuple[str | None, str |
     which_bin = shutil.which("paperforge-daemon")
     if which_bin:
         candidates.append(Path(which_bin))
-    bin_dir = (home or Path.home()) / ".paperforge" / "bin"
+    bin_dir = _paperforge_home(pf_home) / "bin"
     exe_names = ["paperforge-daemon.exe", "paperforge-daemon"] if sys.platform == "win32" else ["paperforge-daemon"]
     for name in exe_names:
         candidates.append(bin_dir / name)
@@ -325,40 +232,55 @@ def main() -> None:
 
     result: dict = {"ok": False}
     skill_version, skill_api_version = _parse_skill_metadata()
+    pf_home = _paperforge_home()
 
-    # --- 1. Find vault ---
-    if args.vault:
-        vault = Path(args.vault).resolve()
-        pf_json = vault / "paperforge.json"
-        if not pf_json.exists():
-            result["error"] = f"paperforge.json not found at {vault}"
+    # --- 1. Find vault (supports paperforge.json and minimal v2 .paperforge vaults) ---
+    pf_json: Path | None = None
+    vault_arg = args.vault or os.environ.get("PAPERFORGE_VAULT", "").strip() or None
+    if vault_arg:
+        vault = Path(vault_arg).expanduser().resolve()
+        candidate_json = vault / "paperforge.json"
+        if candidate_json.exists():
+            pf_json = candidate_json
+        elif not (vault / ".paperforge").is_dir():
+            result["error"] = f"Neither paperforge.json nor .paperforge found at {vault}"
             json.dump(result, sys.stdout, ensure_ascii=False, indent=2)
-            sys.exit(0)
+            sys.exit(1)
     else:
         pf_json = _find_paperforge_json(Path.cwd())
-        if pf_json is None:
-            result["error"] = "paperforge.json not found from CWD upward. Set --vault."
-            json.dump(result, sys.stdout, ensure_ascii=False, indent=2)
-            sys.exit(0)
-        vault = pf_json.parent
+        if pf_json is not None:
+            vault = pf_json.parent
+        else:
+            v2_vault = _find_v2_vault(Path.cwd())
+            if v2_vault is None:
+                result["error"] = "paperforge.json or .paperforge not found from CWD upward. Set --vault."
+                json.dump(result, sys.stdout, ensure_ascii=False, indent=2)
+                sys.exit(1)
+            vault = v2_vault
 
     result["vault_root"] = str(vault)
+    result["paperforge_home"] = str(pf_home)
     result["skill_dir"] = str(Path(__file__).resolve().parent.parent)
-    daemon_path, daemon_version = _find_paperforge_daemon()
+    daemon_path, daemon_version = _find_paperforge_daemon(pf_home)
     result["daemon_path"] = daemon_path
     result["daemon_version"] = daemon_version
     result["runtime_mode"] = "native_rust"
 
-    # --- 2. Read config ---
-    try:
-        cfg = _read_pf_config(pf_json)
-    except Exception as e:
-        result["error"] = f"Cannot read paperforge.json: {e}"
-        json.dump(result, sys.stdout, ensure_ascii=False, indent=2)
-        sys.exit(0)
+    # --- 2. Read config (optional for minimal v2 .paperforge vaults) ---
+    raw_cfg: dict = {}
+    if pf_json is not None:
+        try:
+            loaded = _read_pf_config(pf_json)
+            if not isinstance(loaded, dict):
+                raise ValueError("paperforge.json root must be a JSON object")
+            raw_cfg = loaded
+        except Exception as e:
+            result["error"] = f"Cannot read paperforge.json: {e}"
+            json.dump(result, sys.stdout, ensure_ascii=False, indent=2)
+            sys.exit(1)
 
-    cfg = resolve_cfg(cfg)
-    system_dir = cfg.get("system_dir", "System")
+    cfg = resolve_cfg(raw_cfg, vault=vault)
+    system_dir = cfg.get("system_dir", ".paperforge")
     resources_dir = cfg.get("resources_dir", "Resources")
     literature_dir = cfg.get("literature_dir", "Literature")
 
@@ -391,28 +313,17 @@ def main() -> None:
             if isinstance(items, dict):
                 items = items.values()
             for item in items:
+                if not isinstance(item, dict):
+                    continue
                 d = item.get("domain", "unknown")
                 index_summary[d] = index_summary.get(d, 0) + 1
         except Exception:
             pass
     result["index_summary"] = index_summary
 
-    # --- 6. Find the authoritative PaperForge runtime (native Rust daemon first) ---
-    if daemon_path:
-        py_candidate, py_verified, runtime_version, python_error = None, False, daemon_version or "", ""
-    else:
-        py_candidate, py_verified, runtime_version, python_error = _find_python_with_paperforge(vault, cfg)
-    if py_candidate:
-        result["python_candidate"] = py_candidate
-        result["python_verified"] = py_verified
-    else:
-        result["python_candidate"] = None
-        result["python_verified"] = False
-    result["runtime_version"] = daemon_version or runtime_version or None
-    if python_error and not daemon_path:
-        result["python_error"] = python_error
-
-    plugin_version = daemon_version or runtime_version or PLUGIN_VERSION
+    # --- 6. Authoritative runtime metadata (native Rust daemon only — ADR-024) ---
+    result["runtime_version"] = daemon_version or None
+    plugin_version = daemon_version or skill_version or "unknown"
 
     # --- 7. Memory layer state ---
     memory_layer = {"available": False, "paper_count": 0, "fts_search": False, "vector_search": False}
@@ -456,7 +367,7 @@ def main() -> None:
     except Exception:
         pass
 
-    semantic_enabled = plugin_data.get("features", {}).get("vector_db", False) if plugin_data else False
+    semantic_enabled = plugin_data.get("features", {}).get("vector_db", False) if isinstance(plugin_data, dict) else False
 
     # semantic_ready must reflect the BACKEND truth (embed status), not the
     # plugin settings toggle — a stale "enabled" flag with an empty/failed
@@ -493,25 +404,6 @@ def main() -> None:
                     memory_layer["vector_search"] = semantic_ready
                     result["memory_layer"] = memory_layer
                     break
-        except Exception:
-            pass
-    elif py_verified and py_candidate:
-        try:
-            st_proc = subprocess.run(
-                [py_candidate, "-m", "paperforge", "--vault", str(vault),
-                 "embed", "status", "--json"],
-                capture_output=True, text=True, timeout=60,
-                encoding="utf-8", errors="replace",
-            )
-            if st_proc.returncode == 0:
-                st = json.loads(st_proc.stdout)
-                st_data = st.get("data", {}) if isinstance(st, dict) else {}
-                semantic_ready = bool(
-                    st_data.get("vector_state") == "ready"
-                    and st_data.get("valid_total_chunks", 0) > 0
-                )
-                memory_layer["vector_search"] = semantic_ready
-                result["memory_layer"] = memory_layer
         except Exception:
             pass
 

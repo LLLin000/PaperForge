@@ -33,7 +33,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-const RECONSTRUCT_CACHE_SCHEMA_VERSION: u32 = 2;
+const RECONSTRUCT_CACHE_SCHEMA_VERSION: u32 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AttachmentKind {
@@ -678,10 +678,7 @@ fn file_stat_fingerprint(path: &Path) -> String {
 }
 
 fn compute_source_fingerprint(discovered: &DiscoveredSources, route: &RouteSelection) -> String {
-    let mut parts = vec![format!(
-        "tier:{}",
-        route.preferred_source.unwrap_or("none")
-    )];
+    let mut parts = vec![format!("tier:{}", route.preferred_source.unwrap_or("none"))];
     if let Some(ref chosen) = route.chosen_path {
         let cf = file_stat_fingerprint(chosen);
         if !cf.is_empty() {
@@ -716,21 +713,184 @@ fn compute_source_fingerprint(discovered: &DiscoveredSources, route: &RouteSelec
     parts.join(";")
 }
 
-fn compute_translation_fingerprint(discovered: &DiscoveredSources) -> String {
+fn compute_translation_fingerprint(discovered: &DiscoveredSources, target_lang: &str) -> String {
     let Some(ref cp) = discovered.translation_cache_path else {
         return String::new();
     };
     let mut parts = vec![file_stat_fingerprint(cp)];
     if let Some(parent) = cp.parent() {
-        let sib = parent.join("translation.json");
-        if sib != *cp {
-            let sf = file_stat_fingerprint(&sib);
-            if !sf.is_empty() {
-                parts.push(sf);
+        for name in [
+            format!("translation.{target_lang}.json"),
+            "translation.json".to_string(),
+        ] {
+            let sib = parent.join(name);
+            if sib != *cp {
+                let sf = file_stat_fingerprint(&sib);
+                if !sf.is_empty() {
+                    parts.push(sf);
+                }
             }
         }
     }
     parts.join(";")
+}
+
+/// Zero-LLM best-effort materializer for pre-existing `trans-cache.<lang>.json` files
+/// that predate `translation.<lang>.json` persistence: invokes `paperforge-trans translate
+/// --layout-only --cache-in <cache_path>` pointed at a closed loopback sink so a 100% cache hit
+/// emits exact `(block_ids, source_text, target_text)` alignment in ~150ms with zero network calls.
+fn maybe_materialize_translation_alignment(
+    vault: &Path,
+    paper_key: &str,
+    target_lang: &str,
+    bundle_dir: Option<&Path>,
+    cache_path: Option<&Path>,
+) {
+    let (Some(bdir), Some(cp)) = (bundle_dir, cache_path) else {
+        return;
+    };
+    let fname = cp.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if !fname.starts_with("trans-cache.") {
+        return;
+    }
+    let Some(parent) = cp.parent() else {
+        return;
+    };
+    let lang_align = parent.join(format!("translation.{target_lang}.json"));
+    let cache_mtime = fs::metadata(cp).and_then(|m| m.modified()).ok();
+    let align_fresh = lang_align.is_file()
+        && fs::metadata(&lang_align)
+            .map(|m| m.len() > 20)
+            .unwrap_or(false)
+        && match (
+            cache_mtime,
+            fs::metadata(&lang_align).and_then(|m| m.modified()).ok(),
+        ) {
+            (Some(cm), Some(am)) => am >= cm,
+            _ => true,
+        };
+    if align_fresh {
+        return;
+    }
+    let Some(bin) = crate::tool_bridges::resolve_trans_binary() else {
+        return;
+    };
+    let Some(source_pdf) = crate::board_ops::resolve_paper_native(vault, paper_key)
+        .ok()
+        .and_then(|r| r.pdf_path)
+        .filter(|p| p.is_file())
+    else {
+        return;
+    };
+    let Ok(raw_cache) = fs::read_to_string(cp) else {
+        return;
+    };
+    let Ok(cache_json) = serde_json::from_str::<Value>(&raw_cache) else {
+        return;
+    };
+    let src_lang = cache_json
+        .get("source_lang")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("en");
+    let raw_prov = cache_json
+        .get("provider")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let (prov_cli, model_opt) = if let Some((family, model)) = raw_prov.split_once(':') {
+        let fam = match family.trim().to_ascii_lowercase().as_str() {
+            "ollama" => "ollama",
+            "mock" => "mock",
+            _ => "openai",
+        };
+        let m = model.trim();
+        (fam, (!m.is_empty()).then_some(m.to_string()))
+    } else if raw_prov.eq_ignore_ascii_case("mock") {
+        ("mock", None)
+    } else if raw_prov.eq_ignore_ascii_case("ollama") {
+        (
+            "ollama",
+            cache_json
+                .get("model")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+        )
+    } else {
+        (
+            "openai",
+            cache_json
+                .get("model")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+        )
+    };
+    let nanos = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "pf-reconstruct-align-{}-{nanos}",
+        std::process::id()
+    ));
+    if fs::create_dir_all(&tmp_dir).is_err() {
+        return;
+    }
+    let mut cmd = std::process::Command::new(&bin);
+    cmd.arg("translate")
+        .arg(&source_pdf)
+        .arg("-b")
+        .arg(bdir)
+        .arg("-o")
+        .arg(&tmp_dir)
+        .arg("--layout-only")
+        .arg("--no-preview")
+        .arg("--cache-in")
+        .arg(cp)
+        .arg("--from")
+        .arg(src_lang)
+        .arg("--to")
+        .arg(target_lang)
+        .arg("--provider")
+        .arg(prov_cli);
+    if let Some(m) = model_opt {
+        cmd.arg("--model").arg(m);
+    }
+    if prov_cli != "mock" {
+        cmd.arg("--base-url")
+            .arg("http://127.0.0.1:9/v1")
+            .env("PAPERFORGE_TRANS_API_KEY", "cache-only")
+            .env("OPENAI_API_KEY", "cache-only")
+            .env("NO_PROXY", "127.0.0.1,localhost,::1")
+            .env("no_proxy", "127.0.0.1,localhost,::1");
+        for pv in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ] {
+            cmd.env_remove(pv);
+        }
+    }
+    cmd.env("PAPERFORGE_TRANS_NO_PROMPT", "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    crate::tool_bridges::inject_trans_companion_env(&mut cmd, &bin);
+    let ok = cmd.status().map(|s| s.success()).unwrap_or(false);
+    let out_tr = tmp_dir.join("translation.json");
+    if ok && out_tr.is_file() && fs::metadata(&out_tr).map(|m| m.len() > 20).unwrap_or(false) {
+        if let Ok(bytes) = fs::read(&out_tr) {
+            let _ = atomic_write_bytes(&lang_align, &bytes);
+            let _ = atomic_write_bytes(&parent.join("translation.json"), &bytes);
+        }
+    }
+    let _ = fs::remove_dir_all(&tmp_dir);
 }
 
 fn flatten_sections(sections: &[SectionNode], out: &mut Vec<Value>) {
@@ -937,8 +1097,15 @@ pub fn reconstruct_render(params: &Value) -> Value {
 
     let discovered = discover_sources(vault, paper_key, target_lang, zotero_override);
     let route = select_preferred_source(&discovered);
+    maybe_materialize_translation_alignment(
+        vault,
+        paper_key,
+        target_lang,
+        discovered.bundle_dir.as_deref(),
+        discovered.translation_cache_path.as_deref(),
+    );
     let source_fp = compute_source_fingerprint(&discovered, &route);
-    let trans_fp = compute_translation_fingerprint(&discovered);
+    let trans_fp = compute_translation_fingerprint(&discovered, target_lang);
 
     let html_path = discovered.reconstruct_dir.join("article.html");
     let jats_path = discovered.reconstruct_dir.join("article.jats.xml");

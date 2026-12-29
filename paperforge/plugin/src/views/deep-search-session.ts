@@ -1,8 +1,11 @@
 import {
   buildMatchedExcerptWindow,
+  evidenceCollectKey,
   type EvidenceFilterKind,
   type NormalizedEvidenceHit,
 } from "./evidence-list";
+
+export { evidenceCollectKey };
 
 export type SearchWorkflowMode = "papers" | "evidence";
 
@@ -60,9 +63,7 @@ export class DeepSearchSessionStore {
   }
 
   toggleCollect(hit: NormalizedEvidenceHit, query = ""): boolean {
-    const key =
-      hit.unitId ||
-      `${hit.paperKey}:${hit.page ?? 0}:${hit.excerpt.slice(0, 32)}`;
+    const key = evidenceCollectKey(hit);
     if (this.collected.has(key)) {
       this.collected.delete(key);
       if (this.collected.size === 0) this.state.compareExpanded = false;
@@ -82,8 +83,10 @@ export class DeepSearchSessionStore {
     return true;
   }
 
-  removeCollected(unitId: string): void {
-    if (this.collected.delete(unitId)) {
+  removeCollected(keyOrHit: string | NormalizedEvidenceHit): void {
+    const key =
+      typeof keyOrHit === "string" ? keyOrHit : evidenceCollectKey(keyOrHit);
+    if (this.collected.delete(key)) {
       if (this.collected.size === 0) this.state.compareExpanded = false;
       this.notify();
     }

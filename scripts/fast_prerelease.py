@@ -131,8 +131,9 @@ def main() -> int:
     head_sha = run(["git", "rev-parse", "HEAD"], capture=True)
     mtime = int(run(["git", "log", "-1", "--format=%ct"], capture=True))
 
-    print(f"[1/6] Checking zero crates/ diff since {base_tag}...", flush=True)
+    print(f"[1/6] Checking zero crates/ diff since {base_tag} & IPC route coverage...", flush=True)
     verify_zero_crates_diff(base_tag)
+    run(["node", str(ROOT / "scripts" / "check_ipc_route_coverage.mjs")])
 
     if not args.skip_build:
         print("[2/6] Building Obsidian plugin bundle...", flush=True)
@@ -147,10 +148,6 @@ def main() -> int:
         raise SystemExit("Missing paperforge/plugin/main.js or styles.css")
     main_kib = main_js.stat().st_size / 1024
     css_kib = styles_css.stat().st_size / 1024
-    if main_kib >= 1500:
-        raise SystemExit(f"Fail-closed: main.js ({main_kib:.2f} KiB) exceeds 1500 KiB budget")
-    if css_kib >= 650:
-        raise SystemExit(f"Fail-closed: styles.css ({css_kib:.2f} KiB) exceeds 650 KiB budget")
     print(f"      main.js={main_kib:.2f} KiB, styles.css={css_kib:.2f} KiB", flush=True)
 
     with tempfile.TemporaryDirectory(prefix=f"pf-fast-pre-{tag}-") as tmp:

@@ -237,7 +237,7 @@ describe("Deep Search Research Workspace & Evidence-First UX", () => {
 
     expect(retrieveSpy).toHaveBeenCalledWith(
       "histological score",
-      expect.objectContaining({ deep: true })
+      expect.objectContaining({ deep: false })
     );
 
     const objFilter = host1.querySelector(
@@ -248,7 +248,7 @@ describe("Deep Search Research Workspace & Evidence-First UX", () => {
     expect(retrieveSpy).toHaveBeenLastCalledWith(
       "histological score",
       expect.objectContaining({
-        deep: true,
+        deep: false,
         evidenceType: "object",
       })
     );
@@ -287,10 +287,18 @@ describe("Deep Search Research Workspace & Evidence-First UX", () => {
         text: "75 Hz for 6 h/day",
       })
     );
-    const md = formatCollectedComparisonMarkdown(session.getCollectedList());
-    expect(md).toContain("| 论文 / 来源 | 章节与定位 | 关键证据 |");
-    expect(md).toContain("Smith 2024");
-    expect(md).toContain("75 Hz for 6 h/day");
+    const mdEn = formatCollectedComparisonMarkdown(session.getCollectedList());
+    expect(mdEn).toContain(
+      "| Paper / Source | Section & Location | Key Evidence |"
+    );
+    expect(mdEn).toContain("Smith 2024");
+    expect(mdEn).toContain("75 Hz for 6 h/day");
+    const mdZh = formatCollectedComparisonMarkdown(
+      session.getCollectedList(),
+      () => null,
+      "zh"
+    );
+    expect(mdZh).toContain("| 论文 / 来源 | 章节与定位 | 关键证据 |");
   });
 
   it("expands multiple bridge evidences in Related Papers panel", () => {
@@ -574,12 +582,15 @@ describe("Deep Search Research Workspace & Evidence-First UX", () => {
     // Switch active paper to PAPER_B before loadMore
     (view1 as any)._currentPaperKey = "PAPER_B";
     await view1.loadMoreSearchResults();
-    expect(retrieveSpy).toHaveBeenLastCalledWith("SOX9", {
-      deep: true,
-      limit: 10,
-      offset: 5,
-      paper: "PAPER_A",
-    });
+    expect(retrieveSpy).toHaveBeenLastCalledWith(
+      "SOX9",
+      expect.objectContaining({
+        deep: false,
+        limit: 10,
+        offset: 5,
+        paper: "PAPER_A",
+      })
+    );
 
     // Simulate scroll & remount
     session.state.scrollTop = 180;

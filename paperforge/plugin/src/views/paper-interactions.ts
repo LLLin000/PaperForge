@@ -1,6 +1,6 @@
 import { Notice } from "obsidian";
 import * as obsidian from "obsidian";
-import { t } from "../i18n";
+import { getActiveLang, t } from "../i18n";
 
 export interface SafeOpenVaultFileOptions {
   filePath?: string | null;
@@ -135,16 +135,144 @@ export async function openVaultFileSafely(
   return true;
 }
 
+export type CanonicalIndexStatus =
+  | "no_pdf"
+  | "pdf_only"
+  | "indexing"
+  | "needs_repair"
+  | "indexed_text_only"
+  | "indexed";
+
+const CANONICAL_INDEX_STATUS_LABELS: Record<
+  CanonicalIndexStatus,
+  [string, string]
+> = {
+  no_pdf: ["无 PDF", "No PDF"],
+  pdf_only: ["仅 PDF", "PDF Only"],
+  indexing: ["索引中", "Indexing"],
+  needs_repair: ["待修复", "Needs Repair"],
+  indexed_text_only: ["已 OCR", "OCR Done"],
+  indexed: ["已索引", "Indexed"],
+};
+
+/**
+ * Single canonical 6-state vocabulary shared across Base, Companion,
+ * Floating Orb, Quick Switcher, OCR Diagnostic Modal, and PDF Reader.
+ */
+export function formatCanonicalIndexStatusLabel(
+  status: CanonicalIndexStatus,
+  lang?: "zh" | "en"
+): string {
+  const active = lang ?? getActiveLang();
+  const pair = CANONICAL_INDEX_STATUS_LABELS[status];
+  if (!pair) return String(status ?? "");
+  return active === "zh" ? pair[0] : pair[1];
+}
+
+const CANONICAL_FETCH_SUCCESS_STATUSES = new Set([
+  "OK",
+  "SUCCESS",
+  "SUCCEEDED",
+  "DOWNLOADED",
+  "SAVED",
+  "FETCHED",
+  "CACHED",
+  "COMPLETED",
+  "WRITTEN",
+  "FOUND_LOCAL",
+]);
+
+const CANONICAL_FETCH_LOGIN_WALL_STATUSES = new Set([
+  "WEBVPN_EXPIRED",
+  "BLOCKED_BY_HOST",
+  "MANUAL_REQUIRED",
+  "NEEDS_LOGIN",
+  "LOGIN_REQUIRED",
+  "CAPTCHA_REQUIRED",
+  "CHALLENGE_REQUIRED",
+]);
+
+function pickCanonicalFetchToken(
+  ...objects: Array<Record<string, unknown> | null | undefined>
+): string {
+  for (const obj of objects) {
+    if (!obj) continue;
+    for (const field of ["status", "outcome", "code", "error_code"]) {
+      const val = obj[field];
+      if (typeof val === "string" && val.trim()) {
+        return val.trim().toUpperCase();
+      }
+    }
+  }
+  return "";
+}
+
+/**
+ * Canonical fetch success classifier shared across Orb, Base, and Companion.
+ */
+export function isCanonicalFetchSuccess(
+  res: Record<string, unknown> | null | undefined
+): boolean {
+  if (!res || typeof res !== "object") return false;
+  const fetchObj =
+    res.fetch && typeof res.fetch === "object" && !Array.isArray(res.fetch)
+      ? (res.fetch as Record<string, unknown>)
+      : null;
+  if (res.ok === false || fetchObj?.ok === false) return false;
+  if (
+    res.pdf_downloaded === true ||
+    fetchObj?.pdf_downloaded === true ||
+    res.local_pdf_archived === true ||
+    fetchObj?.local_pdf_archived === true
+  ) {
+    return true;
+  }
+  const token = pickCanonicalFetchToken(fetchObj, res);
+  return (
+    token.length > 0 &&
+    (token.startsWith("FETCHED_") ||
+      CANONICAL_FETCH_SUCCESS_STATUSES.has(token))
+  );
+}
+
+/**
+ * Canonical login-wall / WebVPN expiry / anti-bot challenge classifier shared
+ * across Orb, Base, and Companion.
+ */
+export function isCanonicalFetchLoginWall(
+  res: Record<string, unknown> | null | undefined
+): boolean {
+  if (!res || typeof res !== "object") return false;
+  const fetchObj =
+    res.fetch && typeof res.fetch === "object" && !Array.isArray(res.fetch)
+      ? (res.fetch as Record<string, unknown>)
+      : null;
+  if (
+    res.needs_login === true ||
+    fetchObj?.needs_login === true ||
+    res.webvpn_expired === true ||
+    fetchObj?.webvpn_expired === true
+  ) {
+    return true;
+  }
+  const token = pickCanonicalFetchToken(fetchObj, res);
+  return token.length > 0 && CANONICAL_FETCH_LOGIN_WALL_STATUSES.has(token);
+}
+
 export interface UnifiedPaperMenuOptions {
   key: string;
   title?: string;
   notePath?: string | null;
   hasPdf?: boolean;
+  indexStatus?: CanonicalIndexStatus;
   needsDiagnostic?: boolean;
   onOpenNote?: () => void;
   onOpenPdf?: () => void;
   onOpenSplit?: () => void;
   onRunOcr?: () => void;
+  onEmbedPaper?: () => void;
+  onFetchPdf?: () => void;
+  onAssignProject?: () => void;
   onOpenDiagnostic?: () => void;
 }
 
@@ -177,8 +305,7 @@ export function bindObsidianHoverPreview(
 }
 
 /**
- * Open a consistent Obsidian-native context menu for any paper entry across
- * Base rows, Companion reading header, and Search results.
+ * Open a consistent Obsidian-native context menu tailored to the paper's live state.
  */
 export function openUnifiedPaperContextMenu(
   event: MouseEvent,
@@ -201,57 +328,114 @@ export function openUnifiedPaperContextMenu(
   event.preventDefault();
   event.stopPropagation();
 
+  const isZh = getActiveLang() === "zh";
+  const tr = (key: string, fallback: string): string => {
+    const val = t(key);
+    return val && val !== key ? val : fallback;
+  };
+  const st = opts.indexStatus;
+  const isNoPdf = st === "no_pdf" || !opts.hasPdf;
+  const isRepair = st === "needs_repair" || Boolean(opts.needsDiagnostic);
+  const isOcrOnly = st === "indexed_text_only";
+  const isIndexed = st === "indexed";
+  const isIndexing = st === "indexing";
+
   const menu = new MenuCtor();
+  const add = (title: string, icon: string, cb: () => void): void => {
+    menu.addItem((item) => {
+      item.setTitle(title);
+      item.setIcon?.(icon);
+      item.onClick(cb);
+    });
+  };
+
+  // Primary state-specific actions first
+  if (isNoPdf && opts.onFetchPdf) {
+    add(
+      tr("ctx_fetch_pdf", isZh ? "抓取原文 PDF" : "Fetch PDF"),
+      "download",
+      () => opts.onFetchPdf?.()
+    );
+  }
+  if (isRepair && opts.onOpenDiagnostic) {
+    add(
+      tr(
+        "ctx_diag_repair_ocr",
+        isZh ? "诊断与修复 OCR" : "Diagnose & Repair OCR"
+      ),
+      "stethoscope",
+      () => opts.onOpenDiagnostic?.()
+    );
+  }
+  if (!isNoPdf && opts.onOpenPdf) {
+    add(t("ctx_open_pdf"), "book-open", () => opts.onOpenPdf?.());
+  }
+  if (!isNoPdf && opts.notePath && opts.onOpenSplit) {
+    add(t("pdf_open_note_split"), "columns-2", () => opts.onOpenSplit?.());
+  }
   if (opts.onOpenNote && opts.notePath) {
-    menu.addItem((item) => {
-      item.setTitle(t("ctx_open_note"));
-      item.setIcon?.("file-text");
-      item.onClick(() => opts.onOpenNote?.());
-    });
+    add(t("ctx_open_note"), "file-text", () => opts.onOpenNote?.());
   }
-  if (opts.hasPdf && opts.onOpenPdf) {
-    menu.addItem((item) => {
-      item.setTitle(t("ctx_open_pdf"));
-      item.setIcon?.("book-open");
-      item.onClick(() => opts.onOpenPdf?.());
-    });
+
+  // State-specific pipeline actions
+  let sepAdded = false;
+  const ensureSep = (): void => {
+    if (!sepAdded) {
+      menu.addSeparator?.();
+      sepAdded = true;
+    }
+  };
+  if (isOcrOnly && opts.onEmbedPaper) {
+    ensureSep();
+    add(
+      tr("ctx_build_vectors", isZh ? "补全语义向量" : "Build Vectors"),
+      "sparkles",
+      () => opts.onEmbedPaper?.()
+    );
   }
-  if (opts.hasPdf && opts.notePath && opts.onOpenSplit) {
-    menu.addItem((item) => {
-      item.setTitle(t("pdf_open_note_split"));
-      item.setIcon?.("columns-2");
-      item.onClick(() => opts.onOpenSplit?.());
-    });
+  if (!isNoPdf && !isIndexing && opts.onRunOcr) {
+    ensureSep();
+    const ocrLbl =
+      isRepair || isOcrOnly || isIndexed
+        ? tr("ctx_rerun_ocr", isZh ? "重新解析 OCR" : "Re-run OCR")
+        : t("base_run_selected_ocr");
+    add(
+      ocrLbl,
+      isRepair || isOcrOnly || isIndexed ? "refresh-cw" : "play",
+      () => opts.onRunOcr?.()
+    );
+  }
+  if (!isRepair && (isOcrOnly || isIndexed) && opts.onOpenDiagnostic) {
+    ensureSep();
+    add(t("ctx_open_diag"), "stethoscope", () => opts.onOpenDiagnostic?.());
+  }
+  if (opts.onAssignProject) {
+    ensureSep();
+    add(
+      tr("ctx_assign_project", isZh ? "归入项目文件夹…" : "Assign to Project…"),
+      "folder-plus",
+      () => opts.onAssignProject?.()
+    );
   }
   if (opts.key) {
     menu.addSeparator?.();
-    menu.addItem((item) => {
-      item.setTitle(t("ctx_copy_key").replace("{key}", opts.key));
-      item.setIcon?.("copy");
-      item.onClick(() => {
-        if (
-          typeof navigator !== "undefined" &&
-          navigator.clipboard?.writeText
-        ) {
-          void navigator.clipboard.writeText(opts.key).then(() => {
+    add(t("ctx_copy_key").replace("{key}", opts.key), "copy", () => {
+      const failMsg = tr(
+        "ctx_copy_key_failed",
+        isZh ? "无法复制到剪贴板" : "Could not copy key to clipboard"
+      );
+      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+        void navigator.clipboard
+          .writeText(opts.key)
+          .then(() => {
             new Notice(t("ctx_copied_key").replace("{key}", opts.key));
+          })
+          .catch(() => {
+            new Notice(failMsg);
           });
-        }
-      });
-    });
-  }
-  if (opts.onRunOcr) {
-    menu.addItem((item) => {
-      item.setTitle(t("base_run_selected_ocr"));
-      item.setIcon?.("play");
-      item.onClick(() => opts.onRunOcr?.());
-    });
-  }
-  if (opts.needsDiagnostic && opts.onOpenDiagnostic) {
-    menu.addItem((item) => {
-      item.setTitle(t("ctx_open_diag"));
-      item.setIcon?.("stethoscope");
-      item.onClick(() => opts.onOpenDiagnostic?.());
+      } else {
+        new Notice(failMsg);
+      }
     });
   }
   menu.showAtMouseEvent(event);

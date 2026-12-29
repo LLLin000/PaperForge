@@ -286,4 +286,36 @@ describe("main.requestOcrRun production entry (#07 step 3)", () => {
     });
     expect(batchSummary()).toBeUndefined();
   });
+
+  it("chains targeted embed build job immediately after OCR succeeds so papers do not stall at OCR-only", async () => {
+    const submitJob = vi.fn().mockResolvedValue({
+      accepted: true,
+      job: {
+        job_id: "job_embed_1",
+        kind: "embed",
+        status: "running",
+      },
+    });
+    (client as unknown as { daemonSubmitJob?: unknown }).daemonSubmitJob =
+      submitJob;
+    client.runAction.mockImplementation(
+      async (_req: unknown, opts?: { onEvent?: (ev: unknown) => void }) => {
+        opts?.onEvent?.({ event: "start", total: 1, scope: "papers" });
+        opts?.onEvent?.({
+          event: "item_result",
+          item_id: "PAPER42",
+          status: "done",
+        });
+        return { ok: true, payload: { status: "done" }, exitCode: 0 };
+      }
+    );
+
+    await plugin.requestOcrRun({ kind: "papers", keys: ["PAPER42"] });
+    await vi.waitFor(() => {
+      expect(submitJob).toHaveBeenCalledWith("embed", {
+        argv: ["embed", "build", "--keys", "PAPER42"],
+        priorityKey: "PAPER42",
+      });
+    });
+  });
 });

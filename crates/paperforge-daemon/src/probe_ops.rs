@@ -138,7 +138,11 @@ fn extract_host_port(url: &str) -> (String, String, Option<u16>) {
         let port = p.parse::<u16>().ok();
         (scheme.to_ascii_lowercase(), h.to_ascii_lowercase(), port)
     } else {
-        (scheme.to_ascii_lowercase(), host_port.to_ascii_lowercase(), None)
+        (
+            scheme.to_ascii_lowercase(),
+            host_port.to_ascii_lowercase(),
+            None,
+        )
     }
 }
 
@@ -153,7 +157,7 @@ fn ollama_origin(url: &str) -> String {
     format!("{scheme}://{authority}")
 }
 
-fn default_models_dir() -> Option<PathBuf> {
+pub(crate) fn default_models_dir() -> Option<PathBuf> {
     let home = env::var("PAPERFORGE_HOME")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -168,7 +172,7 @@ fn default_models_dir() -> Option<PathBuf> {
     Some(home.join("models"))
 }
 
-fn has_local_model_files(models_dir: &Path) -> bool {
+pub(crate) fn has_local_model_files(models_dir: &Path) -> bool {
     let Ok(rd) = fs::read_dir(models_dir) else {
         return false;
     };
@@ -194,6 +198,18 @@ fn has_local_model_files(models_dir: &Path) -> bool {
         }
     }
     false
+}
+
+/// Shared predicate aligning `embed status`, `embed test-connection`, and `probe memory`
+/// on whether embedding is configured in local ONNX mode vs remote HTTP API mode.
+pub(crate) fn is_local_embedding_mode(
+    provider_type: &str,
+    api_base: &str,
+    local_enabled: bool,
+) -> bool {
+    provider_type.eq_ignore_ascii_case("onnx_local")
+        || api_base.trim().starts_with("local://")
+        || (local_enabled && api_base.trim().is_empty())
 }
 
 fn parse_flag_value(argv: &[String], flag: &str) -> Option<String> {
@@ -360,12 +376,36 @@ fn collect_ocr_rows(vault: &Path, filter_keys: Option<&HashSet<String>>) -> Vec<
     if let Some(conn) = open_ro(&db_path) {
         let pcols = table_cols(&conn, "papers");
         if !pcols.is_empty() && pcols.contains("zotero_key") {
-            let sel_title = if pcols.contains("title") { "COALESCE(title,'')" } else { "''" };
-            let sel_ocr = if pcols.contains("ocr_status") { "COALESCE(ocr_status,'')" } else { "''" };
-            let sel_pdf = if pcols.contains("has_pdf") { "COALESCE(has_pdf,1)" } else { "1" };
-            let sel_pdf_path = if pcols.contains("pdf_path") { "COALESCE(pdf_path,'')" } else { "''" };
-            let sel_authors = if pcols.contains("authors") { "COALESCE(authors,'')" } else { "''" };
-            let sel_year = if pcols.contains("year") { "COALESCE(CAST(year AS TEXT),'')" } else { "''" };
+            let sel_title = if pcols.contains("title") {
+                "COALESCE(title,'')"
+            } else {
+                "''"
+            };
+            let sel_ocr = if pcols.contains("ocr_status") {
+                "COALESCE(ocr_status,'')"
+            } else {
+                "''"
+            };
+            let sel_pdf = if pcols.contains("has_pdf") {
+                "COALESCE(has_pdf,1)"
+            } else {
+                "1"
+            };
+            let sel_pdf_path = if pcols.contains("pdf_path") {
+                "COALESCE(pdf_path,'')"
+            } else {
+                "''"
+            };
+            let sel_authors = if pcols.contains("authors") {
+                "COALESCE(authors,'')"
+            } else {
+                "''"
+            };
+            let sel_year = if pcols.contains("year") {
+                "COALESCE(CAST(year AS TEXT),'')"
+            } else {
+                "''"
+            };
             let q = format!(
                 "SELECT zotero_key, {sel_title}, {sel_ocr}, {sel_pdf}, {sel_pdf_path}, {sel_authors}, {sel_year} FROM papers"
             );
@@ -577,14 +617,23 @@ fn collect_ocr_rows(vault: &Path, filter_keys: Option<&HashSet<String>>) -> Vec<
                 .is_file()
             || pdir.join(".pfocr-bundle").join("result.json").is_file();
         let has_structured = crate::ocr_artifact::resolve_structured_blocks(&pdir).is_some()
-            || pdir.join("derived").join("resolved_document.json").is_file()
+            || pdir
+                .join("derived")
+                .join("resolved_document.json")
+                .is_file()
             || pdir
                 .join(".pfocr-bundle")
                 .join("derived")
                 .join("resolved_document.json")
                 .is_file()
-            || pdir.join("structure").join("blocks_structured.json").is_file()
-            || pdir.join("derived").join("blocks_structured.json").is_file()
+            || pdir
+                .join("structure")
+                .join("blocks_structured.json")
+                .is_file()
+            || pdir
+                .join("derived")
+                .join("blocks_structured.json")
+                .is_file()
             || pdir.join("blocks_structured.json").is_file();
         let fulltext_rel = if let Some(ft_path) = crate::ocr_artifact::resolve_fulltext_md(&pdir) {
             let rel = ft_path
@@ -637,7 +686,11 @@ fn collect_ocr_rows(vault: &Path, filter_keys: Option<&HashSet<String>>) -> Vec<
         let version = meta_obj
             .and_then(|m| m.get("ocr_version").or_else(|| m.get("version")))
             .and_then(|v| v.as_str())
-            .or_else(|| manifest.as_ref().and_then(|m| m.get("version").and_then(|v| v.as_str())))
+            .or_else(|| {
+                manifest
+                    .as_ref()
+                    .and_then(|m| m.get("version").and_then(|v| v.as_str()))
+            })
             .unwrap_or("")
             .to_string();
 
@@ -726,25 +779,92 @@ fn collect_ocr_rows(vault: &Path, filter_keys: Option<&HashSet<String>>) -> Vec<
             ""
         };
 
-        let (salvage_action, quality_checked, upgrade_isolated) = catalog_salvage
-            .get(&key)
-            .cloned()
-            .unwrap_or_default();
+        let (salvage_action, quality_checked, upgrade_isolated) =
+            catalog_salvage.get(&key).cloned().unwrap_or_default();
         let can_rebuild = has_raw || has_result_json;
         let can_redo = pinfo.is_some_and(|p| p.has_pdf);
-        let derived_stale = can_rebuild && !has_structured;
+        let has_ft = crate::ocr_artifact::has_nonempty_fulltext(&pdir);
+        let has_sb = crate::ocr_artifact::resolve_structured_blocks(&pdir).is_some();
+        let pdf_abs_opt = pinfo
+            .map(|p| p.pdf_path.trim())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute() && p.is_file());
+        let has_unit_rows = unit_counts.get(&key).copied().unwrap_or(0) > 0;
+        let has_any_ocr_artifact = has_raw || has_result_json || has_sb || has_ft;
+        let asset_validity = if pdir.is_dir()
+            && (has_any_ocr_artifact || !has_unit_rows)
+            && (crate::board_ops::is_ocr_claimed_complete(&status) || status == "done_incomplete")
+        {
+            Some(crate::board_ops::inspect_ocr_asset_validity(
+                &pdir,
+                pdf_abs_opt.as_deref(),
+                &status,
+                false,
+            ))
+        } else {
+            None
+        };
+        let asset_broken = asset_validity.as_ref().is_some_and(|v| !v.usable);
+        let ocr_asset_state = asset_validity
+            .as_ref()
+            .map(|v| v.state)
+            .unwrap_or("unverified");
+
+        let mut eff_status = status.clone();
+        let mut eff_health = health.clone();
+        let mut eff_error_summary = error_summary.clone();
+        if asset_broken {
+            let mut missing_parts: Vec<&str> = Vec::new();
+            if !has_sb {
+                missing_parts.push("blocks.structured.jsonl");
+            }
+            if !has_ft {
+                missing_parts.push("fulltext.md");
+            }
+            if eff_status == "done" || eff_status == "done_degraded" {
+                eff_status = "done_incomplete".to_string();
+            }
+            eff_health = match ocr_asset_state {
+                "pdf_replaced" => "source_conflict".to_string(),
+                "corrupt" => "red".to_string(),
+                _ => "incomplete".to_string(),
+            };
+            if eff_error_summary.is_empty() {
+                eff_error_summary = match ocr_asset_state {
+                    "pdf_replaced" => {
+                        "PDF 源文件已被替换或更新，现有 OCR 产物与当前 PDF 不一致。".to_string()
+                    }
+                    "corrupt" => "本地 OCR 产物损坏或格式无效，需本地重建或重新解析。".to_string(),
+                    "missing" if !missing_parts.is_empty() => format!(
+                        "缺少必要的本地派生产物（{}），无法进入完整检索。",
+                        missing_parts.join("、")
+                    ),
+                    _ => "OCR 派生结构与数据库状态未同步，建议本地重建或重新解析。".to_string(),
+                };
+            }
+        }
+
+        let derived_stale = (can_rebuild && (!has_structured || !has_ft))
+            || asset_validity.as_ref().is_some_and(|v| v.derived_stale);
         let needs_derived_rebuild = derived_stale;
 
         let display_action = if source_issue == "no_pdf" || source_issue == "pdf_missing" {
             "add_pdf"
-        } else if upgrade_isolated {
+        } else if upgrade_isolated || ocr_asset_state == "pdf_replaced" {
             "review_source"
-        } else if matches!(status.as_str(), "failed" | "error" | "fatal_error" | "retryable_error")
-            && can_redo
+        } else if matches!(
+            eff_status.as_str(),
+            "failed" | "error" | "fatal_error" | "retryable_error"
+        ) && can_redo
         {
             "retry_ocr"
-        } else if status == "done_degraded" && can_rebuild {
+        } else if (eff_status == "done_degraded" || eff_status == "done_incomplete" || asset_broken)
+            && can_rebuild
+        {
             "rebuild_result"
+        } else if (eff_status == "done_incomplete" || asset_broken) && can_redo {
+            "retry_ocr"
         } else {
             "none"
         };
@@ -774,8 +894,9 @@ fn collect_ocr_rows(vault: &Path, filter_keys: Option<&HashSet<String>>) -> Vec<
             "key": key,
             "title": title_short,
             "title_full": title_full,
-            "status": status,
-            "health": health,
+            "status": eff_status,
+            "health": eff_health,
+            "ocr_asset_state": ocr_asset_state,
             "version": version,
             "pipeline_version": pipeline_version,
             "finished_at": finished_at,
@@ -786,7 +907,7 @@ fn collect_ocr_rows(vault: &Path, filter_keys: Option<&HashSet<String>>) -> Vec<
             "tables": tables,
             "model": model,
             "degraded_reasons": degraded_reasons,
-            "error_summary": error_summary,
+            "error_summary": eff_error_summary,
             "error_stage": error_stage,
             "can_redo": can_redo,
             "can_rebuild": can_rebuild,
@@ -814,7 +935,7 @@ fn collect_ocr_rows(vault: &Path, filter_keys: Option<&HashSet<String>>) -> Vec<
     out
 }
 
-fn resolve_mineru_probe_endpoint(raw: &str) -> String {
+pub(crate) fn resolve_mineru_probe_endpoint(raw: &str) -> String {
     let trimmed = raw.trim().trim_end_matches('/');
     if trimmed.is_empty() {
         return "https://mineru.net/api/v4/extract/task".into();
@@ -847,9 +968,7 @@ fn handle_ocr_test_connection(vault: &Path) -> (i32, String, String) {
                 env::var("PADDLEOCR_JOB_URL")
                     .ok()
                     .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| {
-                        "https://paddleocr.aistudio-app.com/api/v2/ocr/jobs".into()
-                    }),
+                    .unwrap_or_else(|| "https://paddleocr.aistudio-app.com/api/v2/ocr/jobs".into()),
                 env::var("PADDLEOCR_MODEL")
                     .ok()
                     .filter(|s| !s.trim().is_empty())
@@ -868,16 +987,41 @@ fn handle_ocr_test_connection(vault: &Path) -> (i32, String, String) {
     };
 
     if ocr_provider == "native_pdf" {
-        let out = pf_ok(
-            "ocr test-connection",
-            json!({
-                "level": 3,
-                "passed": true,
+        let ocr_bin = crate::tool_bridges::resolve_sibling_ocr_rs_bin(None);
+        return if let Some(bin_path) = ocr_bin {
+            let out = pf_ok(
+                "ocr test-connection",
+                json!({
+                    "level": 3,
+                    "passed": true,
+                    "provider": "native_pdf",
+                    "binary": bin_path.to_string_lossy(),
+                    "message": "Local native PDF extraction binary ready — no cloud API key needed",
+                }),
+            );
+            (0, format!("{out}\n"), String::new())
+        } else {
+            let msg = "Local native_pdf OCR selected, but paperforge-ocr-rs binary was not found";
+            let diag = json!({
+                "level": 1,
+                "passed": false,
                 "provider": "native_pdf",
-                "message": "Local native PDF extraction active — no cloud API key needed",
-            }),
-        );
-        return (0, format!("{out}\n"), String::new());
+                "error": msg,
+                "fix": "Install paperforge-ocr-rs or set PAPERFORGE_OCR_BIN",
+            });
+            let out = json!({
+                "ok": false,
+                "command": "ocr test-connection",
+                "version": PF_VERSION,
+                "data": diag,
+                "error": {
+                    "code": "VALIDATION_ERROR",
+                    "message": msg,
+                    "details": {},
+                },
+            });
+            (1, format!("{out}\n"), String::new())
+        };
     }
 
     let offline = env::var("PAPERFORGE_OFFLINE")
@@ -894,7 +1038,7 @@ fn handle_ocr_test_connection(vault: &Path) -> (i32, String, String) {
                     .map(|v| v.trim().to_string())
                     .filter(|v| !v.is_empty())
             })
-            .or_else(|| auth_ops::read_secret("ocr", Some(&ocr_profile)));
+            .or_else(|| auth_ops::read_secret_with_fallback("ocr", Some(&ocr_profile)));
         let Some(token) = token else {
             let diag = json!({
                 "level": 1,
@@ -940,8 +1084,7 @@ fn handle_ocr_test_connection(vault: &Path) -> (i32, String, String) {
             return (0, format!("{out}\n"), String::new());
         }
 
-        let agent = ureq::AgentBuilder::new()
-            .timeout(Duration::from_secs(10))
+        let agent = crate::platform::http_agent_builder(Duration::from_secs(10), Some(&mineru_endpoint))
             .build();
         let resp = agent
             .post(&mineru_endpoint)
@@ -1001,13 +1144,15 @@ fn handle_ocr_test_connection(vault: &Path) -> (i32, String, String) {
                 }),
             ),
             400 | 422 => (
-                true,
+                false,
                 json!({
-                    "level": 3,
-                    "passed": true,
+                    "level": 2,
+                    "passed": false,
                     "provider": "mineru",
                     "endpoint": mineru_endpoint,
-                    "message": "MinerU endpoint reachable and token accepted.",
+                    "status": status,
+                    "error": format!("MinerU API returned HTTP {status} on probe request"),
+                    "fix": "Verify MinerU API URL and token with a live probe request.",
                 }),
             ),
             200 => {
@@ -1021,12 +1166,7 @@ fn handle_ocr_test_connection(vault: &Path) -> (i32, String, String) {
                     .and_then(|v| v.get("msg").or_else(|| v.get("message")))
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                let msg_low = api_msg.to_ascii_lowercase();
-                let auth_rejected = matches!(api_code, Some(401 | 403 | -60001 | -60005))
-                    || msg_low.contains("unauth")
-                    || msg_low.contains("invalid token")
-                    || msg_low.contains("token expired");
-                if auth_rejected {
+                if parsed.is_none() {
                     (
                         false,
                         json!({
@@ -1034,8 +1174,25 @@ fn handle_ocr_test_connection(vault: &Path) -> (i32, String, String) {
                             "passed": false,
                             "provider": "mineru",
                             "endpoint": mineru_endpoint,
-                            "error": format!("MinerU API rejected token: {api_msg}"),
-                            "fix": "MinerU API token is invalid or expired. Update OCR API Key in PaperForge Settings.",
+                            "error": "MinerU API returned non-JSON HTTP 200 response",
+                            "fix": "Check MinerU API URL in PaperForge Settings.",
+                        }),
+                    )
+                } else if !matches!(api_code, Some(0) | Some(200)) {
+                    (
+                        false,
+                        json!({
+                            "level": 2,
+                            "passed": false,
+                            "provider": "mineru",
+                            "endpoint": mineru_endpoint,
+                            "api_code": api_code,
+                            "error": format!(
+                                "MinerU API error (code {:?}): {}",
+                                api_code,
+                                if api_msg.is_empty() { "rejected request" } else { api_msg }
+                            ),
+                            "fix": "MinerU API token or endpoint rejected the probe. Update OCR API Key in PaperForge Settings.",
                         }),
                     )
                 } else {
@@ -1087,7 +1244,7 @@ fn handle_ocr_test_connection(vault: &Path) -> (i32, String, String) {
         };
     }
 
-    let Some(token) = auth_ops::read_secret("ocr", Some(&ocr_profile)) else {
+    let Some(token) = auth_ops::read_secret_with_fallback("ocr", Some(&ocr_profile)) else {
         let diag = json!({
             "level": 1,
             "passed": false,
@@ -1122,9 +1279,7 @@ fn handle_ocr_test_connection(vault: &Path) -> (i32, String, String) {
         return (0, format!("{out}\n"), String::new());
     }
 
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(10))
-        .build();
+    let agent = crate::platform::http_agent_builder(Duration::from_secs(10), Some(&job_url)).build();
     let body = json!({ "model": ocr_model }).to_string();
     let resp = agent
         .post(&job_url)
@@ -1132,7 +1287,7 @@ fn handle_ocr_test_connection(vault: &Path) -> (i32, String, String) {
         .set("Content-Type", "application/json")
         .send_string(&body);
 
-    let (status, _body_text) = match resp {
+    let (status, body_text) = match resp {
         Ok(r) => (r.status(), r.into_string().unwrap_or_default()),
         Err(ureq::Error::Status(code, r)) => (code, r.into_string().unwrap_or_default()),
         Err(ureq::Error::Transport(t)) => {
@@ -1160,14 +1315,14 @@ fn handle_ocr_test_connection(vault: &Path) -> (i32, String, String) {
     };
 
     let (passed, diag) = match status {
-        401 => (
+        401 | 403 => (
             false,
             json!({
                 "level": 2,
                 "passed": false,
                 "provider": ocr_provider,
-                "error": "URL returned 401 Unauthorized",
-                "fix": "PaddleOCR API token is invalid. Update OCR API Key in PaperForge Settings or run `paperforge auth set ocr --stdin --replace`",
+                "error": format!("URL returned {status} Unauthorized"),
+                "fix": "PaddleOCR API token is invalid or forbidden. Update OCR API Key in PaperForge Settings or run `paperforge auth set ocr --stdin --replace`",
             }),
         ),
         s if s >= 500 => (
@@ -1180,24 +1335,69 @@ fn handle_ocr_test_connection(vault: &Path) -> (i32, String, String) {
                 "fix": "OCR provider is experiencing issues. Retry later with `paperforge ocr --diagnose`",
             }),
         ),
-        400 => (
-            true,
+        400 | 422 => (
+            false,
             json!({
-                "level": 3,
-                "passed": true,
+                "level": 2,
+                "passed": false,
                 "provider": ocr_provider,
-                "message": "Skipped (requires file upload). Use `paperforge ocr --diagnose --live` for full validation.",
+                "status": status,
+                "error": format!("OCR endpoint returned HTTP {status} on probe request"),
+                "fix": "Check PaddleOCR Job URL and token in PaperForge Settings, or run `paperforge ocr --diagnose --live`.",
             }),
         ),
-        200 => (
-            true,
-            json!({
-                "level": 3,
-                "passed": true,
-                "provider": ocr_provider,
-                "message": "All diagnostics passed. OCR is ready.",
-            }),
-        ),
+        200 => {
+            let parsed = serde_json::from_str::<Value>(&body_text).ok();
+            let api_code = parsed
+                .as_ref()
+                .and_then(|v| v.get("code").or_else(|| v.get("errorCode")))
+                .and_then(Value::as_i64);
+            let error_field = parsed
+                .as_ref()
+                .and_then(|v| v.get("error").or_else(|| v.get("errorMsg")))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let is_ok_msg = matches!(
+                error_field.trim().to_ascii_lowercase().as_str(),
+                "" | "ok" | "success"
+            );
+            if parsed.is_none() {
+                (
+                    false,
+                    json!({
+                        "level": 2,
+                        "passed": false,
+                        "provider": ocr_provider,
+                        "error": "OCR endpoint returned non-JSON HTTP 200 response",
+                        "fix": "Check PaddleOCR Job URL in PaperForge Settings.",
+                    }),
+                )
+            } else if api_code.is_some_and(|c| c != 0 && c != 200)
+                || (api_code.is_none() && !is_ok_msg)
+            {
+                (
+                    false,
+                    json!({
+                        "level": 2,
+                        "passed": false,
+                        "provider": ocr_provider,
+                        "api_code": api_code,
+                        "error": format!("OCR API error (code {:?}): {error_field}", api_code),
+                        "fix": "PaddleOCR API rejected the probe request. Verify your token and URL.",
+                    }),
+                )
+            } else {
+                (
+                    true,
+                    json!({
+                        "level": 3,
+                        "passed": true,
+                        "provider": ocr_provider,
+                        "message": "All diagnostics passed. OCR is ready.",
+                    }),
+                )
+            }
+        }
         other => (
             false,
             json!({
@@ -1214,7 +1414,10 @@ fn handle_ocr_test_connection(vault: &Path) -> (i32, String, String) {
         let out = pf_ok("ocr test-connection", diag);
         (0, format!("{out}\n"), String::new())
     } else {
-        let msg = diag["error"].as_str().unwrap_or("OCR check failed").to_string();
+        let msg = diag["error"]
+            .as_str()
+            .unwrap_or("OCR check failed")
+            .to_string();
         let out = json!({
             "ok": false,
             "command": "ocr test-connection",
@@ -1408,9 +1611,7 @@ fn compute_embed_status(vault: &Path) -> Value {
         "not_built"
     };
 
-    let is_local = provider_type.eq_ignore_ascii_case("onnx_local")
-        || api_base.starts_with("local://")
-        || local_enabled;
+    let is_local = is_local_embedding_mode(&provider_type, &api_base, local_enabled);
     if is_local
         && embed_snap.model.is_empty()
         && (model.is_empty() || model == "text-embedding-3-small")
@@ -1421,7 +1622,7 @@ fn compute_embed_status(vault: &Path) -> Value {
     let models_dir = default_models_dir();
     let local_model_ready = models_dir.as_deref().is_some_and(has_local_model_files);
     let api_ready = is_ollama_url(&api_base)
-        || auth_ops::read_secret("embedding", Some(&emb_profile)).is_some();
+        || auth_ops::read_secret_with_fallback("embedding", Some(&emb_profile)).is_some();
     let vector_available = if !vault_configured {
         false
     } else if is_local {
@@ -1443,7 +1644,9 @@ fn compute_embed_status(vault: &Path) -> Value {
     {
         healthy = false;
         if error.is_empty() {
-            error = "embedding runtime unavailable (no paperforge-embed binary, embed.db, or API key)".into();
+            error =
+                "embedding runtime unavailable (no paperforge-embed binary, embed.db, or API key)"
+                    .into();
         }
     }
 
@@ -1477,22 +1680,25 @@ fn compute_embed_status(vault: &Path) -> Value {
 
 fn handle_embed_test_connection(vault: &Path) -> (i32, String, String) {
     let t0 = Instant::now();
-    let (provider_type, model, api_base, emb_profile, local_enabled) = match load_canonical_config(vault) {
-        Ok(cfg) => (
-            cfg_str(&cfg.doc, "vector_db_provider_type"),
-            cfg_str(&cfg.doc, "vector_db_api_model"),
-            cfg_str(&cfg.doc, "vector_db_api_base"),
-            cfg_str(&cfg.doc, "embedding_profile"),
-            cfg_bool(&cfg.doc, "local_embedding_enabled"),
-        ),
-        Err(issue) => {
-            return (1, format!("{}\n", issue.to_pf_error("embed test-connection")), String::new());
-        }
-    };
+    let (provider_type, model, api_base, emb_profile, local_enabled) =
+        match load_canonical_config(vault) {
+            Ok(cfg) => (
+                cfg_str(&cfg.doc, "vector_db_provider_type"),
+                cfg_str(&cfg.doc, "vector_db_api_model"),
+                cfg_str(&cfg.doc, "vector_db_api_base"),
+                cfg_str(&cfg.doc, "embedding_profile"),
+                cfg_bool(&cfg.doc, "local_embedding_enabled"),
+            ),
+            Err(issue) => {
+                return (
+                    1,
+                    format!("{}\n", issue.to_pf_error("embed test-connection")),
+                    String::new(),
+                );
+            }
+        };
 
-    let is_local = provider_type.eq_ignore_ascii_case("onnx_local")
-        || api_base.starts_with("local://")
-        || (local_enabled && api_base.is_empty());
+    let is_local = is_local_embedding_mode(&provider_type, &api_base, local_enabled);
     if is_local {
         let local_model = if model.is_empty() || model == "text-embedding-3-small" {
             "potion-multilingual-128M".to_string()
@@ -1521,7 +1727,13 @@ fn handle_embed_test_connection(vault: &Path) -> (i32, String, String) {
         } else {
             "local embedding model files not found under ~/.paperforge/models".to_string()
         };
-        let out = pf_err("embed test-connection", "VALIDATION_ERROR", &msg, json!({}), &[]);
+        let out = pf_err(
+            "embed test-connection",
+            "VALIDATION_ERROR",
+            &msg,
+            json!({}),
+            &[],
+        );
         return (1, format!("{out}\n"), String::new());
     }
 
@@ -1537,16 +1749,15 @@ fn handle_embed_test_connection(vault: &Path) -> (i32, String, String) {
         format!("{effective_base}/embeddings")
     };
 
-    let api_key = auth_ops::read_secret("embedding", Some(&emb_profile));
+    let api_key = auth_ops::read_secret_with_fallback("embedding", Some(&emb_profile));
     let body = json!({
         "model": model,
         "input": "paperforge connection probe",
     })
     .to_string();
 
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(15))
-        .build();
+    let agent =
+        crate::platform::http_agent_builder(Duration::from_secs(15), Some(&endpoint)).build();
     let mut req = agent
         .post(&endpoint)
         .set("Content-Type", "application/json")
@@ -1666,10 +1877,13 @@ fn handle_embed_list_models(vault: &Path, base_override: Option<&str>) -> (i32, 
 
     if is_ollama_url(&raw) {
         let tags_url = format!("{}/api/tags", ollama_origin(&raw));
-        let agent = ureq::AgentBuilder::new()
-            .timeout(Duration::from_secs(5))
-            .build();
-        let data = match agent.get(&tags_url).set("Accept", "application/json").call() {
+        let agent =
+            crate::platform::http_agent_builder(Duration::from_secs(5), Some(&tags_url)).build();
+        let data = match agent
+            .get(&tags_url)
+            .set("Accept", "application/json")
+            .call()
+        {
             Ok(resp) => {
                 let text = resp.into_string().unwrap_or_default();
                 match serde_json::from_str::<Value>(&text) {
@@ -1700,7 +1914,8 @@ fn handle_embed_list_models(vault: &Path, base_override: Option<&str>) -> (i32, 
                         })
                     }
                     Err(e) => {
-                        let msg: String = format!("ollama_offline: {e}").chars().take(136).collect();
+                        let msg: String =
+                            format!("ollama_offline: {e}").chars().take(136).collect();
                         json!({
                             "source": "ollama",
                             "base_url": raw,
@@ -1744,11 +1959,10 @@ fn handle_embed_list_models(vault: &Path, base_override: Option<&str>) -> (i32, 
     }
 
     let models_url = format!("{raw}/models");
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(8))
-        .build();
+    let agent =
+        crate::platform::http_agent_builder(Duration::from_secs(8), Some(&models_url)).build();
     let mut req = agent.get(&models_url).set("Accept", "application/json");
-    if let Some(key) = auth_ops::read_secret("embedding", Some(&emb_profile)) {
+    if let Some(key) = auth_ops::read_secret_with_fallback("embedding", Some(&emb_profile)) {
         req = req.set("Authorization", &format!("Bearer {key}"));
     }
 
@@ -1856,7 +2070,10 @@ fn has_zotero_scope(raw: &str) -> bool {
         return serde_json::from_str::<Value>(trimmed)
             .ok()
             .and_then(|v| v.as_array().cloned())
-            .is_some_and(|arr| arr.iter().any(|x| x.as_str().is_some_and(|s| !s.trim().is_empty())));
+            .is_some_and(|arr| {
+                arr.iter()
+                    .any(|x| x.as_str().is_some_and(|s| !s.trim().is_empty()))
+            });
     }
     trimmed.split(',').any(|s| !s.trim().is_empty())
 }
@@ -1887,7 +2104,10 @@ fn probe_library_native(vault: &Path, last_exit_code: Option<i32>) -> Value {
                 "needs_action",
                 "warning",
                 "library.config_migration_required",
-                &format!("paperforge.json requires schema v2 migration (legacy keys: {})", keys.join(", ")),
+                &format!(
+                    "paperforge.json requires schema v2 migration (legacy keys: {})",
+                    keys.join(", ")
+                ),
                 "setup_required",
                 "required",
                 true,
@@ -1928,7 +2148,13 @@ fn probe_library_native(vault: &Path, last_exit_code: Option<i32>) -> Value {
             "setup_required",
             "required",
             false,
-            build_action("library.configure", "set_config", "Configure Zotero", "module", 1),
+            build_action(
+                "library.configure",
+                "set_config",
+                "Configure Zotero",
+                "module",
+                1,
+            ),
             false,
             None,
             TTL_LIBRARY,
@@ -1947,7 +2173,13 @@ fn probe_library_native(vault: &Path, last_exit_code: Option<i32>) -> Value {
             "setup_required",
             "required",
             true,
-            build_action("library.configure", "set_config", "Configure Zotero", "module", 1),
+            build_action(
+                "library.configure",
+                "set_config",
+                "Configure Zotero",
+                "module",
+                1,
+            ),
             false,
             None,
             TTL_LIBRARY,
@@ -2127,7 +2359,11 @@ fn probe_ocr_native(vault: &Path) -> Value {
     let is_local_native_pdf = ocr_provider == "native_pdf";
     let ocr_rs_bin = crate::tool_bridges::resolve_sibling_ocr_rs_bin(None);
     let ocr_profile = cfg_str(&cfg.doc, "ocr_profile");
-    let has_key = auth_ops::read_secret("ocr", Some(&ocr_profile)).is_some();
+    let has_key = (ocr_provider == "mineru"
+        && ["MINERU_API_KEY", "MINERU_TOKEN", "PAPERFORGE_OCR_API_KEY"]
+            .iter()
+            .any(|k| env::var(k).ok().is_some_and(|v| !v.trim().is_empty())))
+        || auth_ops::read_secret_with_fallback("ocr", Some(&ocr_profile)).is_some();
 
     let rows = collect_ocr_rows(vault, None);
     let mut total_rows = 0usize;
@@ -2159,7 +2395,10 @@ fn probe_ocr_native(vault: &Path) -> Value {
         with_pdf += 1;
         if matches!(status, "done" | "done_degraded") {
             parsed += 1;
-        } else if matches!(status, "failed" | "error" | "fatal_error" | "retryable_error") {
+        } else if matches!(
+            status,
+            "failed" | "error" | "fatal_error" | "retryable_error"
+        ) {
             failed += 1;
         } else if status == "pending" {
             pending += 1;
@@ -2283,7 +2522,10 @@ fn probe_memory_native(vault: &Path) -> Value {
                 "missing_input",
                 "warning",
                 "memory.config_missing",
-                &format!("paperforge.json unavailable ({}) — run config init/setup", issue.code()),
+                &format!(
+                    "paperforge.json unavailable ({}) — run config init/setup",
+                    issue.code()
+                ),
                 "setup_required",
                 "optional",
                 false,
@@ -2297,13 +2539,12 @@ fn probe_memory_native(vault: &Path) -> Value {
     };
 
     let emb_profile = cfg_str(&cfg.doc, "embedding_profile");
-    let api_key_configured = auth_ops::read_secret("embedding", Some(&emb_profile)).is_some();
+    let api_key_configured =
+        auth_ops::read_secret_with_fallback("embedding", Some(&emb_profile)).is_some();
     let provider_type = cfg_str(&cfg.doc, "vector_db_provider_type");
     let api_base = cfg_str(&cfg.doc, "vector_db_api_base");
     let local_enabled = cfg_bool(&cfg.doc, "local_embedding_enabled");
-    let is_local = provider_type.eq_ignore_ascii_case("onnx_local")
-        || api_base.starts_with("local://")
-        || local_enabled;
+    let is_local = is_local_embedding_mode(&provider_type, &api_base, local_enabled);
     let embed_bin = resolve_embed_binary();
     let local_model_ready = default_models_dir()
         .as_deref()
@@ -2321,9 +2562,11 @@ fn probe_memory_native(vault: &Path) -> Value {
 
     let paper_count_index = read_json_file(&index_path)
         .and_then(|v| {
-            v.get("paper_count")
-                .and_then(|c| c.as_i64())
-                .or_else(|| v.get("items").and_then(|a| a.as_array()).map(|a| a.len() as i64))
+            v.get("paper_count").and_then(|c| c.as_i64()).or_else(|| {
+                v.get("items")
+                    .and_then(|a| a.as_array())
+                    .map(|a| a.len() as i64)
+            })
         })
         .unwrap_or(0);
 
@@ -2415,7 +2658,9 @@ fn probe_memory_native(vault: &Path) -> Value {
             "ready",
             "ok",
             "memory.ready",
-            &format!("Memory database healthy ({paper_count_db} papers, {paper_count_index} indexed)"),
+            &format!(
+                "Memory database healthy ({paper_count_db} papers, {paper_count_index} indexed)"
+            ),
             "ready",
             "optional",
             false,
@@ -2465,7 +2710,9 @@ fn probe_memory_native(vault: &Path) -> Value {
             "ready",
             "ok",
             "memory.ready",
-            &format!("Memory database healthy ({paper_count_db} papers, FTS5 ready; vectors not built)"),
+            &format!(
+                "Memory database healthy ({paper_count_db} papers, FTS5 ready; vectors not built)"
+            ),
             "ready",
             "optional",
             false,
@@ -2505,7 +2752,11 @@ fn probe_help_native(vault: &Path) -> Value {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| ".agents/skills".into());
     let skill_md = vault.join(&skill_dir).join("paperforge").join("SKILL.md");
-    let alt_skill_md = vault.join(".agents").join("skills").join("paperforge").join("SKILL.md");
+    let alt_skill_md = vault
+        .join(".agents")
+        .join("skills")
+        .join("paperforge")
+        .join("SKILL.md");
     if skill_md.is_file() || alt_skill_md.is_file() {
         build_envelope(
             "help",
@@ -2573,7 +2824,10 @@ fn derive_maintenance_native(modules: &Map<String, Value>) -> Value {
         if env.get("maintenance_eligible").and_then(|v| v.as_bool()) != Some(true) {
             continue;
         }
-        let sev = env.get("severity").and_then(|v| v.as_str()).unwrap_or("unknown");
+        let sev = env
+            .get("severity")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown");
         sevs.push(sev);
         items.push(json!({
             "module": mod_name,
@@ -2645,16 +2899,36 @@ fn probe_lineage_native(vault: &Path) -> Value {
         .and_then(Value::as_str)
         .map(PathBuf::from)
         .unwrap_or_else(|| vault.join(".paperforge"));
-    let lib_path = engine_dir.join("formal-library.json");
+    let v2_lib_path = engine_dir.join("indexes").join("formal-library.json");
+    let legacy_lib_path = engine_dir.join("formal-library.json");
+    let lib_path = if v2_lib_path.is_file() {
+        v2_lib_path
+    } else {
+        legacy_lib_path
+    };
     if let Ok(raw) = fs::read_to_string(&lib_path) {
         if let Ok(val) = serde_json::from_str::<Value>(&raw) {
             if let Some(items) = val.get("items").and_then(Value::as_object) {
                 for k in items.keys() {
                     active_keys.insert(k.clone());
                 }
+            } else if let Some(arr) = val.get("items").and_then(Value::as_array) {
+                for p in arr {
+                    if let Some(k) = p
+                        .get("zotero_key")
+                        .or_else(|| p.get("key"))
+                        .and_then(Value::as_str)
+                    {
+                        active_keys.insert(k.to_string());
+                    }
+                }
             } else if let Some(arr) = val.get("papers").and_then(Value::as_array) {
                 for p in arr {
-                    if let Some(k) = p.get("zotero_key").and_then(Value::as_str) {
+                    if let Some(k) = p
+                        .get("zotero_key")
+                        .or_else(|| p.get("key"))
+                        .and_then(Value::as_str)
+                    {
                         active_keys.insert(k.to_string());
                     }
                 }
@@ -2677,7 +2951,11 @@ fn probe_lineage_native(vault: &Path) -> Value {
         }
     }
     let severity = if orphans.is_empty() { "ok" } else { "warning" };
-    let state = if orphans.is_empty() { "ready" } else { "needs_action" };
+    let state = if orphans.is_empty() {
+        "ready"
+    } else {
+        "needs_action"
+    };
     let mut env = build_envelope(
         "lineage",
         state,
@@ -2702,10 +2980,7 @@ fn probe_lineage_native(vault: &Path) -> Value {
         vec![],
     );
     if let Some(m) = env.as_object_mut() {
-        m.insert(
-            "residuals".into(),
-            json!({ "papers": orphans }),
-        );
+        m.insert("residuals".into(), json!({ "papers": orphans }));
     }
     env
 }
@@ -2757,17 +3032,26 @@ pub fn try_handle_probe_cli(
                     } else {
                         Value::Array(rows)
                     };
-                    let serialized = serde_json::to_string(&payload_val).unwrap_or_else(|_| "[]".into());
+                    let serialized =
+                        serde_json::to_string(&payload_val).unwrap_or_else(|_| "[]".into());
                     if let Some(ref out_path) = output_file {
                         if let Err(e) = fs::write(out_path, &serialized) {
-                            return Some((1, String::new(), format!("Failed to write {out_path}: {e}\n")));
+                            return Some((
+                                1,
+                                String::new(),
+                                format!("Failed to write {out_path}: {e}\n"),
+                            ));
                         }
                         let count = payload_val
                             .as_array()
                             .map(|a| a.len())
                             .or_else(|| payload_val.as_object().map(|o| o.len()))
                             .unwrap_or(0);
-                        return Some((0, format!("Wrote {count} rows to {out_path}\n"), String::new()));
+                        return Some((
+                            0,
+                            format!("Wrote {count} rows to {out_path}\n"),
+                            String::new(),
+                        ));
                     }
                     Some((0, format!("{serialized}\n"), String::new()))
                 }
@@ -2798,8 +3082,14 @@ pub fn try_handle_probe_cli(
             let env = match module {
                 "all" => {
                     let mut modules = Map::new();
-                    modules.insert("installation".into(), probe_installation_native(python_available));
-                    modules.insert("library".into(), probe_library_native(vault, last_exit_code));
+                    modules.insert(
+                        "installation".into(),
+                        probe_installation_native(python_available),
+                    );
+                    modules.insert(
+                        "library".into(),
+                        probe_library_native(vault, last_exit_code),
+                    );
                     modules.insert("ocr".into(), probe_ocr_native(vault));
                     modules.insert("memory".into(), probe_memory_native(vault));
                     modules.insert("help".into(), probe_help_native(vault));
@@ -2820,8 +3110,14 @@ pub fn try_handle_probe_cli(
                 "help" => probe_help_native(vault),
                 "maintenance" => {
                     let mut modules = Map::new();
-                    modules.insert("installation".into(), probe_installation_native(python_available));
-                    modules.insert("library".into(), probe_library_native(vault, last_exit_code));
+                    modules.insert(
+                        "installation".into(),
+                        probe_installation_native(python_available),
+                    );
+                    modules.insert(
+                        "library".into(),
+                        probe_library_native(vault, last_exit_code),
+                    );
                     modules.insert("ocr".into(), probe_ocr_native(vault));
                     modules.insert("memory".into(), probe_memory_native(vault));
                     modules.insert("help".into(), probe_help_native(vault));
@@ -2903,7 +3199,10 @@ mod tests {
         fs::create_dir_all(dir.join("Zotero")).unwrap();
         fs::create_dir_all(dir.join(".agents").join("skills").join("paperforge")).unwrap();
         fs::write(
-            dir.join(".agents").join("skills").join("paperforge").join("SKILL.md"),
+            dir.join(".agents")
+                .join("skills")
+                .join("paperforge")
+                .join("SKILL.md"),
             "# PaperForge\n",
         )
         .unwrap();
@@ -2920,24 +3219,51 @@ mod tests {
                 dst.insert(k.clone(), v.clone());
             }
         }
-        fs::write(dir.join("paperforge.json"), serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
         fs::write(
-            dir.join(".paperforge").join("indexes").join("formal-library.json"),
-            json!({"paper_count": 1, "items": [{"key": "K1", "title": "Sample Paper"}]}).to_string(),
+            dir.join("paperforge.json"),
+            serde_json::to_string_pretty(&cfg).unwrap(),
         )
         .unwrap();
         fs::write(
-            dir.join(".paperforge").join("ocr").join("K1").join("meta.json"),
-            json!({"ocr_status": "done", "pages": 5, "blocks": 20, "figures": 2, "tables": 1}).to_string(),
+            dir.join(".paperforge")
+                .join("indexes")
+                .join("formal-library.json"),
+            json!({"paper_count": 1, "items": [{"key": "K1", "title": "Sample Paper"}]})
+                .to_string(),
         )
         .unwrap();
         fs::write(
-            dir.join(".paperforge").join("ocr").join("K1").join("fulltext.md"),
+            dir.join(".paperforge")
+                .join("ocr")
+                .join("K1")
+                .join("meta.json"),
+            json!({"ocr_status": "done", "pages": 5, "blocks": 20, "figures": 2, "tables": 1})
+                .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            dir.join(".paperforge")
+                .join("ocr")
+                .join("K1")
+                .join("fulltext.md"),
             "# Sample\n",
         )
         .unwrap();
+        fs::write(
+            dir.join(".paperforge")
+                .join("ocr")
+                .join("K1")
+                .join("blocks.structured.jsonl"),
+            "{\"block_id\":\"p1:b0\",\"text\":\"Sample\"}\n",
+        )
+        .unwrap();
 
-        let conn = Connection::open(dir.join(".paperforge").join("indexes").join("paperforge.db")).unwrap();
+        let conn = Connection::open(
+            dir.join(".paperforge")
+                .join("indexes")
+                .join("paperforge.db"),
+        )
+        .unwrap();
         conn.execute_batch(
             "CREATE TABLE papers (zotero_key TEXT PRIMARY KEY, title TEXT, ocr_status TEXT, has_pdf INTEGER);
              INSERT INTO papers VALUES ('K1', 'Sample Paper', 'done', 1);
@@ -2970,18 +3296,18 @@ mod tests {
         assert_eq!(p["schema_version"], 2);
         assert_eq!(p["module"], "all");
         assert_eq!(p["modules"]["installation"]["capability_state"], "ready");
-        assert_eq!(p["modules"]["installation"]["details"]["python_available"], false);
+        assert_eq!(
+            p["modules"]["installation"]["details"]["python_available"],
+            false
+        );
         assert_eq!(p["modules"]["library"]["capability_state"], "ready");
         assert_eq!(p["modules"]["memory"]["capability_state"], "ready");
         assert_eq!(p["modules"]["help"]["capability_state"], "ready");
         assert_eq!(p["modules"]["maintenance"]["capability_state"], "ready");
 
-        let (rc_l, out_l, _) = try_handle_probe_cli(
-            &dir,
-            &["ocr".into(), "list".into(), "--json".into()],
-            false,
-        )
-        .unwrap();
+        let (rc_l, out_l, _) =
+            try_handle_probe_cli(&dir, &["ocr".into(), "list".into(), "--json".into()], false)
+                .unwrap();
         assert_eq!(rc_l, 0, "{out_l}");
         let rows: Vec<Value> = serde_json::from_str(&out_l).unwrap();
         assert_eq!(rows.len(), 1);
@@ -3026,17 +3352,39 @@ mod tests {
         env::set_var("PAPERFORGE_CREDENTIAL_OCR__DEFAULT", "test_ocr_tok");
         env::set_var("PAPERFORGE_CREDENTIAL_EMBEDDING__DEFAULT", "test_emb_tok");
 
+        // HTTP 400 on PaddleOCR probe must fail honestly (GAP-SET-02: no fake green).
         let (rc_o, out_o, _) = try_handle_probe_cli(
             &dir,
             &["ocr".into(), "test-connection".into(), "--json".into()],
             false,
         )
         .unwrap();
-        assert_eq!(rc_o, 0, "{out_o}");
+        assert_eq!(rc_o, 1, "HTTP 400 must fail honestly: {out_o}");
         let ojson: Value = serde_json::from_str(&out_o).unwrap();
-        assert_eq!(ojson["ok"], true);
-        assert_eq!(ojson["data"]["passed"], true);
-        assert_eq!(ojson["data"]["level"], 3);
+        assert_eq!(ojson["ok"], false);
+        assert_eq!(ojson["data"]["passed"], false);
+        assert_eq!(ojson["data"]["level"], 2);
+
+        // HTTP 200 valid JSON on PaddleOCR probe passes.
+        let ocr_ok_base = spawn_mock_http("200 OK", r#"{"code":0,"result":{}}"#);
+        let dir_ocr_ok = setup_vault(
+            "http-ocr-ok",
+            json!({
+                "paddleocr_job_url": format!("{ocr_ok_base}/api/v2/ocr/jobs"),
+            }),
+        );
+        let (rc_ok, out_ok, _) = try_handle_probe_cli(
+            &dir_ocr_ok,
+            &["ocr".into(), "test-connection".into(), "--json".into()],
+            false,
+        )
+        .unwrap();
+        assert_eq!(rc_ok, 0, "HTTP 200 valid JSON must pass: {out_ok}");
+        let okjson: Value = serde_json::from_str(&out_ok).unwrap();
+        assert_eq!(okjson["ok"], true);
+        assert_eq!(okjson["data"]["passed"], true);
+        assert_eq!(okjson["data"]["level"], 3);
+        let _ = fs::remove_dir_all(&dir_ocr_ok);
 
         let (rc_e, out_e, _) = try_handle_probe_cli(
             &dir,
@@ -3139,10 +3487,7 @@ mod tests {
         env::remove_var("PAPERFORGE_OCR_BIN");
         env::remove_var("PAPERFORGE_OCR_PROVIDER");
 
-        let root = env::temp_dir().join(format!(
-            "pf-probe-honesty-{}",
-            std::process::id()
-        ));
+        let root = env::temp_dir().join(format!("pf-probe-honesty-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let fake_home = root.join("pf_home");
         fs::create_dir_all(&fake_home).unwrap();
@@ -3166,13 +3511,20 @@ mod tests {
         )
         .unwrap();
         fs::write(
-            vault.join(".paperforge").join("indexes").join("formal-library.json"),
-            json!({"paper_count": 1, "items": [{"key": "K1", "title": "Sample Paper"}]}).to_string(),
+            vault
+                .join(".paperforge")
+                .join("indexes")
+                .join("formal-library.json"),
+            json!({"paper_count": 1, "items": [{"key": "K1", "title": "Sample Paper"}]})
+                .to_string(),
         )
         .unwrap();
         {
             let conn = Connection::open(
-                vault.join(".paperforge").join("indexes").join("paperforge.db"),
+                vault
+                    .join(".paperforge")
+                    .join("indexes")
+                    .join("paperforge.db"),
             )
             .unwrap();
             conn.execute_batch(
@@ -3198,7 +3550,10 @@ mod tests {
         );
         assert_eq!(p["modules"]["memory"]["user_state"], "not_enabled");
         assert_eq!(p["modules"]["memory"]["capability_state"], "missing_input");
-        assert_eq!(p["modules"]["memory"]["reason"]["code"], "memory.unconfigured");
+        assert_eq!(
+            p["modules"]["memory"]["reason"]["code"],
+            "memory.unconfigured"
+        );
         assert_eq!(p["modules"]["ocr"]["user_state"], "not_enabled");
         assert_eq!(p["modules"]["ocr"]["capability_state"], "missing_input");
 
@@ -3239,8 +3594,14 @@ mod tests {
                 "native_pdf + available paperforge-ocr-rs must report ready: {p2}"
             );
             assert_eq!(p2["modules"]["ocr"]["capability_state"], "ready");
-            assert_eq!(p2["modules"]["ocr"]["details"]["ocr_provider"], "native_pdf");
-            assert_eq!(p2["modules"]["ocr"]["details"]["ocr_binary_available"], true);
+            assert_eq!(
+                p2["modules"]["ocr"]["details"]["ocr_provider"],
+                "native_pdf"
+            );
+            assert_eq!(
+                p2["modules"]["ocr"]["details"]["ocr_binary_available"],
+                true
+            );
         }
 
         if let Some(v) = old_pf_home {
@@ -3275,11 +3636,10 @@ mod tests {
         let old_ocr_api = env::var_os("PAPERFORGE_OCR_API_KEY");
         let old_offline = env::var_os("PAPERFORGE_OFFLINE");
         let old_provider = env::var_os("PAPERFORGE_OCR_PROVIDER");
+        let old_ocr_bin = env::var_os("PAPERFORGE_OCR_BIN");
 
-        let root = env::temp_dir().join(format!(
-            "pf-ocr-test-conn-provider-{}",
-            std::process::id()
-        ));
+        let root =
+            env::temp_dir().join(format!("pf-ocr-test-conn-provider-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let fake_home = root.join("pf_home");
         let vault = root.join("vault");
@@ -3293,8 +3653,9 @@ mod tests {
         env::remove_var("PAPERFORGE_OCR_API_KEY");
         env::remove_var("PAPERFORGE_OCR_PROVIDER");
         env::remove_var("PAPERFORGE_OFFLINE");
+        env::remove_var("PAPERFORGE_OCR_BIN");
 
-        // 1. native_pdf -> ok: true even with ZERO cloud API keys
+        // 1a. native_pdf without paperforge-ocr-rs binary -> must fail honestly (no fake green)
         fs::write(
             vault.join("paperforge.json"),
             json!({
@@ -3305,8 +3666,29 @@ mod tests {
             .to_string(),
         )
         .unwrap();
+        let (rc_missing, out_missing, _) = handle_ocr_test_connection(&vault);
+        assert_eq!(rc_missing, 1, "native_pdf without binary must fail: {out_missing}");
+        let v_missing: Value = serde_json::from_str(&out_missing).unwrap();
+        assert_eq!(v_missing["ok"], false);
+        assert_eq!(v_missing["data"]["passed"], false);
+
+        // 1b. native_pdf with paperforge-ocr-rs binary present -> ok: true even with ZERO cloud API keys
+        let fake_ocr_bin = fake_home.join(if cfg!(windows) {
+            "paperforge-ocr-rs.exe"
+        } else {
+            "paperforge-ocr-rs"
+        });
+        fs::write(&fake_ocr_bin, b"dummy").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&fake_ocr_bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&fake_ocr_bin, perms).unwrap();
+        }
+        env::set_var("PAPERFORGE_OCR_BIN", &fake_ocr_bin);
         let (rc_native, out_native, _) = handle_ocr_test_connection(&vault);
-        assert_eq!(rc_native, 0, "native_pdf should succeed: {out_native}");
+        assert_eq!(rc_native, 0, "native_pdf with binary should succeed: {out_native}");
         let v_native: Value = serde_json::from_str(&out_native).unwrap();
         assert_eq!(v_native["ok"], true);
         assert_eq!(v_native["data"]["passed"], true);
@@ -3324,7 +3706,10 @@ mod tests {
         )
         .unwrap();
         let (rc_mineru_nokey, out_mineru_nokey, _) = handle_ocr_test_connection(&vault);
-        assert_eq!(rc_mineru_nokey, 1, "mineru without token must fail: {out_mineru_nokey}");
+        assert_eq!(
+            rc_mineru_nokey, 1,
+            "mineru without token must fail: {out_mineru_nokey}"
+        );
         let v_mineru_nokey: Value = serde_json::from_str(&out_mineru_nokey).unwrap();
         assert_eq!(v_mineru_nokey["ok"], false);
         assert_eq!(v_mineru_nokey["data"]["provider"], "mineru");
@@ -3337,7 +3722,10 @@ mod tests {
         env::set_var("MINERU_API_KEY", "test-mineru-token");
         env::set_var("PAPERFORGE_OFFLINE", "1");
         let (rc_mineru_ok, out_mineru_ok, _) = handle_ocr_test_connection(&vault);
-        assert_eq!(rc_mineru_ok, 0, "mineru offline should pass: {out_mineru_ok}");
+        assert_eq!(
+            rc_mineru_ok, 0,
+            "mineru offline should pass: {out_mineru_ok}"
+        );
         let v_mineru_ok: Value = serde_json::from_str(&out_mineru_ok).unwrap();
         assert_eq!(v_mineru_ok["ok"], true);
         assert_eq!(v_mineru_ok["data"]["provider"], "mineru");
@@ -3355,6 +3743,7 @@ mod tests {
             ("PAPERFORGE_OCR_API_KEY", old_ocr_api),
             ("PAPERFORGE_OFFLINE", old_offline),
             ("PAPERFORGE_OCR_PROVIDER", old_provider),
+            ("PAPERFORGE_OCR_BIN", old_ocr_bin),
         ] {
             if let Some(v) = old {
                 env::set_var(k, v);
@@ -3366,11 +3755,35 @@ mod tests {
     }
 
     #[test]
+    fn probe_lineage_native_v2_path_detects_orphans() {
+        let root = env::temp_dir().join(format!("pf-lineage-v2-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let idx = root.join(".paperforge").join("indexes");
+        let ocr = root.join(".paperforge").join("ocr");
+        fs::create_dir_all(&idx).unwrap();
+        fs::create_dir_all(ocr.join("KEEP1234")).unwrap();
+        fs::create_dir_all(ocr.join("ORPH9999")).unwrap();
+        fs::write(
+            root.join("paperforge.json"),
+            json!({ "schema_version": 2, "vault_config": { "system_dir": ".paperforge" } })
+                .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            idx.join("formal-library.json"),
+            json!({ "items": [{ "key": "KEEP1234", "title": "Kept" }] }).to_string(),
+        )
+        .unwrap();
+        let res = probe_lineage_native(&root);
+        let papers = res["residuals"]["papers"].as_array().unwrap();
+        assert_eq!(papers.len(), 1, "expected 1 orphan in v2 layout: {res}");
+        assert_eq!(papers[0]["key"], "ORPH9999");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn ocr_list_recognizes_v2_ocr_rs_bundle_paths() {
-        let root = env::temp_dir().join(format!(
-            "pf-ocr-list-v2-{}",
-            std::process::id()
-        ));
+        let root = env::temp_dir().join(format!("pf-ocr-list-v2-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let vault = root.join("vault");
         let ocr_root = vault.join(".paperforge").join("ocr");
@@ -3390,7 +3803,11 @@ mod tests {
         fs::create_dir_all(k1.join("raw")).unwrap();
         fs::create_dir_all(k1.join("derived")).unwrap();
         fs::create_dir_all(k1.join("exports")).unwrap();
-        fs::write(k1.join("bundle.manifest.json"), r#"{"version":"2.0","page_count":8}"#).unwrap();
+        fs::write(
+            k1.join("bundle.manifest.json"),
+            r#"{"version":"2.0","page_count":8}"#,
+        )
+        .unwrap();
         fs::write(k1.join("raw").join("raw_document.json"), "{}").unwrap();
         fs::write(k1.join("derived").join("blocks.structured.jsonl"), "{}\n").unwrap();
         fs::write(k1.join("exports").join("fulltext.md"), "# Paper\n").unwrap();
@@ -3401,21 +3818,38 @@ mod tests {
         fs::create_dir_all(nested.join("raw")).unwrap();
         fs::create_dir_all(nested.join("derived")).unwrap();
         fs::create_dir_all(nested.join("exports")).unwrap();
-        fs::write(nested.join("bundle.manifest.json"), r#"{"version":"2.0","page_count":5}"#).unwrap();
+        fs::write(
+            nested.join("bundle.manifest.json"),
+            r#"{"version":"2.0","page_count":5}"#,
+        )
+        .unwrap();
         fs::write(nested.join("raw").join("raw_document.json"), "{}").unwrap();
-        fs::write(nested.join("derived").join("blocks.structured.jsonl"), "{}\n").unwrap();
+        fs::write(
+            nested.join("derived").join("blocks.structured.jsonl"),
+            "{}\n",
+        )
+        .unwrap();
         fs::write(nested.join("exports").join("fulltext.md"), "# Nested\n").unwrap();
 
         let items = collect_ocr_rows(&vault, None);
-        let m1 = items.iter().find(|v| v["key"] == "V2DIRECT").expect("V2DIRECT in ocr list");
+        let m1 = items
+            .iter()
+            .find(|v| v["key"] == "V2DIRECT")
+            .expect("V2DIRECT in ocr list");
         assert_eq!(m1["has_raw"], true);
         assert_eq!(m1["has_result_json"], true);
         assert_eq!(m1["can_rebuild"], true);
         assert_eq!(m1["status"], "done");
         assert_eq!(m1["pages"], 8);
-        assert_eq!(m1["fulltext_path"], ".paperforge/ocr/V2DIRECT/exports/fulltext.md");
+        assert_eq!(
+            m1["fulltext_path"],
+            ".paperforge/ocr/V2DIRECT/exports/fulltext.md"
+        );
 
-        let m2 = items.iter().find(|v| v["key"] == "V2NESTED").expect("V2NESTED in ocr list");
+        let m2 = items
+            .iter()
+            .find(|v| v["key"] == "V2NESTED")
+            .expect("V2NESTED in ocr list");
         assert_eq!(m2["has_raw"], true);
         assert_eq!(m2["has_result_json"], true);
         assert_eq!(m2["can_rebuild"], true);

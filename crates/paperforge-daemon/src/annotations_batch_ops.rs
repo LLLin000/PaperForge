@@ -377,13 +377,26 @@ fn load_grounding_index(ocr_dir: &Path) -> GroundingIndex {
     GroundingIndex::build(blocks, objects)
 }
 
-fn scan_jsonl_state(jsonl_path: &Path) -> (HashMap<String, Value>, usize, bool) {
-    let Ok(raw) = fs::read_to_string(jsonl_path) else {
-        return (HashMap::new(), 0, false);
+fn scan_jsonl_state(jsonl_path: &Path) -> Result<(HashMap<String, Value>, usize, bool), String> {
+    let bytes = match fs::read(jsonl_path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((HashMap::new(), 0, false));
+        }
+        Err(e) => {
+            return Err(format!("Failed to read annotations.jsonl (refusing overwrite): {e}"));
+        }
+    };
+    let mut has_corrupt = false;
+    let raw = match std::str::from_utf8(&bytes) {
+        Ok(s) => std::borrow::Cow::Borrowed(s),
+        Err(_) => {
+            has_corrupt = true;
+            String::from_utf8_lossy(&bytes)
+        }
     };
     let mut state: HashMap<String, Value> = HashMap::new();
     let mut total_lines = 0usize;
-    let mut has_corrupt = false;
     for line in raw.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -436,7 +449,7 @@ fn scan_jsonl_state(jsonl_path: &Path) -> (HashMap<String, Value>, usize, bool) 
             _ => {}
         }
     }
-    (state, total_lines, has_corrupt)
+    Ok((state, total_lines, has_corrupt))
 }
 
 fn format_compacted_jsonl(state: &HashMap<String, Value>) -> String {
@@ -486,46 +499,74 @@ fn write_jsonl_events_atomic(
                 .map_err(|e| format!("Failed to compact annotations.jsonl: {e}"));
         }
     }
-    let mut content = fs::read_to_string(jsonl_path).unwrap_or_default();
-    if !content.is_empty() && !content.ends_with('\n') && !content.ends_with('\r') {
-        content.push('\n');
+    let mut content = match fs::read(jsonl_path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => {
+            return Err(format!(
+                "Failed to read existing annotations.jsonl (refusing overwrite): {e}"
+            ));
+        }
+    };
+    if !content.is_empty() && !content.ends_with(b"\n") && !content.ends_with(b"\r") {
+        content.push(b'\n');
     }
     for ev in events {
         let s = serde_json::to_string(ev).map_err(|e| format!("Failed to encode event: {e}"))?;
-        content.push_str(&s);
-        content.push('\n');
+        content.extend_from_slice(s.as_bytes());
+        content.push(b'\n');
     }
-    atomic_write_bytes(jsonl_path, content.as_bytes())
+    atomic_write_bytes(jsonl_path, &content)
         .map_err(|e| format!("Failed to write annotations.jsonl: {e}"))
 }
 
-fn sync_sqlite_batch(engine: &Path, created: &[Value], delete_ids: &[String]) {
+fn sync_sqlite_batch(
+    engine: &Path,
+    created: &[Value],
+    delete_ids: &[String],
+) -> Result<(), String> {
     if created.is_empty() && delete_ids.is_empty() {
-        return;
+        return Ok(());
     }
     let db_path = engine.join("indexes").join("paperforge.db");
     if !db_path.is_file() {
-        return;
+        return Ok(());
     }
     let lock_path = PathBuf::from(format!("{}.write.lock", db_path.to_string_lossy()));
-    let Ok(_guard) = acquire_advisory_lock(&lock_path, SQLITE_LOCK_TIMEOUT_MS) else {
-        return;
+    let mut last_err = String::new();
+    let mut guard_opt = None;
+    for attempt in 0..2 {
+        match acquire_advisory_lock(&lock_path, SQLITE_LOCK_TIMEOUT_MS) {
+            Ok(g) => {
+                guard_opt = Some(g);
+                break;
+            }
+            Err(e) => {
+                last_err = format!("paperforge.db.write.lock timed out: {e}");
+                if attempt == 0 {
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+            }
+        }
+    }
+    let Some(_guard) = guard_opt else {
+        return Err(last_err);
     };
-    let Ok(conn) = Connection::open_with_flags(
+    let conn = Connection::open_with_flags(
         &db_path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    ) else {
-        return;
-    };
-    let _ = conn.busy_timeout(Duration::from_millis(1500));
+    )
+    .map_err(|e| format!("Failed to open paperforge.db for batch annotation sync: {e}"))?;
+    let _ = conn.busy_timeout(Duration::from_millis(2500));
     if !table_exists(&conn, "paper_annotations") {
-        return;
+        return Ok(());
     }
-    let Ok(tx) = conn.unchecked_transaction() else {
-        return;
-    };
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| format!("Failed to begin batch annotation sync tx: {e}"))?;
     for did in delete_ids {
-        let _ = tx.execute("DELETE FROM paper_annotations WHERE ann_id = ?1", [did]);
+        tx.execute("DELETE FROM paper_annotations WHERE ann_id = ?1", [did])
+            .map_err(|e| format!("Failed to delete paper_annotations row: {e}"))?;
     }
     for rec in created {
         let paper_id = rec.get("paper_id").and_then(Value::as_str).unwrap_or("");
@@ -545,7 +586,7 @@ fn sync_sqlite_batch(engine: &Path, created: &[Value], delete_ids: &[String]) {
             .unwrap_or_else(|_| "[]".to_string());
         let style_json = serde_json::to_string(rec.get("style").unwrap_or(&json!({})))
             .unwrap_or_else(|_| "{}".to_string());
-        let _ = tx.execute(
+        tx.execute(
             "INSERT OR REPLACE INTO paper_annotations (
                 ann_id, paper_id, page, kind, color, intent, author, lens,
                 grounding_tier, exact_text, comment, section_path, block_id,
@@ -576,9 +617,12 @@ fn sync_sqlite_batch(engine: &Path, created: &[Value], delete_ids: &[String]) {
                 rec.get("created_at").and_then(Value::as_str).unwrap_or(""),
                 rec.get("updated_at").and_then(Value::as_str).unwrap_or(""),
             ],
-        );
+        )
+        .map_err(|e| format!("Failed to upsert paper_annotations row: {e}"))?;
     }
-    let _ = tx.commit();
+    tx.commit()
+        .map_err(|e| format!("Failed to commit batch annotation sync tx: {e}"))?;
+    Ok(())
 }
 
 fn build_margin_fallback_result(page_hint: Option<u32>, quote: &str, section_hint: &str) -> (u32, String, Vec<[f64; 4]>, String, String, String, String) {
@@ -622,9 +666,23 @@ pub fn apply_agent_annotations_batch_with_options(
         .unwrap_or_else(|| short_hex_id("batch_", 4, paper_key));
 
     let jsonl_path = ctx.ws_dir.join("annotations.jsonl");
-    let (existing_map, _, _) = scan_jsonl_state(&jsonl_path);
+    let lock_path = PathBuf::from(format!("{}.lock", jsonl_path.to_string_lossy()));
+    let _write_lock = if !opts.dry_run {
+        if let Some(parent) = jsonl_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create workspace dir: {e}"))?;
+        }
+        Some(
+            acquire_advisory_lock(&lock_path, JSONL_LOCK_TIMEOUT_MS)
+                .map_err(|e| format!("Failed to acquire annotations lock: {e}"))?,
+        )
+    } else {
+        None
+    };
+    let (existing_map, locked_prior_lines, locked_has_corrupt) = scan_jsonl_state(&jsonl_path)?;
     let mut active: Vec<Value> = existing_map
-        .into_values()
+        .values()
+        .cloned()
         .filter(|ex| {
             !(opts.replace_lens
                 && ex.get("author").and_then(Value::as_str) == Some("agent")
@@ -892,7 +950,11 @@ pub fn apply_agent_annotations_batch_with_options(
                                     gr.rects.into_iter().map(clamp_norm_rect).collect()
                                 };
                                 (
-                                    gr.page.max(page_hint.unwrap_or(1)).max(1),
+                                    if gr.page >= 1 {
+                                        gr.page
+                                    } else {
+                                        page_hint.unwrap_or(1).max(1)
+                                    },
                                     "margin".to_string(),
                                     rects,
                                     "margin_fallback".to_string(),
@@ -1066,6 +1128,7 @@ pub fn apply_agent_annotations_batch_with_options(
 
     let mut created: Vec<Value> = Vec::new();
     let mut replaced_count = 0usize;
+    let mut sqlite_warn: Option<String> = None;
 
     if !staged.is_empty() {
         fs::create_dir_all(&ctx.ws_dir)
@@ -1135,10 +1198,9 @@ pub fn apply_agent_annotations_batch_with_options(
             created.push(record);
         }
 
-        let lock_path = PathBuf::from(format!("{}.lock", jsonl_path.to_string_lossy()));
-        let _guard = acquire_advisory_lock(&lock_path, JSONL_LOCK_TIMEOUT_MS)
-            .map_err(|e| format!("Failed to acquire annotations lock: {e}"))?;
-        let (mut state, prior_lines, has_corrupt) = scan_jsonl_state(&jsonl_path);
+        let mut state = existing_map.clone();
+        let prior_lines = locked_prior_lines;
+        let has_corrupt = locked_has_corrupt;
         let mut events: Vec<Value> = Vec::new();
         let mut delete_ids: Vec<String> = Vec::new();
 
@@ -1164,10 +1226,10 @@ pub fn apply_agent_annotations_batch_with_options(
             state.insert(aid.to_string(), rec.clone());
         }
         write_jsonl_events_atomic(&jsonl_path, &events, Some(&state), prior_lines, has_corrupt)?;
-        drop(_guard);
+        drop(_write_lock);
 
         replaced_count = delete_ids.len();
-        sync_sqlite_batch(&ctx.engine, &created, &delete_ids);
+        sqlite_warn = sync_sqlite_batch(&ctx.engine, &created, &delete_ids).err();
         let _ = bump_vault_state_seq(&ctx.vault_root, "annotations.agent_apply", &[paper_key]);
 
         let prov = if pdf_sha.is_empty() { "unknown" } else { "verified" };
@@ -1178,7 +1240,7 @@ pub fn apply_agent_annotations_batch_with_options(
         }
     }
 
-    Ok(json!({
+    let mut out = json!({
         "paper_key": paper_key,
         "paper_id": paper_key,
         "batch_id": batch_id,
@@ -1194,7 +1256,11 @@ pub fn apply_agent_annotations_batch_with_options(
         "created": created,
         "skipped": skipped,
         "rejected": rejected,
-    }))
+    });
+    if let (Some(w), Some(obj)) = (sqlite_warn, out.as_object_mut()) {
+        obj.insert("sqlite_sync_warning".to_string(), Value::String(w));
+    }
+    Ok(out)
 }
 
 /// Public batch entry point matching the Wave 2 Track B contract.
@@ -1462,7 +1528,7 @@ mod tests {
         assert_eq!(res["annotations"].as_array().unwrap().len(), 2);
 
         // Verify JSONL persisted on disk
-        let (state, lines, corrupt) = scan_jsonl_state(&ws.join("annotations.jsonl"));
+        let (state, lines, corrupt) = scan_jsonl_state(&ws.join("annotations.jsonl")).unwrap();
         assert!(!corrupt);
         assert_eq!(lines, 2);
         assert_eq!(state.len(), 2);
@@ -1478,7 +1544,7 @@ mod tests {
         assert_eq!(res2["replaced_count"], 2);
         assert_eq!(res2["created_count"], 1);
 
-        let (state2, _, _) = scan_jsonl_state(&ws.join("annotations.jsonl"));
+        let (state2, _, _) = scan_jsonl_state(&ws.join("annotations.jsonl")).unwrap();
         assert_eq!(state2.len(), 1);
 
         // CLI wrapper check (dry-run replacing the active skeleton lens)

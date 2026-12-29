@@ -98,6 +98,7 @@ pub struct LiveZoteroCol {
     pub key: String,
     pub name: String,
     pub path: String,
+    pub parent_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -527,21 +528,91 @@ fn inbox_state_logical_eq(a: &InboxEngineState, b: &InboxEngineState) -> bool {
         && a.user_override == b.user_override
 }
 
+fn is_top_level_col(c: &LiveZoteroCol) -> bool {
+    c.parent_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none()
+        && !c.path.trim().contains('/')
+}
+
+fn is_escalated_inbox_name(name: &str) -> bool {
+    if name == format!("{PF_INBOX_ESCALATED_NAME}-managed") {
+        return true;
+    }
+    if let Some(rest) = name.strip_prefix(&format!("{PF_INBOX_ESCALATED_NAME}-")) {
+        if let Ok(n) = rest.parse::<u32>() {
+            return (2..=99).contains(&n);
+        }
+    }
+    false
+}
+
 fn exact_col_exists(cols: &[LiveZoteroCol], candidate: &str) -> bool {
-    cols.iter()
-        .any(|c| c.path.trim() == candidate || (!candidate.contains('/') && c.name.trim() == candidate))
+    find_exact_col(cols, candidate).is_some()
 }
 
 fn find_exact_col<'a>(cols: &'a [LiveZoteroCol], candidate: &str) -> Option<&'a LiveZoteroCol> {
-    cols.iter()
-        .find(|c| c.path.trim() == candidate)
-        .or_else(|| {
-            if candidate.contains('/') {
-                None
-            } else {
-                cols.iter().find(|c| c.name.trim() == candidate)
-            }
-        })
+    let cand = candidate.trim();
+    if cand.is_empty() {
+        return None;
+    }
+    if cand.contains('/') {
+        return cols.iter().find(|c| c.path.trim() == cand);
+    }
+    cols.iter().find(|c| {
+        is_top_level_col(c)
+            && (c.path.trim() == cand || (c.path.trim().is_empty() && c.name.trim() == cand))
+    })
+}
+
+fn needs_snapshot_restore_readonly(
+    conn_opt: Option<&Connection>,
+    vault: &Path,
+    check_folders: bool,
+    check_inbox: bool,
+) -> bool {
+    let snap_file = snapshot_path(vault);
+    if !snap_file.is_file() {
+        return false;
+    }
+    let existing_folders: i64 = if check_folders {
+        conn_opt
+            .filter(|c| table_exists(c, "org_folders"))
+            .and_then(|c| c.query_row("SELECT COUNT(*) FROM org_folders", [], |r| r.get(0)).ok())
+            .unwrap_or(0)
+    } else {
+        1
+    };
+    let existing_engine: i64 = if check_inbox {
+        conn_opt
+            .filter(|c| table_exists(c, "org_engine_state"))
+            .and_then(|c| {
+                c.query_row(
+                    "SELECT COUNT(*) FROM org_engine_state WHERE slot = ?1",
+                    [PF_INBOX_SLOT_KEY],
+                    |r| r.get(0),
+                )
+                .ok()
+            })
+            .unwrap_or(0)
+    } else {
+        1
+    };
+    if (!check_folders || existing_folders > 0) && (!check_inbox || existing_engine > 0) {
+        return false;
+    }
+    let Ok(raw) = fs::read_to_string(&snap_file) else {
+        return false;
+    };
+    let Ok(snap) = serde_json::from_str::<OrgSnapshotFile>(&raw) else {
+        // Corrupt snapshot needs RW path to quarantine.
+        return true;
+    };
+    let restore_folders = check_folders && existing_folders == 0 && !snap.folders.is_empty();
+    let restore_inbox = check_inbox && existing_engine == 0 && snap.inbox_state.is_some();
+    restore_folders || restore_inbox
 }
 
 fn resolve_base_dir_rel(cfg_doc: &Map<String, Value>) -> String {
@@ -653,6 +724,7 @@ pub fn live_zotero_cols_from_dir(zdir: &Path) -> Option<Vec<LiveZoteroCol>> {
                 key: c.key,
                 name: c.name,
                 path: c.path,
+                parent_key: c.parent_key,
             })
             .collect(),
     )
@@ -685,10 +757,21 @@ pub fn reconcile_inbox_state(
     cfg_doc: &Map<String, Value>,
     live_cols: Option<&[LiveZoteroCol]>,
 ) -> InboxEngineState {
-    let mut prev: Option<InboxEngineState> = None;
-    if let Ok((mut conn, _lock)) = open_org_rw_db(vault) {
-        let _ = maybe_restore_org_snapshot(&mut conn, vault);
-        prev = load_inbox_state(&conn);
+    // Read-only fast path: never acquire the 10s exclusive `paperforge.db.write.lock`
+    // unless a snapshot restore or actual state transition must be persisted.
+    let db_path = resolve_engine_dir(vault)
+        .join("indexes")
+        .join("paperforge.db");
+    let ro_conn = crate::query_ops::open_readonly_db(&db_path);
+    let mut prev: Option<InboxEngineState> = ro_conn.as_ref().and_then(load_inbox_state);
+    if prev.is_none() && needs_snapshot_restore_readonly(ro_conn.as_ref(), vault, false, true) {
+        drop(ro_conn);
+        if let Ok((mut conn, _lock)) = open_org_rw_db(vault) {
+            let _ = maybe_restore_org_snapshot(&mut conn, vault);
+            prev = load_inbox_state(&conn);
+        }
+    } else {
+        drop(ro_conn);
     }
 
     let raw_cfg_col = cfg_doc
@@ -696,12 +779,18 @@ pub fn reconcile_inbox_state(
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or("");
-    // Empty or auto-managed default names defer to the unified state machine;
-    // any other non-empty explicit setting is honored as `bound_custom`.
-    let explicit_custom = if raw_cfg_col.is_empty()
-        || raw_cfg_col == PF_INBOX_DEFAULT_NAME
-        || raw_cfg_col == PF_INBOX_ESCALATED_NAME
-    {
+    let force_override = cfg_doc
+        .get("fetch_default_collection_override")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    // Empty defers to the unified auto-managed state machine (`pf-inbox` -> `PF-INBOX` -> `PF-INBOX-2..99`).
+    // Auto-escalated names (`PF-INBOX-2..99` / `PF-INBOX-managed`) also defer unless explicitly forced
+    // via `fetch_default_collection_override = true` so escalation is never misclassified as `user_override`.
+    // Any other non-empty explicit config value (including explicit user selection of `"pf-inbox"` or
+    // `"PF-INBOX"` in Settings, where auto-managed saves `""`) is honored as `bound_custom` (`user_override = true`).
+    let explicit_custom = if raw_cfg_col.is_empty() {
+        None
+    } else if !force_override && is_escalated_inbox_name(raw_cfg_col) {
         None
     } else {
         Some(raw_cfg_col.to_string())
@@ -969,7 +1058,8 @@ pub fn reconcile_inbox_state(
         None => true,
     };
     if changed {
-        if let Ok((conn, _lock)) = open_org_rw_db(vault) {
+        if let Ok((mut conn, _lock)) = open_org_rw_db(vault) {
+            let _ = maybe_restore_org_snapshot(&mut conn, vault);
             if save_inbox_state(&conn, &next).is_ok() {
                 let _ = write_org_snapshot(&conn, vault);
                 let _ = bump_vault_state_seq(vault, "org.inbox.reconcile", &[]);
@@ -1049,25 +1139,24 @@ pub fn bind_inbox_collection_after_fetch(
 }
 
 /// Find the live Zotero collection belonging to our managed inbox state
-/// (authoritative by `zotero_key` first; exact case-sensitive fallback before key binding).
+/// (authoritative by `zotero_key` when bound; exact case-sensitive fallback only before key binding).
 pub fn find_managed_inbox_live_col<'a>(
     cols: &'a [LiveZoteroCol],
     inbox_state: &InboxEngineState,
 ) -> Option<&'a LiveZoteroCol> {
     if !inbox_state.zotero_key.trim().is_empty() {
-        if let Some(found) = cols
+        return cols
             .iter()
-            .find(|c| c.key.eq_ignore_ascii_case(&inbox_state.zotero_key))
-        {
-            return Some(found);
-        }
+            .find(|c| c.key.eq_ignore_ascii_case(&inbox_state.zotero_key));
     }
     find_exact_col(cols, &inbox_state.zotero_name)
 }
 
 /// Exact ownership match for managed inbox pills / out-of-scope filtering.
-/// Strictly case-sensitive when comparing names so escalated `PF-INBOX` NEVER
-/// collides with a user's pre-existing lowercase `pf-inbox` collection!
+/// Strictly key-authoritative when both `collection_key` and `inbox_state.zotero_key` are present
+/// (a mismatched key returns `false` immediately without falling through to a same-named sibling),
+/// and strictly case-sensitive when comparing names so escalated `PF-INBOX` NEVER collides with
+/// a user's pre-existing lowercase `pf-inbox` collection!
 pub fn matches_managed_inbox(
     collection_path: &str,
     collection_key: Option<&str>,
@@ -1077,9 +1166,7 @@ pub fn matches_managed_inbox(
         collection_key.map(str::trim).filter(|s| !s.is_empty()),
         inbox_state.zotero_key.trim().is_empty(),
     ) {
-        if ck.eq_ignore_ascii_case(&inbox_state.zotero_key) {
-            return true;
-        }
+        return ck.eq_ignore_ascii_case(&inbox_state.zotero_key);
     }
     let c = collection_path.trim();
     let target = inbox_state.zotero_name.trim();
@@ -1104,7 +1191,12 @@ pub fn ensure_managed_inbox_base(
     }
     let inbox_path = vault.join(rel);
     if inbox_path.exists() {
-        return Ok(false);
+        let broken_unindented = fs::read_to_string(&inbox_path)
+            .ok()
+            .is_some_and(|s| crate::sync_ops::is_broken_unindented_base_yaml(&s));
+        if !broken_unindented {
+            return Ok(false);
+        }
     }
     let clean_filter = lit_dir_rel
         .trim()
@@ -1117,41 +1209,62 @@ pub fn ensure_managed_inbox_base(
         clean_filter
     };
     let view_name = inbox_state.zotero_name.replace('"', "\\\"");
-    let content = format!(
-        "# paperforge-base-schema: 2\n\
-# paperforge-managed: {PF_INBOX_MANAGED_MARKER}\n\
-# paperforge-base-view: inbox\n\
-# paperforge-inbox-slot: {PF_INBOX_SLOT_KEY}\n\
-filters:\n  and:\n    - file.inFolder(\"{folder_filter}\")\n    - file.ext == \"md\"\n    - \"!zotero_key.isEmpty()\"\n\
-properties:\n\
-  zotero_key:\n    displayName: \"Zotero Key\"\n\
-  title:\n    displayName: \"标题\"\n\
-  year:\n    displayName: \"年份\"\n\
-  first_author:\n    displayName: \"第一作者\"\n\
-  journal:\n    displayName: \"期刊\"\n\
-  impact_factor:\n    displayName: \"IF\"\n\
-  projects:\n    displayName: \"项目归属\"\n\
-  domain:\n    displayName: \"领域\"\n\
-  has_pdf:\n    displayName: \"附件\"\n\
-  do_ocr:\n    displayName: \"OCR\"\n\
-  analyze:\n    displayName: \"精读\"\n\
-  ocr_status:\n    displayName: \"状态\"\n\
-  ocr_time:\n    displayName: \"解析时间\"\n\
-  deep_reading_status:\n    displayName: \"精读状态\"\n\
-  pdf_path:\n    displayName: \"PDF 路径\"\n\
-views:\n\
-# PAPERFORGE_VIEW: {view_name}\n\
-  - type: paperforge-table\n\
-    name: \"{view_name}\"\n\
-    order:\n\
-      - title\n\
-      - projects\n\
-      - first_author\n\
-      - year\n\
-      - journal\n\
-      - impact_factor\n\
-      - ocr_status\n"
-    );
+    let content = [
+        "# paperforge-base-schema: 2".to_string(),
+        format!("# paperforge-managed: {PF_INBOX_MANAGED_MARKER}"),
+        "# paperforge-base-view: inbox".to_string(),
+        format!("# paperforge-inbox-slot: {PF_INBOX_SLOT_KEY}"),
+        "filters:".to_string(),
+        "  and:".to_string(),
+        format!("    - file.inFolder(\"{folder_filter}\")"),
+        "    - file.ext == \"md\"".to_string(),
+        "    - \"!zotero_key.isEmpty()\"".to_string(),
+        "properties:".to_string(),
+        "  zotero_key:".to_string(),
+        "    displayName: \"Zotero Key\"".to_string(),
+        "  title:".to_string(),
+        "    displayName: \"标题\"".to_string(),
+        "  year:".to_string(),
+        "    displayName: \"年份\"".to_string(),
+        "  first_author:".to_string(),
+        "    displayName: \"第一作者\"".to_string(),
+        "  journal:".to_string(),
+        "    displayName: \"期刊\"".to_string(),
+        "  impact_factor:".to_string(),
+        "    displayName: \"IF\"".to_string(),
+        "  projects:".to_string(),
+        "    displayName: \"项目归属\"".to_string(),
+        "  domain:".to_string(),
+        "    displayName: \"领域\"".to_string(),
+        "  has_pdf:".to_string(),
+        "    displayName: \"附件\"".to_string(),
+        "  do_ocr:".to_string(),
+        "    displayName: \"OCR\"".to_string(),
+        "  analyze:".to_string(),
+        "    displayName: \"精读\"".to_string(),
+        "  ocr_status:".to_string(),
+        "    displayName: \"状态\"".to_string(),
+        "  ocr_time:".to_string(),
+        "    displayName: \"解析时间\"".to_string(),
+        "  deep_reading_status:".to_string(),
+        "    displayName: \"精读状态\"".to_string(),
+        "  pdf_path:".to_string(),
+        "    displayName: \"PDF 路径\"".to_string(),
+        "views:".to_string(),
+        format!("  # PAPERFORGE_VIEW: {view_name}"),
+        "  - type: paperforge-table".to_string(),
+        format!("    name: \"{view_name}\""),
+        "    order:".to_string(),
+        "      - title".to_string(),
+        "      - projects".to_string(),
+        "      - first_author".to_string(),
+        "      - year".to_string(),
+        "      - journal".to_string(),
+        "      - impact_factor".to_string(),
+        "      - ocr_status".to_string(),
+        String::new(),
+    ]
+    .join("\n");
     atomic_write_bytes(&inbox_path, content.as_bytes())
         .map_err(|e| format!("Failed to write managed inbox Base ({rel}): {e}"))?;
     Ok(true)
@@ -1418,7 +1531,7 @@ pub fn update_frontmatter_projects(content: &str, projects: &[String]) -> Option
     }
 }
 
-fn resolve_note_path_for_paper(vault: &Path, conn: &Connection, paper_key: &str) -> Option<PathBuf> {
+fn lookup_note_path_for_paper(vault: &Path, conn: &Connection, paper_key: &str) -> Option<PathBuf> {
     let mut raw_rel = String::new();
     if table_exists(conn, "papers") {
         if let Ok((mp, np)) = conn.query_row(
@@ -1449,39 +1562,56 @@ fn resolve_note_path_for_paper(vault: &Path, conn: &Connection, paper_key: &str)
     }
     let p = PathBuf::from(&raw_rel);
     if p.is_absolute() {
-        p.is_file().then_some(p)
+        Some(p)
     } else {
-        let joined = vault.join(&p);
-        joined.is_file().then_some(joined)
+        Some(vault.join(&p))
     }
 }
 
 /// Atomically project `projects: [...]` into YAML frontmatter of ONLY `affected_keys`.
+/// Returns `(updated_notes, projection_warnings)` so read/write/missing-note failures
+/// are surfaced to the caller instead of being silently swallowed.
 fn project_frontmatter_for_keys(
     vault: &Path,
     conn: &Connection,
     affected_keys: &BTreeSet<String>,
-) -> usize {
+) -> (usize, Vec<String>) {
     if affected_keys.is_empty() {
-        return 0;
+        return (0, Vec::new());
     }
     let mut updated = 0usize;
+    let mut warnings: Vec<String> = Vec::new();
     for key in affected_keys {
-        let Some(note_path) = resolve_note_path_for_paper(vault, conn, key) else {
+        let Some(note_path) = lookup_note_path_for_paper(vault, conn, key) else {
             continue;
         };
-        let Ok(raw) = fs::read_to_string(&note_path) else {
+        if !note_path.is_file() {
+            warnings.push(format!("{key}: note file missing at {}", note_path.display()));
             continue;
+        }
+        let raw = match fs::read_to_string(&note_path) {
+            Ok(s) => s,
+            Err(e) => {
+                warnings.push(format!(
+                    "{key}: failed to read note {}: {e}",
+                    note_path.display()
+                ));
+                continue;
+            }
         };
         let proj_paths = read_paper_org_project_paths(conn, key);
         let Some(next_content) = update_frontmatter_projects(&raw, &proj_paths) else {
             continue;
         };
-        if atomic_write_bytes(&note_path, next_content.as_bytes()).is_ok() {
-            updated += 1;
+        match atomic_write_bytes(&note_path, next_content.as_bytes()) {
+            Ok(()) => updated += 1,
+            Err(e) => warnings.push(format!(
+                "{key}: failed to write note {}: {e}",
+                note_path.display()
+            )),
         }
     }
-    updated
+    (updated, warnings)
 }
 
 fn build_tree_value(conn: &Connection, vault: &Path) -> Result<Value, String> {
@@ -1489,11 +1619,33 @@ fn build_tree_value(conn: &Connection, vault: &Path) -> Result<Value, String> {
     let memberships = load_all_memberships(conn)?;
     let paths = compute_folder_paths(&folders);
 
+    let has_papers_table = table_exists(conn, "papers");
+    let live_paper_keys: Option<HashSet<String>> = if has_papers_table {
+        let mut keys = HashSet::new();
+        if let Ok(mut stmt) = conn.prepare("SELECT zotero_key FROM papers") {
+            if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                for k in rows.flatten() {
+                    if !k.trim().is_empty() {
+                        keys.insert(k);
+                    }
+                }
+            }
+        }
+        Some(keys)
+    } else {
+        None
+    };
+
     let mut count_by_folder: HashMap<&str, usize> = HashMap::new();
     let mut memberships_by_paper: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut categorized_papers: HashSet<String> = HashSet::new();
 
     for m in &memberships {
+        if let Some(ref live) = live_paper_keys {
+            if !live.contains(&m.paper_key) {
+                continue;
+            }
+        }
         *count_by_folder.entry(m.folder_id.as_str()).or_insert(0) += 1;
         memberships_by_paper
             .entry(m.paper_key.clone())
@@ -1520,7 +1672,7 @@ fn build_tree_value(conn: &Connection, vault: &Path) -> Result<Value, String> {
         .collect();
 
     // Compute counts: total, uncategorized, missing_pdf
-    let (total, uncategorized, missing_pdf) = if table_exists(conn, "papers") {
+    let (total, uncategorized, missing_pdf) = if has_papers_table {
         let t: i64 = conn
             .query_row("SELECT COUNT(*) FROM papers", [], |r| r.get(0))
             .unwrap_or(0);
@@ -1596,8 +1748,29 @@ fn find_folder_json_in_tree(tree: &Value, id: &str) -> Value {
 }
 
 /// RPC `org.tree`: returns `{ folders, memberships, counts }`.
-/// Auto-restores from `.paperforge/config/org-snapshot.json` if `org_folders` is empty.
+/// Opens `paperforge.db` read-only WITHOUT acquiring `paperforge.db.write.lock` unless
+/// a disaster-recovery restore from `.paperforge/config/org-snapshot.json` is actually needed.
 pub fn handle_org_tree(vault: &Path) -> Value {
+    let db_path = resolve_engine_dir(vault)
+        .join("indexes")
+        .join("paperforge.db");
+    let ro_conn = crate::query_ops::open_readonly_db(&db_path);
+    if !needs_snapshot_restore_readonly(ro_conn.as_ref(), vault, true, true) {
+        if let Some(conn) = ro_conn {
+            return match build_tree_value(&conn, vault) {
+                Ok(tree) => pf_ok("org.tree", tree),
+                Err(e) => pf_err("org.tree", "DB_ERROR", &e, json!({}), &[]),
+            };
+        }
+        if let Ok(mem_conn) = Connection::open_in_memory() {
+            return match build_tree_value(&mem_conn, vault) {
+                Ok(tree) => pf_ok("org.tree", tree),
+                Err(e) => pf_err("org.tree", "DB_ERROR", &e, json!({}), &[]),
+            };
+        }
+    }
+    drop(ro_conn);
+
     let (mut conn, _lock) = match open_org_rw_db(vault) {
         Ok(x) => x,
         Err(e) => return pf_err("org.tree", "DB_ERROR", &e, json!({}), &[]),
@@ -1743,21 +1916,30 @@ pub fn handle_org_folder_create(vault: &Path, req: &Value) -> Value {
         return pf_err("org.folder.create", "DB_ERROR", &e.to_string(), json!({}), &[]);
     }
 
-    if let Err(e) = write_org_snapshot(&conn, vault) {
-        return pf_err("org.folder.create", "SNAPSHOT_ERROR", &e, json!({}), &[]);
-    }
+    let snapshot_warning = write_org_snapshot(&conn, vault).err();
     bump_vault_state_seq(vault, "org.folder.create", &[]);
+
+    let mut warnings: Vec<String> = Vec::new();
+    if let Some(ref sw) = snapshot_warning {
+        warnings.push(format!("org-snapshot.json write failed: {sw}"));
+    }
 
     match build_tree_value(&conn, vault) {
         Ok(tree) => {
             let folder = find_folder_json_in_tree(&tree, &id);
-            pf_ok(
-                "org.folder.create",
-                json!({
-                    "folder": folder,
-                    "tree": tree,
-                }),
-            )
+            let mut data = json!({
+                "folder": folder,
+                "tree": tree,
+            });
+            if let Some(obj) = data.as_object_mut() {
+                if let Some(sw) = snapshot_warning {
+                    obj.insert("snapshot_warning".to_string(), json!(sw));
+                }
+                if !warnings.is_empty() {
+                    obj.insert("warnings".to_string(), json!(warnings));
+                }
+            }
+            pf_ok("org.folder.create", data)
         }
         Err(e) => pf_err("org.folder.create", "DB_ERROR", &e, json!({}), &[]),
     }
@@ -1876,24 +2058,36 @@ pub fn handle_org_folder_rename(vault: &Path, req: &Value) -> Value {
         return pf_err("org.folder.rename", "DB_ERROR", &e.to_string(), json!({}), &[]);
     }
 
-    if let Err(e) = write_org_snapshot(&conn, vault) {
-        return pf_err("org.folder.rename", "SNAPSHOT_ERROR", &e, json!({}), &[]);
-    }
-    let updated_notes = project_frontmatter_for_keys(vault, &conn, &affected_keys);
+    let snapshot_warning = write_org_snapshot(&conn, vault).err();
+    let (updated_notes, projection_warnings) =
+        project_frontmatter_for_keys(vault, &conn, &affected_keys);
     let key_refs: Vec<&str> = affected_keys.iter().map(String::as_str).collect();
     bump_vault_state_seq(vault, "org.folder.rename", &key_refs);
+
+    let mut warnings: Vec<String> = Vec::new();
+    if let Some(ref sw) = snapshot_warning {
+        warnings.push(format!("org-snapshot.json write failed: {sw}"));
+    }
+    warnings.extend(projection_warnings.iter().cloned());
 
     match build_tree_value(&conn, vault) {
         Ok(tree) => {
             let folder = find_folder_json_in_tree(&tree, id);
-            pf_ok(
-                "org.folder.rename",
-                json!({
-                    "folder": folder,
-                    "updated_notes": updated_notes,
-                    "tree": tree,
-                }),
-            )
+            let mut data = json!({
+                "folder": folder,
+                "updated_notes": updated_notes,
+                "projection_warnings": projection_warnings,
+                "tree": tree,
+            });
+            if let Some(obj) = data.as_object_mut() {
+                if let Some(sw) = snapshot_warning {
+                    obj.insert("snapshot_warning".to_string(), json!(sw));
+                }
+                if !warnings.is_empty() {
+                    obj.insert("warnings".to_string(), json!(warnings));
+                }
+            }
+            pf_ok("org.folder.rename", data)
         }
         Err(e) => pf_err("org.folder.rename", "DB_ERROR", &e, json!({}), &[]),
     }
@@ -1960,22 +2154,36 @@ pub fn handle_org_folder_delete(vault: &Path, req: &Value) -> Value {
         return pf_err("org.folder.delete", "DB_ERROR", &e.to_string(), json!({}), &[]);
     }
 
-    if let Err(e) = write_org_snapshot(&conn, vault) {
-        return pf_err("org.folder.delete", "SNAPSHOT_ERROR", &e, json!({}), &[]);
-    }
-    let updated_notes = project_frontmatter_for_keys(vault, &conn, &affected_keys);
+    let snapshot_warning = write_org_snapshot(&conn, vault).err();
+    let (updated_notes, projection_warnings) =
+        project_frontmatter_for_keys(vault, &conn, &affected_keys);
     let key_refs: Vec<&str> = affected_keys.iter().map(String::as_str).collect();
     bump_vault_state_seq(vault, "org.folder.delete", &key_refs);
 
+    let mut warnings: Vec<String> = Vec::new();
+    if let Some(ref sw) = snapshot_warning {
+        warnings.push(format!("org-snapshot.json write failed: {sw}"));
+    }
+    warnings.extend(projection_warnings.iter().cloned());
+
     match build_tree_value(&conn, vault) {
-        Ok(tree) => pf_ok(
-            "org.folder.delete",
-            json!({
+        Ok(tree) => {
+            let mut data = json!({
                 "deleted_ids": deleted_ids,
                 "updated_notes": updated_notes,
+                "projection_warnings": projection_warnings,
                 "tree": tree,
-            }),
-        ),
+            });
+            if let Some(obj) = data.as_object_mut() {
+                if let Some(sw) = snapshot_warning {
+                    obj.insert("snapshot_warning".to_string(), json!(sw));
+                }
+                if !warnings.is_empty() {
+                    obj.insert("warnings".to_string(), json!(warnings));
+                }
+            }
+            pf_ok("org.folder.delete", data)
+        }
         Err(e) => pf_err("org.folder.delete", "DB_ERROR", &e, json!({}), &[]),
     }
 }
@@ -2098,24 +2306,38 @@ pub fn handle_org_assign(vault: &Path, req: &Value) -> Value {
         return pf_err("org.assign", "DB_ERROR", &e.to_string(), json!({}), &[]);
     }
 
-    if let Err(e) = write_org_snapshot(&conn, vault) {
-        return pf_err("org.assign", "SNAPSHOT_ERROR", &e, json!({}), &[]);
-    }
-    let updated_notes = project_frontmatter_for_keys(vault, &conn, &affected_keys);
+    let snapshot_warning = write_org_snapshot(&conn, vault).err();
+    let (updated_notes, projection_warnings) =
+        project_frontmatter_for_keys(vault, &conn, &affected_keys);
     let key_refs: Vec<&str> = affected_keys.iter().map(String::as_str).collect();
     bump_vault_state_seq(vault, "org.assign", &key_refs);
 
+    let mut warnings: Vec<String> = Vec::new();
+    if let Some(ref sw) = snapshot_warning {
+        warnings.push(format!("org-snapshot.json write failed: {sw}"));
+    }
+    warnings.extend(projection_warnings.iter().cloned());
+
     match build_tree_value(&conn, vault) {
-        Ok(tree) => pf_ok(
-            "org.assign",
-            json!({
+        Ok(tree) => {
+            let mut data = json!({
                 "folder_id": folder_id,
                 "added": added,
                 "removed": removed,
                 "updated_notes": updated_notes,
+                "projection_warnings": projection_warnings,
                 "tree": tree,
-            }),
-        ),
+            });
+            if let Some(obj) = data.as_object_mut() {
+                if let Some(sw) = snapshot_warning {
+                    obj.insert("snapshot_warning".to_string(), json!(sw));
+                }
+                if !warnings.is_empty() {
+                    obj.insert("warnings".to_string(), json!(warnings));
+                }
+            }
+            pf_ok("org.assign", data)
+        }
         Err(e) => pf_err("org.assign", "DB_ERROR", &e, json!({}), &[]),
     }
 }
@@ -2426,11 +2648,13 @@ mod tests {
                 key: "USRINBX1".into(),
                 name: "Inbox".into(),
                 path: "Inbox".into(),
+                parent_key: None,
             },
             LiveZoteroCol {
                 key: "RAD00001".into(),
                 name: "Radiology".into(),
                 path: "Radiology".into(),
+                parent_key: None,
             },
         ];
         let st1 = reconcile_inbox_state(&vault, &cfg, Some(&cols_user_inbox));
@@ -2450,11 +2674,13 @@ mod tests {
                 key: "USRPFINB".into(),
                 name: "pf-inbox".into(),
                 path: "pf-inbox".into(),
+                parent_key: None,
             },
             LiveZoteroCol {
                 key: "RAD00001".into(),
                 name: "Radiology".into(),
                 path: "Radiology".into(),
+                parent_key: None,
             },
         ];
         let st_esc = reconcile_inbox_state(&vault_col, &cfg, Some(&cols_collision));
@@ -2499,11 +2725,13 @@ mod tests {
                 key: "USRPFINB".into(),
                 name: "pf-inbox".into(),
                 path: "pf-inbox".into(),
+                parent_key: None,
             },
             LiveZoteroCol {
                 key: "MGDKEY01".into(),
                 name: "PF-INBOX".into(),
                 path: "PF-INBOX".into(),
+                parent_key: None,
             },
         ];
         let st_bound = reconcile_inbox_state(&vault_col, &cfg, Some(&cols_after_create));
@@ -2517,11 +2745,13 @@ mod tests {
                 key: "USRPFINB".into(),
                 name: "pf-inbox".into(),
                 path: "pf-inbox".into(),
+                parent_key: None,
             },
             LiveZoteroCol {
                 key: "MGDKEY01".into(),
                 name: "My-PF-Drop".into(),
                 path: "My-PF-Drop".into(),
+                parent_key: None,
             },
         ];
         let st_renamed = reconcile_inbox_state(&vault_col, &cfg, Some(&cols_renamed));
@@ -2543,8 +2773,8 @@ mod tests {
         // 6. Triple collision: user has BOTH `pf-inbox` AND `PF-INBOX` -> escalates to `PF-INBOX-2`!
         let vault_col2 = make_test_vault("pf-inbox-col2");
         let cols_both = vec![
-            LiveZoteroCol { key: "K1".into(), name: "pf-inbox".into(), path: "pf-inbox".into() },
-            LiveZoteroCol { key: "K2".into(), name: "PF-INBOX".into(), path: "PF-INBOX".into() },
+            LiveZoteroCol { key: "K1".into(), name: "pf-inbox".into(), path: "pf-inbox".into(), parent_key: None },
+            LiveZoteroCol { key: "K2".into(), name: "PF-INBOX".into(), path: "PF-INBOX".into(), parent_key: None },
         ];
         let st_esc2 = reconcile_inbox_state(&vault_col2, &cfg, Some(&cols_both));
         assert_eq!(st_esc2.state, "bound_escalated");
@@ -2566,6 +2796,7 @@ mod tests {
             key: "MGDKEY99".into(),
             name: "pf-inbox".into(),
             path: "pf-inbox".into(),
+            parent_key: None,
         }];
         let st1 = reconcile_inbox_state(&vault, &cfg, Some(&[]));
         assert_eq!(st1.state, "bound_default");
@@ -2575,6 +2806,7 @@ mod tests {
             key: "MGDKEY99".into(),
             name: "MyCustomDrop".into(),
             path: "MyCustomDrop".into(),
+            parent_key: None,
         }];
         let st3 = reconcile_inbox_state(&vault, &cfg, Some(&cols_renamed));
         assert_eq!(st3.state, "rebound_by_key");
@@ -2657,5 +2889,210 @@ mod tests {
         assert_eq!(fk_after, 1, "PRAGMA foreign_keys must be restored to ON");
 
         let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn org_tree_excludes_orphan_memberships_from_counts() {
+        let vault = make_test_vault("orphan-counts");
+        let c = handle_org_folder_create(&vault, &json!({ "name": "Review" }));
+        assert_eq!(c["ok"], true, "{c}");
+        let fid = c["data"]["folder"]["id"].as_str().unwrap().to_string();
+        let a = handle_org_assign(&vault, &json!({ "folder_id": fid, "add_keys": ["P1"] }));
+        assert_eq!(a["ok"], true, "{a}");
+
+        // Inject an orphan membership row whose paper_key does NOT exist in `papers`.
+        {
+            let db_path = vault.join(".paperforge").join("indexes").join("paperforge.db");
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute(
+                "INSERT INTO org_memberships (folder_id, paper_key, added_at) VALUES (?1, 'ORPHAN_DELETED_KEY', '2026-01-01T00:00:00Z')",
+                [&fid],
+            )
+            .unwrap();
+        }
+
+        let tree = handle_org_tree(&vault);
+        assert_eq!(tree["ok"], true, "{tree}");
+        assert_eq!(
+            tree["data"]["folders"][0]["count"], 1,
+            "folder count must ignore orphan memberships not in papers"
+        );
+        assert!(
+            tree["data"]["memberships"].get("ORPHAN_DELETED_KEY").is_none(),
+            "memberships map must not expose orphan keys when papers table exists"
+        );
+        assert!(tree["data"]["memberships"].get("P1").is_some());
+
+        let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn org_tree_and_reconcile_inbox_do_not_acquire_write_lock_on_readonly_path() {
+        let vault = make_test_vault("readonly-no-write-lock");
+        let cfg = Map::new();
+        let cols = vec![LiveZoteroCol {
+            key: "RAD00001".into(),
+            name: "Radiology".into(),
+            path: "Radiology".into(),
+            parent_key: None,
+        }];
+
+        // Prime folder + inbox_state so subsequent reads are steady-state.
+        let c = handle_org_folder_create(&vault, &json!({ "name": "Projects" }));
+        assert_eq!(c["ok"], true, "{c}");
+        let st_init = reconcile_inbox_state(&vault, &cfg, Some(&cols));
+        assert_eq!(st_init.state, "bound_default");
+
+        // Hold the exclusive paperforge.db.write.lock for the entire read test!
+        let db_path = vault.join(".paperforge").join("indexes").join("paperforge.db");
+        let lock_path = PathBuf::from(format!("{}.write.lock", db_path.to_string_lossy()));
+        let _held_write_lock = acquire_advisory_lock(&lock_path, 500).expect("acquire test lock");
+
+        let started = std::time::Instant::now();
+        let tree = handle_org_tree(&vault);
+        let st_ro = reconcile_inbox_state(&vault, &cfg, Some(&cols));
+        let elapsed = started.elapsed();
+
+        assert_eq!(tree["ok"], true, "read-only org.tree must succeed while write lock is held: {tree}");
+        assert_eq!(tree["data"]["folders"].as_array().unwrap().len(), 1);
+        assert_eq!(st_ro.state, "bound_default");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "read-only org.tree + reconcile_inbox_state must not wait on write lock: elapsed={elapsed:?}"
+        );
+
+        drop(_held_write_lock);
+        let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn org_frontmatter_projection_warnings_and_snapshot_failure_resilience() {
+        let vault = make_test_vault("projection-warnings-and-snap-fail");
+        let c = handle_org_folder_create(&vault, &json!({ "name": "Alpha" }));
+        assert_eq!(c["ok"], true, "{c}");
+        let fid = c["data"]["folder"]["id"].as_str().unwrap().to_string();
+
+        // Remove P2.md on disk so projecting P2 surfaces a warning instead of failing silently.
+        fs::remove_file(vault.join("Literature").join("P2").join("P2.md")).unwrap();
+
+        let assign = handle_org_assign(
+            &vault,
+            &json!({ "folder_id": fid, "add_keys": ["P1", "P2"] }),
+        );
+        assert_eq!(assign["ok"], true, "{assign}");
+        assert_eq!(assign["data"]["updated_notes"], 1);
+        let pwarns = assign["data"]["projection_warnings"].as_array().unwrap();
+        assert_eq!(pwarns.len(), 1, "expected 1 projection warning for missing P2.md: {assign}");
+        assert!(pwarns[0].as_str().unwrap().contains("P2"));
+
+        // Make org-snapshot.json unwriteable by replacing it with a non-empty directory.
+        let snap_path = snapshot_path(&vault);
+        let _ = fs::remove_file(&snap_path);
+        fs::create_dir_all(snap_path.join("blocker")).unwrap();
+
+        let (seq_before, _) = crate::query_ops::read_state_seq(&vault);
+        let renamed = handle_org_folder_rename(
+            &vault,
+            &json!({ "folder_id": fid, "name": "Beta" }),
+        );
+        assert_eq!(
+            renamed["ok"], true,
+            "rename must still succeed with warning after tx.commit() even if snapshot fails: {renamed}"
+        );
+        assert_eq!(renamed["data"]["updated_notes"], 1);
+        assert!(
+            renamed["data"]["snapshot_warning"].is_string(),
+            "snapshot failure must be surfaced as snapshot_warning: {renamed}"
+        );
+        let note1 = fs::read_to_string(vault.join("Literature").join("P1").join("P1.md")).unwrap();
+        assert!(
+            note1.contains("projects:\n  - \"Beta\""),
+            "frontmatter projection MUST still run when snapshot write fails"
+        );
+        let (seq_after, _) = crate::query_ops::read_state_seq(&vault);
+        assert!(
+            seq_after > seq_before,
+            "state_seq MUST still bump when snapshot write fails"
+        );
+
+        let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn pf_inbox_nested_subcollection_escalated_override_and_strict_key_matching() {
+        let cfg = Map::new();
+
+        // 1. Nested `Work/pf-inbox` MUST NOT falsely collide with top-level `pf-inbox`!
+        let vault_nested = make_test_vault("pf-inbox-nested");
+        let cols_nested = vec![
+            LiveZoteroCol {
+                key: "WORK0001".into(),
+                name: "Work".into(),
+                path: "Work".into(),
+                parent_key: None,
+            },
+            LiveZoteroCol {
+                key: "SUBPFINB".into(),
+                name: "pf-inbox".into(),
+                path: "Work/pf-inbox".into(),
+                parent_key: Some("WORK0001".into()),
+            },
+        ];
+        let st_nested = reconcile_inbox_state(&vault_nested, &cfg, Some(&cols_nested));
+        assert_eq!(st_nested.state, "bound_default", "nested Work/pf-inbox must not trigger top-level escalation");
+        assert_eq!(st_nested.zotero_name, "pf-inbox");
+        assert_eq!(st_nested.collision_from, "");
+        assert!(!st_nested.user_override);
+
+        // 2. Escalated `PF-INBOX-2` / `PF-INBOX-managed` in config must NOT be misclassified as `user_override`!
+        let vault_esc = make_test_vault("pf-inbox-esc-not-override");
+        let cols_both = vec![
+            LiveZoteroCol { key: "K1".into(), name: "pf-inbox".into(), path: "pf-inbox".into(), parent_key: None },
+            LiveZoteroCol { key: "K2".into(), name: "PF-INBOX".into(), path: "PF-INBOX".into(), parent_key: None },
+        ];
+        let mut cfg_esc2 = Map::new();
+        cfg_esc2.insert("fetch_default_collection".into(), json!("PF-INBOX-2"));
+        let st_esc2 = reconcile_inbox_state(&vault_esc, &cfg_esc2, Some(&cols_both));
+        assert_eq!(st_esc2.state, "bound_escalated");
+        assert_eq!(st_esc2.zotero_name, "PF-INBOX-2");
+        assert!(!st_esc2.user_override, "PF-INBOX-2 must not be misclassified as user_override");
+
+        let mut cfg_esc_mgd = Map::new();
+        cfg_esc_mgd.insert("fetch_default_collection".into(), json!("PF-INBOX-managed"));
+        let st_esc_mgd = reconcile_inbox_state(&vault_esc, &cfg_esc_mgd, Some(&cols_both));
+        assert!(!st_esc_mgd.user_override, "PF-INBOX-managed must not be misclassified as user_override");
+
+        // 3. Explicit user selection of `"pf-inbox"` or `"PF-INBOX"` in settings sets `user_override = true`!
+        let vault_explicit = make_test_vault("pf-inbox-explicit-override");
+        let mut cfg_explicit = Map::new();
+        cfg_explicit.insert("fetch_default_collection".into(), json!("pf-inbox"));
+        let st_explicit = reconcile_inbox_state(&vault_explicit, &cfg_explicit, Some(&cols_both));
+        assert_eq!(st_explicit.state, "bound_custom");
+        assert!(st_explicit.user_override, "explicit pf-inbox selection must set user_override=true");
+        assert_eq!(st_explicit.zotero_key, "K1");
+        assert_eq!(st_explicit.zotero_name, "pf-inbox");
+
+        // 4. Strict key matching in `matches_managed_inbox`: mismatched collection_key returns false immediately!
+        let bound_state = InboxEngineState {
+            slot: PF_INBOX_SLOT_KEY.into(),
+            state: "bound_default".into(),
+            managed_marker: PF_INBOX_MANAGED_MARKER.into(),
+            zotero_key: "MGDKEY01".into(),
+            zotero_name: "pf-inbox".into(),
+            base_rel_path: "Bases/pf-inbox.base".into(),
+            collision_from: String::new(),
+            user_override: false,
+            updated_at: String::new(),
+        };
+        assert!(
+            !matches_managed_inbox("pf-inbox", Some("SIBLING9"), &bound_state),
+            "different collection_key with same name MUST return false immediately"
+        );
+        assert!(matches_managed_inbox("AnythingRenamed", Some("MGDKEY01"), &bound_state));
+        assert!(matches_managed_inbox("pf-inbox/2026", None, &bound_state));
+
+        let _ = fs::remove_dir_all(&vault_nested);
+        let _ = fs::remove_dir_all(&vault_esc);
+        let _ = fs::remove_dir_all(&vault_explicit);
     }
 }

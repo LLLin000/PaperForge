@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import { builtinModules } from "node:module";
+import vm from "node:vm";
 import esbuild from "esbuild";
 
 const builtins = Array.from(
@@ -32,13 +33,56 @@ const stripDevGalleryPlugin = {
   },
 };
 
+// Deduplicates repeated en/zh key literals in src/i18n.ts (~35 KiB saved in main.js)
+// while keeping LANG.en / LANG.zh runtime objects 100% identical.
+const compactI18nPlugin = {
+  name: "compact-i18n",
+  setup(build) {
+    if (!prod) return;
+    build.onLoad({ filter: /[/\\]src[/\\]i18n\.ts$/ }, (args) => {
+      const src = fs.readFileSync(args.path, "utf8");
+      const marker = "const LANG: Record<string, Record<string, string>> = ";
+      const startIdx = src.indexOf(marker);
+      if (startIdx < 0) return null;
+      const braceStart = src.indexOf("{", startIdx + marker.length);
+      const endMatch = src.indexOf("\n};", braceStart);
+      if (braceStart < 0 || endMatch < 0) return null;
+      const objLiteral = src.slice(braceStart, endMatch + 2);
+      const langObj = vm.runInNewContext(
+        `(${objLiteral})`,
+        Object.create(null)
+      );
+      if (!langObj?.en || !langObj?.zh) return null;
+      const pairs = {};
+      for (const k of new Set([
+        ...Object.keys(langObj.en),
+        ...Object.keys(langObj.zh),
+      ])) {
+        pairs[k] = [langObj.en[k], langObj.zh[k]];
+      }
+      const replacement =
+        `const LANG: Record<string, Record<string, string>> = { en: {}, zh: {} };\n` +
+        `for (const [k, v] of Object.entries(${JSON.stringify(pairs)} as Record<string, [string | undefined, string | undefined]>)) {\n` +
+        `  if (v[0] !== undefined) LANG.en[k] = v[0];\n` +
+        `  if (v[1] !== undefined) LANG.zh[k] = v[1];\n` +
+        `}`;
+      return {
+        contents:
+          src.slice(0, startIdx) + replacement + src.slice(endMatch + 3),
+        loader: "ts",
+      };
+    });
+  },
+};
+
 await esbuild.build({
   entryPoints: ["src/main.ts"],
   bundle: true,
-  plugins: [stripDevGalleryPlugin],
+  plugins: [stripDevGalleryPlugin, compactI18nPlugin],
   define: {
     "process.env.PF_MIN_ENGINE_VERSION": JSON.stringify(minEngineVersion),
     "process.env.PF_INCLUDE_GALLERY": JSON.stringify(prod ? "0" : "1"),
+    "process.env.PF_ENABLE_LEGACY_MIGRATION": JSON.stringify("1"),
   },
   external: [
     "obsidian",
@@ -62,6 +106,7 @@ await esbuild.build({
   logLevel: "info",
   sourcemap: prod ? false : "inline",
   treeShaking: true,
+  legalComments: prod ? "none" : "eof",
   outfile: "main.js",
   minify: prod,
 });

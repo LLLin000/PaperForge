@@ -2,7 +2,7 @@ import type {
   EvidenceLocalizationTier,
   EvidenceType,
 } from "../client/paperforge-client";
-import { t } from "../i18n";
+import { t, getActiveLang } from "../i18n";
 import { setPfIcon, type PfIconName } from "./icons";
 
 export type EvidenceFilterKind = "all" | "body" | "object";
@@ -44,6 +44,7 @@ export interface RenderEvidenceListOptions {
   scopePaperOnly: boolean;
   hasMore: boolean;
   loadingMore: boolean;
+  loadMoreError?: string | null;
   alwaysShowFilter?: boolean;
   collectedUnitIds?: Set<string>;
   resolveNotePath: (hit: NormalizedEvidenceHit) => string | null;
@@ -69,6 +70,16 @@ export interface RenderEvidenceListOptions {
   ) => void;
 }
 
+/**
+ * Single canonical key for compare-basket add, membership check, and removal.
+ * Ensures hits without `unitId` never get stuck in the basket.
+ */
+export function evidenceCollectKey(hit: NormalizedEvidenceHit): string {
+  return (
+    hit.unitId || `${hit.paperKey}:${hit.page ?? 0}:${hit.excerpt.slice(0, 32)}`
+  );
+}
+
 function asStr(val: unknown): string {
   return typeof val === "string" ? val.trim() : "";
 }
@@ -80,15 +91,27 @@ function prettyObjectLabel(raw: string): string {
     .replace(/^equation_0*(\d+)$/i, "Eq. $1");
 }
 
-function inferEvidenceType(rec: Record<string, unknown>): EvidenceType {
-  const et = asStr(rec["evidence_type"]).toLowerCase();
+function inferEvidenceType(
+  rec: Record<string, unknown>,
+  meta?: Record<string, unknown> | null
+): EvidenceType {
+  const et = (
+    asStr(rec["evidence_type"]) || asStr(meta?.["evidence_type"])
+  ).toLowerCase();
   if (et === "body" || et === "figure" || et === "table" || et === "object") {
     return et;
   }
-  const ok = asStr(rec["object_kind"]).toLowerCase();
+  const ok = (
+    asStr(rec["object_kind"]) || asStr(meta?.["object_kind"])
+  ).toLowerCase();
   if (ok === "figure" || ok === "table") return ok;
-  const sk = asStr(rec["source_kind"] || rec["source"]).toLowerCase();
-  const lbl = asStr(rec["object_label"]).toLowerCase();
+  const sk = (
+    asStr(rec["source_kind"] || rec["source"]) ||
+    asStr(meta?.["source_kind"] || meta?.["source"])
+  ).toLowerCase();
+  const lbl = (
+    asStr(rec["object_label"]) || asStr(meta?.["object_label"])
+  ).toLowerCase();
   if (sk === "object") {
     if (lbl.startsWith("tab")) return "table";
     if (lbl.startsWith("fig")) return "figure";
@@ -134,32 +157,56 @@ export function normalizeEvidenceHit(
 ): NormalizedEvidenceHit | null {
   if (!raw || typeof raw !== "object") return null;
   const rec = raw as Record<string, unknown>;
-  const paperKey = asStr(rec["zotero_key"]) || asStr(rec["paper_id"]);
+  const meta =
+    rec["metadata"] && typeof rec["metadata"] === "object"
+      ? (rec["metadata"] as Record<string, unknown>)
+      : null;
+  const paperKey =
+    asStr(rec["zotero_key"]) ||
+    asStr(rec["paper_id"]) ||
+    asStr(rec["doc_id"]) ||
+    asStr(meta?.["zotero_key"]) ||
+    asStr(meta?.["paper_id"]) ||
+    asStr(meta?.["doc_id"]);
   const unitId = asStr(rec["unit_id"]) || asStr(rec["id"]);
-  const fileName = asStr(rec["file_name"]);
-  const title = asStr(rec["title"]) || fileName || paperKey || "(untitled)";
-  const firstAuthor = asStr(rec["first_author"]);
-  const yearVal = rec["year"];
+  const fileName = asStr(rec["file_name"]) || asStr(meta?.["file_name"]);
+  const title =
+    asStr(rec["title"]) ||
+    asStr(meta?.["title"]) ||
+    fileName ||
+    paperKey ||
+    t("ev_untitled");
+  const firstAuthor =
+    asStr(rec["first_author"]) || asStr(meta?.["first_author"]);
+  const yearVal = rec["year"] ?? meta?.["year"];
   const year =
     typeof yearVal === "number" || typeof yearVal === "string"
       ? String(yearVal).trim()
       : "";
-  const journal = asStr(rec["journal"]);
-  const domain = asStr(rec["domain"]);
-  const mainNotePath = asStr(rec["main_note_path"]) || null;
-  const notePath = asStr(rec["note_path"]) || null;
-  const hasPdf = rec["has_pdf"] !== false;
+  const journal = asStr(rec["journal"]) || asStr(meta?.["journal"]);
+  const domain = asStr(rec["domain"]) || asStr(meta?.["domain"]);
+  const mainNotePath =
+    asStr(rec["main_note_path"]) || asStr(meta?.["main_note_path"]) || null;
+  const notePath =
+    asStr(rec["note_path"]) || asStr(meta?.["note_path"]) || null;
+  const hasPdf =
+    rec["has_pdf"] !== undefined
+      ? rec["has_pdf"] !== false
+      : meta?.["has_pdf"] !== false;
 
-  const evidenceType = inferEvidenceType(rec);
-  const rawPath = rec["structure_path"];
+  const evidenceType = inferEvidenceType(rec, meta);
+  const rawPath = rec["structure_path"] ?? meta?.["structure_path"];
   const pathParts = Array.isArray(rawPath)
     ? rawPath.map((p) => String(p ?? "").trim()).filter(Boolean)
     : [];
   const sectionBreadcrumb =
     pathParts.join(" / ") ||
     asStr(rec["section_title"]) ||
-    asStr(rec["heading"]);
-  const rawObjLabel = asStr(rec["object_label"]);
+    asStr(meta?.["section_title"]) ||
+    asStr(rec["heading"]) ||
+    asStr(meta?.["heading"]);
+  const rawObjLabel =
+    asStr(rec["object_label"]) || asStr(meta?.["object_label"]);
   const objectLabel = rawObjLabel ? prettyObjectLabel(rawObjLabel) : "";
 
   const excerpt =
@@ -167,20 +214,36 @@ export function normalizeEvidenceHit(
     asStr(rec["text"]) ||
     asStr(rec["chunk_text"]) ||
     asStr(rec["snippet"]) ||
-    asStr(rec["abstract"]);
+    asStr(rec["abstract"]) ||
+    asStr(meta?.["abstract"]);
 
+  const rawAnchor = rec["pdf_anchor"] ?? meta?.["pdf_anchor"];
   const anchor =
-    rec["pdf_anchor"] && typeof rec["pdf_anchor"] === "object"
-      ? (rec["pdf_anchor"] as Record<string, unknown>)
+    rawAnchor && typeof rawAnchor === "object"
+      ? (rawAnchor as Record<string, unknown>)
       : null;
   const anchorPageNum =
-    anchor && typeof anchor["page"] === "number" && anchor["page"] >= 1
-      ? Math.floor(anchor["page"])
+    anchor &&
+    Number.isFinite(Number(anchor["page"])) &&
+    Number(anchor["page"]) >= 1
+      ? Math.floor(Number(anchor["page"]))
       : null;
-  const ps = Array.isArray(rec["page_span"]) ? rec["page_span"] : [];
+  const rawSpan = rec["page_span"] ?? meta?.["page_span"];
+  const ps = Array.isArray(rawSpan) ? rawSpan : [];
   const spanPageNum =
-    ps.length > 0 && Number(ps[0]) >= 1 ? Math.floor(Number(ps[0])) : null;
-  const page = anchorPageNum ?? spanPageNum;
+    ps.length > 0 && Number.isFinite(Number(ps[0])) && Number(ps[0]) >= 1
+      ? Math.floor(Number(ps[0]))
+      : null;
+  const topPageRaw = rec["page"] ?? meta?.["page"];
+  const topPageNum =
+    topPageRaw !== undefined &&
+    topPageRaw !== null &&
+    topPageRaw !== "" &&
+    Number.isFinite(Number(topPageRaw)) &&
+    Number(topPageRaw) >= 1
+      ? Math.floor(Number(topPageRaw))
+      : null;
+  const page = anchorPageNum ?? spanPageNum ?? topPageNum;
   const anchorQuality = asStr(anchor?.["quality"]).toLowerCase();
   const isCandidateQuality =
     anchorQuality === "candidate" ||
@@ -192,7 +255,8 @@ export function normalizeEvidenceHit(
     rec["status"] && typeof rec["status"] === "object"
       ? (rec["status"] as Record<string, unknown>)
       : null;
-  const rawTier = asStr(statusObj?.["localization_tier"]);
+  const rawTier =
+    asStr(statusObj?.["localization_tier"]) || asStr(rec["localization_tier"]);
   let localizationTier: EvidenceLocalizationTier;
   if (
     rawTier === "L3_exact" ||
@@ -382,14 +446,30 @@ export function buildMatchedExcerptWindow(
   };
 }
 
+export async function copyEvidenceClipboard(text: string): Promise<boolean> {
+  if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) {
+    return false;
+  }
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function formatCollectedComparisonMarkdown(
   hits: NormalizedEvidenceHit[],
-  resolveNotePath: (hit: NormalizedEvidenceHit) => string | null = () => null
+  resolveNotePath: (hit: NormalizedEvidenceHit) => string | null = () => null,
+  lang?: "zh" | "en"
 ): string {
-  const lines = [
-    "| 论文 / 来源 | 章节与定位 | 关键证据 |",
-    "| --- | --- | --- |",
-  ];
+  const isZh = (lang ?? (getActiveLang() === "zh" ? "zh" : "en")) === "zh";
+  const lines = isZh
+    ? ["| 论文 / 来源 | 章节与定位 | 关键证据 |", "| --- | --- | --- |"]
+    : [
+        "| Paper / Source | Section & Location | Key Evidence |",
+        "| --- | --- | --- |",
+      ];
   for (const hit of hits) {
     const note = resolveNotePath(hit);
     const target = note
@@ -597,11 +677,22 @@ export function renderEvidenceList(
         opts.filter === "body" ? t("ev_filter_body") : t("ev_filter_objects")
       ),
     });
-    if (opts.hasMore && opts.onLoadMore) {
+    if ((opts.hasMore || opts.loadMoreError) && opts.onLoadMore) {
       const moreRow = container.createDiv({ cls: "pf-ev-load-more-row" });
+      if (opts.loadMoreError) {
+        moreRow.createEl("div", {
+          cls: "pf-ev-load-more-error",
+          text: opts.loadMoreError,
+          attr: { role: "alert", "data-pf-testid": "ev-load-more-error" },
+        });
+      }
       const moreBtn = moreRow.createEl("button", {
         cls: "pf-ev-load-more-btn",
-        text: opts.loadingMore ? t("ev_loading_more") : t("ev_load_more"),
+        text: opts.loadingMore
+          ? t("ev_loading_more")
+          : opts.loadMoreError
+            ? t("retrieval_retry")
+            : t("ev_load_more"),
         attr: {
           type: "button",
           "data-pf-testid": "ev-load-more",
@@ -756,7 +847,9 @@ export function renderEvidenceList(
       );
     }
     if (opts.onToggleCollect) {
-      const isCollected = Boolean(opts.collectedUnitIds?.has(hit.unitId));
+      const isCollected = Boolean(
+        opts.collectedUnitIds?.has(evidenceCollectKey(hit))
+      );
       const collectBtn = addActionButton(
         actions,
         isCollected ? "check" : "plus",
@@ -828,11 +921,22 @@ export function renderEvidenceList(
     }
   }
 
-  if (opts.hasMore && opts.onLoadMore) {
+  if ((opts.hasMore || opts.loadMoreError) && opts.onLoadMore) {
     const moreRow = container.createDiv({ cls: "pf-ev-load-more-row" });
+    if (opts.loadMoreError) {
+      moreRow.createEl("div", {
+        cls: "pf-ev-load-more-error",
+        text: opts.loadMoreError,
+        attr: { role: "alert", "data-pf-testid": "ev-load-more-error" },
+      });
+    }
     const moreBtn = moreRow.createEl("button", {
       cls: "pf-ev-load-more-btn",
-      text: opts.loadingMore ? t("ev_loading_more") : t("ev_load_more"),
+      text: opts.loadingMore
+        ? t("ev_loading_more")
+        : opts.loadMoreError
+          ? t("retrieval_retry")
+          : t("ev_load_more"),
       attr: {
         type: "button",
         "data-pf-testid": "ev-load-more",

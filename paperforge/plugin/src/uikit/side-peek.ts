@@ -54,7 +54,93 @@ export class SidePeekController {
     }
     this._open = true;
     this._mount();
-    this._opts.layerStack?.register(this._layerId, () => this.close());
+    this._opts.layerStack?.register(
+      this._layerId,
+      () => this.close(),
+      "drawer"
+    );
+  }
+
+  /** Refresh an already-open SidePeek drawer in-place without closing or stealing focus. */
+  update(nextOpts?: Partial<SidePeekOptions>): void {
+    if (!this._open || !this._rootEl) return;
+    if (nextOpts) {
+      this._opts = { ...this._opts, ...nextOpts };
+    }
+    const root = this._rootEl;
+    root.setAttribute("aria-label", this._opts.title);
+
+    const titleEl = root.querySelector<HTMLElement>(".pf-kit-sidepeek-title");
+    if (titleEl && titleEl.textContent !== this._opts.title) {
+      titleEl.textContent = this._opts.title;
+    }
+
+    const titles = root.querySelector<HTMLElement>(".pf-kit-sidepeek-titles");
+    if (titles) {
+      let subEl = titles.querySelector<HTMLElement>(
+        ".pf-kit-sidepeek-subtitle"
+      );
+      if (this._opts.subtitle) {
+        if (!subEl) {
+          const doc = this._hostEl.ownerDocument || document;
+          subEl = doc.createElement("div");
+          subEl.className = "pf-kit-sidepeek-subtitle";
+          titles.appendChild(subEl);
+        }
+        if (subEl.textContent !== this._opts.subtitle) {
+          subEl.textContent = this._opts.subtitle;
+        }
+      } else if (subEl) {
+        subEl.remove();
+      }
+    }
+
+    const header = root.querySelector<HTMLElement>(".pf-kit-sidepeek-header");
+    const closeBtn = root.querySelector<HTMLElement>(".pf-kit-sidepeek-close");
+    if (header) {
+      let actionsEl = header.querySelector<HTMLElement>(
+        ".pf-kit-sidepeek-header-actions"
+      );
+      if (this._opts.renderHeaderActions) {
+        if (!actionsEl) {
+          const doc = this._hostEl.ownerDocument || document;
+          actionsEl = doc.createElement("div");
+          actionsEl.className = "pf-kit-sidepeek-header-actions";
+          header.insertBefore(actionsEl, closeBtn);
+        } else {
+          actionsEl.textContent = "";
+        }
+        this._opts.renderHeaderActions(actionsEl);
+      } else if (actionsEl) {
+        actionsEl.remove();
+      }
+    }
+
+    const body = root.querySelector<HTMLElement>(".pf-kit-sidepeek-body");
+    if (body) {
+      const savedScrollTop = body.scrollTop;
+      body.textContent = "";
+      this._opts.renderBody(body);
+      body.scrollTop = savedScrollTop;
+    }
+
+    const panel = root.querySelector<HTMLElement>(".pf-kit-sidepeek-panel");
+    if (panel) {
+      let footer = panel.querySelector<HTMLElement>(".pf-kit-sidepeek-footer");
+      if (this._opts.renderFooter) {
+        if (!footer) {
+          const doc = this._hostEl.ownerDocument || document;
+          footer = doc.createElement("div");
+          footer.className = "pf-kit-sidepeek-footer";
+          panel.appendChild(footer);
+        } else {
+          footer.textContent = "";
+        }
+        this._opts.renderFooter(footer);
+      } else if (footer) {
+        footer.remove();
+      }
+    }
   }
 
   close(): void {
@@ -132,7 +218,7 @@ export class SidePeekController {
     const panel = doc.createElement("div");
     panel.className = "pf-kit-sidepeek-panel";
     if (this._opts.width && this._opts.width > 0) {
-      panel.style.width = `${this._opts.width}px`;
+      panel.style.setProperty("--pf-sidepeek-width", `${this._opts.width}px`);
     }
     applyElevation(panel, "modal");
 
@@ -196,6 +282,7 @@ export class SidePeekController {
 
     // Focus trap inside modal side-peek drawer so Tab / Shift+Tab cannot escape behind scrim
     panel.addEventListener("keydown", (ev: KeyboardEvent) => {
+      if (ev.isComposing || ev.keyCode === 229) return;
       if (ev.key === "Escape" && !this._opts.layerStack) {
         ev.preventDefault();
         ev.stopPropagation();

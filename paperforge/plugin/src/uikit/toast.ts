@@ -1,12 +1,12 @@
 /**
  * Non-blocking Optimistic ToastQueue with Sonner-style stacked deck depth,
- * hover fan-out, swipe-to-dismiss gesture, and keyed DOM reconciliation.
- * Mirrors `cellplanner-replica/prototypes/mygo-run/internal/uikit/kit/toast.go`.
+ * hover/focus pause, persistent danger/actionable notices, swipe-to-dismiss,
+ * and keyed DOM reconciliation.
  */
 
 import { t } from "../i18n";
 import { createPfIconBtn, setPfIcon, type PfIconName } from "../views/icons";
-import { applyElevation } from "./elevation";
+import { applyElevation, applyFocusRing } from "./elevation";
 
 export type ToastTone = "info" | "success" | "warning" | "danger";
 
@@ -16,7 +16,10 @@ export interface ToastInput {
   message: string;
   undoLabel?: string;
   onUndo?: () => void;
+  actionLabel?: string;
+  onAction?: () => void;
   durationMs?: number;
+  persistent?: boolean;
 }
 
 export interface ToastItem {
@@ -25,8 +28,18 @@ export interface ToastItem {
   message: string;
   undoLabel: string;
   onUndo?: () => void;
+  actionLabel?: string;
+  onAction?: () => void;
   durationMs: number;
+  persistent: boolean;
   createdAt: number;
+}
+
+interface ToastTimerEntry {
+  timer: ReturnType<typeof setTimeout> | null;
+  remainingMs: number;
+  startedAt: number;
+  paused: boolean;
 }
 
 export class ToastQueue {
@@ -34,8 +47,12 @@ export class ToastQueue {
   private _seq = 0;
   private _hostEl: HTMLElement | null = null;
   private _stackEl: HTMLElement | null = null;
-  private _timers = new Map<string, ReturnType<typeof setTimeout>>();
+  private _timers = new Map<string, ToastTimerEntry>();
   private _cardEls = new Map<string, HTMLElement>();
+  private _stackHovered = false;
+  private _stackFocused = false;
+  private _hoveredCards = new Set<string>();
+  private _focusedCards = new Set<string>();
 
   mount(hostEl: HTMLElement): void {
     this._hostEl = hostEl;
@@ -45,6 +62,26 @@ export class ToastQueue {
       this._stackEl.className = "pf-kit-toast-stack";
       this._stackEl.setAttribute("role", "status");
       this._stackEl.setAttribute("aria-live", "polite");
+      this._stackEl.setAttribute("aria-relevant", "additions text");
+      this._stackEl.addEventListener("mouseenter", () => {
+        this._stackHovered = true;
+        this._syncPauseStates();
+      });
+      this._stackEl.addEventListener("mouseleave", () => {
+        this._stackHovered = false;
+        this._syncPauseStates();
+      });
+      this._stackEl.addEventListener("focusin", () => {
+        this._stackFocused = true;
+        this._syncPauseStates();
+      });
+      this._stackEl.addEventListener("focusout", (ev: FocusEvent) => {
+        const next = ev.relatedTarget as Node | null;
+        if (!next || !this._stackEl?.contains(next)) {
+          this._stackFocused = false;
+          this._syncPauseStates();
+        }
+      });
     }
     if (this._stackEl.parentElement !== hostEl) {
       hostEl.appendChild(this._stackEl);
@@ -55,23 +92,40 @@ export class ToastQueue {
   push(input: ToastInput): string {
     this._seq += 1;
     const id = input.id || `pf-toast-${this._seq}`;
-    const durationMs =
-      input.durationMs && input.durationMs > 0 ? input.durationMs : 5000;
+    const tone: ToastTone = input.tone ?? "info";
+    const hasAction = Boolean(input.onUndo || input.onAction);
+    const persistent =
+      input.persistent === true ||
+      (input.persistent !== false &&
+        (hasAction || tone === "danger" || input.durationMs === 0));
+    const durationMs = persistent
+      ? 0
+      : input.durationMs && input.durationMs > 0
+        ? input.durationMs
+        : 5000;
     const item: ToastItem = {
       id,
-      tone: input.tone ?? "info",
+      tone,
       message: input.message,
       undoLabel: input.undoLabel || t("uikit_toast_undo"),
       onUndo: input.onUndo,
+      actionLabel: input.actionLabel,
+      onAction: input.onAction,
       durationMs,
+      persistent,
       createdAt: Date.now(),
     };
     const existingIdx = this._items.findIndex((it) => it.id === id);
     if (existingIdx >= 0) {
       this._items[existingIdx] = item;
       this._clearTimer(id);
-      this._cardEls.get(id)?.remove();
-      this._cardEls.delete(id);
+      const existingCard = this._cardEls.get(id);
+      if (existingCard && !item.onUndo && !item.onAction) {
+        this._patchCardInPlace(existingCard, item);
+      } else if (existingCard) {
+        existingCard.remove();
+        this._cardEls.delete(id);
+      }
     } else {
       this._items.push(item);
     }
@@ -79,19 +133,22 @@ export class ToastQueue {
       const evicted = this._items.shift();
       if (evicted) {
         this._clearTimer(evicted.id);
+        this._hoveredCards.delete(evicted.id);
+        this._focusedCards.delete(evicted.id);
         this._removeCardNode(evicted.id, true);
       }
     }
-    const timer = setTimeout(() => {
-      this.dismiss(id);
-    }, durationMs);
-    this._timers.set(id, timer);
+    if (!persistent && durationMs > 0) {
+      this._scheduleTimer(id, durationMs);
+    }
     this._render();
     return id;
   }
 
   dismiss(id: string): void {
     this._clearTimer(id);
+    this._hoveredCards.delete(id);
+    this._focusedCards.delete(id);
     const before = this._items.length;
     this._items = this._items.filter((it) => it.id !== id);
     if (this._items.length !== before) {
@@ -108,6 +165,10 @@ export class ToastQueue {
     for (const id of [...this._timers.keys()]) {
       this._clearTimer(id);
     }
+    this._hoveredCards.clear();
+    this._focusedCards.clear();
+    this._stackHovered = false;
+    this._stackFocused = false;
     this._items = [];
     for (const card of this._cardEls.values()) {
       card.remove();
@@ -123,10 +184,63 @@ export class ToastQueue {
     this._hostEl = null;
   }
 
+  private _isPaused(id: string): boolean {
+    return (
+      this._stackHovered ||
+      this._stackFocused ||
+      this._hoveredCards.has(id) ||
+      this._focusedCards.has(id)
+    );
+  }
+
+  private _scheduleTimer(id: string, durationMs: number): void {
+    this._clearTimer(id);
+    const paused = this._isPaused(id);
+    const entry: ToastTimerEntry = {
+      timer: null,
+      remainingMs: durationMs,
+      startedAt: Date.now(),
+      paused,
+    };
+    if (!paused) {
+      entry.timer = setTimeout(() => {
+        this.dismiss(id);
+      }, durationMs);
+    }
+    this._timers.set(id, entry);
+  }
+
+  private _syncPauseStates(): void {
+    const now = Date.now();
+    for (const [id, entry] of this._timers.entries()) {
+      const shouldPause = this._isPaused(id);
+      const card = this._cardEls.get(id);
+      if (shouldPause && !entry.paused) {
+        if (entry.timer !== null) {
+          clearTimeout(entry.timer);
+          entry.timer = null;
+        }
+        const elapsed = Math.max(0, now - entry.startedAt);
+        entry.remainingMs = Math.max(250, entry.remainingMs - elapsed);
+        entry.paused = true;
+        if (card) card.dataset.paused = "true";
+      } else if (!shouldPause && entry.paused) {
+        entry.paused = false;
+        entry.startedAt = now;
+        entry.timer = setTimeout(() => {
+          this.dismiss(id);
+        }, entry.remainingMs);
+        if (card) delete card.dataset.paused;
+      }
+    }
+  }
+
   private _clearTimer(id: string): void {
-    const t = this._timers.get(id);
-    if (t !== undefined) {
-      clearTimeout(t);
+    const entry = this._timers.get(id);
+    if (entry) {
+      if (entry.timer !== null) {
+        clearTimeout(entry.timer);
+      }
       this._timers.delete(id);
     }
   }
@@ -135,6 +249,7 @@ export class ToastQueue {
     const card = this._cardEls.get(id);
     this._cardEls.delete(id);
     if (!card) return;
+    card.classList.remove("is-entering");
     card.dataset.state = "closed";
     const hasAnims =
       !immediate &&
@@ -147,27 +262,83 @@ export class ToastQueue {
     }
   }
 
+  private _iconForTone(tone: ToastTone): PfIconName {
+    return tone === "success"
+      ? "check-circle"
+      : tone === "warning"
+        ? "alert-triangle"
+        : tone === "danger"
+          ? "alert-circle"
+          : "info";
+  }
+
+  private _applyCardAria(card: HTMLElement, tone: ToastTone): void {
+    if (tone === "danger") {
+      card.setAttribute("role", "alert");
+      card.setAttribute("aria-live", "assertive");
+    } else {
+      card.setAttribute("role", "status");
+      card.setAttribute("aria-live", "polite");
+    }
+    card.setAttribute("aria-atomic", "true");
+  }
+
+  private _patchCardInPlace(card: HTMLElement, item: ToastItem): void {
+    const isEntering = card.classList.contains("is-entering");
+    card.className = `pf-kit-toast pf-kit-toast--${item.tone}${isEntering ? " is-entering" : ""}`;
+    card.dataset.state = "open";
+    if (item.persistent) card.dataset.persistent = "true";
+    else delete card.dataset.persistent;
+    this._applyCardAria(card, item.tone);
+    const iconWrap = card.querySelector<HTMLElement>(".pf-kit-toast-icon");
+    if (iconWrap) {
+      iconWrap.textContent = "";
+      setPfIcon(iconWrap, this._iconForTone(item.tone), 15);
+    }
+    const msg = card.querySelector<HTMLElement>(".pf-kit-toast-msg");
+    if (msg && msg.textContent !== item.message) {
+      msg.textContent = item.message;
+    }
+  }
+
   private _createCard(doc: Document, item: ToastItem): HTMLElement {
     const card = doc.createElement("div");
-    card.className = `pf-kit-toast pf-kit-toast--${item.tone}`;
+    card.className = `pf-kit-toast pf-kit-toast--${item.tone} is-entering`;
     card.dataset.toastId = item.id;
     card.dataset.state = "open";
+    if (item.persistent) card.dataset.persistent = "true";
+    this._applyCardAria(card, item.tone);
     applyElevation(card, "floating");
+    const clearEntering = () => card.classList.remove("is-entering");
+    card.addEventListener("animationend", clearEntering, { once: true });
+    setTimeout(clearEntering, 220);
+
+    card.addEventListener("mouseenter", () => {
+      this._hoveredCards.add(item.id);
+      this._syncPauseStates();
+    });
+    card.addEventListener("mouseleave", () => {
+      this._hoveredCards.delete(item.id);
+      this._syncPauseStates();
+    });
+    card.addEventListener("focusin", () => {
+      this._focusedCards.add(item.id);
+      this._syncPauseStates();
+    });
+    card.addEventListener("focusout", (ev: FocusEvent) => {
+      const next = ev.relatedTarget as Node | null;
+      if (!next || !card.contains(next)) {
+        this._focusedCards.delete(item.id);
+        this._syncPauseStates();
+      }
+    });
 
     const mainWrap = doc.createElement("div");
     mainWrap.className = "pf-kit-toast-main";
 
     const iconWrap = doc.createElement("span");
     iconWrap.className = "pf-kit-toast-icon";
-    const iconName: PfIconName =
-      item.tone === "success"
-        ? "check-circle"
-        : item.tone === "warning"
-          ? "alert-triangle"
-          : item.tone === "danger"
-            ? "alert-circle"
-            : "info";
-    setPfIcon(iconWrap, iconName, 15);
+    setPfIcon(iconWrap, this._iconForTone(item.tone), 15);
     mainWrap.appendChild(iconWrap);
 
     const msg = doc.createElement("span");
@@ -184,6 +355,7 @@ export class ToastQueue {
       undoBtn.type = "button";
       undoBtn.className = "pf-kit-btn pf-kit-btn--secondary pf-kit-toast-undo";
       undoBtn.textContent = item.undoLabel;
+      applyFocusRing(undoBtn);
       undoBtn.addEventListener("click", () => {
         const cb = item.onUndo;
         this.dismiss(item.id);
@@ -192,12 +364,28 @@ export class ToastQueue {
       actions.appendChild(undoBtn);
     }
 
+    if (item.onAction && item.actionLabel) {
+      const actionBtn = doc.createElement("button");
+      actionBtn.type = "button";
+      actionBtn.className =
+        "pf-kit-btn pf-kit-btn--secondary pf-kit-toast-action";
+      actionBtn.textContent = item.actionLabel;
+      applyFocusRing(actionBtn);
+      actionBtn.addEventListener("click", () => {
+        const cb = item.onAction;
+        this.dismiss(item.id);
+        cb?.();
+      });
+      actions.appendChild(actionBtn);
+    }
+
     const closeBtn = createPfIconBtn(actions, {
       icon: "x",
       label: t("uikit_toast_close"),
       size: 13,
       cls: "pf-kit-toast-close",
     });
+    applyFocusRing(closeBtn);
     closeBtn.addEventListener("click", () => this.dismiss(item.id));
     card.appendChild(actions);
 
@@ -254,7 +442,7 @@ export class ToastQueue {
       }
     }
 
-    // Reconcile existing cards + create new ones without tearing down siblings
+    // Reconcile existing cards + create new ones without re-appending stable DOM nodes
     const total = visible.length;
     visible.forEach((item, idx) => {
       const depth = total - 1 - idx; // 0 = frontmost newest, 1 = behind, 2 = back
@@ -263,8 +451,11 @@ export class ToastQueue {
         card = this._createCard(doc, item);
         this._cardEls.set(item.id, card);
         this._stackEl!.appendChild(card);
-      } else if (card.parentElement === this._stackEl) {
-        // Keep DOM order newest-last so depth 0 stacks above older cards
+      } else if (
+        card.parentElement !== this._stackEl ||
+        this._stackEl!.children[idx] !== card
+      ) {
+        // Only move in DOM when order actually changed so animations never replay
         this._stackEl!.appendChild(card);
       }
       card.dataset.depth = String(depth);

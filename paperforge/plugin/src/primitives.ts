@@ -15,6 +15,7 @@ import {
   type MaintenanceItem,
 } from "./constants";
 import { traceConsoleError } from "./client/trace";
+import { setPfIcon } from "./views/icons";
 
 // ██████████████████████████████████████████████████████████████████████
 // 1. Status Badge — 6 user-state variants (DESIGN.md §5)
@@ -197,7 +198,9 @@ export function renderDisclosure(
       type: "button",
     },
   });
-  header.createEl("span", { cls: "pf-disclosure-icon", text: "▶" });
+  const icon = header.createEl("span", { cls: "pf-disclosure-icon" });
+  if (config.initiallyOpen) icon.classList.add("is-open");
+  setPfIcon(icon, "chevron-right", 14);
   header.createEl("span", {
     cls: "pf-disclosure-title",
     text: config.title,
@@ -210,10 +213,10 @@ export function renderDisclosure(
 
   header.addEventListener("click", () => {
     const isOpen = header.getAttribute("aria-expanded") === "true";
-    header.setAttribute("aria-expanded", String(!isOpen));
-    body.classList.toggle("pf-disclosure-body--open", !isOpen);
-    const icon = header.querySelector(".pf-disclosure-icon");
-    if (icon) icon.textContent = isOpen ? "▶" : "▼";
+    const nextOpen = !isOpen;
+    header.setAttribute("aria-expanded", String(nextOpen));
+    body.classList.toggle("pf-disclosure-body--open", nextOpen);
+    icon.classList.toggle("is-open", nextOpen);
   });
 
   return container;

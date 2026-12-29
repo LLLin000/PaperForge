@@ -5,6 +5,7 @@
  */
 
 import { t } from "../i18n";
+import { applyFocusRing } from "./elevation";
 
 export interface ScrubNumberOptions {
   label: string;
@@ -67,6 +68,7 @@ export function renderScrubNumber(
     "aria-label",
     t("uikit_scrub_aria_hint").replace("{label}", opts.label)
   );
+  applyFocusRing(pill);
 
   const labelSpan = doc.createElement("span");
   labelSpan.className = "pf-kit-scrub-label";
@@ -90,6 +92,11 @@ export function renderScrubNumber(
   const editInput = doc.createElement("input");
   editInput.type = "text";
   editInput.className = "pf-kit-scrub-input pf-tnum pf-is-hidden";
+  editInput.setAttribute(
+    "aria-label",
+    opts.unit ? `${opts.label} (${opts.unit})` : opts.label
+  );
+  applyFocusRing(editInput);
   host.appendChild(editInput);
 
   const syncDisplay = () => {
@@ -202,6 +209,7 @@ export function renderScrubNumber(
   });
 
   editInput.addEventListener("keydown", (ev) => {
+    if (ev.isComposing || ev.keyCode === 229) return;
     if (ev.key === "Enter") {
       ev.preventDefault();
       exitEdit(true);

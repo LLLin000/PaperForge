@@ -31,9 +31,35 @@ fn probe_writable(dir: &Path) -> bool {
     }
 }
 
+fn resolve_obsidian_config_dir(vault: &Path) -> String {
+    for var in ["PAPERFORGE_OBSIDIAN_CONFIG_DIR", "OBSIDIAN_CONFIG_DIR"] {
+        if let Ok(raw) = std::env::var(var) {
+            let trimmed = raw.trim().trim_matches(['/', '\\']);
+            if !trimmed.is_empty() && !trimmed.contains("..") && !trimmed.contains('/') && !trimmed.contains('\\') {
+                return trimmed.to_string();
+            }
+        }
+    }
+    if let Ok(cfg) = load_canonical_config(vault) {
+        if let Some(raw) = cfg
+            .doc
+            .get("obsidian_config_dir")
+            .or_else(|| cfg.doc.get("vault_config").and_then(|vc| vc.get("obsidian_config_dir")))
+            .and_then(Value::as_str)
+        {
+            let trimmed = raw.trim().trim_matches(['/', '\\']);
+            if !trimmed.is_empty() && !trimmed.contains("..") && !trimmed.contains('/') && !trimmed.contains('\\') {
+                return trimmed.to_string();
+            }
+        }
+    }
+    ".obsidian".to_string()
+}
+
 fn read_vector_enabled(vault: &Path) -> (bool, Option<String>) {
+    let config_dir = resolve_obsidian_config_dir(vault);
     let settings_path = vault
-        .join(".obsidian")
+        .join(&config_dir)
         .join("plugins")
         .join("paperforge")
         .join("data.json");
@@ -778,6 +804,24 @@ pub fn build_doctor(
             "Run `paperforge memory build` to create the SQLite index",
         );
     } else if let Some(conn) = open_readonly_db(&db_path) {
+        let qc = conn
+            .query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))
+            .unwrap_or_else(|e| format!("error: {e}"));
+        if qc.eq_ignore_ascii_case("ok") {
+            add(
+                "Index Health",
+                "pass",
+                "paperforge.db integrity quick_check passed".to_string(),
+                "",
+            );
+        } else {
+            add(
+                "Index Health",
+                "fail",
+                format!("paperforge.db integrity quick_check failed: {qc}"),
+                "Run `paperforge memory build` to rebuild the corrupted database",
+            );
+        }
         let schema_ver = conn
             .query_row(
                 "SELECT value FROM meta WHERE key = 'schema_version'",
@@ -940,7 +984,96 @@ pub fn build_doctor(
     (if has_fail { 1 } else { 0 }, payload)
 }
 
-/// CLI fast-path dispatcher for `dashboard --json`, `runtime-health --json`, and `doctor --json`.
+fn parse_semver_tuple(v: &str) -> Option<(u64, u64, u64)> {
+    let core = v.trim().trim_start_matches('v').split('-').next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    Some((major, minor, patch))
+}
+
+/// Native vault-independent CLI handler for `runtime status [--expected-version V] [--min-engine-version V] --json`.
+pub fn try_handle_runtime_status_cli(argv: &[String]) -> Option<(i32, String, String)> {
+    if argv.first().map(String::as_str) != Some("runtime")
+        || argv.get(1).map(String::as_str) != Some("status")
+    {
+        return None;
+    }
+    let mut expected_version: Option<String> = None;
+    let mut min_engine_version: Option<String> = None;
+    let mut has_json = false;
+    let mut i = 2;
+    while i < argv.len() {
+        match argv[i].as_str() {
+            "--json" => has_json = true,
+            "--expected-version" => {
+                expected_version = argv.get(i + 1).map(|s| s.trim().to_string());
+                i += 1;
+            }
+            s if s.starts_with("--expected-version=") => {
+                expected_version = s.strip_prefix("--expected-version=").map(|v| v.trim().to_string());
+            }
+            "--min-engine-version" => {
+                min_engine_version = argv.get(i + 1).map(|s| s.trim().to_string());
+                i += 1;
+            }
+            s if s.starts_with("--min-engine-version=") => {
+                min_engine_version = s.strip_prefix("--min-engine-version=").map(|v| v.trim().to_string());
+            }
+            _ => return None,
+        }
+        i += 1;
+    }
+    if !has_json {
+        return None;
+    }
+    let daemon_version = env!("CARGO_PKG_VERSION");
+    let expected_clean = expected_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let version_matches_expected = match expected_clean {
+        Some(exp) => exp == daemon_version,
+        None => true,
+    };
+    let min_clean = min_engine_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let compatible = match (min_clean.and_then(parse_semver_tuple), parse_semver_tuple(daemon_version)) {
+        (Some(min_t), Some(cur_t)) => cur_t >= min_t,
+        _ => true,
+    };
+    let exe_path = std::env::current_exe()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let vector_ready = crate::embed_bridge::resolve_embed_binary().is_some();
+    let runtime_state = if compatible && version_matches_expected {
+        "ready"
+    } else {
+        "attention"
+    };
+    let payload = json!({
+        "runtime_ready": compatible,
+        "runtime_state": runtime_state,
+        "pointer_path": exe_path,
+        "pointer_version": daemon_version,
+        "python_path": Value::Null,
+        "python_exists": false,
+        "paperforge_version": daemon_version,
+        "version_matches_expected": version_matches_expected,
+        "compatible": compatible,
+        "min_engine_version": min_clean,
+        "deps_lock_matches": true,
+        "uv_path": Value::Null,
+        "vector_ready": vector_ready,
+        "installer": "native_rust_daemon",
+    });
+    Some((0, format!("{payload}\n"), String::new()))
+}
+
+/// CLI fast-path dispatcher for `dashboard --json`, `runtime-health --json`, `runtime status --json`, and `doctor --json`.
 /// Returns `None` on unhandled flags (e.g., `--reconcile`, which is handled by `ops_misc`).
 pub fn try_handle_health_cli(
     daemon: &NativeControlDaemon,
@@ -948,6 +1081,9 @@ pub fn try_handle_health_cli(
     argv: &[String],
     _python_available: bool,
 ) -> Option<(i32, String, String)> {
+    if let Some(res) = try_handle_runtime_status_cli(argv) {
+        return Some(res);
+    }
     let cmd = argv.first().map(String::as_str)?;
     let has_json = argv.iter().any(|a| a == "--json");
     if !has_json {
@@ -1184,5 +1320,47 @@ mod tests {
         assert_eq!(shval["data"]["summary"]["safe_read"], true, "{shval}");
         assert_eq!(shval["data"]["summary"]["safe_write"], true, "{shval}");
         let _ = fs::remove_dir_all(&synced);
+    }
+
+    #[test]
+    fn doctor_runs_quick_check_and_honors_custom_obsidian_config_dir() {
+        let vault = make_temp_vault("doctor-quick-check-custom-cfg");
+        let custom_dir = vault.join(".my-obsidian").join("plugins").join("paperforge");
+        fs::create_dir_all(&custom_dir).unwrap();
+        fs::write(
+            custom_dir.join("data.json"),
+            json!({ "features": { "vector_db": true } }).to_string(),
+        )
+        .unwrap();
+        let cfg_path = vault.join("paperforge.json");
+        let mut cfg: Value = serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        cfg["obsidian_config_dir"] = json!(".my-obsidian");
+        fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+
+        let (enabled, err) = read_vector_enabled(&vault);
+        assert!(err.is_none(), "unexpected error: {err:?}");
+        assert!(enabled, "must read vector_db from custom obsidian_config_dir");
+
+        let daemon = NativeControlDaemon::new(None, None);
+        let (_rc, rout, _) = try_handle_health_cli(
+            &daemon,
+            &vault,
+            &["doctor".into(), "--json".into()],
+            false,
+        )
+        .unwrap();
+        let parsed: Value = serde_json::from_str(&rout).unwrap();
+        let has_qc = parsed["data"]["checks"]
+            .as_array()
+            .is_some_and(|arr| {
+                arr.iter().any(|c| {
+                    c["message"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("quick_check passed")
+                })
+            });
+        assert!(has_qc, "doctor must run PRAGMA quick_check: {parsed}");
+        let _ = fs::remove_dir_all(&vault);
     }
 }

@@ -542,8 +542,169 @@ pub(crate) fn resolve_lit_dir_rel(vault: &Path) -> String {
 
 /// Create `<vault>/<base_dir>/PaperForge Hub.base` (default `<vault>/Bases/PaperForge Hub.base`)
 /// with the canonical Obsidian Bases YAML schema ONLY if it does not already exist.
+pub(crate) fn is_broken_unindented_base_yaml(text: &str) -> bool {
+    text.contains("\n- type: paperforge-table\nname: ")
+        || text.contains("\r\n- type: paperforge-table\r\nname: ")
+}
+
+fn build_canonical_base_yaml(
+    header_comments: &[String],
+    folder_filter: &str,
+    view_name: &str,
+) -> String {
+    let mut lines: Vec<String> = Vec::with_capacity(64);
+    if header_comments.is_empty() {
+        lines.push("# paperforge-base-schema: 2".to_string());
+    } else {
+        for c in header_comments {
+            lines.push(c.clone());
+        }
+    }
+    let clean_view = view_name.replace(['\r', '\n'], "").replace('"', "\\\"");
+    let effective_view = if clean_view.trim().is_empty() {
+        "文献库".to_string()
+    } else {
+        clean_view
+    };
+    lines.extend([
+        "filters:".to_string(),
+        "  and:".to_string(),
+        format!("    - file.inFolder(\"{folder_filter}\")"),
+        "    - file.ext == \"md\"".to_string(),
+        "    - \"!zotero_key.isEmpty()\"".to_string(),
+        "properties:".to_string(),
+        "  zotero_key:".to_string(),
+        "    displayName: \"Zotero Key\"".to_string(),
+        "  title:".to_string(),
+        "    displayName: \"标题\"".to_string(),
+        "  year:".to_string(),
+        "    displayName: \"年份\"".to_string(),
+        "  first_author:".to_string(),
+        "    displayName: \"第一作者\"".to_string(),
+        "  journal:".to_string(),
+        "    displayName: \"期刊\"".to_string(),
+        "  impact_factor:".to_string(),
+        "    displayName: \"IF\"".to_string(),
+        "  projects:".to_string(),
+        "    displayName: \"项目归属\"".to_string(),
+        "  domain:".to_string(),
+        "    displayName: \"领域\"".to_string(),
+        "  has_pdf:".to_string(),
+        "    displayName: \"附件\"".to_string(),
+        "  do_ocr:".to_string(),
+        "    displayName: \"OCR\"".to_string(),
+        "  analyze:".to_string(),
+        "    displayName: \"精读\"".to_string(),
+        "  ocr_status:".to_string(),
+        "    displayName: \"状态\"".to_string(),
+        "  ocr_time:".to_string(),
+        "    displayName: \"解析时间\"".to_string(),
+        "  deep_reading_status:".to_string(),
+        "    displayName: \"精读状态\"".to_string(),
+        "  pdf_path:".to_string(),
+        "    displayName: \"PDF 路径\"".to_string(),
+        "views:".to_string(),
+        format!("  # PAPERFORGE_VIEW: {effective_view}"),
+        "  - type: paperforge-table".to_string(),
+        format!("    name: \"{effective_view}\""),
+        "    order:".to_string(),
+        "      - title".to_string(),
+        "      - first_author".to_string(),
+        "      - year".to_string(),
+        "      - journal".to_string(),
+        "      - impact_factor".to_string(),
+        "      - projects".to_string(),
+        "      - domain".to_string(),
+        "      - ocr_status".to_string(),
+        String::new(),
+    ]);
+    lines.join("\n")
+}
+
+/// Auto-heal any existing `.base` file in `<vault>/Bases/` that was generated with
+/// the broken unindented YAML from earlier Rust line-continuation builds (such as
+/// `Bases/pf-inbox.base`, `Bases/PaperForge Hub.base`, or `Bases/Literature Hub.base`).
+/// Never creates new files and never touches healthy or user-authored `.base` files.
+pub(crate) fn heal_broken_paperforge_bases_in_vault(vault: &Path) -> usize {
+    let base_dir = load_canonical_config(vault)
+        .ok()
+        .and_then(|cfg| {
+            resolve_vault_paths(vault, &cfg.doc)
+                .get("bases")
+                .and_then(Value::as_str)
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| vault.join("Bases"));
+    let Ok(entries) = fs::read_dir(&base_dir) else {
+        return 0;
+    };
+    let mut healed = 0usize;
+    for ent in entries.flatten() {
+        let p = ent.path();
+        if !p.is_file() {
+            continue;
+        }
+        let is_base = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("base"));
+        if !is_base {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&p) else {
+            continue;
+        };
+        if !is_broken_unindented_base_yaml(&raw) {
+            continue;
+        }
+        let mut headers: Vec<String> = Vec::new();
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('#') {
+                headers.push(trimmed.to_string());
+            } else if !trimmed.is_empty() {
+                break;
+            }
+        }
+        let mut folder_filter = "Resources/Literature".to_string();
+        let mut view_name = String::new();
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("- file.inFolder(\"") {
+                if let Some(end) = rest.find("\")") {
+                    let f = rest[..end].trim();
+                    if !f.is_empty() {
+                        folder_filter = f.to_string();
+                    }
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("name: \"") {
+                if let Some(end) = rest.rfind('"') {
+                    let n = rest[..end].trim();
+                    if !n.is_empty() {
+                        view_name = n.to_string();
+                    }
+                }
+            }
+        }
+        if view_name.is_empty() {
+            view_name = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty() && *s != "PaperForge Hub" && *s != "Literature Hub")
+                .unwrap_or("文献库")
+                .to_string();
+        }
+        let fixed = build_canonical_base_yaml(&headers, &folder_filter, &view_name);
+        if atomic_write_bytes(&p, fixed.as_bytes()).is_ok() {
+            healed += 1;
+        }
+    }
+    healed
+}
+
 /// Atomic write; never overwrites user customizations.
 pub(crate) fn ensure_literature_hub_base(vault: &Path, lit_dir_rel: &str) -> Result<bool, String> {
+    let _ = heal_broken_paperforge_bases_in_vault(vault);
     let base_dir = load_canonical_config(vault)
         .ok()
         .and_then(|cfg| {
@@ -555,7 +716,12 @@ pub(crate) fn ensure_literature_hub_base(vault: &Path, lit_dir_rel: &str) -> Res
         .unwrap_or_else(|| vault.join("Bases"));
     let hub_path = base_dir.join("PaperForge Hub.base");
     if hub_path.exists() {
-        return Ok(false);
+        let broken_unindented = fs::read_to_string(&hub_path)
+            .ok()
+            .is_some_and(|s| is_broken_unindented_base_yaml(&s));
+        if !broken_unindented {
+            return Ok(false);
+        }
     }
     fs::create_dir_all(&base_dir)
         .map_err(|e| format!("Failed to create bases directory: {e}"))?;
@@ -570,39 +736,7 @@ pub(crate) fn ensure_literature_hub_base(vault: &Path, lit_dir_rel: &str) -> Res
     } else {
         clean_filter
     };
-    let content = format!(
-        "# paperforge-base-schema: 2\n\
-filters:\n  and:\n    - file.inFolder(\"{folder_filter}\")\n    - file.ext == \"md\"\n    - \"!zotero_key.isEmpty()\"\n\
-properties:\n\
-  zotero_key:\n    displayName: \"Zotero Key\"\n\
-  title:\n    displayName: \"标题\"\n\
-  year:\n    displayName: \"年份\"\n\
-  first_author:\n    displayName: \"第一作者\"\n\
-  journal:\n    displayName: \"期刊\"\n\
-  impact_factor:\n    displayName: \"IF\"\n\
-  projects:\n    displayName: \"项目归属\"\n\
-  domain:\n    displayName: \"领域\"\n\
-  has_pdf:\n    displayName: \"附件\"\n\
-  do_ocr:\n    displayName: \"OCR\"\n\
-  analyze:\n    displayName: \"精读\"\n\
-  ocr_status:\n    displayName: \"状态\"\n\
-  ocr_time:\n    displayName: \"解析时间\"\n\
-  deep_reading_status:\n    displayName: \"精读状态\"\n\
-  pdf_path:\n    displayName: \"PDF 路径\"\n\
-views:\n\
-# PAPERFORGE_VIEW: 文献库\n\
-  - type: paperforge-table\n\
-    name: \"文献库\"\n\
-    order:\n\
-      - title\n\
-      - first_author\n\
-      - year\n\
-      - journal\n\
-      - impact_factor\n\
-      - projects\n\
-      - domain\n\
-      - ocr_status\n"
-    );
+    let content = build_canonical_base_yaml(&[], &folder_filter, "文献库");
     atomic_write_bytes(&hub_path, content.as_bytes())
         .map_err(|e| format!("Failed to write PaperForge Hub.base: {e}"))?;
     Ok(true)
@@ -628,7 +762,14 @@ pub(crate) fn ensure_canonical_v2_manifest_if_fresh(vault: &Path) -> Result<bool
     if manifest_path.exists() {
         return Ok(false);
     }
-    if has_legacy_v15_vault_dirs(vault) {
+    let has_canonical_v2_db = dot_pf.join("indexes").join("paperforge.db").is_file();
+    let has_active_legacy_engine = [
+        vault.join("System").join("PaperForge"),
+        vault.join("99_System").join("PaperForge"),
+    ]
+    .iter()
+    .any(|p| p.is_dir() && crate::query_ops::has_legacy_engine_artifacts(p));
+    if has_active_legacy_engine || (!has_canonical_v2_db && has_legacy_v15_vault_dirs(vault)) {
         return Ok(false);
     }
     if let Err(crate::config_ops::ConfigIssue::MigrationRequired(_)) = load_canonical_config(vault) {
@@ -1156,7 +1297,46 @@ pub fn try_handle_sync_cli(
     argv: &[String],
     python_available: bool,
 ) -> Option<(i32, String, String)> {
+    let mut noop = |_cur: usize, _tot: usize, _phase: &str, _item: &str| {};
+    try_handle_sync_cli_with_progress(vault, argv, python_available, &mut noop)
+}
+
+/// Progress-reporting native SQLite sync used by background `NativeJobRoute::Sync`.
+pub fn try_handle_sync_cli_with_progress(
+    vault: &Path,
+    argv: &[String],
+    python_available: bool,
+    on_progress: &mut dyn FnMut(usize, usize, &str, &str),
+) -> Option<(i32, String, String)> {
+    try_handle_sync_cli_with_progress_and_cancel(vault, argv, python_available, on_progress, None)
+}
+
+/// Progress-reporting, cancellable native SQLite sync used by background `NativeJobRoute::Sync`.
+pub fn try_handle_sync_cli_with_progress_and_cancel(
+    vault: &Path,
+    argv: &[String],
+    python_available: bool,
+    on_progress: &mut dyn FnMut(usize, usize, &str, &str),
+    cancel_flag: Option<&std::sync::atomic::AtomicBool>,
+) -> Option<(i32, String, String)> {
     let flags = parse_sync_argv(argv)?;
+
+    let is_cancelled =
+        || cancel_flag.is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed));
+    let cancelled_resp = || {
+        let err = pf_err(
+            "sync",
+            "CANCELLED",
+            "Sync cancelled",
+            json!({ "cancelled": true }),
+            &[],
+        );
+        Some((130, format!("{err}\n"), String::new()))
+    };
+
+    if is_cancelled() {
+        return cancelled_resp();
+    }
 
     if flags.dry_run {
         if flags.json_out {
@@ -1179,6 +1359,8 @@ pub fn try_handle_sync_cli(
         ));
     }
 
+    on_progress(1, 5, "read_zotero", "");
+
     let cfg = match load_canonical_config(vault) {
         Ok(c) => c,
         Err(e) => {
@@ -1198,6 +1380,10 @@ pub fn try_handle_sync_cli(
         .to_ascii_lowercase();
     if cfg_source_mode == "bbt" && !flags.explicit_sqlite {
         return None;
+    }
+
+    if is_cancelled() {
+        return cancelled_resp();
     }
 
     let engine = resolve_engine_dir(vault);
@@ -1232,12 +1418,35 @@ pub fn try_handle_sync_cli(
         return Some((1, format!("{err}\n"), String::new()));
     };
 
+    if is_cancelled() {
+        return cancelled_resp();
+    }
+
     let selected_cols = if flags.all_collections {
         Vec::new()
     } else {
         parse_selected_collections_from_doc(&cfg.doc)
     };
-    let live_zotero_cols = crate::org_ops::live_zotero_cols_from_dir(&zotero_dir);
+    let mut zotero_session = crate::native_engines::ZoteroSyncSession::new(&zotero_dir);
+    let live_zotero_cols = zotero_session
+        .list_collections(None)
+        .ok()
+        .filter(|listing| listing.found)
+        .map(|listing| {
+            listing
+                .collections
+                .into_iter()
+                .map(|c| crate::org_ops::LiveZoteroCol {
+                    key: c.key,
+                    name: c.name,
+                    path: c.path,
+                    parent_key: c.parent_key,
+                })
+                .collect::<Vec<_>>()
+        });
+    if is_cancelled() {
+        return cancelled_resp();
+    }
     let inbox_state =
         crate::org_ops::reconcile_inbox_state(vault, &cfg.doc, live_zotero_cols.as_deref());
     let effective_selected_cols = if selected_cols.is_empty() {
@@ -1280,7 +1489,11 @@ pub fn try_handle_sync_cli(
         ..LibraryOptions::default()
     };
 
-    let library = match crate::native_engines::read_library_lock_free(&zotero_dir, &opts) {
+    if is_cancelled() {
+        return cancelled_resp();
+    }
+
+    let library = match zotero_session.read_library(&opts) {
         Ok(lib) => lib,
         Err(e) => {
             if python_available {
@@ -1296,6 +1509,10 @@ pub fn try_handle_sync_cli(
             return Some((1, format!("{err}\n"), String::new()));
         }
     };
+    if is_cancelled() {
+        return cancelled_resp();
+    }
+    on_progress(2, 5, "sync_notes", "");
 
     let base_att_dir = read_zotero_base_attachment_path(Some(&zotero_dir));
     let idx_dir = engine.join("indexes");
@@ -1324,6 +1541,10 @@ pub fn try_handle_sync_cli(
             return Some((1, format!("{err}\n"), String::new()));
         }
     };
+
+    if is_cancelled() {
+        return cancelled_resp();
+    }
 
     let existing_items: Vec<Value> = fs::read_to_string(&idx_path)
         .ok()
@@ -1382,6 +1603,9 @@ pub fn try_handle_sync_cli(
     {
         let _es_batch = crate::journal_metrics::begin_easyscholar_sync_batch();
         for zitem in &library.items {
+            if is_cancelled() {
+                return cancelled_resp();
+            }
             if zitem.key.is_empty() || !seen_keys.insert(zitem.key.clone()) {
                 skipped += 1;
                 continue;
@@ -1458,11 +1682,14 @@ pub fn try_handle_sync_cli(
                 .cloned()
                 .collect();
             if !missing_existing.is_empty() {
+                if is_cancelled() {
+                    return cancelled_resp();
+                }
                 let full_opts = LibraryOptions {
                     scope: ScopeMode::AllowAll,
                     ..LibraryOptions::default()
                 };
-                match crate::native_engines::read_library_lock_free(&zotero_dir, &full_opts) {
+                match zotero_session.read_library(&full_opts) {
                     Ok(full_lib) => {
                         let full_by_key: HashMap<&str, &ZoteroItem> = full_lib
                             .items
@@ -1471,8 +1698,14 @@ pub fn try_handle_sync_cli(
                             .map(|it| (it.key.as_str(), it))
                             .collect();
                         for k in missing_existing {
+                            if is_cancelled() {
+                                return cancelled_resp();
+                            }
                             if let Some(live_zitem) = full_by_key.get(k.as_str()) {
                                 let prev = existing_map.get(&k);
+                                // Out-of-scope papers are not note-enriched during selective sync,
+                                // so pass `allow_journal_network = false` to preserve EasyScholar's
+                                // 25-journal per-sync network budget for in-scope papers.
                                 let (mut entry, _ws_dir, _main_note_path) = build_synced_entry(
                                     vault,
                                     &engine,
@@ -1484,7 +1717,7 @@ pub fn try_handle_sync_cli(
                                     prev,
                                     &domain_map,
                                     &journal_metrics_mode,
-                                    allow_journal_network,
+                                    false,
                                 );
                                 if let Some(obj) = entry.as_object_mut() {
                                     obj.insert("zotero_out_of_scope".into(), json!(true));
@@ -1513,6 +1746,10 @@ pub fn try_handle_sync_cli(
                 }
             }
         }
+    }
+
+    if is_cancelled() {
+        return cancelled_resp();
     }
 
     synced_items.sort_by(|a, b| {
@@ -1544,6 +1781,9 @@ pub fn try_handle_sync_cli(
             return Some((1, format!("{err}\n"), String::new()));
         }
     };
+    if is_cancelled() {
+        return cancelled_resp();
+    }
     if let Err(e) = atomic_write_bytes(&idx_path, &payload_bytes) {
         let err = pf_err(
             "sync",
@@ -1563,6 +1803,10 @@ pub fn try_handle_sync_cli(
     });
     let prune_missing = effective_selected_cols.is_empty() || pruned_deleted_in_scoped;
     if !flags.selection_only && (!flags.index_only || flags.rebuild_index) {
+        if is_cancelled() {
+            return cancelled_resp();
+        }
+        on_progress(3, 5, "build_index", "");
         match finish_post_upgrade_sync(
             vault,
             &engine,
@@ -1603,21 +1847,32 @@ pub fn try_handle_sync_cli(
             }
         }
 
+        if is_cancelled() {
+            return cancelled_resp();
+        }
+
         // Day-1 fail-soft local ONNX `:meta_abstract` embedding hook (ADR-021 / D-6):
-        // skips cleanly on cloud providers or missing local model/binary; never fails sync.
-        metadata_embed = crate::embed_bridge::sync_embed_metadata_abstracts_local_fail_soft(
+        // evaluates cheap preconditions synchronously and runs pending local ONNX
+        // embedding in a background thread so `sync` never blocks on model load/CPU inference.
+        metadata_embed = crate::embed_bridge::spawn_background_metadata_embed_fail_soft(
             vault,
             &cfg_val,
-            &synced_items,
+            synced_items.clone(),
         );
     }
 
+    if is_cancelled() {
+        return cancelled_resp();
+    }
+
+    on_progress(4, 5, "reconcile", "");
     let lit_dir_rel = resolve_lit_dir_rel(vault);
     let _ = ensure_literature_hub_base(vault, &lit_dir_rel);
     let _ = ensure_canonical_v2_manifest_if_fresh(vault);
 
     let key_refs: Vec<&str> = changed_keys.iter().map(String::as_str).collect();
     bump_vault_state_seq(vault, "sync.sqlite", &key_refs);
+    on_progress(5, 5, "done", "");
 
     let data = json!({
         "synced": added + updated,
@@ -2591,8 +2846,8 @@ mod tests {
         let base_yaml = fs::read_to_string(&hub_path).unwrap();
         assert!(base_yaml.starts_with("# paperforge-base-schema: 2\n"));
         assert!(base_yaml.contains("file.inFolder(\"Resources/Literature\")"));
-        assert!(base_yaml.contains("type: paperforge-table"));
-        assert!(base_yaml.contains("name: \"文献库\""));
+        assert!(base_yaml.contains("\n  - type: paperforge-table\n    name: \"文献库\"\n    order:\n      - title\n"));
+        assert!(base_yaml.contains("\nproperties:\n  zotero_key:\n    displayName: \"Zotero Key\"\n"));
         for col in [
             "- title",
             "- first_author",
@@ -2908,6 +3163,285 @@ mod tests {
         let hub_txt = fs::read_to_string(vault2.join("Bases/PaperForge Hub.base")).unwrap();
         assert!(!hub_txt.contains("\n  - injected"));
         assert!(hub_txt.contains("file.inFolder(\"Resources/Lit  - injected\")"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_handles_wal_mode_new_paper_emits_5_phases_and_bounds_locked_backup_timeout() {
+        let _env_lock = crate::platform::env_test_lock();
+        let root = std::env::temp_dir().join(format!(
+            "pf_sync_wal_lock_test_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let vault = root.join("vault");
+        let zdir = root.join("zotero");
+        fs::create_dir_all(&vault).unwrap();
+        fs::create_dir_all(&zdir).unwrap();
+
+        let zdb = zdir.join("zotero.sqlite");
+        {
+            let conn = Connection::open(&zdb).unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 CREATE TABLE libraries (libraryID INTEGER PRIMARY KEY, type TEXT NOT NULL);
+                 CREATE TABLE itemTypes (itemTypeID INTEGER PRIMARY KEY, typeName TEXT NOT NULL);
+                 CREATE TABLE items (itemID INTEGER PRIMARY KEY, itemTypeID INTEGER NOT NULL, key TEXT NOT NULL, libraryID INTEGER NOT NULL);
+                 CREATE TABLE deletedItems (itemID INTEGER PRIMARY KEY);
+                 CREATE TABLE fields (fieldID INTEGER PRIMARY KEY, fieldName TEXT NOT NULL);
+                 CREATE TABLE itemDataValues (valueID INTEGER PRIMARY KEY, value TEXT);
+                 CREATE TABLE itemData (itemID INTEGER NOT NULL, fieldID INTEGER NOT NULL, valueID INTEGER NOT NULL);
+                 CREATE TABLE collections (collectionID INTEGER PRIMARY KEY, collectionName TEXT NOT NULL, parentCollectionID INTEGER, key TEXT NOT NULL, libraryID INTEGER NOT NULL);
+                 CREATE TABLE collectionItems (collectionID INTEGER NOT NULL, itemID INTEGER NOT NULL);
+                 CREATE TABLE creators (creatorID INTEGER PRIMARY KEY, firstName TEXT, lastName TEXT, fieldMode INTEGER DEFAULT 0);
+                 CREATE TABLE creatorTypes (creatorTypeID INTEGER PRIMARY KEY, creatorType TEXT);
+                 CREATE TABLE itemCreators (itemID INTEGER NOT NULL, creatorID INTEGER NOT NULL, creatorTypeID INTEGER NOT NULL, orderIndex INTEGER NOT NULL);
+                 CREATE TABLE itemAttachments (itemID INTEGER PRIMARY KEY, parentItemID INTEGER, linkMode INTEGER, contentType TEXT, path TEXT);
+                 CREATE TABLE tags (tagID INTEGER PRIMARY KEY, name TEXT NOT NULL);
+                 CREATE TABLE itemTags (itemID INTEGER NOT NULL, tagID INTEGER NOT NULL);
+                 INSERT INTO libraries VALUES (1, 'user');
+                 INSERT INTO itemTypes VALUES (1, 'journalArticle');
+                 INSERT INTO items VALUES (10, 1, 'SYNCWAL1', 1);
+                 INSERT INTO fields VALUES (1, 'title');
+                 INSERT INTO itemDataValues VALUES (1, 'Initial WAL Paper');
+                 INSERT INTO itemData VALUES (10, 1, 1);",
+            )
+            .unwrap();
+        }
+        fs::write(
+            vault.join("paperforge.json"),
+            serde_json::to_string_pretty(&json!({
+                "schema_version": 2,
+                "vault_config": { "system_dir": ".paperforge" },
+                "zotero_source_mode": "sqlite",
+                "zotero_data_dir": zdir.to_string_lossy()
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 1. Initial sync emits all 5 localized progress phases in order
+        let mut phases: Vec<String> = Vec::new();
+        let (rc1, out1, err1) = try_handle_sync_cli_with_progress(
+            &vault,
+            &["sync".into(), "--json".into()],
+            false,
+            &mut |_cur, _tot, phase, _item| phases.push(phase.to_string()),
+        )
+        .expect("sync handled");
+        assert_eq!(rc1, 0, "stderr={err1} stdout={out1}");
+        assert_eq!(
+            phases,
+            vec!["read_zotero", "sync_notes", "build_index", "reconcile", "done"]
+        );
+        let parsed1: Value = serde_json::from_str(out1.trim()).unwrap();
+        assert_eq!(parsed1["data"]["total_papers"], 1);
+
+        // 2a. WAL-mode concurrent writer: capture_zotero_backup_snapshot succeeds cleanly without hanging
+        {
+            let wal_writer = Connection::open(&zdb).unwrap();
+            wal_writer
+                .execute_batch(
+                    "BEGIN IMMEDIATE;
+                     INSERT INTO items VALUES (20, 1, 'SYNCWAL2', 1);
+                     INSERT INTO itemDataValues VALUES (2, 'Newly Added Zotero Paper');
+                     INSERT INTO itemData VALUES (20, 1, 2);",
+                )
+                .unwrap();
+            let started = std::time::Instant::now();
+            let snap = crate::native_engines::capture_zotero_backup_snapshot(&zdir)
+                .expect("WAL concurrent reader backup must succeed without blocking");
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(3),
+                "WAL backup took too long: {:?}",
+                started.elapsed()
+            );
+            drop(snap);
+            wal_writer.execute_batch("COMMIT;").unwrap();
+        }
+
+        // 2b. Exclusive OS lock (simulated rollback-journal/Windows lock): bounded timeout must NEVER loop forever
+        let locked_dir = root.join("zotero_locked");
+        fs::create_dir_all(&locked_dir).unwrap();
+        let locked_db = locked_dir.join("zotero.sqlite");
+        let old_timeout = std::env::var_os("PF_ZOTERO_BACKUP_TIMEOUT_MS");
+        std::env::set_var("PF_ZOTERO_BACKUP_TIMEOUT_MS", "250");
+        {
+            let lock_conn = Connection::open(&locked_db).unwrap();
+            lock_conn
+                .execute_batch(
+                    "PRAGMA journal_mode=DELETE;
+                     PRAGMA locking_mode=EXCLUSIVE;
+                     CREATE TABLE t (id INTEGER PRIMARY KEY);
+                     BEGIN EXCLUSIVE;
+                     INSERT INTO t VALUES (1);",
+                )
+                .unwrap();
+            let started = std::time::Instant::now();
+            let res = crate::native_engines::capture_zotero_backup_snapshot(&locked_dir);
+            let elapsed = started.elapsed();
+            assert!(res.is_err(), "exclusive lock must fail cleanly with bounded timeout");
+            assert!(
+                elapsed < std::time::Duration::from_secs(3),
+                "backup snapshot hung instead of timing out cleanly: elapsed={elapsed:?}"
+            );
+            let _ = lock_conn.execute_batch("COMMIT;");
+        }
+        if let Some(v) = old_timeout {
+            std::env::set_var("PF_ZOTERO_BACKUP_TIMEOUT_MS", v);
+        } else {
+            std::env::remove_var("PF_ZOTERO_BACKUP_TIMEOUT_MS");
+        }
+
+        // 3. After Zotero commits the new paper, sync picks it up immediately & projects into DB
+        let (rc2, out2, err2) = try_handle_sync_cli(
+            &vault,
+            &["sync".into(), "--json".into()],
+            false,
+        )
+        .expect("second sync handled");
+        assert_eq!(rc2, 0, "stderr={err2} stdout={out2}");
+        let parsed2: Value = serde_json::from_str(out2.trim()).unwrap();
+        assert_eq!(parsed2["data"]["added"], 1);
+        assert_eq!(parsed2["data"]["total_papers"], 2);
+
+        let conn = Connection::open(vault.join(".paperforge/indexes/paperforge.db")).unwrap();
+        let title2: String = conn
+            .query_row(
+                "SELECT title FROM papers WHERE zotero_key = 'SYNCWAL2'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("newly added Zotero paper must be in paperforge.db");
+        assert_eq!(title2, "Newly Added Zotero Paper");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_heal_broken_paperforge_bases_in_vault_repairs_legacy_pf_inbox_and_preserves_healthy() {
+        let root = std::env::temp_dir().join(format!(
+            "pf_heal_base_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let bases = root.join("Bases");
+        fs::create_dir_all(&bases).unwrap();
+
+        let broken_inbox = bases.join("pf-inbox.base");
+        fs::write(
+            &broken_inbox,
+            "# paperforge-managed: __pf_managed_inbox_v1__\nfilters:\nand:\n- file.inFolder(\"Resources/Literature\")\nviews:\n- type: paperforge-table\nname: \"pf-inbox\"\norder:\n- title\n",
+        )
+        .unwrap();
+
+        let healthy_user = bases.join("custom-user.base");
+        let healthy_src = "views:\n  - type: table\n    name: \"My Reading List\"\n";
+        fs::write(&healthy_user, healthy_src).unwrap();
+
+        let healed = heal_broken_paperforge_bases_in_vault(&root);
+        assert_eq!(healed, 1, "exactly one broken PaperForge .base should be healed");
+
+        let fixed = fs::read_to_string(&broken_inbox).unwrap();
+        assert!(
+            fixed.starts_with("# paperforge-managed: __pf_managed_inbox_v1__\n"),
+            "must preserve managed header comment: {fixed}"
+        );
+        assert!(
+            fixed.contains("  - type: paperforge-table\n    name: \"pf-inbox\"\n"),
+            "must indent view block properly for Obsidian Bases parser: {fixed}"
+        );
+        assert!(
+            !is_broken_unindented_base_yaml(&fixed),
+            "repaired file must no longer trigger broken detector"
+        );
+        assert_eq!(
+            fs::read_to_string(&healthy_user).unwrap(),
+            healthy_src,
+            "healthy user .base file must remain untouched"
+        );
+        // Idempotent second pass
+        assert_eq!(heal_broken_paperforge_bases_in_vault(&root), 0);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_cancel_flag_aborts_cleanly_without_writing_outputs() {
+        let root = make_temp_dir("cancel-flag");
+        let zdir = root.join("zotero");
+        let vault = root.join("vault");
+        fs::create_dir_all(&zdir).unwrap();
+        fs::create_dir_all(&vault).unwrap();
+        seed_minimal_zotero(&zdir);
+        fs::write(
+            vault.join("paperforge.json"),
+            serde_json::to_vec_pretty(&json!({
+                "schema_version": 2,
+                "zotero_data_dir": zdir.to_string_lossy(),
+                "zotero_source_mode": "sqlite",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 1. Pre-cancelled flag aborts immediately with rc=130 and CANCELLED error code.
+        let pre_cancel = std::sync::atomic::AtomicBool::new(true);
+        let mut noop = |_c: usize, _t: usize, _p: &str, _i: &str| {};
+        let (rc1, out1, _err1) = try_handle_sync_cli_with_progress_and_cancel(
+            &vault,
+            &["sync".into(), "--json".into()],
+            false,
+            &mut noop,
+            Some(&pre_cancel),
+        )
+        .expect("sync handled");
+        assert_eq!(rc1, 130);
+        let parsed1: Value = serde_json::from_str(out1.trim()).unwrap();
+        assert_eq!(parsed1["ok"], false);
+        assert_eq!(parsed1["error"]["code"], "CANCELLED");
+        assert_eq!(parsed1["error"]["details"]["cancelled"], true);
+        assert!(
+            !vault
+                .join(".paperforge")
+                .join("indexes")
+                .join("formal-library.json")
+                .exists(),
+            "cancelled sync must not write formal-library.json"
+        );
+
+        // 2. Mid-sync cancellation triggered during `sync_notes` phase aborts before writing DB/JSON.
+        let mid_cancel = std::sync::atomic::AtomicBool::new(false);
+        let mut cancel_on_notes = |_c: usize, _t: usize, phase: &str, _i: &str| {
+            if phase == "sync_notes" {
+                mid_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        };
+        let (rc2, out2, _err2) = try_handle_sync_cli_with_progress_and_cancel(
+            &vault,
+            &["sync".into(), "--json".into()],
+            false,
+            &mut cancel_on_notes,
+            Some(&mid_cancel),
+        )
+        .expect("sync handled");
+        assert_eq!(rc2, 130);
+        let parsed2: Value = serde_json::from_str(out2.trim()).unwrap();
+        assert_eq!(parsed2["error"]["code"], "CANCELLED");
+        assert!(
+            !vault
+                .join(".paperforge")
+                .join("indexes")
+                .join("formal-library.json")
+                .exists(),
+            "mid-sync cancel must not write formal-library.json"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -6,6 +6,8 @@
  * shortcut drift between UI hints and actual behavior.
  */
 
+import { getActiveLang } from "../i18n";
+
 export type PdfKeyScope = "global" | "search" | "selection" | "document";
 
 export type PdfKeyActionId =
@@ -60,6 +62,7 @@ export interface PdfKeymapContext {
   hasNativeWindowSelection?: boolean;
   currentPage: number;
   totalPages: number;
+  surfaceMode?: "pdf" | "reconstruct";
 }
 
 export interface PdfKeyResolution {
@@ -125,7 +128,7 @@ export const PDF_KEYMAP_ENTRIES: readonly PdfKeymapEntry[] = [
   {
     id: "selection_highlight",
     scope: "selection",
-    keys: [{ key: "h" }],
+    keys: [{ key: "h", shift: false }],
     hint: "H",
     labelEn: "Highlight selection",
     labelZh: "高亮选中文本",
@@ -133,7 +136,7 @@ export const PDF_KEYMAP_ENTRIES: readonly PdfKeymapEntry[] = [
   {
     id: "selection_underline",
     scope: "selection",
-    keys: [{ key: "u" }],
+    keys: [{ key: "u", shift: false }],
     hint: "U",
     labelEn: "Underline selection",
     labelZh: "下划线选中文本",
@@ -141,7 +144,7 @@ export const PDF_KEYMAP_ENTRIES: readonly PdfKeymapEntry[] = [
   {
     id: "selection_note",
     scope: "selection",
-    keys: [{ key: "n" }],
+    keys: [{ key: "n", shift: false }],
     hint: "N",
     labelEn: "Add note to selection",
     labelZh: "为选中文本添加批注",
@@ -157,7 +160,7 @@ export const PDF_KEYMAP_ENTRIES: readonly PdfKeymapEntry[] = [
   {
     id: "cycle_theme",
     scope: "document",
-    keys: [{ key: "d" }],
+    keys: [{ key: "d", shift: false }],
     hint: "D",
     labelEn: "Cycle reading theme",
     labelZh: "切换阅读主题",
@@ -200,7 +203,7 @@ export const PDF_KEYMAP_ENTRIES: readonly PdfKeymapEntry[] = [
   {
     id: "fit_width",
     scope: "document",
-    keys: [{ key: "w" }],
+    keys: [{ key: "w", shift: false }],
     hint: "W",
     labelEn: "Fit page width",
     labelZh: "适合页宽",
@@ -286,11 +289,22 @@ export function formatPdfKeyHint(id: PdfKeyActionId): string {
 
 export function formatPdfShortcutLabel(
   id: PdfKeyActionId,
-  baseLabel?: string
+  baseLabel?: string,
+  lang?: "zh" | "en"
 ): string {
   const entry = ENTRY_BY_ID.get(id);
   if (!entry) return baseLabel || "";
-  const label = baseLabel || entry.labelEn;
+  let isZh = false;
+  if (lang) {
+    isZh = lang === "zh";
+  } else {
+    try {
+      isZh = getActiveLang() === "zh";
+    } catch {
+      isZh = false;
+    }
+  }
+  const label = baseLabel || (isZh ? entry.labelZh : entry.labelEn);
   return entry.hint ? `${label} (${entry.hint})` : label;
 }
 
@@ -318,10 +332,21 @@ function comboMatches(
   return true;
 }
 
+const RECONSTRUCT_ALLOWED_ACTIONS = new Set<PdfKeyActionId>([
+  "escape",
+  "cycle_theme",
+  "undo",
+  "toggle_sidebar",
+]);
+
 /**
  * Resolve a keyboard event against the declarative scope stack:
- *   global (find) -> search (clear on Esc) -> global (escape) ->
+ *   IME guard -> global (find) -> search (clear on Esc) -> global (escape) ->
  *   [blocked while typing in inputs] -> selection -> document.
+ *
+ * When `ctx.surfaceMode === "reconstruct"`, shortcuts that drive hidden PDF
+ * canvas/search controls (such as Ctrl+F, j/k, page jumps, PDF zoom) are
+ * suppressed so they never act on hidden PDF DOM or steal reconstruct keys.
  */
 export function resolvePdfKeyAction(
   ev: {
@@ -330,18 +355,27 @@ export function resolvePdfKeyAction(
     metaKey?: boolean;
     altKey?: boolean;
     shiftKey?: boolean;
+    isComposing?: boolean;
+    keyCode?: number;
   },
   ctx: PdfKeymapContext
 ): PdfKeyResolution | null {
-  // Always allow Ctrl/Cmd+F
-  const findEntry = ENTRY_BY_ID.get("find")!;
-  if (findEntry.keys.some((k) => comboMatches(k, ev))) {
-    return { action: "find" };
+  // W1-03: Never hijack IME composition events (CJK Enter / candidate keys)
+  if (ev.isComposing || ev.keyCode === 229) return null;
+
+  const isReconstruct = ctx.surfaceMode === "reconstruct";
+
+  // Allow Ctrl/Cmd+F only in PDF surface mode (do not focus hidden PDF search in reconstruct)
+  if (!isReconstruct) {
+    const findEntry = ENTRY_BY_ID.get("find")!;
+    if (findEntry.keys.some((k) => comboMatches(k, ev))) {
+      return { action: "find" };
+    }
   }
 
   // Escape handles search-clear first, then transient popup dismissal
   if ((ev.key || "").toLowerCase() === "escape") {
-    if (ctx.inSearchInput && ctx.hasSearchValue) {
+    if (!isReconstruct && ctx.inSearchInput && ctx.hasSearchValue) {
       return { action: "clear_search" };
     }
     return { action: "escape" };
@@ -351,7 +385,7 @@ export function resolvePdfKeyAction(
   if (ctx.inInput) return null;
 
   // Higher-priority selection scope when an annotation selection is active
-  if (ctx.hasSelection) {
+  if (!isReconstruct && ctx.hasSelection) {
     for (const entry of PDF_KEYMAP_ENTRIES) {
       if (entry.scope !== "selection") continue;
       if (!entry.keys.some((k) => comboMatches(k, ev))) continue;
@@ -369,6 +403,7 @@ export function resolvePdfKeyAction(
   // Document scope (navigation, jump history, theme, zoom, undo)
   for (const entry of PDF_KEYMAP_ENTRIES) {
     if (entry.scope !== "document") continue;
+    if (isReconstruct && !RECONSTRUCT_ALLOWED_ACTIONS.has(entry.id)) continue;
     if (!entry.keys.some((k) => comboMatches(k, ev))) continue;
     if (entry.id === "next_page" && ctx.currentPage >= ctx.totalPages) {
       return null;

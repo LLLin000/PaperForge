@@ -578,11 +578,11 @@ describe("Local ONNX Embedding UX & Rapid-Fire Search Cancellation", () => {
     expect(ocrEl.textContent).toContain("952 / 972 篇");
     expect(ocrEl.textContent).toContain("1 篇结构产物待本地补全");
     expect(ocrEl.textContent).toContain("已解析论文的本地结构产物中断未完成");
-    expect(ocrEl.textContent).toContain("一键本地修复（零 OCR 费用）");
+    expect(ocrEl.textContent).toContain("本地修复（零 OCR 费用）");
     expect(ocrEl.textContent).not.toContain("OCR 未完成。");
     // Single primary repair action button (no duplicate shell primary button)
     const repairButtons = Array.from(ocrEl.querySelectorAll("button")).filter(
-      (b) => (b.textContent || "").includes("一键本地修复")
+      (b) => (b.textContent || "").includes("本地修复")
     );
     expect(repairButtons).toHaveLength(1);
 

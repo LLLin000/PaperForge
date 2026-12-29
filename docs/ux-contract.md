@@ -1,5 +1,8 @@
-# UX Contract — Verifiable Workflow Specifications
+# UX Contract — Verifiable Workflow Specifications (Historical v1.x Reference)
 
+> **⚠️ 历史归档说明**：本文件为早期 v1.x（Python + BBT JSON）工作流契约，仅按 `docs/README.md §4` 保留历史 ADR 引用完整性，不再作为现行 UI/UX 依据。
+> **现行唯一权威设计系统与全组件 UX 追踪表**见：[docs/DESIGN-SYSTEM.md](DESIGN-SYSTEM.md) 与 [docs/DESIGN-AUDIT-MATRIX.md](DESIGN-AUDIT-MATRIX.md)。
+>
 > This document defines concrete, single-measurement step sequences for every PaperForge user workflow.
 > Every step has a Trigger (what the user does), a Measurable Outcome (what we verify), and an Error Contract (how failure presents).
 > Journey tests validate against this contract.

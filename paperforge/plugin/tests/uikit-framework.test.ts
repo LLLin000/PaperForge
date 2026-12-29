@@ -649,7 +649,7 @@ describe("PaperForgeGalleryController (All 10 Sections + Live Controls)", () => 
     const deepToggles = Array.from(
       searchSec.querySelectorAll('[data-pf-testid="dash-search-mode-toggle"]')
     );
-    expect(deepToggles[1]?.getAttribute("aria-pressed")).toBe("true");
+    expect(deepToggles[1]?.getAttribute("aria-selected")).toBe("true");
     const panelB = deepToggles[1]?.closest(".pf-gallery-panel");
     expect(
       panelB?.querySelector(".paperforge-search-mode")?.textContent?.trim()

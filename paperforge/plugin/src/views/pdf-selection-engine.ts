@@ -1345,36 +1345,73 @@ export function selectWordAt(
   const isWord = WORD_CHAR_RE.test(targetCh);
   let left = targetFlatIdx;
   let right = targetFlatIdx;
-  if (
-    CJK_IDEOGRAPH_RE.test(targetCh) &&
-    typeof Intl !== "undefined" &&
-    typeof (Intl as unknown as { Segmenter?: unknown }).Segmenter === "function"
-  ) {
-    try {
-      const fullStr = flatChars.map((fc) => fc.ch).join("");
-      const SegmenterCtor = (
-        Intl as unknown as {
-          Segmenter: new (
-            locale: string,
-            opts: { granularity: "word" }
-          ) => {
-            segment: (
-              input: string
-            ) => Iterable<{ index: number; segment: string }>;
-          };
+  if (CJK_IDEOGRAPH_RE.test(targetCh)) {
+    let segmented = false;
+    if (
+      typeof Intl !== "undefined" &&
+      typeof (Intl as unknown as { Segmenter?: unknown }).Segmenter ===
+        "function"
+    ) {
+      try {
+        const fullStr = flatChars.map((fc) => fc.ch).join("");
+        const SegmenterCtor = (
+          Intl as unknown as {
+            Segmenter: new (
+              locale: string,
+              opts: { granularity: "word" }
+            ) => {
+              segment: (
+                input: string
+              ) => Iterable<{ index: number; segment: string }>;
+            };
+          }
+        ).Segmenter;
+        const seg = new SegmenterCtor("zh", { granularity: "word" });
+        for (const part of seg.segment(fullStr)) {
+          const segEnd = part.index + part.segment.length - 1;
+          if (targetFlatIdx >= part.index && targetFlatIdx <= segEnd) {
+            left = part.index;
+            right = segEnd;
+            segmented = true;
+            break;
+          }
         }
-      ).Segmenter;
-      const seg = new SegmenterCtor("zh", { granularity: "word" });
-      for (const part of seg.segment(fullStr)) {
-        const segEnd = part.index + part.segment.length - 1;
-        if (targetFlatIdx >= part.index && targetFlatIdx <= segEnd) {
-          left = part.index;
-          right = segEnd;
-          break;
-        }
+      } catch {
+        segmented = false;
       }
-    } catch {
-      // Fallback to regex bounds below
+    }
+    if (!segmented) {
+      // Graceful fallback when Intl.Segmenter is unavailable: expand to contiguous
+      // CJK punctuation/whitespace boundaries, capped to a 4–6 char phrase window.
+      let runStart = targetFlatIdx;
+      let runEnd = targetFlatIdx;
+      while (
+        runStart > 0 &&
+        CJK_IDEOGRAPH_RE.test(flatChars[runStart - 1].ch)
+      ) {
+        runStart--;
+      }
+      while (
+        runEnd + 1 < flatChars.length &&
+        CJK_IDEOGRAPH_RE.test(flatChars[runEnd + 1].ch)
+      ) {
+        runEnd++;
+      }
+      const runLen = runEnd - runStart + 1;
+      if (runLen <= 6) {
+        left = runStart;
+        right = runEnd;
+      } else {
+        const windowSize = 4;
+        let winL = Math.max(runStart, targetFlatIdx - 1);
+        let winR = winL + windowSize - 1;
+        if (winR > runEnd) {
+          winR = runEnd;
+          winL = Math.max(runStart, winR - windowSize + 1);
+        }
+        left = winL;
+        right = winR;
+      }
     }
   } else if (isWord) {
     while (left > 0 && WORD_CHAR_RE.test(flatChars[left - 1].ch)) left--;

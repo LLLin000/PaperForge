@@ -1,5 +1,6 @@
-import { App, Modal } from "obsidian";
-import { t } from "../i18n";
+import { App } from "obsidian";
+import { getActiveLang } from "../i18n";
+import { PaperForgeModal } from "./modals";
 
 export interface WelcomeModalOptions {
   /** Whether the local helper engine is already installed on disk. */
@@ -12,10 +13,10 @@ export interface WelcomeModalOptions {
   onRemindLater?: () => void;
 }
 
-function isChineseLocale(explicit?: "zh" | "en"): boolean {
+function isChineseLocale(app: App, explicit?: "zh" | "en"): boolean {
   if (explicit === "zh") return true;
   if (explicit === "en") return false;
-  return t("nav_close") === "关闭";
+  return getActiveLang(app) === "zh";
 }
 
 /**
@@ -23,7 +24,7 @@ function isChineseLocale(explicit?: "zh" | "en"): boolean {
  * Replaces the easily-dismissed raw Obsidian Notice toast on first open and
  * captures explicit opt-in consent before any helper binary download.
  */
-export class PaperForgeWelcomeModal extends Modal {
+export class PaperForgeWelcomeModal extends PaperForgeModal {
   private readonly opts: WelcomeModalOptions;
   private _settled = false;
 
@@ -33,7 +34,7 @@ export class PaperForgeWelcomeModal extends Modal {
   }
 
   onOpen(): void {
-    const isZh = isChineseLocale(this.opts.lang);
+    const isZh = isChineseLocale(this.app, this.opts.lang);
     // Widen the parent Obsidian .modal shell directly (prevents horizontal clipping)
     const modalShell = (this as unknown as { modalEl?: HTMLElement }).modalEl;
     modalShell?.addClass?.("pf-welcome-modal");
@@ -47,6 +48,7 @@ export class PaperForgeWelcomeModal extends Modal {
     const header = contentEl.createDiv({ cls: "pf-welcome-header" });
     header.createEl("h2", {
       cls: "pf-welcome-title",
+      attr: { id: "pf-welcome-modal-title" },
       text: isZh ? "欢迎使用 PaperForge" : "Welcome to PaperForge",
     });
     header.createEl("p", {
@@ -58,11 +60,7 @@ export class PaperForgeWelcomeModal extends Modal {
 
     const trustStrip = contentEl.createDiv({ cls: "pf-welcome-trust-strip" });
     const pills = isZh
-      ? [
-          "Zotero 全程只读 · 零风险",
-          "本地优先 · 离线可用",
-          "AI 与解析按需可选",
-        ]
+      ? ["Zotero 全程只读 · 零风险", "本地优先 · 离线可用", "AI 与解析按需可选"]
       : [
           "Read-only on Zotero",
           "Local-first & offline-ready",
@@ -122,7 +120,7 @@ export class PaperForgeWelcomeModal extends Modal {
     }) as HTMLButtonElement;
 
     const syncStartState = () => {
-      const allowed = Boolean(this.opts.engineInstalled) || consentCheckbox.checked;
+      const allowed = consentCheckbox.checked;
       startBtn.disabled = !allowed;
       startBtn.setAttribute("aria-disabled", String(!allowed));
     };
@@ -130,16 +128,22 @@ export class PaperForgeWelcomeModal extends Modal {
     consentCheckbox.addEventListener("change", syncStartState);
 
     startBtn.addEventListener("click", () => {
-      const consentDownload =
-        Boolean(this.opts.engineInstalled) || consentCheckbox.checked;
+      const consentDownload = consentCheckbox.checked;
       if (!consentDownload) return;
       this._settled = true;
       this.close();
       this.opts.onStartSetup?.({ consentDownload });
     });
+
+    this.installA11y({
+      role: "dialog",
+      titleId: "pf-welcome-modal-title",
+      initialFocusEl: this.opts.engineInstalled ? startBtn : consentCheckbox,
+    });
   }
 
   onClose(): void {
+    this.cleanupA11y();
     this.contentEl.empty();
     if (!this._settled) {
       this._settled = true;
