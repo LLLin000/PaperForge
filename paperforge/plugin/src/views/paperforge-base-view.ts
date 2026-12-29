@@ -547,6 +547,7 @@ const DEFAULT_COLUMN_LABEL_KEYS: Record<string, string> = {
 function defaultColumnLabel(key: string, isZh = true): string | undefined {
   if (key === "impact_factor") return isZh ? "IF / 分区" : "IF / Q";
   if (key === "projects") return isZh ? "项目归属" : "Projects";
+  if (key === "annotations") return isZh ? "批注" : "Notes";
   const i18nKey = DEFAULT_COLUMN_LABEL_KEYS[key];
   return i18nKey ? t(i18nKey) : undefined;
 }
@@ -722,56 +723,45 @@ export function buildPapersCitekeys(rows: BasePaperRowDto[]): string {
 
 const NUMERIC_COLUMNS = new Set(["year", "impact_factor", "annotations"]);
 
-/** Fixed pixel widths for compact scalar/badge columns (IF/分区 wide enough for `29.1 · Q1 · 1区`). */
+/** Fixed pixel widths for metadata/badge columns so table-layout: fixed never crushes IF/分区 or overflows >100%. */
 const FIXED_COL_WIDTHS: Record<string, string> = {
-  first_author: "96px",
-  year: "54px",
-  impact_factor: "124px",
-  projects: "126px",
-  annotations: "96px",
-  ocr_status: "94px",
+  first_author: "92px",
+  year: "52px",
+  journal: "116px",
+  impact_factor: "132px",
+  projects: "114px",
+  domain: "82px",
+  annotations: "72px",
+  ocr_status: "102px",
   has_pdf: "52px",
   deep_reading_status: "78px",
 };
 
-/** Guaranteed minimum pixel widths so auto-inserting columns never crushes title/journal/domain. */
+/** Guaranteed minimum pixel widths so auto-inserting columns never crushes title or metadata cells. */
 const MIN_COL_WIDTHS: Record<string, number> = {
-  title: 210,
-  "file.name": 210,
-  journal: 116,
-  first_author: 96,
-  domain: 80,
-  projects: 126,
-  year: 54,
-  impact_factor: 124,
-  annotations: 96,
-  ocr_status: 94,
+  title: 220,
+  "file.name": 220,
+  journal: 108,
+  first_author: 88,
+  domain: 76,
+  projects: 104,
+  year: 48,
+  impact_factor: 128,
+  annotations: 68,
+  ocr_status: 98,
   has_pdf: 52,
   deep_reading_status: 78,
 };
 
-/** Relative weights for flexible text columns (prioritize paper Title readability). */
-const FLEX_COL_WEIGHTS: Record<string, number> = {
-  title: 4.8,
-  "file.name": 4.8,
-  journal: 1.6,
-  first_author: 1.15,
-  domain: 1.1,
-};
-
+/**
+ * Under `table-layout: fixed`, NEVER mix fixed `px` columns with `%` columns
+ * that sum to 100% — Chromium resolves `100% + 600px` by crushing fixed columns
+ * (such as IF/分区) and overflowing horizontally. Give metadata columns crisp
+ * `px` widths and leave fluid columns (Title / unknown custom properties) as
+ * `auto` so they cleanly absorb 100% of remaining table width.
+ */
 function computeColumnWidths(columns: ColumnSpec[]): string[] {
-  let totalWeight = 0;
-  for (const c of columns) {
-    if (!FIXED_COL_WIDTHS[c.key]) {
-      totalWeight += FLEX_COL_WEIGHTS[c.key] ?? 1.1;
-    }
-  }
-  return columns.map((c) => {
-    if (FIXED_COL_WIDTHS[c.key]) return FIXED_COL_WIDTHS[c.key];
-    const w = FLEX_COL_WEIGHTS[c.key] ?? 1.1;
-    const pct = totalWeight > 0 ? (w / totalWeight) * 100 : 20;
-    return `${pct.toFixed(1)}%`;
-  });
+  return columns.map((c) => FIXED_COL_WIDTHS[c.key] ?? "auto");
 }
 
 function computeTableMinWidthPx(
@@ -779,40 +769,25 @@ function computeTableMinWidthPx(
   savedSizes: Record<string, number>,
   showCheckboxes: boolean
 ): number {
-  let fixedPx = showCheckboxes ? 34 : 0;
-  let flexWeightSum = 0;
-  const flexCols: Array<{ weight: number; minW: number }> = [];
+  let totalPx = showCheckboxes ? 34 : 0;
 
   for (const col of columns) {
     const savedW = savedSizes[String(col.id)] ?? savedSizes[col.key];
     if (savedW && Number.isFinite(savedW) && savedW >= 40) {
-      fixedPx += Math.round(savedW);
+      totalPx += Math.round(savedW);
       continue;
     }
     const fixedStr = FIXED_COL_WIDTHS[col.key];
     if (fixedStr && fixedStr.endsWith("px")) {
       const px = Math.round(parseFloat(fixedStr) || 0);
       const minW = MIN_COL_WIDTHS[col.key] ?? 84;
-      fixedPx += Math.max(px, minW);
+      totalPx += Math.max(px, minW);
       continue;
     }
-    const weight = FLEX_COL_WEIGHTS[col.key] ?? 1.1;
-    const minW = MIN_COL_WIDTHS[col.key] ?? 88;
-    flexWeightSum += weight;
-    flexCols.push({ weight, minW });
+    totalPx += MIN_COL_WIDTHS[col.key] ?? 120;
   }
 
-  let flexNeededPx = 0;
-  if (flexCols.length > 0 && flexWeightSum > 0) {
-    let minSum = 0;
-    for (const fc of flexCols) {
-      minSum += fc.minW;
-      const neededForCol = Math.ceil((fc.minW * flexWeightSum) / fc.weight);
-      if (neededForCol > flexNeededPx) flexNeededPx = neededForCol;
-    }
-    flexNeededPx = Math.max(flexNeededPx, minSum);
-  }
-  return Math.max(780, Math.round(fixedPx + flexNeededPx));
+  return Math.max(680, Math.round(totalPx));
 }
 
 const INITIAL_CHUNK_SIZE = 80;
@@ -6792,11 +6767,19 @@ export class PaperForgeBasesView extends RuntimeBasesView {
               row.main_note_path
             )
         : undefined,
-      onRunOcr: () =>
+      onRunOcr: () => {
+        if (this.plugin.requestIndexRun) {
+          void this.plugin.requestIndexRun({
+            kind: "papers",
+            keys: [row.zotero_key],
+          });
+          return;
+        }
         void this.plugin.requestOcrRun({
           kind: "papers",
           keys: [row.zotero_key],
-        }),
+        });
+      },
       onEmbedPaper: () => {
         if (this.plugin.requestIndexRun) {
           void this.plugin.requestIndexRun({

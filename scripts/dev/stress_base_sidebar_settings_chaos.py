@@ -308,7 +308,7 @@ if (!proto.createSpan) proto.createSpan = function (opts?: any) {{ return this.c
   const view = new PaperForgeBasesView({{}} as any, container, host);
   (view as any).app = host.app;
   (view as any).config = {{
-    getOrder: () => ["file.name", "note.title", "note.first_author", "note.journal", "note.year", "note.impact_factor", "note.ocr_status"],
+    getOrder: () => ["file.name", "note.title", "note.first_author", "note.journal", "note.year", "note.impact_factor", "note.projects", "note.ocr_status"],
     getDisplayName: (id: string) => id.replace(/^(note|file)\\./, ""),
   }};
   (view as any).data = {{ data: entries, groupedData: [{{ key: null, entries }}] }};
@@ -648,7 +648,8 @@ def main() -> int:
     try:
         harness = build_ui_bundle(tmp_dir)
         with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
+            if str(Path(__file__).resolve().parent) not in sys.path: sys.path.insert(0, str(Path(__file__).resolve().parent))
+            from _pw_browser import launch_chromium; browser = launch_chromium(p, headless=True)
             page = browser.new_page(viewport={"width": 1180, "height": 800})
             console_errors: list[str] = []
             page.on("pageerror", lambda err: console_errors.append(f"pageerror: {err}"))
@@ -926,6 +927,21 @@ def main() -> int:
                     const padBottom = tableWrap ? parseFloat(getComputedStyle(tableWrap).paddingBottom || '0') : 0;
                     const tableOverflowX = tableWrap ? Math.max(0, tableWrap.scrollWidth - tableWrap.clientWidth) : 999;
 
+                    // IF / 分区 width & zero-bleed + left-edge checkbox visible
+                    const ifTh = document.querySelector('th[data-pf-col="impact_factor"]');
+                    const ifThW = ifTh ? Math.round(ifTh.getBoundingClientRect().width) : 0;
+                    let ifBleedCount = 0;
+                    for (const td of Array.from(document.querySelectorAll('tbody tr td.pf-base-cell-impact_factor')).slice(0, 12)) {
+                        const tdR = td.getBoundingClientRect();
+                        const pill = td.querySelector('.pf-if-pill');
+                        if (pill) {
+                            const pR = pill.getBoundingClientRect();
+                            if (pR.right > tdR.right + 1.5) ifBleedCount += 1;
+                        }
+                    }
+                    const firstCb = document.querySelector('tbody tr td.pf-base-cell-check input[type="checkbox"]');
+                    const cbClipped = Boolean(firstCb && tableWrap && firstCb.getBoundingClientRect().left < tableWrap.getBoundingClientRect().left - 1);
+
                     // Open SidePeek and verify DIV scrim spans full viewport height
                     const peekBtn = document.querySelector('tbody tr [data-pf-testid="base-row-peek"]');
                     peekBtn?.click();
@@ -946,6 +962,9 @@ def main() -> int:
                         allLeftAligned,
                         padBottom,
                         tableOverflowX,
+                        ifThW,
+                        ifBleedCount,
+                        cbClipped,
                         scrimTag,
                         scrimH,
                         scrimClosed,
@@ -971,6 +990,12 @@ def main() -> int:
                 and 16 <= qa_res.get("maxPillH", 0) <= 26
                 and qa_res.get("tableOverflowX", 999) <= 2,
                 f"Table bottom clears dock, sidebar card headers left-aligned, project pills single-line, 1440px zero horizontal scroll ({qa_res})",
+            )
+            check(
+                qa_res.get("ifThW", 0) >= 108
+                and qa_res.get("ifBleedCount", 99) == 0
+                and not qa_res.get("cbClipped"),
+                f"IF/分区 keeps >=108px width with zero cell bleed and unclipped left checkbox ({qa_res})",
             )
             page.set_viewport_size({"width": 1180, "height": 800})
 

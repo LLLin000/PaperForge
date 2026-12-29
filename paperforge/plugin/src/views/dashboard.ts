@@ -6058,6 +6058,18 @@ export class PaperForgeStatusView extends ItemView {
     }
 
     const nextStep = entry.next_step || "ready";
+    const hasValidVectors =
+      entry.has_vectors === true &&
+      entry.vectors_stale !== true &&
+      entry.vector_index_ready !== false;
+    const isVectorsPending =
+      entry.index_status === "indexed_text_only" ||
+      ((entry.ocr_status === "done" || entry.ocr_status === "done_degraded") &&
+        entry.has_vectors === false &&
+        !hasValidVectors);
+    if (isVectorsPending && (nextStep === "/pf-deep" || nextStep === "ready")) {
+      return;
+    }
     const stepInfo: Record<
       string,
       { label: string; text: string; actionId: string | null; icon: PfIconName }

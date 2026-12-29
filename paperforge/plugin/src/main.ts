@@ -1904,6 +1904,7 @@ export default class PaperForgePlugin extends Plugin {
           confirm: "ocr.run",
         };
         let sawCancelled = false;
+        const succeededKeys: string[] = [];
         const failedKeys: string[] = [];
         const result = await this.getClient().runAction(request, {
           onEvent: (event) => {
@@ -1926,16 +1927,20 @@ export default class PaperForgePlugin extends Plugin {
                   ? rawPct
                   : this._ocrProgress.progressPct,
               };
-              if (
-                event.event === "item_result" &&
-                event.status !== "succeeded" &&
-                event.status !== "noop" &&
-                event.status !== "skipped" &&
-                event.status !== "done" &&
-                event.status !== "done_degraded" &&
-                event.status !== "ok"
-              ) {
-                failedKeys.push(String(event.item_id ?? ""));
+              if (event.event === "item_result") {
+                const itemKey = String(event.item_id ?? "").trim();
+                const isItemOk =
+                  event.status === "succeeded" ||
+                  event.status === "noop" ||
+                  event.status === "skipped" ||
+                  event.status === "done" ||
+                  event.status === "done_degraded" ||
+                  event.status === "ok";
+                if (isItemOk && itemKey) {
+                  succeededKeys.push(itemKey);
+                } else if (!isItemOk) {
+                  failedKeys.push(itemKey);
+                }
               }
               this._scheduleThrottledSettingsRefresh();
               this._emitStateChanged(
@@ -1946,8 +1951,17 @@ export default class PaperForgePlugin extends Plugin {
             }
           },
         });
+        const embedTargets = result.ok
+          ? succeededKeys.length > 0
+            ? [...new Set(succeededKeys)]
+            : snapshot.kind === "papers"
+              ? (snapshot.keys ?? [])
+              : []
+          : [];
         if (result.ok) {
-          new Notice(t("ocr_run_complete"));
+          if (embedTargets.length === 0) {
+            new Notice(t("ocr_run_complete"));
+          }
         } else if (result.cancelled || sawCancelled) {
           new Notice(t("ocr_stopped_notice"));
         } else {
@@ -1983,6 +1997,9 @@ export default class PaperForgePlugin extends Plugin {
         this._ocrBatch = null;
         this._emitStateChanged();
         this._refreshSettingTabIfOpen();
+        if (embedTargets.length > 0) {
+          void this._chainEmbedAfterOcr(embedTargets);
+        }
         const vaultPath = (this.app.vault.adapter as any).basePath as string;
         this._autoSync(vaultPath);
       })().catch((error: Error) => {
@@ -2015,6 +2032,69 @@ export default class PaperForgePlugin extends Plugin {
       },
       start
     ).open();
+  }
+
+  /**
+   * Explicitly chain a targeted `embed build --keys ...` daemon job right after
+   * OCR completes. Targeted jobs bypass background auto-embed pause/500-paper
+   * safety caps so a user clicking "解析全文" always transitions cleanly from
+   * OCR -> 建向量中 -> 已索引 instead of stalling silently at 已 OCR.
+   */
+  private async _chainEmbedAfterOcr(keys: string[]): Promise<boolean> {
+    const clean = [
+      ...new Set(keys.map((k) => String(k || "").trim()).filter(Boolean)),
+    ];
+    if (clean.length === 0) return false;
+    const client = this.getClient();
+    const isZh = getActiveLang() === "zh";
+    if (typeof client.daemonSubmitJob !== "function") {
+      new Notice(t("ocr_run_complete"));
+      void client.daemonTriggerAutoEmbed?.().catch(() => false);
+      return false;
+    }
+    const embedArgv = ["embed", "build"];
+    for (const k of clean) {
+      embedArgv.push("--keys", k);
+    }
+    try {
+      const res = await client.daemonSubmitJob("embed", {
+        argv: embedArgv,
+        priorityKey: clean[0],
+      });
+      if (res?.accepted) {
+        if (res.job?.job_id) {
+          this._daemonJobs.set(res.job.job_id, res.job);
+        }
+        this._emitStateChanged(clean);
+        new Notice(
+          isZh
+            ? `全文解析已完成，正在为 ${clean.length} 篇文献建立语义向量索引…`
+            : `Fulltext parsed — building semantic vectors for ${clean.length} paper(s)…`,
+          4000
+        );
+        return true;
+      }
+      const reason = String(
+        (res as { error?: unknown; reason?: unknown } | null)?.error ??
+          (res as { reason?: unknown } | null)?.reason ??
+          ""
+      ).trim();
+      new Notice(
+        isZh
+          ? `全文解析已完成，但语义向量索引未自动启动${reason ? `（${formatHumanError(reason)}）` : ""}，可点击「补全向量」重试`
+          : `Fulltext parsed, but vector indexing did not start${reason ? ` (${formatHumanError(reason)})` : ""} — click Build Vectors to retry`,
+        6500
+      );
+      return true;
+    } catch (err) {
+      new Notice(
+        isZh
+          ? `全文解析已完成，但语义向量索引提交失败：${formatHumanError(err)}`
+          : `Fulltext parsed, but vector indexing failed to queue: ${formatHumanError(err)}`,
+        6500
+      );
+      return true;
+    }
   }
 
   /** Unified incremental index run path via native Rust OCR -> Memory -> Auto-Embed pipeline. */
@@ -2189,8 +2269,36 @@ export default class PaperForgePlugin extends Plugin {
             }
           },
         });
+        const data = result.payload?.data as
+          Record<string, unknown> | undefined;
+        const changed =
+          data && typeof data === "object"
+            ? Array.isArray(data.changed_keys)
+              ? data.changed_keys
+              : Array.isArray(data.succeeded)
+                ? data.succeeded
+                : undefined
+            : undefined;
+        const validChanged = Array.isArray(changed)
+          ? changed.filter(
+              (k): k is string => typeof k === "string" && k.trim().length > 0
+            )
+          : [];
+        const skipKeys = Array.isArray(planInfo?.skip_ocr_keys)
+          ? planInfo.skip_ocr_keys
+          : [];
+        const embedTargets = result.ok
+          ? [
+              ...new Set([
+                ...(validChanged.length > 0 ? validChanged : targetKeys),
+                ...skipKeys,
+              ]),
+            ]
+          : [];
         if (result.ok) {
-          new Notice(t("ocr_run_complete"));
+          if (embedTargets.length === 0) {
+            new Notice(t("ocr_run_complete"));
+          }
         } else if (result.cancelled) {
           new Notice(t("ocr_stopped_notice"));
         } else {
@@ -2211,28 +2319,15 @@ export default class PaperForgePlugin extends Plugin {
         this._indexRunLocal = false;
         this._emitStateChanged();
         this._refreshSettingTabIfOpen();
-        const data = result.payload?.data as
-          Record<string, unknown> | undefined;
-        const changed =
-          data && typeof data === "object"
-            ? Array.isArray(data.changed_keys)
-              ? data.changed_keys
-              : Array.isArray(data.succeeded)
-                ? data.succeeded
-                : undefined
-            : undefined;
-        if (
-          Array.isArray(changed) &&
-          changed.length > 0 &&
-          changed.every(
-            (key) => typeof key === "string" && key.trim().length > 0
-          )
-        ) {
+        if (embedTargets.length > 0) {
+          void this._chainEmbedAfterOcr(embedTargets);
+        }
+        if (validChanged.length > 0) {
           // The worker may publish even when cancelled or partially failed.
           this.getClient().invalidateCache();
           void refreshBaseSnapshotLogged(
             this,
-            changed.filter((k): k is string => typeof k === "string"),
+            validChanged,
             "ocr.changed-keys"
           );
         }

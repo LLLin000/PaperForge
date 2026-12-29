@@ -548,7 +548,8 @@ html, body, #app {{ margin: 0; padding: 0; width: 100vw; height: 100vh; overflow
 <body class="theme-light"><div id="app"></div></body></html>"""
 
         with sync_playwright() as p:
-            browser = p.chromium.launch()
+            if str(pathlib.Path(__file__).resolve().parent) not in sys.path: sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+            from _pw_browser import launch_chromium; browser = launch_chromium(p)
             ctx = browser.new_context(viewport={"width": 1280, "height": 840}, device_scale_factor=2)
             page = ctx.new_page()
             console_errors: list[str] = []
@@ -705,6 +706,79 @@ html, body, #app {{ margin: 0; padding: 0; width: 100vw; height: 100vh; overflow
                 zoom_report["fitWidthAfterWheel"] is False,
                 f"Ctrl+Wheel disables fitWidth so ResizeObserver never snaps zoom back (got fitWidth={zoom_report['fitWidthAfterWheel']})",
             )
+
+            # Test 1D-bis: Windows smooth-wheel invariance + PDF.js #7022 scroll-momentum guard
+            smooth_zoom = page.evaluate("""async () => {
+              const v = window.__PF_VIEW__;
+              const s = document.querySelector('.pf-pdf-scroll');
+              const sr = s.getBoundingClientRect();
+              const cx = sr.left + sr.width * 0.5;
+              const cy = sr.top + sr.height * 0.45;
+              v._setScaleAnchored(1.0, cx, cy, false);
+              await new Promise(r => setTimeout(r, 80));
+              // Wait >160ms so momentum guard is clear, then hold Control + 5 smooth-wheel ticks of -20px (= -100px total)
+              await new Promise(r => setTimeout(r, 170));
+              window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Control', ctrlKey: true, bubbles: true }));
+              for (let i = 0; i < 5; i++) {
+                s.dispatchEvent(new WheelEvent('wheel', {
+                  ctrlKey: true, deltaY: -20, deltaMode: 0, clientX: cx, clientY: cy, bubbles: true, cancelable: true
+                }));
+                await new Promise(r => setTimeout(r, 12));
+              }
+              await new Promise(r => setTimeout(r, 200));
+              const afterSmooth = v.getScale();
+              // Now simulate plain scroll followed immediately (20ms) by Ctrl+Wheel -> momentum guard MUST ignore it
+              window.dispatchEvent(new KeyboardEvent('keyup', { key: 'Control', ctrlKey: false, bubbles: true }));
+              s.dispatchEvent(new WheelEvent('wheel', {
+                ctrlKey: false, deltaY: 60, deltaMode: 0, clientX: cx, clientY: cy, bubbles: true, cancelable: true
+              }));
+              await new Promise(r => setTimeout(r, 20));
+              window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Control', ctrlKey: true, bubbles: true }));
+              s.dispatchEvent(new WheelEvent('wheel', {
+                ctrlKey: true, deltaY: -100, deltaMode: 0, clientX: cx, clientY: cy, bubbles: true, cancelable: true
+              }));
+              await new Promise(r => setTimeout(r, 180));
+              const afterMomentumGuard = v.getScale();
+              window.dispatchEvent(new KeyboardEvent('keyup', { key: 'Control', ctrlKey: false, bubbles: true }));
+              return { afterSmooth: +afterSmooth.toFixed(3), afterMomentumGuard: +afterMomentumGuard.toFixed(3) };
+            }""")
+            print("  Smooth wheel & momentum guard:", json.dumps(smooth_zoom))
+            check(
+                1.07 <= smooth_zoom["afterSmooth"] <= 1.16,
+                f"5x-20px Windows smooth Ctrl+Wheel scales ~1.11x (never explodes to 1.66x+; got {smooth_zoom['afterSmooth']}x)",
+            )
+            check(
+                abs(smooth_zoom["afterMomentumGuard"] - smooth_zoom["afterSmooth"]) <= 0.005,
+                f"PDF.js #7022 scroll-momentum guard blocks Ctrl+Wheel within 150ms of plain scroll ({smooth_zoom})",
+            )
+
+            # Test 1D-ter: Single-row 40px PDF toolbar across realistic pane widths (1280, 950, 850, 680px)
+            tb_results = []
+            for w_px in (1280, 950, 850, 680):
+                page.set_viewport_size({"width": w_px, "height": 840})
+                page.wait_for_timeout(100)
+                r = page.evaluate("""() => {
+                  const tb = document.querySelector('.pf-pdf-toolbar');
+                  if (!tb) return { ok: false };
+                  const tr = tb.getBoundingClientRect();
+                  const vis = Array.from(tb.querySelectorAll('button, input')).filter(el => {
+                    const br = el.getBoundingClientRect();
+                    return br.width > 0 && br.height > 0 && getComputedStyle(el).display !== 'none';
+                  });
+                  const tops = vis.map(el => el.getBoundingClientRect().top);
+                  const rowSpread = tops.length ? Math.round(Math.max(...tops) - Math.min(...tops)) : 0;
+                  return { ok: true, height: Math.round(tr.height), rowSpread, visibleCount: vis.length };
+                }""")
+                r["width"] = w_px
+                tb_results.append(r)
+            page.set_viewport_size({"width": 1280, "height": 840})
+            page.wait_for_timeout(100)
+            print("  Toolbar single-row audit:", json.dumps(tb_results))
+            for tr in tb_results:
+                check(
+                    tr.get("ok") and tr.get("height", 99) <= 42 and tr.get("rowSpread", 99) <= 10,
+                    f"PDF toolbar stays single-row <=42px at {tr['width']}px width ({tr})",
+                )
 
             # Test 1E: REAL-WORLD FIT-WIDTH FIGHT!
             # Real PDFs auto-enable fitWidth=true on open. Ctrl+Wheel MUST disable fitWidth

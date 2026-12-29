@@ -772,7 +772,8 @@ def main() -> int:
 
         try:
             with sync_playwright() as p:
-                browser = p.chromium.launch(headless=True)
+                if str(Path(__file__).resolve().parent) not in sys.path: sys.path.insert(0, str(Path(__file__).resolve().parent))
+                from _pw_browser import launch_chromium; browser = launch_chromium(p, headless=True)
                 page = browser.new_page(viewport={"width": 1360, "height": 860})
                 page.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
                 page.on("pageerror", lambda e: page_errors.append(str(e)))

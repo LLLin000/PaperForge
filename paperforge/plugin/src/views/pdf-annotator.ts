@@ -451,7 +451,7 @@ export class PaperForgePdfView extends ItemView {
     0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5,
     3.0, 4.0,
   ];
-  private static readonly ZOOM_DEBOUNCE_MS = 240;
+  private static readonly ZOOM_DEBOUNCE_MS = 140;
   private static readonly RELOAD_DEBOUNCE_MS = 150;
   private static readonly SCROLL_SETTLE_MS = 70;
   private static readonly MAX_CONCURRENT_PAGE_RENDERS = 1;
@@ -664,6 +664,9 @@ export class PaperForgePdfView extends ItemView {
   private _renderRafPending = false;
   private _renderRafId: number | null = null;
   private _wheelContentHandler: ((ev: WheelEvent) => void) | null = null;
+  private _isCtrlKeyDown = false;
+  private _isMetaKeyDown = false;
+  private _lastPlainScrollTs = 0;
   private _pendingScrollRestore: number | null = null;
   private _keyHandler: ((ev: KeyboardEvent) => void) | null = null;
   private _txBarEscHandler: ((ev: KeyboardEvent) => void) | null = null;
@@ -2072,10 +2075,13 @@ export class PaperForgePdfView extends ItemView {
     if (!tb || !tb.isConnected) return;
     const maxScroll = Math.max(0, tb.scrollWidth - tb.clientWidth);
     const hasOverflow = maxScroll > 4;
-    const isNarrow = Boolean(
-      this.contentEl?.classList.contains("is-narrow") ||
-      this.contentEl?.classList.contains("is-ultra-narrow")
-    );
+    const w = this.contentEl?.clientWidth || tb.clientWidth || 0;
+    const hasCollapsedTools =
+      (w > 0 && w <= 880) ||
+      Boolean(
+        this.contentEl?.classList.contains("is-narrow") ||
+        this.contentEl?.classList.contains("is-ultra-narrow")
+      );
     tb.classList.toggle("is-overflow-left", hasOverflow && tb.scrollLeft > 4);
     tb.classList.toggle(
       "is-overflow-right",
@@ -2084,7 +2090,7 @@ export class PaperForgePdfView extends ItemView {
     if (this._toolbarMoreBtn) {
       this._toolbarMoreBtn.classList.toggle(
         "pf-is-hidden",
-        !isNarrow && !hasOverflow
+        !hasCollapsedTools && !hasOverflow
       );
     }
   }
@@ -3172,7 +3178,7 @@ export class PaperForgePdfView extends ItemView {
 
     // PDF Reading Theme Toggle (Paper / Sepia / Dark)
     this._themeToggleBtn = rightGroup.createEl("button", {
-      cls: "pf-pdf-theme-toggle-btn",
+      cls: "pf-pdf-theme-toggle-btn pf-pdf-tb-p2",
       type: "button",
       attr: { "data-pf-testid": "pdf-theme-toggle" },
     });
@@ -3215,7 +3221,7 @@ export class PaperForgePdfView extends ItemView {
     this._markupToggleBtn = createPfIconBtn(rightGroup, {
       icon: "pen-tool",
       label: t("pdf_markup_toggle") || "Show Markup Toolbar",
-      cls: "pf-pdf-icon-btn",
+      cls: "pf-pdf-icon-btn pf-pdf-tb-p2",
       testid: "pdf-markup-toggle",
       active: this._markupOpen,
     });
@@ -3242,7 +3248,7 @@ export class PaperForgePdfView extends ItemView {
     this._aiToggleBtn = createPfIconBtn(rightGroup, {
       icon: "sparkles",
       label: t("pdf_ai_layer_toggle") || "AI Guide",
-      cls: "pf-pdf-icon-btn pf-pdf-ai-toggle-btn",
+      cls: "pf-pdf-icon-btn pf-pdf-ai-toggle-btn pf-pdf-tb-secondary",
       testid: "pdf-toggle-ai-layer",
       active: this._showAgentLayer,
     });
@@ -3271,7 +3277,7 @@ export class PaperForgePdfView extends ItemView {
     this._marginToggleBtn = createPfIconBtn(rightGroup, {
       icon: "panel-right",
       label: t("pdf_margin_rail_toggle") || "Margin Notes",
-      cls: "pf-pdf-icon-btn",
+      cls: "pf-pdf-icon-btn pf-pdf-tb-secondary",
       testid: "pdf-toggle-margin-rail",
       active: this._showMarginRail,
     });
@@ -3299,7 +3305,7 @@ export class PaperForgePdfView extends ItemView {
     const splitNoteBtn = createPfIconBtn(rightGroup, {
       icon: "columns-2",
       label: t("pdf_open_note_split") || "Open Note Beside PDF",
-      cls: "pf-pdf-icon-btn",
+      cls: "pf-pdf-icon-btn pf-pdf-tb-secondary",
       testid: "pdf-open-note-btn",
     });
     splitNoteBtn.addEventListener("click", () => {
@@ -3566,7 +3572,10 @@ export class PaperForgePdfView extends ItemView {
         return;
       }
 
-      if (!ev.ctrlKey && !ev.metaKey) return;
+      if (!ev.ctrlKey && !ev.metaKey) {
+        this._lastPlainScrollTs = performance.now();
+        return;
+      }
       ev.preventDefault();
       ev.stopPropagation();
       ev.stopImmediatePropagation();
@@ -3574,17 +3583,41 @@ export class PaperForgePdfView extends ItemView {
         return;
       }
       if (!Number.isFinite(ev.deltaY) || ev.deltaY === 0) return;
+
+      // Normalize wheel delta into CSS pixels (matching Mozilla PDF.js normalizeWheelEventDelta)
       let dy = ev.deltaY;
-      if (ev.deltaMode === 1)
-        dy *= 16; // DOM_DELTA_LINE
-      else if (ev.deltaMode === 2) dy *= 100; // DOM_DELTA_PAGE
+      if (ev.deltaMode === 1) {
+        dy *= 32; // DOM_DELTA_LINE (3 lines/notch ≈ 96px)
+      } else if (ev.deltaMode === 2) {
+        dy *= 120; // DOM_DELTA_PAGE
+      }
       const clamped = Math.max(-120, Math.min(120, dy));
-      // Trackpad pinch emits high-frequency small pixel deltas (|dy| < 40);
-      // discrete mouse wheel notches use PDF.js multiplicative 1.08x steps.
-      const factor =
-        ev.deltaMode === 0 && Math.abs(clamped) < 40
-          ? Math.exp(-clamped * 0.0052)
-          : Math.exp(-Math.sign(clamped) * 0.08);
+
+      // Distinguish trackpad pinch (synthetic ctrlKey without physical Ctrl/Meta key held,
+      // small pixel deltas) from physical Ctrl+Wheel (discrete or Windows smooth mouse wheel).
+      const isTrackpadPinch =
+        ev.deltaMode === 0 &&
+        !this._isCtrlKeyDown &&
+        !this._isMetaKeyDown &&
+        Math.abs(dy) <= 24;
+
+      // PDF.js #7022 momentum guard: if the user was plain-scrolling moments ago and
+      // just pressed Ctrl, ignore residual scroll inertia for 150ms so the page doesn't fly.
+      if (
+        !isTrackpadPinch &&
+        (this._isCtrlKeyDown || this._isMetaKeyDown) &&
+        performance.now() - this._lastPlainScrollTs < 150
+      ) {
+        return;
+      }
+
+      // Continuous, event-split-invariant log scaling:
+      // - Physical Ctrl+Wheel: exp(100 / 1200) ≈ 1.087x per 100px (1.105x per 120px notch)
+      //   whether delivered as 1×100px discrete notch OR 5×20px Windows smooth-wheel sub-ticks.
+      // - Trackpad pinch: exp(-clamped / 225) for smooth proportional two-finger tracking.
+      const factor = isTrackpadPinch
+        ? Math.exp(-clamped / 225)
+        : Math.exp(-clamped / 1200);
       if (this._fitWidth || this._columnZoomActive) {
         this._fitWidth = false;
         this._columnZoomActive = false;
@@ -5177,6 +5210,8 @@ export class PaperForgePdfView extends ItemView {
       if (this._scale >= 1.85) this._scheduleHiResTile(50);
     };
     const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Control") this._isCtrlKeyDown = true;
+      if (ev.key === "Meta") this._isMetaKeyDown = true;
       if (ev.isComposing || ev.keyCode === 229) return;
       if (this._surfaceMode === "reconstruct") return;
       if (ev.code !== "Space" || ev.ctrlKey || ev.metaKey || ev.altKey) return;
@@ -5209,6 +5244,8 @@ export class PaperForgePdfView extends ItemView {
       }
     };
     const onKeyUp = (ev: KeyboardEvent) => {
+      if (ev.key === "Control") this._isCtrlKeyDown = false;
+      if (ev.key === "Meta") this._isMetaKeyDown = false;
       if (ev.isComposing || ev.keyCode === 229) return;
       if (ev.code !== "Space" || !this._spacePanHeld) return;
       const dragged = this._spacePanDragged;
@@ -5226,6 +5263,8 @@ export class PaperForgePdfView extends ItemView {
       }
     };
     const onBlur = () => {
+      this._isCtrlKeyDown = false;
+      this._isMetaKeyDown = false;
       this._spacePanHeld = false;
       this._spacePanDragged = false;
       scrollEl.classList.remove("is-hand-ready");
