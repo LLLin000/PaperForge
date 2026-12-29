@@ -28115,6 +28115,111 @@ button.pf-zcol-pill.is-out-of-scope:hover,
   color: #fbbf24;
 }
 
+.pf-orb-fetch-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 0 4px;
+  font-size: 12px;
+  color: var(--pf-text-muted, var(--text-muted));
+}
+
+.pf-orb-fetch-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  user-select: none;
+  font-size: 12px;
+  color: var(--pf-text-muted, var(--text-muted));
+}
+
+.pf-orb-fetch-toggle input {
+  margin: 0;
+  width: 13px;
+  height: 13px;
+  accent-color: var(--pf-accent, #d97706);
+}
+
+.pf-orb-fetch-ctrl-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.pf-orb-root button.pf-orb-fetch-chrome-btn {
+  height: 22px;
+  min-height: 0;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--pf-border, var(--background-modifier-border));
+  background: var(--pf-surface-subtle, rgba(128, 128, 128, 0.08));
+  color: var(--pf-text, var(--text-normal));
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.pf-orb-root button.pf-orb-fetch-chrome-btn:hover {
+  background: var(--pf-hover-bg, rgba(128, 128, 128, 0.16));
+}
+
+.pf-orb-fetch-priority {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 9px;
+  margin-bottom: 6px;
+  border-radius: 6px;
+  border: 1px solid rgba(217, 119, 6, 0.35);
+  background: rgba(217, 119, 6, 0.08);
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--pf-text, var(--text-normal));
+}
+
+.theme-dark .pf-orb-fetch-priority {
+  border-color: rgba(251, 191, 36, 0.32);
+  background: rgba(251, 191, 36, 0.09);
+}
+
+.pf-orb-fetch-priority[hidden] {
+  display: none;
+}
+
+.pf-orb-fetch-priority-body {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.pf-orb-root button.pf-orb-fetch-priority-cta {
+  flex-shrink: 0;
+  height: 24px;
+  min-height: 0;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid rgba(217, 119, 6, 0.45);
+  background: rgba(217, 119, 6, 0.16);
+  color: #b45309;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.theme-dark .pf-orb-root button.pf-orb-fetch-priority-cta {
+  color: #fbbf24;
+  background: rgba(251, 191, 36, 0.18);
+}
+
+.pf-orb-root button.pf-orb-fetch-priority-cta:hover {
+  background: rgba(217, 119, 6, 0.24);
+}
+
 /* ============================================================================
    Settings Overview — Calm Dismissible Legacy Conflicts Backup Notice
    ============================================================================ */

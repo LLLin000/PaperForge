@@ -660,6 +660,8 @@ describe("PaperForgeFloatingOrb — Precision Halo, Hover Peek, Fan-Out & Fetch 
       zoteroCollection: "pf-inbox",
       autoSync: false,
       orgFolderId: "f2",
+      browser: true,
+      interactive: true,
     });
     expect(onFetchBatchComplete).toHaveBeenCalledTimes(1);
     expect(onFetchBatchComplete).toHaveBeenCalledWith({

@@ -2,7 +2,9 @@
 //! indexed block reading (`[p.N·anchor_id]`), BM25 fulltext retrieval, and
 //! Living Paper Memory Card reads.
 
-use crate::config_ops::{load_canonical_config, pf_err, pf_ok, resolve_vault_paths, strip_verbatim_prefix};
+use crate::config_ops::{
+    load_canonical_config, pf_err, pf_ok, resolve_vault_paths, strip_verbatim_prefix,
+};
 use crate::query_ops::{open_readonly_db, replay_active_annotations, table_columns, table_exists};
 use rusqlite::{params_from_iter, types::Value as SqlValue, Connection};
 use serde_json::{json, Map, Value};
@@ -32,7 +34,10 @@ pub fn derive_index_status(
     has_blocks_structured: bool,
 ) -> &'static str {
     let st = ocr_status.trim().to_ascii_lowercase();
-    if matches!(st.as_str(), "processing" | "queued" | "running" | "in_progress") {
+    if matches!(
+        st.as_str(),
+        "processing" | "queued" | "running" | "in_progress"
+    ) {
         return "indexing";
     }
     if matches!(st.as_str(), "failed" | "error" | "done_incomplete") {
@@ -178,7 +183,8 @@ pub(crate) fn resolve_pdf_path_for_paper(
     resolve_pdf_path_with_meta(vault_root, raw_pdf_path, ws_dir, zotero_key).map(|(p, _)| p)
 }
 
-static PDF_SHA256_CACHE: OnceLock<Mutex<HashMap<String, (i64, i64, i64, String)>>> = OnceLock::new();
+static PDF_SHA256_CACHE: OnceLock<Mutex<HashMap<String, (i64, i64, i64, String)>>> =
+    OnceLock::new();
 static BLOCKS_VALID_CACHE: OnceLock<Mutex<HashMap<PathBuf, (u128, u64, bool)>>> = OnceLock::new();
 
 const RACY_WINDOW_NS: i64 = 2_000_000_000;
@@ -199,14 +205,21 @@ pub(crate) fn resolve_user_cache_dir() -> PathBuf {
             }
         }
         if let Ok(home) = std::env::var("USERPROFILE") {
-            return PathBuf::from(home).join("AppData").join("Local").join("PaperForge").join("cache");
+            return PathBuf::from(home)
+                .join("AppData")
+                .join("Local")
+                .join("PaperForge")
+                .join("cache");
         }
         return PathBuf::from(".").join("PaperForge").join("cache");
     }
     #[cfg(target_os = "macos")]
     {
         if let Ok(home) = std::env::var("HOME") {
-            return PathBuf::from(home).join("Library").join("Caches").join("PaperForge");
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Caches")
+                .join("PaperForge");
         }
         return PathBuf::from(".").join(".cache").join("paperforge");
     }
@@ -240,7 +253,9 @@ pub(crate) fn stat_meta_sig(meta: &fs::Metadata) -> (i64, i64, i64, bool) {
     #[cfg(unix)]
     let ctime_ns: i64 = {
         use std::os::unix::fs::MetadataExt;
-        meta.ctime().saturating_mul(1_000_000_000).saturating_add(meta.ctime_nsec())
+        meta.ctime()
+            .saturating_mul(1_000_000_000)
+            .saturating_add(meta.ctime_nsec())
     };
     #[cfg(not(unix))]
     let ctime_ns: i64 = meta
@@ -268,7 +283,12 @@ pub(crate) fn file_stat_sig(path: &Path) -> Option<(String, i64, i64, i64, bool)
     Some((cache_key, size_bytes, mtime_ns, ctime_ns, is_racy))
 }
 
-pub(crate) fn mem_cache_get(cache_key: &str, size_bytes: i64, mtime_ns: i64, ctime_ns: i64) -> Option<String> {
+pub(crate) fn mem_cache_get(
+    cache_key: &str,
+    size_bytes: i64,
+    mtime_ns: i64,
+    ctime_ns: i64,
+) -> Option<String> {
     let guard = PDF_SHA256_CACHE
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
@@ -281,7 +301,13 @@ pub(crate) fn mem_cache_get(cache_key: &str, size_bytes: i64, mtime_ns: i64, cti
     None
 }
 
-pub(crate) fn mem_cache_put(cache_key: &str, size_bytes: i64, mtime_ns: i64, ctime_ns: i64, digest: &str) {
+pub(crate) fn mem_cache_put(
+    cache_key: &str,
+    size_bytes: i64,
+    mtime_ns: i64,
+    ctime_ns: i64,
+    digest: &str,
+) {
     if let Ok(mut guard) = PDF_SHA256_CACHE
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
@@ -289,7 +315,10 @@ pub(crate) fn mem_cache_put(cache_key: &str, size_bytes: i64, mtime_ns: i64, cti
         if guard.len() > 8192 {
             guard.clear();
         }
-        guard.insert(cache_key.to_string(), (size_bytes, mtime_ns, ctime_ns, digest.to_string()));
+        guard.insert(
+            cache_key.to_string(),
+            (size_bytes, mtime_ns, ctime_ns, digest.to_string()),
+        );
     }
 }
 
@@ -520,7 +549,10 @@ pub(crate) struct PdfVerifyBudget {
 
 impl PdfVerifyBudget {
     pub(crate) fn new(allow_defer: bool) -> Self {
-        let sync_env = std::env::var("PAPERFORGE_BASE_SNAPSHOT_SYNC").ok().as_deref() == Some("1");
+        let sync_env = std::env::var("PAPERFORGE_BASE_SNAPSHOT_SYNC")
+            .ok()
+            .as_deref()
+            == Some("1");
         Self {
             started: std::time::Instant::now(),
             inline_files: 0,
@@ -712,16 +744,15 @@ fn inspect_ocr_asset_core(
                         if budget.can_hash_inline(size_bytes.max(0) as u64) {
                             if let Some(hex) = stream_sha256_hex(pp) {
                                 budget.inline_files += 1;
-                                budget.inline_bytes = budget.inline_bytes.saturating_add(size_bytes.max(0) as u64);
+                                budget.inline_bytes =
+                                    budget.inline_bytes.saturating_add(size_bytes.max(0) as u64);
                                 let cur_fp = format!("sha256:{hex}");
                                 if !is_racy {
-                                    mem_cache_put(&cache_key, size_bytes, mtime_ns, ctime_ns, &cur_fp);
+                                    mem_cache_put(
+                                        &cache_key, size_bytes, mtime_ns, ctime_ns, &cur_fp,
+                                    );
                                     stat_cache.record_pending_write(
-                                        cache_key,
-                                        size_bytes,
-                                        mtime_ns,
-                                        ctime_ns,
-                                        hex,
+                                        cache_key, size_bytes, mtime_ns, ctime_ns, hex,
                                     );
                                 }
                                 pdf_verification_mode = "verified_content";
@@ -790,7 +821,12 @@ fn inspect_ocr_asset_core(
         Some(tree_path) if parse_derived => fs::read_to_string(tree_path)
             .ok()
             .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-            .and_then(|v| v.as_object().and_then(|m| m.get("nodes")).and_then(|n| n.as_array()).map(|_| ()))
+            .and_then(|v| {
+                v.as_object()
+                    .and_then(|m| m.get("nodes"))
+                    .and_then(|n| n.as_array())
+                    .map(|_| ())
+            })
             .is_some(),
         Some(_) => tree_meta.map(|m| m.len() > 0).unwrap_or(false),
     };
@@ -811,7 +847,7 @@ fn inspect_ocr_asset_core(
         );
     }
 
-    if !sb_ok || !tree_ok || !has_ft {
+    if !sb_ok || !has_ft {
         return (
             OcrAssetValidity {
                 state: "missing",
@@ -833,8 +869,14 @@ fn inspect_ocr_asset_core(
     if result_hash_pending
         || meta_derived_stale
         || projection_stale
-        || matches!(meta_status.as_str(), "failed" | "error" | "fatal_error" | "done_incomplete")
-        || matches!(db_st.as_str(), "failed" | "error" | "fatal_error" | "done_incomplete")
+        || matches!(
+            meta_status.as_str(),
+            "failed" | "error" | "fatal_error" | "done_incomplete"
+        )
+        || matches!(
+            db_st.as_str(),
+            "failed" | "error" | "fatal_error" | "done_incomplete"
+        )
     {
         return (
             OcrAssetValidity {
@@ -852,7 +894,11 @@ fn inspect_ocr_asset_core(
 
     (
         OcrAssetValidity {
-            state: if pdf_matched == Some(true) { "fresh" } else { "unverified" },
+            state: if pdf_matched == Some(true) {
+                "fresh"
+            } else {
+                "unverified"
+            },
             usable: true,
             page_count,
             derived_stale: false,
@@ -870,11 +916,22 @@ pub(crate) fn inspect_ocr_asset_validity(
     db_ocr_status: &str,
     check_pdf_sha256: bool,
 ) -> OcrAssetValidity {
-    inspect_ocr_asset_core(ocr_dir, pdf_path, db_ocr_status, check_pdf_sha256, true, None).0
+    inspect_ocr_asset_core(
+        ocr_dir,
+        pdf_path,
+        db_ocr_status,
+        check_pdf_sha256,
+        true,
+        None,
+    )
+    .0
 }
 
 #[allow(dead_code)]
-pub(crate) fn inspect_ocr_asset_summary_fast(ocr_dir: &Path, db_ocr_status: &str) -> OcrAssetValidity {
+pub(crate) fn inspect_ocr_asset_summary_fast(
+    ocr_dir: &Path,
+    db_ocr_status: &str,
+) -> OcrAssetValidity {
     inspect_ocr_asset_core(ocr_dir, None, db_ocr_status, false, false, None).0
 }
 
@@ -996,8 +1053,8 @@ pub(crate) fn probe_ocr_asset_summary_readonly(
         PdfProbeState::NotApplicable
     };
 
-    let sb_meta = crate::ocr_artifact::resolve_structured_blocks(ocr_dir)
-        .and_then(|p| fs::metadata(p).ok());
+    let sb_meta =
+        crate::ocr_artifact::resolve_structured_blocks(ocr_dir).and_then(|p| fs::metadata(p).ok());
     let sb_exists = sb_meta.as_ref().map(|m| m.is_file()).unwrap_or(false);
     let sb_ok = sb_exists && sb_meta.map(|m| m.len() > 0).unwrap_or(false);
 
@@ -1060,19 +1117,13 @@ pub(crate) fn finalize_ocr_asset_summary_probe(
             if budget.can_hash_inline(size_bytes.max(0) as u64) {
                 if let Some(hex) = stream_sha256_hex(&pdf_path) {
                     budget.inline_files += 1;
-                    budget.inline_bytes = budget
-                        .inline_bytes
-                        .saturating_add(size_bytes.max(0) as u64);
+                    budget.inline_bytes =
+                        budget.inline_bytes.saturating_add(size_bytes.max(0) as u64);
                     let cur_fp = format!("sha256:{hex}");
                     if !is_racy {
                         mem_cache_put(&cache_key, size_bytes, mtime_ns, ctime_ns, &cur_fp);
-                        stat_cache.record_pending_write(
-                            cache_key,
-                            size_bytes,
-                            mtime_ns,
-                            ctime_ns,
-                            hex,
-                        );
+                        stat_cache
+                            .record_pending_write(cache_key, size_bytes, mtime_ns, ctime_ns, hex);
                     }
                     pdf_verification_mode = "verified_content";
                     if cur_fp != probe.stored_fp {
@@ -1136,7 +1187,7 @@ pub(crate) fn finalize_ocr_asset_summary_probe(
         );
     }
 
-    if !probe.sb_ok || !probe.tree_ok || !probe.has_ft {
+    if !probe.sb_ok || !probe.has_ft {
         return (
             OcrAssetValidity {
                 state: "missing",
@@ -1153,7 +1204,10 @@ pub(crate) fn finalize_ocr_asset_summary_probe(
 
     let db_st = db_ocr_status.trim().to_ascii_lowercase();
     if probe.meta_derived_stale
-        || matches!(probe.meta_status.as_str(), "failed" | "error" | "done_incomplete")
+        || matches!(
+            probe.meta_status.as_str(),
+            "failed" | "error" | "done_incomplete"
+        )
         || matches!(db_st.as_str(), "failed" | "error" | "done_incomplete")
     {
         return (
@@ -1208,7 +1262,10 @@ pub(crate) fn load_embed_db_unit_counts_for_paper(
     crate::embed_bridge::read_embed_db_unit_counts_for_paper(embed_db_path, paper_key)
 }
 
-pub(crate) fn check_substrate_compatible(conn: &Connection, vault_doc: &Map<String, Value>) -> (bool, String) {
+pub(crate) fn check_substrate_compatible(
+    conn: &Connection,
+    vault_doc: &Map<String, Value>,
+) -> (bool, String) {
     let mut stored_model = String::new();
     let mut stored_endpoint = String::new();
     let mut stored_dim = String::new();
@@ -1233,7 +1290,9 @@ pub(crate) fn check_substrate_compatible(conn: &Connection, vault_doc: &Map<Stri
     for tbl in ["vec_body_meta", "vec_objects_meta", "vec_fulltext_meta"] {
         if table_exists(conn, tbl) {
             let exists_one = conn
-                .query_row(&format!("SELECT 1 FROM {tbl} LIMIT 1"), [], |r| r.get::<_, i64>(0))
+                .query_row(&format!("SELECT 1 FROM {tbl} LIMIT 1"), [], |r| {
+                    r.get::<_, i64>(0)
+                })
                 .is_ok();
             if exists_one {
                 has_any_rows = true;
@@ -1271,18 +1330,22 @@ pub(crate) fn check_substrate_compatible(conn: &Connection, vault_doc: &Map<Stri
     let model_mismatch = !stored_model.is_empty() && stored_model != cur_model;
     let endpoint_mismatch = has_any_rows && stored_ep_norm != cur_ep;
     let compatible = !(model_mismatch || endpoint_mismatch);
-    let identity = if !stored_model.is_empty() || !stored_endpoint.is_empty() || !stored_dim.is_empty() {
-        format!("{stored_model}@{stored_endpoint}:{stored_dim}")
-            .trim_matches(|c| c == '@' || c == ':')
-            .to_string()
-    } else {
-        String::new()
-    };
+    let identity =
+        if !stored_model.is_empty() || !stored_endpoint.is_empty() || !stored_dim.is_empty() {
+            format!("{stored_model}@{stored_endpoint}:{stored_dim}")
+                .trim_matches(|c| c == '@' || c == ':')
+                .to_string()
+        } else {
+            String::new()
+        };
     (compatible, identity)
 }
 
 pub(crate) fn resolve_ws_dir(vault_root: &Path, paper_root: &str) -> Option<PathBuf> {
-    let clean = paper_root.replace('\\', "/").trim_end_matches('/').to_string();
+    let clean = paper_root
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_string();
     if clean.is_empty() {
         return None;
     }
@@ -1308,7 +1371,8 @@ pub(crate) fn resolve_paper_native(vault: &Path, raw_key: &str) -> Result<Resolv
     let vault_root = strip_verbatim_prefix(
         &fs::canonicalize(vault).map_err(|e| format!("Invalid vault path: {e}"))?,
     );
-    let loaded = load_canonical_config(&vault_root).map_err(|e| format!("Invalid vault config: {e:?}"))?;
+    let loaded =
+        load_canonical_config(&vault_root).map_err(|e| format!("Invalid vault config: {e:?}"))?;
     let paths = resolve_vault_paths(&vault_root, &loaded.doc);
     let engine_dir = PathBuf::from(
         paths
@@ -1562,7 +1626,9 @@ pub(crate) fn resolve_paper_native(vault: &Path, raw_key: &str) -> Result<Resolv
             lineage_state = if lineage_stale {
                 "stale"
             } else if lin_derived == "legacy-fulltext-v1"
-                || (!lin_derived.is_empty() && !ret_identity.is_empty() && lin_derived == ret_identity)
+                || (!lin_derived.is_empty()
+                    && !ret_identity.is_empty()
+                    && lin_derived == ret_identity)
             {
                 "current"
             } else {
@@ -1581,7 +1647,11 @@ pub(crate) fn resolve_paper_native(vault: &Path, raw_key: &str) -> Result<Resolv
             }
             let (sub_ok, fallback_vec_id) = check_substrate_compatible(&conn, &loaded.doc);
             let effective_sub_ok = sub_ok || used_embed_db;
-            vector_identity = if !lin_emb.is_empty() { lin_emb } else { fallback_vec_id };
+            vector_identity = if !lin_emb.is_empty() {
+                lin_emb
+            } else {
+                fallback_vec_id
+            };
             index_generation = if !ret_identity.is_empty() {
                 ret_identity
             } else {
@@ -1592,13 +1662,16 @@ pub(crate) fn resolve_paper_native(vault: &Path, raw_key: &str) -> Result<Resolv
                 valid_object_units = valid_obj_cnt;
                 valid_vector_count = valid_body_units + valid_object_units;
                 // Caption-only papers (no body units, but object units) are body-ready by vacuity.
-                body_semantic_ready = (body_units_count > 0 && valid_body_units >= body_units_count)
+                body_semantic_ready = (body_units_count > 0
+                    && valid_body_units >= body_units_count)
                     || (body_units_count == 0 && object_units_count > 0)
                     || (used_embed_db && valid_body_units > 0 && body_units_count == 0);
                 object_semantic_ready =
                     object_units_count == 0 || valid_object_units >= object_units_count;
-                semantic_ready =
-                    (body_semantic_ready && object_semantic_ready) || (used_embed_db && valid_vector_count > 0 && valid_body_units >= body_units_count);
+                semantic_ready = (body_semantic_ready && object_semantic_ready)
+                    || (used_embed_db
+                        && valid_vector_count > 0
+                        && valid_body_units >= body_units_count);
             }
         }
     }
@@ -1623,14 +1696,16 @@ pub(crate) fn resolve_paper_native(vault: &Path, raw_key: &str) -> Result<Resolv
                         let zk = o.get("zotero_key").and_then(|v| v.as_str()).unwrap_or("");
                         let ck = o.get("citation_key").and_then(|v| v.as_str()).unwrap_or("");
                         let dj = o.get("doi").and_then(|v| v.as_str()).unwrap_or("");
-                        zk == key || (!ck.is_empty() && ck == key) || (!dj.is_empty() && dj.to_ascii_lowercase() == key_low)
+                        zk == key
+                            || (!ck.is_empty() && ck == key)
+                            || (!dj.is_empty() && dj.to_ascii_lowercase() == key_low)
                     }) {
                         let s_of = |k: &str| {
                             obj.get(k)
                                 .and_then(|v| {
-                                    v.as_str().map(str::to_string).or_else(|| {
-                                        v.as_i64().map(|n| n.to_string())
-                                    })
+                                    v.as_str()
+                                        .map(str::to_string)
+                                        .or_else(|| v.as_i64().map(|n| n.to_string()))
                                 })
                                 .unwrap_or_default()
                         };
@@ -1650,7 +1725,10 @@ pub(crate) fn resolve_paper_native(vault: &Path, raw_key: &str) -> Result<Resolv
                             deep_reading_status = ds;
                         }
                         raw_pdf_path = s_of("pdf_path");
-                        has_pdf = obj.get("has_pdf").and_then(|v| v.as_bool()).unwrap_or(false)
+                        has_pdf = obj
+                            .get("has_pdf")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false)
                             || !raw_pdf_path.is_empty();
                         paper_root = s_of("paper_root");
                         main_note_path = s_of("main_note_path");
@@ -1668,7 +1746,8 @@ pub(crate) fn resolve_paper_native(vault: &Path, raw_key: &str) -> Result<Resolv
     }
 
     let ws_dir = resolve_ws_dir(&vault_root, &paper_root);
-    let pdf_path = resolve_pdf_path_for_paper(&vault_root, &raw_pdf_path, ws_dir.as_deref(), &zotero_key);
+    let pdf_path =
+        resolve_pdf_path_for_paper(&vault_root, &raw_pdf_path, ws_dir.as_deref(), &zotero_key);
     let ocr_dir = ocr_root.join(&zotero_key);
 
     Ok(ResolvedPaper {
@@ -1943,15 +2022,12 @@ fn load_compact_structure_tree(
                 .unwrap_or(depth as u64);
             let doc_order = out.len() + 1;
             let bid_opt = node.get("block_id").and_then(json_id_to_string);
-            let page_opt = node
-                .get("page")
-                .and_then(|v| v.as_i64())
-                .or_else(|| {
-                    page_span
-                        .as_array()
-                        .and_then(|arr| arr.first())
-                        .and_then(|v| v.as_i64())
-                });
+            let page_opt = node.get("page").and_then(|v| v.as_i64()).or_else(|| {
+                page_span
+                    .as_array()
+                    .and_then(|arr| arr.first())
+                    .and_then(|v| v.as_i64())
+            });
             let mut bbox_norm = node
                 .get("bbox_norm")
                 .and_then(|v| normalize_bbox_value(v, Some((1.0, 1.0))));
@@ -2426,7 +2502,8 @@ pub(crate) fn load_memory_card_native(
                     Some(Value::Array(arr)) => {
                         for entry in arr {
                             if let Some(slug) = entry.get("facet").and_then(|v| v.as_str()) {
-                                let content = entry.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                                let content =
+                                    entry.get("content").and_then(|v| v.as_str()).unwrap_or("");
                                 if !slug.is_empty() && !content.is_empty() {
                                     facet_map.insert(
                                         slug.to_string(),
@@ -2444,7 +2521,8 @@ pub(crate) fn load_memory_card_native(
                     }
                     Some(Value::Object(obj)) => {
                         for (slug, entry) in obj {
-                            let content = entry.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                            let content =
+                                entry.get("content").and_then(|v| v.as_str()).unwrap_or("");
                             if !content.is_empty() {
                                 facet_map.insert(
                                     slug.clone(),
@@ -2548,7 +2626,11 @@ pub(crate) fn load_memory_history_native(
                 if let Some(arr) = val.get("history").and_then(|v| v.as_array()) {
                     for e in arr {
                         let slug = e.get("facet").and_then(|v| v.as_str()).unwrap_or("").trim();
-                        let content = e.get("content").and_then(|v| v.as_str()).unwrap_or("").trim();
+                        let content = e
+                            .get("content")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim();
                         if slug.is_empty() || content.is_empty() {
                             continue;
                         }
@@ -2766,7 +2848,13 @@ fn count_blocks_pages(ocr_dir: &Path, meta_page_count: i64) -> (bool, i64) {
                     max_page = p;
                 }
             }
-            if !val.get("text").and_then(|v| v.as_str()).unwrap_or("").trim().is_empty() {
+            if !val
+                .get("text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .is_empty()
+            {
                 any_text = true;
             }
         }
@@ -2794,8 +2882,10 @@ pub fn build_paper_board_native(vault: &Path, key: &str) -> Result<Value, String
             || (!validity.published_ocr_hash.is_empty()
                 && !resolved.manifest_ocr_hash.is_empty()
                 && validity.published_ocr_hash != resolved.manifest_ocr_hash));
-    let retrieval_current =
-        validity.usable && resolved.body_units_count > 0 && !ocr_hash_mismatch && !resolved.lineage_stale;
+    let retrieval_current = validity.usable
+        && resolved.body_units_count > 0
+        && !ocr_hash_mismatch
+        && !resolved.lineage_stale;
 
     let (has_blocks_structured, blocks_max_page) = if validity.usable {
         count_blocks_pages(&resolved.ocr_dir, validity.page_count)
@@ -2862,7 +2952,8 @@ pub fn build_paper_board_native(vault: &Path, key: &str) -> Result<Value, String
     };
     // Match Base: a recorded PDF with no readable file and no usable OCR
     // is not an actionable repair. Preserve metadata that recorded the PDF.
-    let index_status = if resolved.has_pdf && resolved.pdf_path.is_none() && !has_blocks_structured {
+    let index_status = if resolved.has_pdf && resolved.pdf_path.is_none() && !has_blocks_structured
+    {
         "no_pdf"
     } else {
         derive_index_status(
@@ -2903,7 +2994,8 @@ pub fn build_paper_board_native(vault: &Path, key: &str) -> Result<Value, String
         Vec::new()
     };
 
-    let all_anns = load_annotations_native(resolved.ws_dir.as_deref(), conn_ref, &resolved.zotero_key);
+    let all_anns =
+        load_annotations_native(resolved.ws_dir.as_deref(), conn_ref, &resolved.zotero_key);
     let mut user_questions: Vec<Value> = Vec::new();
     let mut user_highlights: Vec<Value> = Vec::new();
     let mut agent_pointers: Vec<Value> = Vec::new();
@@ -2913,7 +3005,10 @@ pub fn build_paper_board_native(vault: &Path, key: &str) -> Result<Value, String
         let author = ann.get("author").and_then(|v| v.as_str()).unwrap_or("user");
         let aid = ann.get("ann_id").and_then(|v| v.as_str()).unwrap_or("");
         let page = ann.get("page").and_then(|v| v.as_i64()).unwrap_or(1);
-        let sec = ann.get("section_path").and_then(|v| v.as_str()).unwrap_or("");
+        let sec = ann
+            .get("section_path")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
         if author == "agent" {
             let lens = ann.get("lens").and_then(|v| v.as_str()).unwrap_or("");
             if !lens.is_empty() {
@@ -2934,7 +3029,10 @@ pub fn build_paper_board_native(vault: &Path, key: &str) -> Result<Value, String
                 "verification_status": vstat,
             }));
         } else {
-            let intent = ann.get("intent").and_then(|v| v.as_str()).unwrap_or("general");
+            let intent = ann
+                .get("intent")
+                .and_then(|v| v.as_str())
+                .unwrap_or("general");
             let item = json!({
                 "ann_id": aid,
                 "page": page,
@@ -3087,11 +3185,16 @@ pub fn pull_paper_artifacts_native(
     let resolved = resolve_paper_native(vault, key)?;
     let conn_opt = open_readonly_db(&resolved.db_path);
     let conn_ref = conn_opt.as_ref();
-    let id_set: BTreeSet<String> = ids.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+    let id_set: BTreeSet<String> = ids
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
 
     match kind {
         "memory" => {
-            let card = load_memory_card_native(resolved.ws_dir.as_deref(), conn_ref, &resolved.zotero_key);
+            let card =
+                load_memory_card_native(resolved.ws_dir.as_deref(), conn_ref, &resolved.zotero_key);
             let facets: Vec<Value> = card
                 .get("facets")
                 .and_then(|v| v.as_array())
@@ -3116,7 +3219,8 @@ pub fn pull_paper_artifacts_native(
             }))
         }
         "annotations" => {
-            let all = load_annotations_native(resolved.ws_dir.as_deref(), conn_ref, &resolved.zotero_key);
+            let all =
+                load_annotations_native(resolved.ws_dir.as_deref(), conn_ref, &resolved.zotero_key);
             let af = author_filter.map(str::trim).filter(|s| !s.is_empty());
             let lf = lens_filter.map(str::trim).filter(|s| !s.is_empty());
             let items: Vec<Value> = all
@@ -3193,7 +3297,8 @@ pub fn pull_paper_artifacts_native(
                     "items": [],
                 }));
             }
-            let tree = load_compact_structure_tree(&resolved.ocr_dir, conn_ref, &resolved.zotero_key);
+            let tree =
+                load_compact_structure_tree(&resolved.ocr_dir, conn_ref, &resolved.zotero_key);
             let nodes: Vec<Value> = tree
                 .as_ref()
                 .and_then(|t| t.get("nodes"))
@@ -3211,7 +3316,9 @@ pub fn pull_paper_artifacts_native(
                                 let spans = n
                                     .get("page_span")
                                     .and_then(|v| v.as_array())
-                                    .map(|a| a.iter().filter_map(|x| x.as_i64()).collect::<Vec<_>>())
+                                    .map(|a| {
+                                        a.iter().filter_map(|x| x.as_i64()).collect::<Vec<_>>()
+                                    })
                                     .unwrap_or_default();
                                 if !spans.is_empty() && !spans.contains(&pg) {
                                     let min_p = spans.iter().copied().min().unwrap_or(pg);
@@ -3313,13 +3420,19 @@ fn parse_page_spec_strict(spec: &str, page_count: i64) -> Result<Vec<i64>, Strin
             {
                 return Err(format!("Invalid --pages range: '{token}'"));
             }
-            let start: i64 = a_t.parse().map_err(|_| format!("Invalid --pages range: '{token}'"))?;
-            let end: i64 = b_t.parse().map_err(|_| format!("Invalid --pages range: '{token}'"))?;
+            let start: i64 = a_t
+                .parse()
+                .map_err(|_| format!("Invalid --pages range: '{token}'"))?;
+            let end: i64 = b_t
+                .parse()
+                .map_err(|_| format!("Invalid --pages range: '{token}'"))?;
             if start < 1 || end < start {
                 return Err(format!("Invalid --pages range: '{token}'"));
             }
             if start > page_count {
-                return Err(format!("Requested page {start} exceeds page_count={page_count}"));
+                return Err(format!(
+                    "Requested page {start} exceeds page_count={page_count}"
+                ));
             }
             let clamped_end = end.min(page_count);
             for p in start..=clamped_end {
@@ -3331,7 +3444,9 @@ fn parse_page_spec_strict(spec: &str, page_count: i64) -> Result<Vec<i64>, Strin
             if !token.bytes().all(|b| b.is_ascii_digit()) {
                 return Err(format!("Invalid --pages value: '{token}'"));
             }
-            let p: i64 = token.parse().map_err(|_| format!("Invalid --pages value: '{token}'"))?;
+            let p: i64 = token
+                .parse()
+                .map_err(|_| format!("Invalid --pages value: '{token}'"))?;
             if p < 1 || p > page_count {
                 return Err(format!("Requested page {p} out of range (1..{page_count})"));
             }
@@ -3351,7 +3466,10 @@ fn split_fulltext_pages(raw: &str) -> BTreeMap<i64, String> {
     let mut current: Option<i64> = None;
     for line in raw.lines() {
         let trimmed = line.trim();
-        if let Some(inner) = trimmed.strip_prefix("<!--").and_then(|s| s.strip_suffix("-->")) {
+        if let Some(inner) = trimmed
+            .strip_prefix("<!--")
+            .and_then(|s| s.strip_suffix("-->"))
+        {
             let parts: Vec<&str> = inner.split_whitespace().collect();
             if parts.len() == 2 && parts[0].eq_ignore_ascii_case("page") {
                 if let Ok(p) = parts[1].parse::<i64>() {
@@ -3797,7 +3915,9 @@ fn run_body_fts_query(
         next_idx += 1;
     }
     if let Some(dom) = domain.filter(|s| !s.is_empty()) {
-        sql.push_str(&format!(" AND LOWER(COALESCE(p.domain,'')) = LOWER(?{next_idx})"));
+        sql.push_str(&format!(
+            " AND LOWER(COALESCE(p.domain,'')) = LOWER(?{next_idx})"
+        ));
         params.push(SqlValue::from(dom.to_string()));
         next_idx += 1;
     }
@@ -3871,7 +3991,10 @@ fn run_body_like_query(
     let mut params: Vec<SqlValue> = Vec::new();
     let mut idx = 1;
     for tok in tokens.iter().take(6) {
-        let escaped = tok.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+        let escaped = tok
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
         sql.push_str(&format!(
             " AND (b.unit_text LIKE ?{idx} ESCAPE '\\' OR b.section_path LIKE ?{idx} ESCAPE '\\')"
         ));
@@ -3884,7 +4007,9 @@ fn run_body_like_query(
         idx += 1;
     }
     if let Some(dom) = domain.filter(|s| !s.is_empty()) {
-        sql.push_str(&format!(" AND LOWER(COALESCE(p.domain,'')) = LOWER(?{idx})"));
+        sql.push_str(&format!(
+            " AND LOWER(COALESCE(p.domain,'')) = LOWER(?{idx})"
+        ));
         params.push(SqlValue::from(dom.to_string()));
         idx += 1;
     }
@@ -4007,8 +4132,10 @@ fn is_paper_retrieval_usable(
     let paper_ocr_dir = ocr_root.join(paper_id);
     if paper_ocr_dir.is_dir() {
         let ws_dir = resolve_ws_dir(vault_root, &paper_root);
-        let pdf_path = resolve_pdf_path_for_paper(vault_root, &raw_pdf_path, ws_dir.as_deref(), paper_id);
-        let validity = inspect_ocr_asset_validity(&paper_ocr_dir, pdf_path.as_deref(), &ocr_status, true);
+        let pdf_path =
+            resolve_pdf_path_for_paper(vault_root, &raw_pdf_path, ws_dir.as_deref(), paper_id);
+        let validity =
+            inspect_ocr_asset_validity(&paper_ocr_dir, pdf_path.as_deref(), &ocr_status, true);
         if !validity.usable {
             return (false, validity.state);
         }
@@ -4170,7 +4297,11 @@ pub fn try_retrieve_bm25_native(
         .filter(|s| !s.is_empty())
         .map(|f| crate::org_ops::resolve_matching_folder_ids(&conn, f));
     let lim = limit.clamp(1, 50);
-    let fetch_lim = if resolved_pk.is_some() { lim } else { (lim * 4).max(40) };
+    let fetch_lim = if resolved_pk.is_some() {
+        lim
+    } else {
+        (lim * 4).max(40)
+    };
 
     let mut matches = run_body_fts_query(
         &conn,
@@ -4245,7 +4376,9 @@ pub fn try_retrieve_bm25_native(
 
 /// 5. Native CLI fast-path for `memory-card get <KEY> --json` and `memory-card history <KEY> [--facet F] --json`.
 pub fn try_handle_memory_card_cli(vault: &Path, argv: &[String]) -> Option<(i32, String, String)> {
-    if argv.first().map(|s| s.as_str()) != Some("memory-card") || !argv.iter().any(|a| a == "--json") {
+    if argv.first().map(|s| s.as_str()) != Some("memory-card")
+        || !argv.iter().any(|a| a == "--json")
+    {
         return None;
     }
     let verb = argv.get(1).map(|s| s.as_str())?;
@@ -4292,7 +4425,11 @@ pub fn try_handle_memory_card_cli(vault: &Path, argv: &[String]) -> Option<(i32,
     };
     let conn_opt = open_readonly_db(&resolved.db_path);
     let data = if verb == "get" {
-        load_memory_card_native(resolved.ws_dir.as_deref(), conn_opt.as_ref(), &resolved.zotero_key)
+        load_memory_card_native(
+            resolved.ws_dir.as_deref(),
+            conn_opt.as_ref(),
+            &resolved.zotero_key,
+        )
     } else {
         load_memory_history_native(
             resolved.ws_dir.as_deref(),
@@ -4422,7 +4559,8 @@ pub fn try_handle_read_cli(vault: &Path, argv: &[String]) -> Option<(i32, String
     let resolved = match resolve_paper_native(vault, &raw_key) {
         Ok(r) => r,
         Err(msg) => {
-            if raw_key.contains('\\') || raw_key == "." || raw_key == ".." || raw_key.contains("..") {
+            if raw_key.contains('\\') || raw_key == "." || raw_key == ".." || raw_key.contains("..")
+            {
                 let err = pf_err(
                     "read",
                     "VALIDATION_ERROR",
@@ -4523,11 +4661,8 @@ pub fn try_handle_read_cli(vault: &Path, argv: &[String]) -> Option<(i32, String
             Some((1, format!("{err}\n"), String::new()))
         }
         None => {
-            let has_local_pdf = resolved.has_pdf
-                || resolved
-                    .pdf_path
-                    .as_deref()
-                    .is_some_and(Path::is_file);
+            let has_local_pdf =
+                resolved.has_pdf || resolved.pdf_path.as_deref().is_some_and(Path::is_file);
             if !has_local_pdf {
                 let err = pf_err(
                     "read",
@@ -4611,7 +4746,12 @@ pub fn try_handle_paper_board_cli(vault: &Path, argv: &[String]) -> Option<(i32,
         }
         if a == "--ids" {
             if let Some(raw_ids) = argv.get(i + 1) {
-                ids.extend(raw_ids.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()));
+                ids.extend(
+                    raw_ids
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty()),
+                );
             }
             i += 2;
             continue;
@@ -4870,10 +5010,12 @@ mod tests {
             r#"{"ocr_status":"nopdf","page_count":0}"#,
         )
         .unwrap();
-        let probe = probe_ocr_asset_summary_readonly(&ocr_dir, None, &PreloadedStatCache::default());
+        let probe =
+            probe_ocr_asset_summary_readonly(&ocr_dir, None, &PreloadedStatCache::default());
         let mut sc = StatCacheSession::open();
         let mut budget = PdfVerifyBudget::new(false);
-        let (validity, deferred) = finalize_ocr_asset_summary_probe(probe, "pending", &mut sc, &mut budget);
+        let (validity, deferred) =
+            finalize_ocr_asset_summary_probe(probe, "pending", &mut sc, &mut budget);
         assert_eq!(validity.state, "not_applicable");
         assert!(!validity.usable);
         assert!(deferred.is_none());
@@ -5012,7 +5154,10 @@ mod tests {
         fs::write(&pdf1, b"%PDF-1.4\n%fresh\n").unwrap();
         fs::write(&pdf2, b"%PDF-1.4\n%broken\n").unwrap();
 
-        let db_path = tmp.join(".paperforge").join("indexes").join("paperforge.db");
+        let db_path = tmp
+            .join(".paperforge")
+            .join("indexes")
+            .join("paperforge.db");
         let conn = Connection::open(&db_path).unwrap();
         crate::index_ops::ensure_schema(&conn).unwrap();
         conn.execute(
@@ -5071,12 +5216,18 @@ mod tests {
         let pdf_file = tmp.join("Literature").join("PDFONLY").join("paper.pdf");
         fs::write(&pdf_file, b"%PDF-1.4\n%test\n").unwrap();
         fs::write(
-            tmp.join(".paperforge").join("ocr").join("OCR1").join("fulltext.md"),
+            tmp.join(".paperforge")
+                .join("ocr")
+                .join("OCR1")
+                .join("fulltext.md"),
             "# Ready Paper\n\nAnchor fallback line ok.\n",
         )
         .unwrap();
 
-        let db_path = tmp.join(".paperforge").join("indexes").join("paperforge.db");
+        let db_path = tmp
+            .join(".paperforge")
+            .join("indexes")
+            .join("paperforge.db");
         let conn = Connection::open(&db_path).unwrap();
         crate::index_ops::ensure_schema(&conn).unwrap();
         conn.execute(
@@ -5102,50 +5253,50 @@ mod tests {
         // 1. --anchors on legacy fulltext falls back cleanly to plain fulltext (never None)
         let (rc_a, out_a, _) = try_handle_read_cli(
             &tmp,
-            &["read".into(), "OCR1".into(), "--anchors".into(), "--json".into()],
+            &[
+                "read".into(),
+                "OCR1".into(),
+                "--anchors".into(),
+                "--json".into(),
+            ],
         )
         .expect("read --anchors must return Some");
         assert_eq!(rc_a, 0, "{out_a}");
         let val_a: Value = serde_json::from_str(&out_a).unwrap();
         assert_eq!(val_a["ok"], true);
-        assert!(val_a["data"]["content"].as_str().unwrap().contains("Anchor fallback line ok"));
+        assert!(val_a["data"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Anchor fallback line ok"));
 
         // 2. Path traversal key -> VALIDATION_ERROR
-        let (rc_v, out_v, _) = try_handle_read_cli(
-            &tmp,
-            &["read".into(), "../escape".into(), "--json".into()],
-        )
-        .expect("invalid key must return Some");
+        let (rc_v, out_v, _) =
+            try_handle_read_cli(&tmp, &["read".into(), "../escape".into(), "--json".into()])
+                .expect("invalid key must return Some");
         assert_eq!(rc_v, 1);
         let val_v: Value = serde_json::from_str(&out_v).unwrap();
         assert_eq!(val_v["error"]["code"], "VALIDATION_ERROR", "{val_v}");
 
         // 3. Unknown paper -> PAPER_NOT_FOUND
-        let (rc_m, out_m, _) = try_handle_read_cli(
-            &tmp,
-            &["read".into(), "UNKNOWN99".into(), "--json".into()],
-        )
-        .expect("missing paper must return Some");
+        let (rc_m, out_m, _) =
+            try_handle_read_cli(&tmp, &["read".into(), "UNKNOWN99".into(), "--json".into()])
+                .expect("missing paper must return Some");
         assert_eq!(rc_m, 1);
         let val_m: Value = serde_json::from_str(&out_m).unwrap();
         assert_eq!(val_m["error"]["code"], "PAPER_NOT_FOUND", "{val_m}");
 
         // 4. Paper without PDF -> NO_PDF
-        let (rc_n, out_n, _) = try_handle_read_cli(
-            &tmp,
-            &["read".into(), "NOPDF1".into(), "--json".into()],
-        )
-        .expect("no pdf must return Some");
+        let (rc_n, out_n, _) =
+            try_handle_read_cli(&tmp, &["read".into(), "NOPDF1".into(), "--json".into()])
+                .expect("no pdf must return Some");
         assert_eq!(rc_n, 1);
         let val_n: Value = serde_json::from_str(&out_n).unwrap();
         assert_eq!(val_n["error"]["code"], "NO_PDF", "{val_n}");
 
         // 5. Paper with PDF but pending OCR -> OCR_NOT_DONE
-        let (rc_o, out_o, _) = try_handle_read_cli(
-            &tmp,
-            &["read".into(), "PDFONLY".into(), "--json".into()],
-        )
-        .expect("pending ocr must return Some");
+        let (rc_o, out_o, _) =
+            try_handle_read_cli(&tmp, &["read".into(), "PDFONLY".into(), "--json".into()])
+                .expect("pending ocr must return Some");
         assert_eq!(rc_o, 1);
         let val_o: Value = serde_json::from_str(&out_o).unwrap();
         assert_eq!(val_o["error"]["code"], "OCR_NOT_DONE", "{val_o}");
@@ -5159,10 +5310,8 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "pf-board-fig-paths-{}-{nanos}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("pf-board-fig-paths-{}-{nanos}", std::process::id()));
         let vault = root.join("vault");
         let ocr_dir = vault.join(".paperforge").join("ocr").join("FIG001");
         let derived = ocr_dir.join("derived");
@@ -5308,12 +5457,12 @@ mod tests {
             r#"{"schema_version":2,"vault_config":{"system_dir":".paperforge"}}"#,
         )
         .unwrap();
-        fs::write(ocr_done_dir.join("fulltext.md"), "# Intro\nHello from OCR.\n").unwrap();
         fs::write(
-            vault.join("sample.pdf"),
-            b"%PDF-1.4\n%%EOF\n",
+            ocr_done_dir.join("fulltext.md"),
+            "# Intro\nHello from OCR.\n",
         )
         .unwrap();
+        fs::write(vault.join("sample.pdf"), b"%PDF-1.4\n%%EOF\n").unwrap();
 
         let db_path = idx_dir.join("paperforge.db");
         let conn = Connection::open(&db_path).unwrap();
@@ -5361,7 +5510,10 @@ mod tests {
         assert_eq!(parsed["ok"], true);
         assert_eq!(parsed["data"]["paper_key"], "OCRKEY01");
         assert_eq!(parsed["data"]["requested_source"], "pdf");
-        assert!(parsed["data"]["content"].as_str().unwrap().contains("Hello from OCR."));
+        assert!(parsed["data"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Hello from OCR."));
 
         // 2. Read by citation_key -> must succeed!
         let argv_ck = vec!["read".into(), "--json".into(), "smith2024deep".into()];

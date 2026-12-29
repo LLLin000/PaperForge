@@ -646,11 +646,11 @@ pub fn resolve_vault_embed_runtime_config(vault: &Path) -> VaultEmbedRuntimeConf
         .filter(|s| !s.is_empty())
         .unwrap_or("default");
 
-    let explicit_local = ptype == "onnx_local"
-        || local_enabled
-        || api_base
-            .as_deref()
-            .is_some_and(|b| b.to_ascii_lowercase().starts_with("local://"));
+    let is_local_url = api_base
+        .as_deref()
+        .is_some_and(|b| b.to_ascii_lowercase().starts_with("local://"));
+    let explicit_local =
+        ptype == "onnx_local" || is_local_url || (ptype.is_empty() && local_enabled);
     if explicit_local {
         return VaultEmbedRuntimeConfig::default();
     }
@@ -663,7 +663,11 @@ pub fn resolve_vault_embed_runtime_config(vault: &Path) -> VaultEmbedRuntimeConf
                 .filter(|s| !s.is_empty())
         });
     let is_keyless_local_http = api_base.as_deref().is_some_and(is_loopback_http_url);
-    let wants_cloud = ptype == "openai_sdk" && (api_base.is_some() || api_key.is_some());
+    let is_cloud_ptype = matches!(
+        ptype.as_str(),
+        "openai_sdk" | "openai" | "siliconflow" | "custom" | "ollama"
+    );
+    let wants_cloud = is_cloud_ptype && (api_base.is_some() || api_key.is_some());
     if !wants_cloud {
         return VaultEmbedRuntimeConfig::default();
     }

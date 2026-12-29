@@ -1612,57 +1612,88 @@ impl NativeControlDaemon {
                 };
                 sup.emit_push("task.updated", Some(&vkey_owned), running_snap);
 
+                let mut ready_bundle =
+                    crate::ocr_artifact::resolve_trans_ready_bundle_dir(&target_ocr_dir);
+                if ready_bundle.is_none()
+                    && target_ocr_dir
+                        .join("raw")
+                        .join("raw_document.json")
+                        .is_file()
+                {
+                    if let Some(ocr_rs_bin) = crate::sdk_bridge::resolve_standalone_ocr_rs_bin() {
+                        let mut rb = Command::new(&ocr_rs_bin);
+                        rb.arg("rebuild")
+                            .arg(&target_ocr_dir)
+                            .arg("--json")
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null());
+                        crate::tool_bridges::inject_ocr_companion_env(&mut rb, &ocr_rs_bin);
+                        configure_worker_command(&mut rb);
+                        if rb.status().map(|s| s.success()).unwrap_or(false) {
+                            ready_bundle = crate::ocr_artifact::resolve_trans_ready_bundle_dir(
+                                &target_ocr_dir,
+                            );
+                        }
+                    }
+                }
+                let effective_bundle = ready_bundle
+                    .or_else(|| crate::ocr_artifact::resolve_trans_bundle_dir(&target_ocr_dir));
+
                 let mut cmd = Command::new(&params.bin_path);
                 cmd.arg("translate").arg(&params.source_pdf);
-                if let Some(bundle_dir) =
-                    crate::ocr_artifact::resolve_trans_bundle_dir(&target_ocr_dir)
-                {
+                if let Some(ref bundle_dir) = effective_bundle {
                     cmd.arg("-b").arg(bundle_dir);
-                } else {
-                    let raw_ocr_provider = resolve_ocr_provider(&params.vault);
-                    let ocr_provider = {
-                        let p = raw_ocr_provider.trim().to_ascii_lowercase();
-                        if p.is_empty() {
-                            "paddleocr".to_string()
-                        } else {
-                            p
-                        }
-                    };
+                }
+                let raw_ocr_provider = resolve_ocr_provider(&params.vault);
+                let ocr_provider = {
+                    let p = raw_ocr_provider.trim().to_ascii_lowercase();
+                    if p.is_empty() {
+                        "paddleocr".to_string()
+                    } else {
+                        p
+                    }
+                };
+                cmd.env("PAPERFORGE_OCR_PROVIDER", &ocr_provider);
+                if effective_bundle.is_none() {
                     cmd.arg("--ocr-provider").arg(&ocr_provider);
-                    if ocr_provider != "native_pdf" {
-                        if let Some(ref k) = NativeControlDaemon::resolve_ocr_api_key(&ocr_provider)
-                        {
-                            cmd.env("PAPERFORGE_OCR_API_KEY", k);
-                            if ocr_provider == "mineru" {
-                                cmd.env("MINERU_API_KEY", k);
-                                cmd.env("MINERU_TOKEN", k);
-                            } else {
-                                cmd.env("PADDLEOCR_ACCESS_TOKEN", k);
-                                cmd.env("PADDLEOCR_API_TOKEN", k);
-                                cmd.env("PADDLEOCR_API_KEY", k);
-                            }
+                }
+                if let Some(ocr_rs_bin) = crate::sdk_bridge::resolve_standalone_ocr_rs_bin() {
+                    cmd.env("PAPERFORGE_OCR_BIN", &ocr_rs_bin);
+                    crate::tool_bridges::inject_ocr_companion_env(&mut cmd, &ocr_rs_bin);
+                }
+                if ocr_provider != "native_pdf" {
+                    if let Some(ref k) = NativeControlDaemon::resolve_ocr_api_key(&ocr_provider) {
+                        cmd.env("PAPERFORGE_OCR_API_KEY", k);
+                        if ocr_provider == "mineru" {
+                            cmd.env("MINERU_API_KEY", k);
+                            cmd.env("MINERU_TOKEN", k);
+                        } else {
+                            cmd.env("PADDLEOCR_ACCESS_TOKEN", k);
+                            cmd.env("PADDLEOCR_API_TOKEN", k);
+                            cmd.env("PADDLEOCR_API_KEY", k);
                         }
-                        if let Ok(cfg) = crate::config_ops::load_canonical_config(&params.vault) {
-                            let cfg_str_opt = |k: &str| -> Option<String> {
-                                cfg.doc
-                                    .get(k)
-                                    .and_then(Value::as_str)
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                    .map(String::from)
-                            };
-                            if ocr_provider == "mineru" {
-                                if let Some(u) = cfg_str_opt("mineru_api_url") {
-                                    cmd.env("MINERU_API_URL", u);
-                                }
-                                cmd.env("MINERU_OCR_MODE", resolve_mineru_ocr_mode(&params.vault));
-                            } else {
-                                if let Some(u) = cfg_str_opt("paddleocr_job_url") {
-                                    cmd.env("PADDLEOCR_JOB_URL", u);
-                                }
-                                if let Some(m) = cfg_str_opt("paddleocr_model") {
-                                    cmd.env("PADDLEOCR_MODEL", m);
-                                }
+                    }
+                    if let Ok(cfg) = crate::config_ops::load_canonical_config(&params.vault) {
+                        let cfg_str_opt = |k: &str| -> Option<String> {
+                            cfg.doc
+                                .get(k)
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(String::from)
+                        };
+                        if ocr_provider == "mineru" {
+                            if let Some(u) = cfg_str_opt("mineru_api_url") {
+                                cmd.env("MINERU_API_URL", u);
+                            }
+                            cmd.env("MINERU_OCR_MODE", resolve_mineru_ocr_mode(&params.vault));
+                        } else {
+                            if let Some(u) = cfg_str_opt("paddleocr_job_url") {
+                                cmd.env("PADDLEOCR_JOB_URL", u);
+                            }
+                            if let Some(m) = cfg_str_opt("paddleocr_model") {
+                                cmd.env("PADDLEOCR_MODEL", m);
                             }
                         }
                     }
@@ -4129,7 +4160,7 @@ impl NativeControlDaemon {
         } else {
             0
         };
-        let auto_embed_max: i64 = if spec.is_fast { 500 } else { 20 };
+        let auto_embed_max: i64 = if spec.is_fast { 5000 } else { 500 };
         let needs_manual_rebuild = is_local_active
             && files_ready
             && active_job_kind != "embed"
@@ -4261,7 +4292,9 @@ impl NativeControlDaemon {
             .doc
             .get("vector_db_provider_type")
             .and_then(|v| v.as_str())
-            .unwrap_or("openai_sdk");
+            .unwrap_or("openai_sdk")
+            .trim()
+            .to_ascii_lowercase();
         let cloud_cfg = crate::embed_bridge::resolve_vault_embed_runtime_config(vault);
         let cloud_ready = cloud_cfg.is_cloud_openai
             && (cloud_cfg.api_key.is_some() || cloud_cfg.is_keyless_local_http);
@@ -4270,7 +4303,11 @@ impl NativeControlDaemon {
             return;
         }
         if !cloud_ready && self.is_auto_embed_paused(vault) {
-            return;
+            if self.auto_embed_pause_reason(vault) == "interrupted" {
+                let _ = self.set_auto_embed_paused(vault, false, "");
+            } else {
+                return;
+            }
         }
         if self.has_exclusive_barrier(vault).is_some() {
             return;
@@ -4412,9 +4449,9 @@ impl NativeControlDaemon {
         }
         let pending_papers = missing_ocr_papers + stale_papers;
         let auto_embed_max: i64 = if cloud_ready || spec.is_fast {
-            2000
+            5000
         } else {
-            20
+            500
         };
         let needs_incremental_embed =
             !is_model_switch && pending_papers > 0 && pending_papers <= auto_embed_max;

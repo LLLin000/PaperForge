@@ -140,12 +140,21 @@ export interface UnifiedPaperMenuOptions {
   title?: string;
   notePath?: string | null;
   hasPdf?: boolean;
+  indexStatus?:
+    | "no_pdf"
+    | "pdf_only"
+    | "indexing"
+    | "needs_repair"
+    | "indexed_text_only"
+    | "indexed";
   needsDiagnostic?: boolean;
   onOpenNote?: () => void;
   onOpenPdf?: () => void;
   onOpenSplit?: () => void;
   onRunOcr?: () => void;
+  onEmbedPaper?: () => void;
   onFetchPdf?: () => void;
+  onAssignProject?: () => void;
   onOpenDiagnostic?: () => void;
 }
 
@@ -178,8 +187,7 @@ export function bindObsidianHoverPreview(
 }
 
 /**
- * Open a consistent Obsidian-native context menu for any paper entry across
- * Base rows, Companion reading header, and Search results.
+ * Open a consistent Obsidian-native context menu tailored to the paper's live state.
  */
 export function openUnifiedPaperContextMenu(
   event: MouseEvent,
@@ -202,65 +210,90 @@ export function openUnifiedPaperContextMenu(
   event.preventDefault();
   event.stopPropagation();
 
+  const isZh = t("nav_close") === "关闭";
+  const st = opts.indexStatus;
+  const isNoPdf = st === "no_pdf" || !opts.hasPdf;
+  const isRepair = st === "needs_repair" || Boolean(opts.needsDiagnostic);
+  const isOcrOnly = st === "indexed_text_only";
+  const isIndexed = st === "indexed";
+  const isIndexing = st === "indexing";
+
   const menu = new MenuCtor();
+  const add = (title: string, icon: string, cb: () => void): void => {
+    menu.addItem((item) => {
+      item.setTitle(title);
+      item.setIcon?.(icon);
+      item.onClick(cb);
+    });
+  };
+
+  // Primary state-specific actions first
+  if (isNoPdf && opts.onFetchPdf) {
+    add(isZh ? "抓取原文 PDF" : "Fetch PDF", "download", () =>
+      opts.onFetchPdf?.()
+    );
+  }
+  if (isRepair && opts.onOpenDiagnostic) {
+    add(isZh ? "诊断与修复 OCR" : "Diagnose & Repair OCR", "stethoscope", () =>
+      opts.onOpenDiagnostic?.()
+    );
+  }
+  if (!isNoPdf && opts.onOpenPdf) {
+    add(t("ctx_open_pdf"), "book-open", () => opts.onOpenPdf?.());
+  }
+  if (!isNoPdf && opts.notePath && opts.onOpenSplit) {
+    add(t("pdf_open_note_split"), "columns-2", () => opts.onOpenSplit?.());
+  }
   if (opts.onOpenNote && opts.notePath) {
-    menu.addItem((item) => {
-      item.setTitle(t("ctx_open_note"));
-      item.setIcon?.("file-text");
-      item.onClick(() => opts.onOpenNote?.());
-    });
+    add(t("ctx_open_note"), "file-text", () => opts.onOpenNote?.());
   }
-  if (opts.hasPdf && opts.onOpenPdf) {
-    menu.addItem((item) => {
-      item.setTitle(t("ctx_open_pdf"));
-      item.setIcon?.("book-open");
-      item.onClick(() => opts.onOpenPdf?.());
-    });
+
+  // State-specific pipeline actions
+  let sepAdded = false;
+  const ensureSep = (): void => {
+    if (!sepAdded) {
+      menu.addSeparator?.();
+      sepAdded = true;
+    }
+  };
+  if (isOcrOnly && opts.onEmbedPaper) {
+    ensureSep();
+    add(isZh ? "补全语义向量" : "Build Vectors", "sparkles", () =>
+      opts.onEmbedPaper?.()
+    );
   }
-  if (opts.hasPdf && opts.notePath && opts.onOpenSplit) {
-    menu.addItem((item) => {
-      item.setTitle(t("pdf_open_note_split"));
-      item.setIcon?.("columns-2");
-      item.onClick(() => opts.onOpenSplit?.());
-    });
+  if (!isNoPdf && !isIndexing && opts.onRunOcr) {
+    ensureSep();
+    const ocrLbl =
+      isRepair || isOcrOnly || isIndexed
+        ? isZh
+          ? "重新解析 OCR"
+          : "Re-run OCR"
+        : t("base_run_selected_ocr");
+    add(
+      ocrLbl,
+      isRepair || isOcrOnly || isIndexed ? "refresh-cw" : "play",
+      () => opts.onRunOcr?.()
+    );
   }
-  if (!opts.hasPdf && opts.onFetchPdf) {
-    const isZh = t("nav_close") === "关闭";
-    menu.addItem((item) => {
-      item.setTitle(isZh ? "抓取原文 PDF" : "Fetch PDF");
-      item.setIcon?.("download");
-      item.onClick(() => opts.onFetchPdf?.());
-    });
+  if (!isRepair && (isOcrOnly || isIndexed) && opts.onOpenDiagnostic) {
+    ensureSep();
+    add(t("ctx_open_diag"), "stethoscope", () => opts.onOpenDiagnostic?.());
+  }
+  if (opts.onAssignProject) {
+    ensureSep();
+    add(isZh ? "归入项目文件夹…" : "Assign to Project…", "folder-plus", () =>
+      opts.onAssignProject?.()
+    );
   }
   if (opts.key) {
     menu.addSeparator?.();
-    menu.addItem((item) => {
-      item.setTitle(t("ctx_copy_key").replace("{key}", opts.key));
-      item.setIcon?.("copy");
-      item.onClick(() => {
-        if (
-          typeof navigator !== "undefined" &&
-          navigator.clipboard?.writeText
-        ) {
-          void navigator.clipboard.writeText(opts.key).then(() => {
-            new Notice(t("ctx_copied_key").replace("{key}", opts.key));
-          });
-        }
-      });
-    });
-  }
-  if (opts.hasPdf && opts.onRunOcr) {
-    menu.addItem((item) => {
-      item.setTitle(t("base_run_selected_ocr"));
-      item.setIcon?.("play");
-      item.onClick(() => opts.onRunOcr?.());
-    });
-  }
-  if (opts.needsDiagnostic && opts.onOpenDiagnostic) {
-    menu.addItem((item) => {
-      item.setTitle(t("ctx_open_diag"));
-      item.setIcon?.("stethoscope");
-      item.onClick(() => opts.onOpenDiagnostic?.());
+    add(t("ctx_copy_key").replace("{key}", opts.key), "copy", () => {
+      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+        void navigator.clipboard.writeText(opts.key).then(() => {
+          new Notice(t("ctx_copied_key").replace("{key}", opts.key));
+        });
+      }
     });
   }
   menu.showAtMouseEvent(event);

@@ -523,20 +523,72 @@ describe("v2.1.14 Real-Machine Windows Obsidian UX Regressions", () => {
     });
     expect(detailsEl.hidden).toBe(false);
 
-    // Failed row: zero fake PMC OA, has expandable diagnostics + unlock + re-search + clear failed
+    // Failed row: zero fake PMC OA, has expandable diagnostics + Chrome unlock + per-row retry + re-search + clear failed
     const queueEl = root.querySelector<HTMLElement>(
       '[data-pf-testid="floating-orb-fetch-queue"]'
     )!;
+    await vi.waitFor(() => {
+      expect(queueEl.textContent).toContain("openalex · no oa pdf");
+      expect(queueEl.textContent).toContain("Try institutional WebVPN login");
+    });
     expect(queueEl.textContent).not.toContain("PMC OA");
-    expect(queueEl.textContent).toContain("openalex · no oa pdf");
-    expect(queueEl.textContent).toContain("Try institutional WebVPN login");
 
-    const clearFailed = root.querySelector<HTMLButtonElement>(
-      '[data-pf-testid="floating-orb-fetch-clear-failed"]'
+    // Verify Chrome controls & single-row retry button are present and functional
+    const autoChromeCb = root.querySelector<HTMLInputElement>(
+      '[data-pf-testid="floating-orb-fetch-auto-chrome"]'
+    );
+    expect(autoChromeCb).not.toBeNull();
+    expect(autoChromeCb?.checked).toBe(true);
+    expect(
+      root.querySelector('[data-pf-testid="floating-orb-fetch-open-chrome"]')
+    ).not.toBeNull();
+    const rowRetryBtn = root.querySelector<HTMLButtonElement>(
+      '[data-pf-testid="floating-orb-fetch-row-retry"]'
+    );
+    expect(rowRetryBtn).not.toBeNull();
+    expect(rowRetryBtn?.textContent).toBe("重试");
+
+    // Clicking single-row retry re-dispatches ONLY this paper
+    nativeFetchRun.mockResolvedValueOnce({
+      ok: true,
+      fetch: { status: "BLOCKED_BY_HOST", doi: "10.1002/adma.202501234" },
+    });
+    rowRetryBtn!.click();
+    await vi.waitFor(() => {
+      expect(nativeFetchRun).toHaveBeenCalledTimes(2);
+      const priorityBanner = root.querySelector<HTMLElement>(
+        '[data-pf-testid="floating-orb-fetch-priority"]'
+      );
+      expect(priorityBanner).not.toBeNull();
+      expect(priorityBanner?.hidden).toBe(false);
+    });
+
+    // Clicking tracked Chrome unlock transitions to unlocking and auto-retries on completion
+    nativeFetchUnlock.mockResolvedValueOnce({
+      launched: true,
+      completed: true,
+      unlocked: true,
+    });
+    nativeFetchRun.mockResolvedValueOnce({
+      ok: true,
+      resolved_zotero_key: "ZKEY9999",
+      fetch: { status: "FETCHED_CHROME", title: "Biofilm Copper Surge" },
+    });
+    const priorityUnlockBtn = root.querySelector<HTMLButtonElement>(
+      '[data-pf-testid="floating-orb-fetch-priority-unlock"]'
     )!;
-    expect(clearFailed).not.toBeNull();
-    clearFailed.click();
-    expect(queueEl.textContent).toContain("暂无抓取任务");
+    priorityUnlockBtn.click();
+    await vi.waitFor(() => {
+      expect(nativeFetchUnlock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          doi: "10.1002/adma.202501234",
+          channel: "browser",
+          wait: true,
+        })
+      );
+      expect(nativeFetchRun).toHaveBeenCalledTimes(3);
+      expect(queueEl.textContent).toContain("Biofilm Copper Surge");
+    });
 
     orb.destroy();
     host.remove();

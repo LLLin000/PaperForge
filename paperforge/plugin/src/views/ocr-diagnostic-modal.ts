@@ -56,6 +56,8 @@ function isZhDiag(): boolean {
 
 const OCR_STATUS_LABELS: Record<string, [string, string]> = {
   done: ["解析完成", "Parsed"],
+  done_degraded: ["降级解析", "Degraded OCR"],
+  done_incomplete: ["部分解析", "Partial OCR"],
   completed: ["解析完成", "Parsed"],
   ready: ["解析完成", "Parsed"],
   running: ["解析中", "Parsing"],
@@ -302,6 +304,14 @@ export class OcrPaperDiagnosticModal extends Modal {
       });
     }
 
+    const errReason = String(row.error_summary ?? "").trim();
+    if (errReason) {
+      card.createDiv({
+        cls: "pf-ocr-diag-error",
+        text: errReason,
+      });
+    }
+
     const action = resolveOcrDiagnosticAction(row);
     if (action === "healthy") {
       card.createDiv({
@@ -347,7 +357,7 @@ export class OcrPaperDiagnosticModal extends Modal {
       });
     }
 
-    if (primary !== "healthy") {
+    if (row?.can_redo !== false) {
       const rerunBtn = actions.createEl("button", {
         cls: primary === "rerun_ocr" ? "mod-cta" : "",
         text: t("ocr_diag_rerun"),

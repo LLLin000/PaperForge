@@ -5649,12 +5649,21 @@ export class PaperForgeBasesView extends RuntimeBasesView {
   }
 
   private _openRowContextMenu(event: MouseEvent, row: BasePaperRowDto): void {
+    const derived = this._deriveIndexStatus(row) as
+      | "no_pdf"
+      | "indexed"
+      | "indexed_text_only"
+      | "indexing"
+      | "pdf_only"
+      | "needs_repair";
     openUnifiedPaperContextMenu(event, {
       key: row.zotero_key,
       title: row.title,
       notePath: row.main_note_path,
       hasPdf: row.has_pdf,
+      indexStatus: derived,
       needsDiagnostic:
+        derived === "needs_repair" ||
         row.needs_diagnostic ||
         row.ocr_status === "failed" ||
         row.ocr_status === "done_incomplete",
@@ -5673,6 +5682,22 @@ export class PaperForgeBasesView extends RuntimeBasesView {
           kind: "papers",
           keys: [row.zotero_key],
         }),
+      onEmbedPaper: () => {
+        if (this.plugin.requestIndexRun) {
+          void this.plugin.requestIndexRun({
+            kind: "papers",
+            keys: [row.zotero_key],
+          });
+          return;
+        }
+        void this.plugin.getClient().daemonTriggerAutoEmbed?.();
+      },
+      onAssignProject: () => {
+        this._selectedKeys.clear();
+        this._selectedKeys.add(row.zotero_key);
+        this._syncSelectionUi();
+        this._toggleDockPopover("move");
+      },
       onFetchPdf: () => {
         const appRef = this.app ?? this.plugin.app;
         let query = "";

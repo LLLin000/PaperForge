@@ -201,7 +201,13 @@ export interface OrbFetchQueueItem {
   query: string;
   title: string;
   source: string;
-  stage: "searching" | "downloading" | "done" | "needs_login" | "failed";
+  stage:
+    | "searching"
+    | "downloading"
+    | "unlocking"
+    | "done"
+    | "needs_login"
+    | "failed";
   progress?: number;
   statusText?: string;
   zoteroCollection?: string;
@@ -211,6 +217,7 @@ export interface OrbFetchQueueItem {
   diagnostics?: string[];
   manualUrl?: string;
   localPdfPath?: string;
+  resolvedKey?: string;
 }
 
 export interface FloatingOrbState {
@@ -873,9 +880,13 @@ export class PaperForgeFloatingOrb {
   private _fetchDetailsEl: HTMLElement | null = null;
   private _fetchProjectSelectEl: HTMLSelectElement | null = null;
   private _fetchBatchBarEl: HTMLElement | null = null;
+  private _fetchPriorityEl: HTMLElement | null = null;
   private _fetchQueueEl: HTMLElement | null = null;
   private _fetchChromeMetaEl: HTMLElement | null = null;
   private _fetchDetailsOpen = false;
+  private _fetchAutoOpenChrome =
+    typeof localStorage === "undefined" ||
+    localStorage.getItem("pf-fetch-auto-chrome") !== "0";
   private _fetchCandidates: OrbFetchCandidateHit[] = [];
   private _fetchSearchQuery = "";
   private _fetchSearchLoading = false;
@@ -1247,7 +1258,7 @@ export class PaperForgeFloatingOrb {
 
   private _effectiveHasAttention(): boolean {
     const queueNeedsLogin = this._fetchQueue.some(
-      (q) => q.stage === "needs_login"
+      (q) => q.stage === "needs_login" || q.stage === "unlocking"
     );
     return Boolean(
       queueNeedsLogin ||
@@ -1811,6 +1822,7 @@ export class PaperForgeFloatingOrb {
     this._fetchDetailsEl = null;
     this._fetchProjectSelectEl = null;
     this._fetchBatchBarEl = null;
+    this._fetchPriorityEl = null;
     this._fetchQueueEl = null;
     this._fetchChromeMetaEl = null;
     this._citeInputEl = null;
@@ -2554,6 +2566,63 @@ export class PaperForgeFloatingOrb {
       "floating-orb-chrome-status"
     );
 
+    const ctrlRow = this._el(details, "div", "pf-orb-fetch-controls");
+    const autoLabel = this._el(ctrlRow, "label", "pf-orb-fetch-toggle");
+    const autoCb = this._el(
+      autoLabel,
+      "input",
+      "",
+      undefined,
+      "floating-orb-fetch-auto-chrome"
+    );
+    autoCb.type = "checkbox";
+    autoCb.checked = this._fetchAutoOpenChrome;
+    autoCb.addEventListener("change", () => {
+      this._fetchAutoOpenChrome = autoCb.checked;
+      try {
+        localStorage.setItem(
+          "pf-fetch-auto-chrome",
+          autoCb.checked ? "1" : "0"
+        );
+      } catch {
+        // ignore storage restrictions
+      }
+    });
+    this._el(
+      autoLabel,
+      "span",
+      "",
+      zh ? "遇拦截自动弹 Chrome" : "Auto-open Chrome on block"
+    );
+
+    const ctrlBtns = this._el(ctrlRow, "div", "pf-orb-fetch-ctrl-btns");
+    const openChromeBtn = this._el(
+      ctrlBtns,
+      "button",
+      "pf-orb-fetch-chrome-btn",
+      zh ? "打开 Chrome" : "Open Chrome",
+      "floating-orb-fetch-open-chrome"
+    );
+    openChromeBtn.type = "button";
+    openChromeBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      void this._handleOpenFetchChrome();
+    });
+
+    const refreshBtn = this._el(
+      ctrlBtns,
+      "button",
+      "pf-orb-inline-link",
+      zh ? "刷新" : "Refresh",
+      "floating-orb-fetch-refresh-status"
+    );
+    refreshBtn.type = "button";
+    refreshBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      this._fetchMetaLoadedAt = 0;
+      void this._loadFetchMetadata(true);
+    });
+
     const inboxName = this._resolveInboxCollectionName();
     this._el(
       details,
@@ -2564,6 +2633,15 @@ export class PaperForgeFloatingOrb {
         : `Zotero "${inboxName}" · decoupled from projects`,
       "floating-orb-fetch-hint"
     );
+
+    this._fetchPriorityEl = this._el(
+      details,
+      "div",
+      "pf-orb-fetch-priority",
+      undefined,
+      "floating-orb-fetch-priority"
+    );
+    this._fetchPriorityEl.hidden = true;
 
     this._fetchBatchBarEl = this._el(
       details,
@@ -2986,8 +3064,275 @@ export class PaperForgeFloatingOrb {
     }
   }
 
+  private _renderFetchPriorityBanner(): void {
+    const el = this._fetchPriorityEl;
+    if (!el) return;
+    const zh = this._isZh();
+    el.textContent = "";
+
+    const unlockingItem = this._fetchQueue.find(
+      (it) => it.stage === "unlocking"
+    );
+    const blockedItems = this._fetchQueue.filter(
+      (it) => it.stage === "needs_login"
+    );
+
+    if (!unlockingItem && blockedItems.length === 0) {
+      el.hidden = true;
+      return;
+    }
+
+    el.hidden = false;
+    const body = this._el(el, "div", "pf-orb-fetch-priority-body");
+    this._el(body, "span", "pf-orb-row-dot").setAttribute(
+      "data-tone",
+      unlockingItem ? "active" : "warning"
+    );
+    if (unlockingItem) {
+      this._el(
+        body,
+        "span",
+        "",
+        zh
+          ? "Chrome 已打开 · 请完成验证或机构登录，完成后自动续抓"
+          : "Chrome open · Complete check or sign-in to auto-resume"
+      );
+      return;
+    }
+
+    const first = blockedItems[0];
+    this._el(
+      body,
+      "span",
+      "",
+      zh
+        ? `待人工解锁 (${blockedItems.length}) · 在 Chrome 完成验证或登录后自动续抓`
+        : `${blockedItems.length} need Chrome · Verify or sign in to auto-resume`
+    );
+    const cta = this._el(
+      el,
+      "button",
+      "pf-orb-fetch-priority-cta",
+      zh ? "在 Chrome 打开" : "Open in Chrome",
+      "floating-orb-fetch-priority-unlock"
+    );
+    cta.type = "button";
+    cta.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      void this._unlockAndRetryFetchItem(first);
+    });
+  }
+
+  private async _handleOpenFetchChrome(): Promise<void> {
+    const client = this._opts.getClient?.() as
+      | (PaperForgeClient & {
+          nativeFetchLogin?: (
+            kind?: "webvpn" | "publisher"
+          ) => Promise<{ launched?: boolean; error?: string } | null>;
+        })
+      | null
+      | undefined;
+    const blocked = this._fetchQueue.find((it) => it.stage === "needs_login");
+    if (blocked) {
+      await this._unlockAndRetryFetchItem(blocked);
+      return;
+    }
+    if (
+      (this._webvpnExpired || this._webvpnNeedsLogin) &&
+      typeof client?.nativeFetchLogin === "function"
+    ) {
+      this._webvpnLoginError = null;
+      this._startWebvpnLoginWatch();
+      const res = await client.nativeFetchLogin("webvpn").catch(() => null);
+      if (!res?.launched && !this._destroyed) {
+        this._webvpnLoginWaiting = false;
+        this._stopWebvpnLoginWatch();
+        this._webvpnLoginError =
+          res?.error ||
+          (this._isZh()
+            ? "无法启动 WebVPN 登录窗口"
+            : "Failed to launch WebVPN sign-in");
+        this._syncFetchMetaDom();
+      }
+      return;
+    }
+    if (typeof client?.nativeFetchUnlock === "function") {
+      const res = await client
+        .nativeFetchUnlock({ channel: "browser", wait: false })
+        .catch(() => null);
+      if (res?.launched) return;
+    }
+    this._opts.onOpenChrome?.();
+  }
+
+  private async _unlockAndRetryFetchItem(
+    item: OrbFetchQueueItem
+  ): Promise<void> {
+    const zh = this._isZh();
+    const client = this._opts.getClient?.();
+    const inferredDoi =
+      item.doi ||
+      (isDirectFetchIdentifier(item.query) && /^10\.\d{4,9}\//.test(item.query)
+        ? item.query
+        : undefined);
+
+    if (typeof client?.nativeFetchUnlock !== "function") {
+      this._opts.onOpenChrome?.(item.manualUrl);
+      return;
+    }
+
+    item.stage = "unlocking";
+    item.statusText = zh
+      ? "等待 Chrome 验证/登录，完成后自动续抓…"
+      : "Waiting in Chrome · Will auto-retry…";
+    this._renderFetchQueueRows();
+    this.update();
+
+    const res = await client
+      .nativeFetchUnlock({
+        url: item.manualUrl,
+        doi: inferredDoi,
+        channel: "browser",
+        wait: true,
+        timeoutSecs: 180,
+      })
+      .catch(
+        (
+          e
+        ): {
+          launched: boolean;
+          completed?: boolean;
+          unlocked?: boolean;
+          error?: string;
+        } => ({
+          launched: false,
+          error: e instanceof Error ? e.message : String(e || ""),
+        })
+      );
+    if (this._destroyed) return;
+
+    if (res?.unlocked || res?.completed) {
+      this._fetchMetaLoadedAt = 0;
+      void this._loadFetchMetadata(true);
+      await this._retrySingleFetchItem(item);
+      return;
+    }
+
+    item.stage = "needs_login";
+    if (res?.launched) {
+      item.statusText = zh
+        ? "已在 Chrome 打开 · 完成后点击重试"
+        : "Opened in Chrome · Click Retry when done";
+    } else {
+      item.statusText =
+        (res?.error || "").trim() ||
+        (zh ? "无法启动 Chrome · 请重试" : "Failed to launch Chrome");
+      if (this._opts.onOpenChrome) {
+        this._opts.onOpenChrome(item.manualUrl);
+      }
+    }
+    this._renderFetchQueueRows();
+    this.update();
+  }
+
+  private async _executeSingleFetchItem(
+    item: OrbFetchQueueItem,
+    inboxCollection: string,
+    targetProjectId: string | null
+  ): Promise<{ key: string; res: NativeFetchRunDto | null }> {
+    const zh = this._isZh();
+    const client = this._opts.getClient?.();
+
+    item.stage = "downloading";
+    item.statusText = zh ? "下载中…" : "Downloading…";
+    this._renderFetchQueueRows();
+
+    let res: NativeFetchRunDto | null = null;
+    if (client && typeof client.nativeFetchRun === "function") {
+      res = await client.nativeFetchRun(item.query, {
+        zoteroCollection: inboxCollection,
+        autoSync: false,
+        orgFolderId: targetProjectId || undefined,
+        browser: true,
+        interactive: this._fetchAutoOpenChrome,
+      });
+    }
+    if (this._destroyed) return { key: "", res: null };
+
+    const classified = classifyFetchOutcome(res);
+    item.stage = classified.stage;
+    item.source = classified.source;
+    item.doi = classified.doi || item.doi;
+    item.agentHint = classified.agentHint;
+    item.diagnostics = classified.diagnostics;
+    item.manualUrl = classified.manualUrl || item.manualUrl;
+    item.localPdfPath = classified.localPdfPath;
+    if (classified.title) item.title = classified.title;
+    item.statusText = zh ? classified.statusTextZh : classified.statusTextEn;
+
+    let resolvedKey = "";
+    if (res && classified.stage === "done") {
+      const isConn =
+        String(res.zotero_status ?? "").toLowerCase() === "attached_connector";
+      const fallbackKey = isConn
+        ? ""
+        : String(res.fetch?.zotero_key ?? res.fetch?.item_key ?? "").trim();
+      const key = String(res.resolved_zotero_key ?? fallbackKey).trim();
+      if (key && !/^item-[0-9a-f-]{8,}$/i.test(key)) {
+        resolvedKey = key;
+        item.resolvedKey = key;
+      }
+    }
+    return { key: resolvedKey, res };
+  }
+
+  private async _retrySingleFetchItem(item: OrbFetchQueueItem): Promise<void> {
+    if (
+      this._destroyed ||
+      item.stage === "searching" ||
+      item.stage === "downloading"
+    ) {
+      return;
+    }
+    const inboxCollection =
+      item.zoteroCollection || this._resolveInboxCollectionName();
+    const rawTargetProject =
+      this._fetchProjectSelectEl?.value ?? this._fetchSelectedOrgFolderId ?? "";
+    const targetProjectId = rawTargetProject.trim() || null;
+
+    this._fetchBatchTotal = Math.max(this._fetchBatchTotal, 1);
+    this._fetchRunningCount += 1;
+    this._renderFetchQueueRows();
+    this.update();
+
+    const { key, res } = await this._executeSingleFetchItem(
+      item,
+      inboxCollection,
+      targetProjectId
+    );
+    this._fetchRunningCount = Math.max(0, this._fetchRunningCount - 1);
+    if (this._destroyed) return;
+
+    this._renderFetchQueueRows();
+    this.update();
+
+    if (res && item.stage === "done") {
+      if (typeof this._opts.onFetchBatchComplete === "function") {
+        await this._opts.onFetchBatchComplete({
+          resolvedKeys: key ? [key] : [],
+          orgFolderId: targetProjectId,
+          queries: [item.query],
+          needsSync: true,
+        });
+      } else if (typeof this._opts.onFetchComplete === "function") {
+        this._opts.onFetchComplete(item.query, res);
+      }
+    }
+  }
+
   private _renderFetchQueueRows(): void {
     this._syncFetchDetailsButton();
+    this._renderFetchPriorityBanner();
     this._renderFetchBatchBar();
     const queueEl = this._fetchQueueEl;
     if (!queueEl) return;
@@ -3010,6 +3355,7 @@ export class PaperForgeFloatingOrb {
     > = {
       searching: ["active", "检索中", "Searching"],
       downloading: ["active", "下载中", "Downloading"],
+      unlocking: ["warning", "等待 Chrome 操作中…", "Waiting for Chrome…"],
       done: ["ready", "已写回 Zotero · 已入库", "Saved to Zotero · Indexed"],
       needs_login: ["warning", "需登录", "Sign in required"],
       failed: ["error", "抓取失败", "Failed"],
@@ -3041,6 +3387,8 @@ export class PaperForgeFloatingOrb {
 
       const rowActions = this._el(line2, "span", "pf-orb-fetch-row-actions");
 
+      const isActionableFailure =
+        item.stage === "needs_login" || item.stage === "failed";
       const canUnlock =
         item.stage === "needs_login" ||
         (item.stage === "failed" && Boolean(item.manualUrl || item.doi));
@@ -3053,38 +3401,34 @@ export class PaperForgeFloatingOrb {
           rowActions,
           "button",
           "pf-orb-inline-link",
-          item.manualUrl
-            ? zh
-              ? "打开原文"
-              : "Open paper"
-            : zh
-              ? "打开 Chrome"
-              : "Open Chrome",
+          zh ? "在 Chrome 打开" : "Open in Chrome",
           "floating-orb-fetch-row-unlock"
         );
         unlockBtn.type = "button";
         if (item.manualUrl) unlockBtn.title = item.manualUrl;
         unlockBtn.addEventListener("click", (ev) => {
           ev.stopPropagation();
-          if (
-            typeof client?.nativeFetchUnlock === "function" &&
-            (item.manualUrl || item.doi)
-          ) {
-            void client.nativeFetchUnlock({
-              url: item.manualUrl,
-              doi: item.doi,
-            });
-          }
-          if (item.manualUrl) {
-            this._opts.onOpenChrome?.(item.manualUrl);
-          } else {
-            this._opts.onOpenChrome?.();
-          }
+          void this._unlockAndRetryFetchItem(item);
+        });
+      }
+
+      if (isActionableFailure) {
+        const retryBtn = this._el(
+          rowActions,
+          "button",
+          "pf-orb-inline-link",
+          zh ? "重试" : "Retry",
+          "floating-orb-fetch-row-retry"
+        );
+        retryBtn.type = "button";
+        retryBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          void this._retrySingleFetchItem(item);
         });
       }
 
       if (
-        (item.stage === "failed" || item.stage === "needs_login") &&
+        isActionableFailure &&
         typeof client?.nativeFetchSearch === "function"
       ) {
         const researchBtn = this._el(
@@ -3106,7 +3450,34 @@ export class PaperForgeFloatingOrb {
         });
       }
 
-      if (item.stage !== "searching" && item.stage !== "downloading") {
+      if (item.stage === "done" && item.resolvedKey) {
+        const bridge = this._opts.getToolboxBridge?.();
+        if (bridge?.openPaperPdf || this._opts.onOpenPaper) {
+          const pdfBtn = this._el(
+            rowActions,
+            "button",
+            "pf-orb-inline-link",
+            zh ? "打开 PDF" : "Open PDF",
+            "floating-orb-fetch-row-open-pdf"
+          );
+          pdfBtn.type = "button";
+          pdfBtn.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            const key = item.resolvedKey!;
+            if (bridge?.openPaperPdf) {
+              void bridge.openPaperPdf({ key, title: item.title });
+            } else {
+              this._opts.onOpenPaper?.(key, { target: "pdf" });
+            }
+          });
+        }
+      }
+
+      if (
+        item.stage !== "searching" &&
+        item.stage !== "downloading" &&
+        item.stage !== "unlocking"
+      ) {
         const delBtn = this._el(
           rowActions,
           "button",
@@ -3124,7 +3495,7 @@ export class PaperForgeFloatingOrb {
       }
 
       if (
-        (item.stage === "failed" || item.stage === "needs_login") &&
+        isActionableFailure &&
         ((item.diagnostics && item.diagnostics.length > 0) || item.agentHint)
       ) {
         const det = this._el(row, "details", "pf-orb-fetch-diag");
@@ -3158,7 +3529,6 @@ export class PaperForgeFloatingOrb {
     const rawTargetProject =
       this._fetchProjectSelectEl?.value ?? this._fetchSelectedOrgFolderId ?? "";
     const targetProjectId = rawTargetProject.trim() || null;
-    const client = this._opts.getClient?.();
 
     const items: OrbFetchQueueItem[] = entries.map((q, idx) => ({
       id: `fetch-${Date.now()}-${idx}`,
@@ -3198,46 +3568,17 @@ export class PaperForgeFloatingOrb {
         break;
       }
 
-      item.stage = "downloading";
-      item.statusText = zh ? "下载中…" : "Downloading…";
-      this._renderFetchQueueRows();
-
-      let res: NativeFetchRunDto | null = null;
-      if (client && typeof client.nativeFetchRun === "function") {
-        res = await client.nativeFetchRun(item.query, {
-          zoteroCollection: inboxCollection,
-          autoSync: false,
-          orgFolderId: targetProjectId || undefined,
-        });
-      }
+      const { key, res } = await this._executeSingleFetchItem(
+        item,
+        inboxCollection,
+        targetProjectId
+      );
       if (this._destroyed) break;
-
-      const classified = classifyFetchOutcome(res);
-      item.stage = classified.stage;
-      item.source = classified.source;
-      item.doi = classified.doi;
-      item.agentHint = classified.agentHint;
-      item.diagnostics = classified.diagnostics;
-      item.manualUrl = classified.manualUrl;
-      item.localPdfPath = classified.localPdfPath;
-      if (classified.title) item.title = classified.title;
-      item.statusText = zh ? classified.statusTextZh : classified.statusTextEn;
 
       this._fetchBatchDone += 1;
       this._fetchRunningCount = Math.max(0, this._fetchRunningCount - 1);
-      if (res && classified.stage === "done") {
-        const isConn =
-          String(res.zotero_status ?? "").toLowerCase() ===
-          "attached_connector";
-        const fallbackKey = isConn
-          ? ""
-          : String(res.fetch?.zotero_key ?? res.fetch?.item_key ?? "").trim();
-        const key = String(res.resolved_zotero_key ?? fallbackKey).trim();
-        if (
-          key &&
-          !/^item-[0-9a-f-]{8,}$/i.test(key) &&
-          !resolvedKeys.includes(key)
-        ) {
+      if (res && item.stage === "done") {
+        if (key && !resolvedKeys.includes(key)) {
           resolvedKeys.push(key);
         }
         succeededItems.push({ query: item.query, res });

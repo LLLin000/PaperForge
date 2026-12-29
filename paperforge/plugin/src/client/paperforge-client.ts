@@ -729,6 +729,7 @@ export interface NativeFetchRunOptions {
   orgFolderId?: string;
   targetZoteroKey?: string;
   browser?: boolean;
+  interactive?: boolean;
   ensurePdf?: boolean;
   vault?: string;
   timeoutMs?: number;
@@ -6769,6 +6770,9 @@ export class PaperForgeClient {
     if (typeof opts.browser === "boolean") {
       payload.browser = opts.browser;
     }
+    if (typeof opts.interactive === "boolean") {
+      payload.interactive = opts.interactive;
+    }
     if (typeof opts.ensurePdf === "boolean") {
       payload.ensure_pdf = opts.ensurePdf;
     }
@@ -7028,17 +7032,36 @@ export class PaperForgeClient {
     doi?: string;
     actionId?: string;
     channel?: string;
-  }): Promise<{ launched: boolean; error?: string } | null> {
+    wait?: boolean;
+    timeoutSecs?: number;
+  }): Promise<{
+    launched: boolean;
+    completed?: boolean;
+    unlocked?: boolean;
+    error?: string;
+    result?: Record<string, unknown>;
+  } | null> {
     const payload: Record<string, unknown> = {};
     if (opts.url?.trim()) payload.url = opts.url.trim();
     if (opts.doi?.trim()) payload.doi = opts.doi.trim();
     if (opts.actionId?.trim()) payload.action_id = opts.actionId.trim();
     if (opts.channel?.trim()) payload.channel = opts.channel.trim();
+    if (typeof opts.wait === "boolean") payload.wait = opts.wait;
+    if (typeof opts.timeoutSecs === "number")
+      payload.timeout_secs = opts.timeoutSecs;
     if (Object.keys(payload).length === 0) return null;
-    const d = await this._rpcData("native.fetch.unlock", payload, 10000);
+    const rpcTimeout = opts.wait
+      ? Math.max(30000, (opts.timeoutSecs ?? 180) * 1000 + 15000)
+      : 10000;
+    const d = await this._rpcData("native.fetch.unlock", payload, rpcTimeout);
     if (!d || typeof d.launched !== "boolean") return null;
     return {
       launched: d.launched,
+      ...(typeof d.completed === "boolean" ? { completed: d.completed } : {}),
+      ...(typeof d.unlocked === "boolean" ? { unlocked: d.unlocked } : {}),
+      ...(d.result && typeof d.result === "object"
+        ? { result: d.result as Record<string, unknown> }
+        : {}),
       ...(typeof d.error === "string" && d.error.trim()
         ? { error: d.error.trim() }
         : {}),

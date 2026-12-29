@@ -137,6 +137,27 @@ pub fn resolve_trans_bundle_dir(ocr_dir: &Path) -> Option<PathBuf> {
     None
 }
 
+/// True only when `dir` satisfies `paperforge-trans`'s strict `bundle_is_ready()` contract
+/// (`derived/resolved_document.json` AND `bundle.manifest.json` both present).
+pub fn is_trans_ready_bundle_dir(dir: &Path) -> bool {
+    dir.join("derived").join("resolved_document.json").is_file()
+        && dir.join("bundle.manifest.json").is_file()
+}
+
+/// Resolve a `paperforge-trans`-ready OCR bundle directory (`derived/resolved_document.json` +
+/// `bundle.manifest.json`). Never returns a legacy `structure/blocks.structured.jsonl`-only dir
+/// that would cause `paperforge-trans` to reject the bundle and invoke `paperforge-ocr` anew.
+pub fn resolve_trans_ready_bundle_dir(ocr_dir: &Path) -> Option<PathBuf> {
+    let nested = ocr_dir.join(".pfocr-bundle");
+    if is_trans_ready_bundle_dir(&nested) {
+        return Some(nested);
+    }
+    if is_trans_ready_bundle_dir(ocr_dir) {
+        return Some(ocr_dir.to_path_buf());
+    }
+    None
+}
+
 /// Resolve figure inventory JSON:
 /// `derived/figure_inventory.json` -> `structure/figure_inventory.json` -> `figure_inventory.json`
 /// (probing both `<ocr_dir>/` and `<ocr_dir>/.pfocr-bundle/`).
@@ -191,7 +212,11 @@ pub fn is_result_hash_pending(ocr_dir: &Path) -> bool {
 pub fn resolve_raw_truth(ocr_dir: &Path) -> Option<PathBuf> {
     first_existing(
         ocr_dir,
-        &["raw/raw_document.json", "json/result.json", "blocks.raw.jsonl"],
+        &[
+            "raw/raw_document.json",
+            "json/result.json",
+            "blocks.raw.jsonl",
+        ],
     )
 }
 
@@ -334,7 +359,10 @@ pub fn read_ocr_manifest(ocr_dir: &Path) -> Option<OcrManifestMeta> {
         .and_then(|m| non_empty_str_field(m, &["pipeline_version"]))
         .or_else(|| {
             manifest_obj.as_ref().and_then(|m| {
-                non_empty_str_field(m, &["pipeline_version", "ir_schema_version", "schema_version"])
+                non_empty_str_field(
+                    m,
+                    &["pipeline_version", "ir_schema_version", "schema_version"],
+                )
             })
         })
         .unwrap_or_default();
@@ -462,7 +490,10 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(resolve_fulltext_md(&dir), Some(dir.join("exports/fulltext.md")));
+        assert_eq!(
+            resolve_fulltext_md(&dir),
+            Some(dir.join("exports/fulltext.md"))
+        );
         assert!(has_nonempty_fulltext(&dir));
         assert_eq!(
             resolve_structure_tree(&dir),
@@ -537,7 +568,10 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(resolve_fulltext_md(&dir), Some(dir.join("render/fulltext.md")));
+        assert_eq!(
+            resolve_fulltext_md(&dir),
+            Some(dir.join("render/fulltext.md"))
+        );
         assert!(has_nonempty_fulltext(&dir));
         assert_eq!(
             resolve_structure_tree(&dir),
@@ -577,7 +611,15 @@ mod tests {
     #[test]
     fn prefers_v2_over_legacy_when_both_exist_and_merges_manifests() {
         let dir = make_temp_dir("precedence");
-        for sub in ["exports", "render", "derived", "structure", "index", "raw", "json"] {
+        for sub in [
+            "exports",
+            "render",
+            "derived",
+            "structure",
+            "index",
+            "raw",
+            "json",
+        ] {
             fs::create_dir_all(dir.join(sub)).unwrap();
         }
         fs::write(dir.join("exports/fulltext.md"), "v2").unwrap();
@@ -596,7 +638,10 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(resolve_fulltext_md(&dir), Some(dir.join("exports/fulltext.md")));
+        assert_eq!(
+            resolve_fulltext_md(&dir),
+            Some(dir.join("exports/fulltext.md"))
+        );
         assert_eq!(
             resolve_structured_blocks(&dir),
             Some(dir.join("derived/blocks.structured.jsonl"))
@@ -662,7 +707,11 @@ mod tests {
             fs::create_dir_all(nested.join(sub)).unwrap();
         }
         fs::write(nested.join("exports/fulltext.md"), "# Nested Title\n").unwrap();
-        fs::write(nested.join("exports/structure-tree.json"), r#"{"nodes":[]}"#).unwrap();
+        fs::write(
+            nested.join("exports/structure-tree.json"),
+            r#"{"nodes":[]}"#,
+        )
+        .unwrap();
         fs::write(nested.join("derived/blocks.structured.jsonl"), "{}\n").unwrap();
         fs::write(
             nested.join("derived/figure_inventory.json"),
