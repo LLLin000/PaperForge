@@ -34,4 +34,7 @@
 
 | Spec ID | 标题 | 类型 | 级别 | 当前状态 | 目标版本 | 文档链接 |
 | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
-| — | *（体系初建，待首条新需求按规范立项登记）* | — | — | — | — | — |
+| `PF-20261229-fs-ocr-embed-status-convergence` | OCR 解析 → 自动建向量 → 五表面状态单一真源闭环 | `fullstack` | `T3` | `in_progress` | `2.1.14` | [查看文档](PF-20261229-fs-ocr-embed-status-convergence.md) |
+| `PF-20261229-fs-fetch-webvpn-closed-loop` | 文献抓取（Fetch）× 校园网 WebVPN 登录墙、模糊校对与单篇重试闭环 | `fullstack` | `T3` | `in_progress` | `2.1.14` | [查看文档](PF-20261229-fs-fetch-webvpn-closed-loop.md) |
+| `PF-20261229-fe-pdf-reader-translation-viewport` | PDF 原文 / 实时并排翻译 / 重构阅读器视口缩放、工具栏与暗色护图闭环 | `frontend` | `T2` | `in_progress` | `2.1.14` | [查看文档](PF-20261229-fe-pdf-reader-translation-viewport.md) |
+| `PF-20261229-fs-base-organizer-zotero-sync` | PaperForge Hub（Base 表格/卡片）× 项目文件树 × Zotero 只读同步与 PF-INBOX 闭环 | `fullstack` | `T3` | `in_progress` | `2.1.14` | [查看文档](PF-20261229-fs-base-organizer-zotero-sync.md) |
