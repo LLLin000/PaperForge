@@ -16,14 +16,14 @@
  *    and 1-click rollback restores the pre-upgrade layout losslessly.
  */
 
-import { App, Modal, Notice } from "obsidian";
+import { App, Notice } from "obsidian";
 import type {
   PaperForgeClient,
   VaultUpgradePlanDto,
   VaultCleanupCandidateDto,
   ZoteroDetectDto,
 } from "../client";
-import { t } from "../i18n";
+import { getActiveLang, t } from "../i18n";
 import { formatHumanError } from "../services/feedback";
 import {
   computeVeteranZoteroPreselection,
@@ -31,7 +31,7 @@ import {
   type VeteranZoteroPreselection,
 } from "../services/zotero-import-scope";
 import { createPfIconBtn, setPfIcon } from "./icons";
-import { PaperForgeConfirmModal } from "./modals";
+import { PaperForgeConfirmModal, PaperForgeModal } from "./modals";
 
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
@@ -269,7 +269,7 @@ export interface UpgradeModalCallbacks {
   zoteroContext?: UpgradeZoteroContext;
 }
 
-export class PaperForgeUpgradeModal extends Modal {
+export class PaperForgeUpgradeModal extends PaperForgeModal {
   private _plan: VaultUpgradePlanDto;
   private readonly _client: PaperForgeClient;
   private readonly _callbacks: UpgradeModalCallbacks;
@@ -317,11 +317,27 @@ export class PaperForgeUpgradeModal extends Modal {
       : [];
   }
 
+  private _notifyBusyCloseBlocked(): void {
+    const isZh = getActiveLang(this.app) === "zh";
+    new Notice(
+      isZh
+        ? "正在迁移中，请等待当前步骤完成。"
+        : "Migration is in progress. Please wait for the current step to finish.",
+      3000
+    );
+  }
+
   onOpen(): void {
     this._runGeneration += 1;
     this._closed = false;
     this._closeRequested = false;
     this._render();
+    this.installA11y({
+      role: "dialog",
+      canClose: () => !this._busy,
+      onBlockedClose: () => this._notifyBusyCloseBlocked(),
+    });
+    this._a11yHandle?.focusInitial();
     if (this._callbacks.zoteroContext) {
       this._zoteroDetectPromise = this._loadZoteroCollections();
     }
@@ -332,6 +348,7 @@ export class PaperForgeUpgradeModal extends Modal {
     this._runGeneration += 1;
     this._closed = true;
     this._clearProgressTimer();
+    this.cleanupA11y();
     this._zoteroSectionEl = null;
     this._statusSlotEl = null;
     this.contentEl.empty();
@@ -1460,16 +1477,50 @@ export function renderStorageMigrationMaintenanceSection(
     const localizeCandidateReason = (
       cand: VaultCleanupCandidateDto
     ): string => {
-      const r = String(cand.reason ?? "");
-      if (
-        cand.id === "cleanup.venv_corrupt" ||
-        r.toLowerCase().includes("corrupt")
-      ) {
-        return t("nav_close") === "关闭"
-          ? "损坏的历史虚拟环境目录（可安全移入回收站）"
-          : r;
+      const r = String(cand.reason ?? "").trim();
+      if (getActiveLang(app) !== "zh") return r;
+      const lower = r.toLowerCase();
+      const id = String(cand.id ?? "").toLowerCase();
+      if (id === "cleanup.venv_corrupt" || lower.includes("corrupt")) {
+        return "损坏的历史运行环境目录（可安全移入回收站）";
       }
-      return r;
+      if (
+        id.includes("venv") ||
+        id.includes("python") ||
+        lower.includes("venv") ||
+        lower.includes("virtualenv") ||
+        lower.includes("python")
+      ) {
+        return "旧版残留的运行环境文件（可安全移入回收站）";
+      }
+      if (
+        lower.includes("legacy") ||
+        lower.includes("obsolete") ||
+        lower.includes("deprecated")
+      ) {
+        return "旧版遗留目录或配置（升级后不再需要）";
+      }
+      if (
+        lower.includes("stale") ||
+        lower.includes("orphan") ||
+        lower.includes("unused")
+      ) {
+        return "过期或未被引用的残留缓存（可安全移入回收站）";
+      }
+      if (
+        lower.includes("cache") ||
+        lower.includes("temp") ||
+        lower.includes("tmp")
+      ) {
+        return "临时缓存目录（可安全清理）";
+      }
+      if (lower.includes("backup") || lower.includes("snapshot")) {
+        return "旧版升级备份文件（可安全移入回收站）";
+      }
+      if (lower.includes("duplicate") || lower.includes("redundant")) {
+        return "重复的旧版派生文件（可安全移入回收站）";
+      }
+      return r || "旧版遗留文件（可安全移入回收站）";
     };
     for (const cand of visibleCandidates) {
       const row = listEl.createEl("label", { cls: "pf-upgrade-cleanup-row" });
@@ -1611,9 +1662,12 @@ export function renderStorageMigrationMaintenanceSection(
                 new Notice(t("upgrade_maint_rollback_done"));
                 onUpdated();
               } else {
+                const isZhRb = getActiveLang(app) === "zh";
                 const detail =
                   res.reason === "unsupported_hybrid_layout_snapshot"
-                    ? "此快照不支持自动回滚，当前文献库未被修改。"
+                    ? isZhRb
+                      ? "此快照不支持自动回滚，当前文献库未被修改。"
+                      : "This snapshot does not support automatic rollback. Your library was not modified."
                     : (res.reason ?? t("upgrade_maint_rollback_missing"));
                 new Notice(
                   res.reason === "unsupported_hybrid_layout_snapshot"

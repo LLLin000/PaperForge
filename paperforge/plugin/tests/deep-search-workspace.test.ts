@@ -287,10 +287,18 @@ describe("Deep Search Research Workspace & Evidence-First UX", () => {
         text: "75 Hz for 6 h/day",
       })
     );
-    const md = formatCollectedComparisonMarkdown(session.getCollectedList());
-    expect(md).toContain("| 论文 / 来源 | 章节与定位 | 关键证据 |");
-    expect(md).toContain("Smith 2024");
-    expect(md).toContain("75 Hz for 6 h/day");
+    const mdEn = formatCollectedComparisonMarkdown(session.getCollectedList());
+    expect(mdEn).toContain(
+      "| Paper / Source | Section & Location | Key Evidence |"
+    );
+    expect(mdEn).toContain("Smith 2024");
+    expect(mdEn).toContain("75 Hz for 6 h/day");
+    const mdZh = formatCollectedComparisonMarkdown(
+      session.getCollectedList(),
+      () => null,
+      "zh"
+    );
+    expect(mdZh).toContain("| 论文 / 来源 | 章节与定位 | 关键证据 |");
   });
 
   it("expands multiple bridge evidences in Related Papers panel", () => {

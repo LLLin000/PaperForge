@@ -1,5 +1,5 @@
 import { Notice, type App } from "obsidian";
-import { t } from "../i18n";
+import { getActiveLang, t } from "../i18n";
 import {
   VaultStateStore,
   type SettledActivitySummary,
@@ -89,7 +89,7 @@ export interface StorageExplorerDeps {
 }
 
 function isZhStorage(): boolean {
-  return t("nav_close") === "关闭";
+  return getActiveLang() === "zh";
 }
 
 function L(zh: string, en: string): string {
@@ -205,11 +205,11 @@ export function mountStorageExplorer(
   let currentRep: Record<string, unknown> | null = null;
   let activeTrashFilter = "all";
   let trashSearchQuery = "";
-  const selectedTrashIds = new Set<string>();
   const expandedGroups = new Set<string>();
 
   // Browser state
   let browsePath = "";
+  let browseReqSeq = 0;
   let browseSortBy: "size" | "mtime" | "name" = "size";
   let browseSortDir: "desc" | "asc" = "desc";
   let browseQuery = "";
@@ -294,17 +294,35 @@ export function mountStorageExplorer(
     void api.storageOpCancel(activeOpJobId).catch(() => undefined);
   });
 
-  // 5. Explorer Tabs
-  const tabBar = root.createDiv({ cls: "pf-storage-tabs" });
+  // 5. Explorer Tabs (WAI-ARIA Tabs with roving tabindex & keyboard navigation)
+  const tabBar = root.createDiv({
+    cls: "pf-storage-tabs",
+    attr: {
+      role: "tablist",
+      "aria-label": t("storage_heading"),
+    },
+  });
   const overviewTabBtn = tabBar.createEl("button", {
     cls: "pf-storage-tab-btn is-active",
     text: t("storage_tab_overview"),
-    attr: { type: "button", "data-pf-testid": "storage-tab-overview" },
+    attr: {
+      type: "button",
+      role: "tab",
+      "aria-selected": "true",
+      tabindex: "0",
+      "data-pf-testid": "storage-tab-overview",
+    },
   });
   const browserTabBtn = tabBar.createEl("button", {
     cls: "pf-storage-tab-btn",
     text: t("storage_tab_browser"),
-    attr: { type: "button", "data-pf-testid": "storage-tab-browser" },
+    attr: {
+      type: "button",
+      role: "tab",
+      "aria-selected": "false",
+      tabindex: "-1",
+      "data-pf-testid": "storage-tab-browser",
+    },
   });
   if (typeof api.storageBrowse !== "function") {
     browserTabBtn.classList.add("is-hidden");
@@ -315,21 +333,61 @@ export function mountStorageExplorer(
   });
 
   // Tab Panes
-  const overviewPane = root.createDiv({ cls: "pf-storage-pane" });
-  const browserPane = root.createDiv({ cls: "pf-storage-pane is-hidden" });
+  const overviewPane = root.createDiv({
+    cls: "pf-storage-pane",
+    attr: { role: "tabpanel" },
+  });
+  const browserPane = root.createDiv({
+    cls: "pf-storage-pane is-hidden",
+    attr: { role: "tabpanel" },
+  });
 
-  const switchTab = (next: "overview" | "browser") => {
+  const switchTab = (next: "overview" | "browser", focusBtn = false) => {
     currentTab = next;
-    overviewTabBtn.classList.toggle("is-active", next === "overview");
-    browserTabBtn.classList.toggle("is-active", next === "browser");
-    overviewPane.classList.toggle("is-hidden", next !== "overview");
-    browserPane.classList.toggle("is-hidden", next !== "browser");
+    const isOverview = next === "overview";
+    overviewTabBtn.classList.toggle("is-active", isOverview);
+    browserTabBtn.classList.toggle("is-active", !isOverview);
+    overviewTabBtn.setAttribute("aria-selected", isOverview ? "true" : "false");
+    browserTabBtn.setAttribute("aria-selected", !isOverview ? "true" : "false");
+    overviewTabBtn.setAttribute("tabindex", isOverview ? "0" : "-1");
+    browserTabBtn.setAttribute("tabindex", !isOverview ? "0" : "-1");
+    overviewPane.classList.toggle("is-hidden", !isOverview);
+    browserPane.classList.toggle("is-hidden", isOverview);
+    if (focusBtn) {
+      (isOverview ? overviewTabBtn : browserTabBtn).focus();
+    }
     if (next === "browser" && !browseData) {
       void loadBrowse(browsePath);
     }
   };
   overviewTabBtn.addEventListener("click", () => switchTab("overview"));
   browserTabBtn.addEventListener("click", () => switchTab("browser"));
+  tabBar.addEventListener("keydown", (ev: KeyboardEvent) => {
+    if (ev.isComposing || ev.keyCode === 229) return;
+    const visibleTabs: Array<{
+      id: "overview" | "browser";
+      el: HTMLButtonElement;
+    }> = [{ id: "overview", el: overviewTabBtn }];
+    if (!browserTabBtn.classList.contains("is-hidden")) {
+      visibleTabs.push({ id: "browser", el: browserTabBtn });
+    }
+    if (visibleTabs.length < 2) return;
+    const curIdx = visibleTabs.findIndex((item) => item.id === currentTab);
+    let nextIdx = -1;
+    if (ev.key === "ArrowRight") {
+      nextIdx = (curIdx + 1) % visibleTabs.length;
+    } else if (ev.key === "ArrowLeft") {
+      nextIdx = (curIdx - 1 + visibleTabs.length) % visibleTabs.length;
+    } else if (ev.key === "Home") {
+      nextIdx = 0;
+    } else if (ev.key === "End") {
+      nextIdx = visibleTabs.length - 1;
+    }
+    if (nextIdx >= 0) {
+      ev.preventDefault();
+      switchTab(visibleTabs[nextIdx].id, true);
+    }
+  });
 
   // Overview Pane Sub-containers (2 calm grouped cards)
   const actionsWrap = overviewPane.createDiv({
@@ -525,8 +583,7 @@ export function mountStorageExplorer(
   const startNativeOrLegacyOp = async (
     label: string,
     nativeParams:
-      | Parameters<NonNullable<StorageApiClient["storageOpStart"]>>[0]
-      | null,
+      Parameters<NonNullable<StorageApiClient["storageOpStart"]>>[0] | null,
     legacyFn: () => Promise<Record<string, unknown>>
   ): Promise<Record<string, unknown> | null> => {
     if (opBusy) {
@@ -1062,6 +1119,17 @@ export function mountStorageExplorer(
   async function loadBrowse(targetPath: string): Promise<void> {
     browsePath = targetPath;
     if (typeof api.storageBrowse !== "function") return;
+    const reqSeq = ++browseReqSeq;
+    browserListHost.classList.add("is-hidden");
+    browserEmptyHost.classList.remove("is-hidden");
+    browserEmptyHost.empty();
+    const loadingEl = browserEmptyHost.createDiv({
+      cls: "pf-storage-inline-state",
+      attr: { "data-pf-testid": "storage-browse-loading" },
+    });
+    loadingEl.createSpan({
+      text: L("正在加载目录内容…", "Loading folder contents…"),
+    });
     try {
       const data = await api.storageBrowse({
         path: browsePath,
@@ -1072,11 +1140,47 @@ export function mountStorageExplorer(
         offset: 0,
         limit: 200,
       });
-      if (destroyed) return;
+      if (destroyed || reqSeq !== browseReqSeq) return;
       browseData = data;
       renderBrowserEntries();
-    } catch {
-      // ignore transient browse errors
+    } catch (err) {
+      if (destroyed || reqSeq !== browseReqSeq) return;
+      browserListHost.classList.add("is-hidden");
+      browserEmptyHost.classList.remove("is-hidden");
+      browserEmptyHost.empty();
+      const errBox = browserEmptyHost.createDiv({
+        cls: "pf-storage-inline-state is-error",
+        attr: {
+          role: "alert",
+          "data-pf-testid": "storage-browse-error",
+        },
+      });
+      errBox.createSpan({
+        text: L(
+          "目录内容加载失败，原文件未受影响，请重试。",
+          "Could not load folder contents. Your files are unaffected — please retry."
+        ),
+      });
+      const retryBtn = errBox.createEl("button", {
+        cls: "pf-kit-btn pf-kit-btn--ghost",
+        text: t("retry"),
+        attr: {
+          type: "button",
+          "data-pf-testid": "storage-browse-retry",
+        },
+      });
+      retryBtn.addEventListener("click", () => {
+        void loadBrowse(targetPath);
+      });
+      if (err instanceof Error && err.message) {
+        const det = errBox.createEl("details", {
+          cls: "pf-quarantine-tech-details",
+        });
+        det.createEl("summary", {
+          text: L("技术详情", "Technical details"),
+        });
+        det.createDiv({ text: err.message });
+      }
     }
   }
 
@@ -1191,6 +1295,32 @@ export function mountStorageExplorer(
         }
         return true;
       });
+
+      if (filteredGroups.length === 0) {
+        const emptyBox = renderEmptyState(trashBodyWrap, {
+          icon: "search",
+          title: L(
+            "当前筛选条件下暂无回收站项目",
+            "No Trash items match the current filter"
+          ),
+          subtitle: L(
+            "尝试调整搜索词，或清除筛选查看全部回收站项目。",
+            "Try a different search term or clear the filter to view all Trash items."
+          ),
+          actionLabel: t("uikit_filter_clear"),
+          onAction: () => {
+            activeTrashFilter = "all";
+            trashSearchQuery = "";
+            trashSearchInput.value = "";
+            renderTrashBody(rep);
+          },
+        });
+        emptyBox.setAttribute("data-pf-testid", "trash-filter-empty");
+        emptyBox
+          .querySelector("button")
+          ?.setAttribute("data-pf-testid", "trash-filter-clear");
+        return;
+      }
 
       const listEl = trashBodyWrap.createDiv({ cls: "pf-trash-list" });
       for (const g of filteredGroups) {
@@ -1329,52 +1459,106 @@ export function mountStorageExplorer(
           typeof api.storageTrashItems === "function"
         ) {
           const drillHost = card.createDiv({ cls: "pf-trash-group-drill" });
-          const vl = new VirtualList<Record<string, unknown>>(drillHost, {
-            rowHeight: 34,
-            maxHeightPx: 240,
-            renderRow: (rEl, item) => {
-              const doc = rEl.ownerDocument;
-              rEl.className = "pf-vlist-row pf-trash-drill-row";
-              const nm = doc.createElement("span");
-              nm.className = "pf-trash-drill-name";
-              nm.textContent = String(item.display_name ?? "");
-              const pk = doc.createElement("span");
-              pk.className = "pf-trash-drill-key pf-tnum";
-              pk.textContent = String(item.paper_key ?? "");
-              const sz = doc.createElement("span");
-              sz.className = "pf-trash-drill-size pf-tnum";
-              sz.textContent = fmtBytes(item.bytes);
-              rEl.appendChild(nm);
-              rEl.appendChild(pk);
-              rEl.appendChild(sz);
-            },
-          });
-          void api
-            .storageTrashItems({
+          const loadDrillItems = (): void => {
+            drillHost.empty();
+            const loadingRow = drillHost.createDiv({
+              cls: "pf-storage-inline-state",
+              attr: { "data-pf-testid": "trash-drill-loading" },
+            });
+            loadingRow.createSpan({
+              text: L("正在加载明细…", "Loading items…"),
+            });
+            void api.storageTrashItems!({
               groupId: gid,
               query: trashSearchQuery,
               offset: 0,
               limit: 100,
             })
-            .then((res) => {
-              if (destroyed) return;
-              const tot = Number(res.total ?? 0);
-              const rows = Array.isArray(res.items)
-                ? (res.items as Array<Record<string, unknown>>)
-                : [];
-              vl.setRemoteSource(tot, 0, rows, async (offset, limit) => {
-                const p = await api.storageTrashItems!({
-                  groupId: gid,
-                  query: trashSearchQuery,
-                  offset,
-                  limit,
-                });
-                return Array.isArray(p.items)
-                  ? (p.items as Array<Record<string, unknown>>)
+              .then((res) => {
+                if (destroyed || !card.contains(drillHost)) return;
+                drillHost.empty();
+                const tot = Number(res.total ?? 0);
+                const rows = Array.isArray(res.items)
+                  ? (res.items as Array<Record<string, unknown>>)
                   : [];
+                if (rows.length === 0) {
+                  const emptyRow = drillHost.createDiv({
+                    cls: "pf-storage-inline-state",
+                  });
+                  emptyRow.createSpan({
+                    text: L("暂无匹配的明细项", "No matching items"),
+                  });
+                  return;
+                }
+                const vl = new VirtualList<Record<string, unknown>>(drillHost, {
+                  rowHeight: 34,
+                  maxHeightPx: 240,
+                  renderRow: (rEl, item) => {
+                    const doc = rEl.ownerDocument;
+                    rEl.className = "pf-vlist-row pf-trash-drill-row";
+                    const nm = doc.createElement("span");
+                    nm.className = "pf-trash-drill-name";
+                    nm.textContent = String(item.display_name ?? "");
+                    const pk = doc.createElement("span");
+                    pk.className = "pf-trash-drill-key pf-tnum";
+                    pk.textContent = String(item.paper_key ?? "");
+                    const sz = doc.createElement("span");
+                    sz.className = "pf-trash-drill-size pf-tnum";
+                    sz.textContent = fmtBytes(item.bytes);
+                    rEl.appendChild(nm);
+                    rEl.appendChild(pk);
+                    rEl.appendChild(sz);
+                  },
+                });
+                vl.setRemoteSource(tot, 0, rows, async (offset, limit) => {
+                  const p = await api.storageTrashItems!({
+                    groupId: gid,
+                    query: trashSearchQuery,
+                    offset,
+                    limit,
+                  });
+                  return Array.isArray(p.items)
+                    ? (p.items as Array<Record<string, unknown>>)
+                    : [];
+                });
+              })
+              .catch((err) => {
+                if (destroyed || !card.contains(drillHost)) return;
+                drillHost.empty();
+                const errRow = drillHost.createDiv({
+                  cls: "pf-storage-inline-state is-error",
+                  attr: {
+                    role: "alert",
+                    "data-pf-testid": "trash-drill-error",
+                  },
+                });
+                errRow.createSpan({
+                  text: L(
+                    "明细加载失败，回收站文件未受影响，请重试。",
+                    "Could not load items. Trash files are unaffected — please retry."
+                  ),
+                });
+                const retryBtn = errRow.createEl("button", {
+                  cls: "pf-kit-btn pf-kit-btn--ghost",
+                  text: t("retry"),
+                  attr: {
+                    type: "button",
+                    "data-pf-testid": "trash-drill-retry",
+                  },
+                });
+                retryBtn.addEventListener("click", () => loadDrillItems());
+                if (err instanceof Error && err.message) {
+                  const det = errRow.createEl("details", {
+                    cls: "pf-quarantine-tech-details",
+                  });
+                  det.createEl("summary", {
+                    text: L("技术详情", "Technical details"),
+                  });
+                  det.createDiv({ text: err.message });
+                }
               });
-            })
-            .catch(() => undefined);
+          };
+          loadDrillItems();
         }
       }
       return;
@@ -1433,6 +1617,32 @@ export function mountStorageExplorer(
       }
       return true;
     });
+
+    if (filtered.length === 0) {
+      const emptyBox = renderEmptyState(trashBodyWrap, {
+        icon: "search",
+        title: L(
+          "当前筛选条件下暂无回收站项目",
+          "No Trash items match the current filter"
+        ),
+        subtitle: L(
+          "尝试调整搜索词，或清除筛选查看全部回收站项目。",
+          "Try a different search term or clear the filter to view all Trash items."
+        ),
+        actionLabel: t("uikit_filter_clear"),
+        onAction: () => {
+          activeTrashFilter = "all";
+          trashSearchQuery = "";
+          trashSearchInput.value = "";
+          renderTrashBody(rep);
+        },
+      });
+      emptyBox.setAttribute("data-pf-testid", "trash-filter-empty");
+      emptyBox
+        .querySelector("button")
+        ?.setAttribute("data-pf-testid", "trash-filter-clear");
+      return;
+    }
 
     const listEl = trashBodyWrap.createDiv({ cls: "pf-trash-list" });
     for (const it of filtered.slice(0, 80)) {
@@ -1729,8 +1939,8 @@ export function mountStorageExplorer(
       let openedKey = "";
       for (const sm of [
         { key: "searchable", label: L("已就绪", "Ready") },
-        { key: "never_ocr", label: L("未 OCR", "Not parsed") },
-        { key: "ocr_incomplete", label: L("OCR 未完成", "Incomplete OCR") },
+        { key: "never_ocr", label: L("待解析", "Not parsed") },
+        { key: "ocr_incomplete", label: L("部分解析", "Partially parsed") },
         { key: "pdf_missing", label: L("缺少 PDF", "Missing PDF") },
         {
           key: "ocr_done_no_text_units",
@@ -1776,8 +1986,8 @@ export function mountStorageExplorer(
               typeof deps.onRunOcrForKeys === "function";
             if (canRunOcr) {
               const runAllBtn = hdrRow.createEl("button", {
-                cls: "pf-btn pf-btn-secondary",
-                text: L("一键解析全部", "Run OCR on all"),
+                cls: "pf-kit-btn pf-kit-btn--ghost",
+                text: L("解析全部", "Parse all"),
                 attr: {
                   type: "button",
                   "data-pf-testid": `storage-readiness-run-${sm.key}`,
@@ -2162,9 +2372,7 @@ export function mountStorageExplorer(
 
     // Sync active dock ONLY if an op is currently running (never re-fire terminal Notices here!)
     const activeOp = rep.active_op as
-      | Record<string, unknown>
-      | null
-      | undefined;
+      Record<string, unknown> | null | undefined;
     if (
       activeOp &&
       typeof activeOp === "object" &&
@@ -2204,11 +2412,37 @@ export function mountStorageExplorer(
     } catch (err) {
       if (destroyed) return;
       statusLine.classList.remove("is-hidden");
-      statusLine.className = "pf-status-err pf-storage-status-line";
-      statusLine.textContent = L(
-        `存储信息加载失败：${err instanceof Error ? err.message : String(err)}`,
-        `Failed to load storage info: ${err instanceof Error ? err.message : String(err)}`
-      );
+      statusLine.className =
+        "pf-status-err pf-storage-status-line pf-storage-inline-state is-error";
+      statusLine.setAttribute("role", "alert");
+      statusLine.empty();
+      statusLine.createSpan({
+        text: L(
+          "存储信息加载失败，您的文献与笔记未受影响，请重试。",
+          "Could not load storage info. Your papers and notes are unaffected — please retry."
+        ),
+      });
+      const retryBtn = statusLine.createEl("button", {
+        cls: "pf-kit-btn pf-kit-btn--ghost",
+        text: t("retry"),
+        attr: {
+          type: "button",
+          "data-pf-testid": "storage-load-retry",
+        },
+      });
+      retryBtn.addEventListener("click", () => {
+        void loadAndRender(true);
+      });
+      const errDetail = err instanceof Error ? err.message : String(err);
+      if (errDetail) {
+        const det = statusLine.createEl("details", {
+          cls: "pf-quarantine-tech-details",
+        });
+        det.createEl("summary", {
+          text: L("技术详情", "Technical details"),
+        });
+        det.createDiv({ text: errDetail });
+      }
     }
   }
 

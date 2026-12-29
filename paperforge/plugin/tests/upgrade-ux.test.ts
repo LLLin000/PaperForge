@@ -516,7 +516,7 @@ describe("ADR-018: Iceberg Non-Blocking Vault Upgrade UX", () => {
     ).toContain("代理设置");
     expect(
       formatProviderConnectionError("NO_PYTHON runtime missing", "ocr", true)
-    ).toContain("一键启用引擎");
+    ).toContain("启用计算引擎");
   });
 
   it("preselects matched legacy BBT folders in UpgradeModal, guards empty SQLite selection, and commits Zotero choice before cutover", async () => {

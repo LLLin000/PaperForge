@@ -594,7 +594,8 @@ describe("PaperForge 2.1.0 Settings UI & SDK Canonical Alignment", () => {
     ]);
     expect(viewBtns[1].getAttribute("aria-pressed")).toBe("true");
     expect(root.textContent).not.toContain("沉浸双语");
-    expect(root.textContent).toContain("PaperForge-trans 原位排版");
+    expect(root.textContent).toContain("原位排版双语对照");
+    expect(root.textContent).not.toContain("PaperForge-trans");
     expect(
       root.querySelector('[data-pf-testid="v21-trans-target-lang-select"]')
     ).not.toBeNull();
@@ -783,15 +784,13 @@ describe("PaperForge 2.1.0 Settings UI & SDK Canonical Alignment", () => {
         '[data-pf-testid="v21-mcp-install-btn"]'
       )!
       .click();
-    root
-      .querySelector<HTMLButtonElement>(
-        '[data-pf-testid="v21-storage-compact-btn"]'
-      )!
-      .click();
+    // W2-04: duplicate top-level compact button removed; DB optimization lives solely in Storage Explorer
+    expect(
+      root.querySelector('[data-pf-testid="v21-storage-compact-btn"]')
+    ).toBeNull();
 
     await vi.waitFor(() => {
       expect(client.mcpInstall).toHaveBeenCalled();
-      expect(client.storageCompact).toHaveBeenCalledWith(true);
     });
   });
 
@@ -1042,7 +1041,7 @@ describe("PaperForge 2.1.0 Settings UI & SDK Canonical Alignment", () => {
     expect(mcpRow.textContent).not.toContain("已接入 t");
     expect(
       root.querySelector('[data-pf-testid="v21-mcp-install-btn"]')?.textContent
-    ).toBe("一键配置 MCP");
+    ).toBe("配置 AI 助手");
   });
 
   it("v2.1.2: shows one-click Install button for missing fetch & trans companions and refreshes state on success", async () => {
@@ -1084,7 +1083,7 @@ describe("PaperForge 2.1.0 Settings UI & SDK Canonical Alignment", () => {
           '[data-pf-testid="v21-fetch-install-btn"]'
         )!;
         expect(btn.hidden).toBe(false);
-        expect(btn.textContent).toBe("一键安装");
+        expect(btn.textContent).toBe("安装组件");
       });
 
       fetchInstalled = true;

@@ -2,10 +2,248 @@ import { Modal, App, Notice } from "obsidian";
 import * as fs from "fs";
 import * as path from "path";
 import * as https from "https";
-import { t } from "../i18n";
+import { getActiveLang, t } from "../i18n";
 import { formatHumanError } from "../services/feedback";
 import { PaperForgeSettings } from "../constants";
 import type { PythonResult } from "../services/python-bridge";
+
+// ── Shared Modal A11y Lifecycle ──
+
+export interface ModalLayerStackLike {
+  register?: (id: string, onDismiss: () => void) => void;
+  unregister?: (id: string) => void;
+}
+
+export interface ModalA11yOptions {
+  role?: "dialog" | "alertdialog";
+  titleId?: string;
+  returnFocusEl?: HTMLElement | null;
+  fallbackFocusId?: string;
+  initialFocusEl?: HTMLElement | null;
+  canClose?: () => boolean;
+  onBlockedClose?: () => void;
+  layerStack?: ModalLayerStackLike | null;
+  layerId?: string;
+  onLayerDismiss?: () => void;
+}
+
+export interface ModalA11yHandle {
+  focusInitial: (el?: HTMLElement | null) => void;
+  cleanup: () => void;
+}
+
+const FOCUSABLE_SELECTOR =
+  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"]):not([disabled])';
+
+export function getVisibleFocusable(container: HTMLElement): HTMLElement[] {
+  return Array.from(
+    container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)
+  ).filter((el) => !el.closest("[hidden]") && !el.closest(".pf-is-hidden"));
+}
+
+export function trapModalFocus(container: HTMLElement, e: KeyboardEvent): void {
+  if (e.key !== "Tab") return;
+  const focusable = getVisibleFocusable(container);
+  if (focusable.length === 0) return;
+  const first = focusable[0];
+  const last = focusable[focusable.length - 1];
+  const active = (container.ownerDocument || document).activeElement;
+  if (e.shiftKey) {
+    if (active === first || !container.contains(active)) {
+      e.preventDefault();
+      last.focus();
+    }
+  } else {
+    if (active === last || !container.contains(active)) {
+      e.preventDefault();
+      first.focus();
+    }
+  }
+}
+
+export function installModalA11y(
+  contentEl: HTMLElement,
+  opts: ModalA11yOptions = {}
+): ModalA11yHandle {
+  const doc = contentEl.ownerDocument || document;
+  const role = opts.role ?? "dialog";
+  contentEl.setAttribute("role", role);
+  contentEl.setAttribute("aria-modal", "true");
+
+  const heading = contentEl.querySelector<HTMLElement>("h1, h2, h3");
+  if (opts.titleId) {
+    if (heading && !heading.id) heading.id = opts.titleId;
+    contentEl.setAttribute("aria-labelledby", opts.titleId);
+  } else if (heading) {
+    if (!heading.id) {
+      heading.id = `pf-modal-title-${Math.random().toString(36).slice(2, 9)}`;
+    }
+    contentEl.setAttribute("aria-labelledby", heading.id);
+  }
+
+  const returnFocusEl =
+    opts.returnFocusEl !== undefined
+      ? opts.returnFocusEl
+      : (doc.activeElement as HTMLElement | null);
+
+  const inertedEls: HTMLElement[] = [];
+  const modalContainer =
+    typeof contentEl.closest === "function"
+      ? (contentEl.closest(".modal-container") as HTMLElement | null)
+      : null;
+  if (modalContainer?.parentElement) {
+    for (const child of Array.from(modalContainer.parentElement.children)) {
+      if (child !== modalContainer && !child.hasAttribute("inert")) {
+        child.setAttribute("inert", "");
+        inertedEls.push(child as HTMLElement);
+      }
+    }
+  }
+
+  const onTrapKeydown = (e: KeyboardEvent) => {
+    if (e.isComposing || e.keyCode === 229) return;
+    trapModalFocus(contentEl, e);
+  };
+  contentEl.addEventListener("keydown", onTrapKeydown);
+
+  const onGuardEsc = (e: KeyboardEvent) => {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === "Escape" && opts.canClose && !opts.canClose()) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      e.stopPropagation();
+      opts.onBlockedClose?.();
+    }
+  };
+  const onGuardBackdrop = (e: MouseEvent) => {
+    if (!opts.canClose || opts.canClose()) return;
+    const target = e.target as HTMLElement | null;
+    if (!target) return;
+    if (
+      target.classList.contains("modal-bg") ||
+      Boolean(target.closest(".modal-close-button"))
+    ) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      e.stopPropagation();
+      opts.onBlockedClose?.();
+    }
+  };
+  const backdropGuardHost: Document | HTMLElement = modalContainer ?? doc;
+  if (opts.canClose) {
+    doc.addEventListener("keydown", onGuardEsc, true);
+    backdropGuardHost.addEventListener(
+      "mousedown",
+      onGuardBackdrop as EventListener,
+      true
+    );
+    backdropGuardHost.addEventListener(
+      "click",
+      onGuardBackdrop as EventListener,
+      true
+    );
+  }
+
+  if (opts.layerStack && opts.layerId && opts.onLayerDismiss) {
+    opts.layerStack.register?.(opts.layerId, () => {
+      if (opts.canClose && !opts.canClose()) {
+        opts.onBlockedClose?.();
+        return;
+      }
+      opts.onLayerDismiss?.();
+    });
+  }
+
+  const focusInitial = (target?: HTMLElement | null) => {
+    const candidate =
+      target ??
+      opts.initialFocusEl ??
+      getVisibleFocusable(contentEl)[0] ??
+      null;
+    if (candidate && typeof candidate.focus === "function") {
+      try {
+        candidate.focus();
+      } catch {}
+    }
+  };
+
+  if (opts.initialFocusEl) {
+    focusInitial(opts.initialFocusEl);
+  }
+
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    for (const el of inertedEls) {
+      el.removeAttribute("inert");
+    }
+    inertedEls.length = 0;
+    contentEl.removeEventListener("keydown", onTrapKeydown);
+    if (opts.canClose) {
+      doc.removeEventListener("keydown", onGuardEsc, true);
+      backdropGuardHost.removeEventListener(
+        "mousedown",
+        onGuardBackdrop as EventListener,
+        true
+      );
+      backdropGuardHost.removeEventListener(
+        "click",
+        onGuardBackdrop as EventListener,
+        true
+      );
+    }
+    if (opts.layerStack && opts.layerId) {
+      opts.layerStack.unregister?.(opts.layerId);
+    }
+    const fallbackEl = opts.fallbackFocusId
+      ? doc.getElementById(opts.fallbackFocusId)
+      : null;
+    const target = returnFocusEl?.isConnected ? returnFocusEl : fallbackEl;
+    if (target && typeof target.focus === "function") {
+      try {
+        target.focus();
+      } catch {}
+    }
+  };
+
+  return { focusInitial, cleanup };
+}
+
+/**
+ * Unified PaperForge Modal base class providing standard dialog semantics,
+ * background inerting, Tab focus trapping, focus return, and busy close guards.
+ */
+export class PaperForgeModal extends Modal {
+  protected _returnFocusEl: HTMLElement | null = null;
+  protected _a11yHandle: ModalA11yHandle | null = null;
+
+  constructor(app: App) {
+    super(app);
+    this._returnFocusEl =
+      typeof document !== "undefined"
+        ? (document.activeElement as HTMLElement | null)
+        : null;
+  }
+
+  protected installA11y(
+    opts: Omit<ModalA11yOptions, "returnFocusEl"> = {}
+  ): void {
+    this._a11yHandle?.cleanup();
+    this._a11yHandle = installModalA11y(
+      this.contentEl as unknown as HTMLElement,
+      {
+        ...opts,
+        returnFocusEl: this._returnFocusEl,
+      }
+    );
+  }
+
+  protected cleanupA11y(): void {
+    this._a11yHandle?.cleanup();
+    this._a11yHandle = null;
+  }
+}
 
 // ── Interfaces ──
 
@@ -33,16 +271,16 @@ export interface OrphanItem {
 
 /* ── Orphan Paper Cleanup Modal ── */
 
-export class PaperForgeOrphanModal extends Modal {
+export class PaperForgeOrphanModal extends PaperForgeModal {
   private orphans: (OrphanItem & { _selected: boolean; _idx: number })[];
   private vaultPath: string;
   private py: PythonResult | null;
   private _rowEls: HTMLElement[] = [];
-  private _countEl!: HTMLElement;
-  private _selectAllBtn!: HTMLElement;
-  private _returnFocusEl: HTMLElement | null = null;
-  private _inertedEls: HTMLElement[] = [];
-  private _boundKeydown!: (e: KeyboardEvent) => void;
+  private _countEl!: HTMLButtonElement;
+  private _selectAllBtn!: HTMLButtonElement;
+  private _confirmWrapEl: HTMLElement | null = null;
+  private _errorEl: HTMLElement | null = null;
+  private _pruning = false;
 
   constructor(
     app: App,
@@ -51,10 +289,14 @@ export class PaperForgeOrphanModal extends Modal {
     py: PythonResult | null
   ) {
     super(app);
-    this.orphans = orphans.map((o, i) => ({ ...o, _selected: true, _idx: i }));
+    // Default to unselected so accidental clicks can never wipe orphan records.
+    this.orphans = orphans.map((o, i) => ({ ...o, _selected: false, _idx: i }));
     this.vaultPath = vaultPath;
     this.py = py;
-    this._returnFocusEl = document.activeElement as HTMLElement | null;
+  }
+
+  private _isZh(): boolean {
+    return getActiveLang(this.app) === "zh";
   }
 
   _updateUI() {
@@ -62,8 +304,10 @@ export class PaperForgeOrphanModal extends Modal {
     this._countEl.setText(
       t("orphan_delete_selected").replace("{count}", String(sel.length))
     );
+    this._countEl.disabled = this._pruning || sel.length === 0;
+    this._selectAllBtn.disabled = this._pruning || this.orphans.length === 0;
     this._selectAllBtn.setText(
-      sel.length === this.orphans.length
+      this.orphans.length > 0 && sel.length === this.orphans.length
         ? t("orphan_deselect_all")
         : t("orphan_select_all")
     );
@@ -73,36 +317,166 @@ export class PaperForgeOrphanModal extends Modal {
       row.toggleClass("paperforge-orphan-dimmed", !o._selected);
       row.setAttr("aria-checked", String(o._selected));
     }
+    if (sel.length === 0 && this._confirmWrapEl) {
+      this._confirmWrapEl.empty();
+      this._confirmWrapEl.classList.add("pf-is-hidden");
+    }
+  }
+
+  private _setInlineError(msg: string | null): void {
+    if (!this._errorEl) return;
+    if (!msg) {
+      this._errorEl.textContent = "";
+      this._errorEl.classList.add("pf-is-hidden");
+      return;
+    }
+    this._errorEl.textContent = msg;
+    this._errorEl.classList.remove("pf-is-hidden");
+  }
+
+  private _showConfirmBar(selected: OrphanItem[]): void {
+    if (!this._confirmWrapEl) return;
+    const zh = this._isZh();
+    this._confirmWrapEl.empty();
+    this._confirmWrapEl.classList.remove("pf-is-hidden");
+    const bar = this._confirmWrapEl.createEl("div", {
+      cls: "pf-inline-confirm-bar",
+      attr: {
+        role: "alert",
+        "data-pf-testid": "orphan-prune-inline-confirm",
+      },
+    });
+    bar.createEl("span", {
+      cls: "pf-inline-confirm-msg",
+      text: zh
+        ? `即将永久移除选中的 ${selected.length} 篇孤儿文献记录与本地派生文件，此操作不可撤销。`
+        : `Permanently remove ${selected.length} selected orphan record(s) and local derived files? This cannot be undone.`,
+    });
+    const actions = bar.createEl("div", { cls: "pf-inline-confirm-actions" });
+    const cancelBtn = actions.createEl("button", {
+      cls: "paperforge-step-btn",
+      attr: { type: "button", "data-pf-testid": "orphan-prune-cancel" },
+      text: zh ? "取消" : "Cancel",
+    }) as HTMLButtonElement;
+    cancelBtn.addEventListener("click", () => {
+      this._confirmWrapEl?.empty();
+      this._confirmWrapEl?.classList.add("pf-is-hidden");
+      this._countEl.focus();
+    });
+    const confirmBtn = actions.createEl("button", {
+      cls: "paperforge-step-btn pf-btn-danger paperforge-orphan-delete-btn",
+      attr: { type: "button", "data-pf-testid": "orphan-prune-confirm" },
+      text: zh
+        ? `确认删除 (${selected.length})`
+        : `Confirm Delete (${selected.length})`,
+    }) as HTMLButtonElement;
+    confirmBtn.addEventListener("click", () => {
+      void this._executePrune(selected);
+    });
+    cancelBtn.focus();
+  }
+
+  private async _executePrune(selected: OrphanItem[]): Promise<void> {
+    if (this._pruning || selected.length === 0) return;
+    this._pruning = true;
+    this._setInlineError(null);
+    if (this._confirmWrapEl) {
+      this._confirmWrapEl.empty();
+      this._confirmWrapEl.classList.add("pf-is-hidden");
+    }
+    this._countEl.setText(t("orphan_deleting"));
+    this._countEl.disabled = true;
+    this._selectAllBtn.disabled = true;
+
+    const keys = selected.map((o) => o.key);
+    const plugin = ((this.app as any).plugins?.plugins as any)?.["paperforge"];
+    const client = plugin?.getClient?.();
+    if (!client) {
+      const msg = t("orphan_client_unavailable");
+      this._pruning = false;
+      this._setInlineError(msg);
+      new Notice(msg, 6000);
+      this._updateUI();
+      return;
+    }
+
+    try {
+      const desc: any = await client.describeAction("library.prune");
+      const actionId = desc?.action_id ?? "library.prune";
+      const confirm = desc?.confirmation === "required" ? actionId : undefined;
+      const res: any = await client.runAction({
+        action_id: actionId,
+        scope: { kind: "papers", keys },
+        confirm,
+      });
+      const data = (res?.payload?.data ?? {}) as {
+        deleted?: unknown;
+        failed_keys?: unknown;
+      };
+      const deleted = Array.isArray(data.deleted)
+        ? data.deleted.map(String)
+        : [];
+      const failed = Array.isArray(data.failed_keys)
+        ? data.failed_keys.map(String)
+        : [];
+      if (res?.ok && failed.length === 0) {
+        new Notice(
+          t("orphan_deleted_notice").replace("{count}", String(deleted.length))
+        );
+        this._pruning = false;
+        this.close();
+        return;
+      }
+      // Keep modal open on failure or partial failure so the user can retry in place.
+      const deletedSet = new Set(deleted);
+      if (deletedSet.size > 0) {
+        for (const o of this.orphans) {
+          if (deletedSet.has(o.key)) {
+            o._selected = false;
+            const row = this._rowEls[o._idx];
+            if (row) row.classList.add("pf-is-hidden");
+          }
+        }
+        this.orphans = this.orphans.filter((o) => !deletedSet.has(o.key));
+      }
+      const errMsg =
+        failed.length > 0
+          ? t("orphan_prune_incomplete")
+              .replace("{count}", String(failed.length))
+              .replace("{keys}", failed.join(", "))
+          : t("orphan_prune_failed");
+      this._setInlineError(errMsg);
+      new Notice(errMsg, 8000);
+    } catch (err: unknown) {
+      const errMsg = t("orphan_prune_failed_detail").replace(
+        "{detail}",
+        formatHumanError(err)
+      );
+      this._setInlineError(errMsg);
+      new Notice(errMsg, 6000);
+    } finally {
+      this._pruning = false;
+      this._updateUI();
+    }
   }
 
   onOpen() {
     const { contentEl } = this;
+    contentEl.empty();
     contentEl.addClass("paperforge-modal");
     contentEl.addClass("paperforge-orphan-modal");
-    contentEl.setAttr("role", "dialog");
-    contentEl.setAttr("aria-modal", "true");
     const heading = contentEl.createEl("h2", {
       text: t("orphan_title").replace("{count}", String(this.orphans.length)),
     });
     heading.setAttr("id", "paperforge-orphan-title");
-    contentEl.setAttr("aria-labelledby", "paperforge-orphan-title");
-    const modalContainer = (contentEl as unknown as HTMLElement).closest(
-      ".modal-container"
-    );
-    if (modalContainer) {
-      const bg = modalContainer.parentElement;
-      if (bg) {
-        for (const child of Array.from(bg.children)) {
-          if (child !== modalContainer && !child.hasAttribute("inert")) {
-            child.setAttribute("inert", "");
-            this._inertedEls.push(child as HTMLElement);
-          }
-        }
-      }
-    }
     contentEl.createEl("p", {
       cls: "paperforge-modal-desc",
       text: t("orphan_desc"),
+    });
+
+    this._errorEl = contentEl.createEl("div", {
+      cls: "pf-ocr-diag-error pf-is-hidden",
+      attr: { role: "alert", "data-pf-testid": "orphan-prune-error" },
     });
 
     this._rowEls = [];
@@ -155,47 +529,60 @@ export class PaperForgeOrphanModal extends Modal {
       });
 
       const toggle = () => {
+        if (this._pruning) return;
         o._selected = !o._selected;
         this._updateUI();
       };
       row.addEventListener("click", toggle);
       row.addEventListener("keydown", (event: KeyboardEvent) => {
+        if (event.isComposing || event.keyCode === 229) return;
         if (event.key !== "Enter" && event.key !== " ") return;
         event.preventDefault();
         toggle();
       });
     }
+
+    this._confirmWrapEl = contentEl.createEl("div", {
+      cls: "pf-is-hidden",
+    });
+
     const btnRow = contentEl.createEl("div", {
       cls: "paperforge-modal-actions",
     });
     this._selectAllBtn = btnRow.createEl("button", {
       cls: "paperforge-step-btn",
-      text: t("modal_deselect_all"),
-    });
+      attr: { type: "button" },
+      text: t("orphan_select_all"),
+    }) as HTMLButtonElement;
     this._selectAllBtn.addEventListener("click", () => {
+      if (this._pruning) return;
       const allSel = this.orphans.every((o) => o._selected);
       for (const o of this.orphans) o._selected = !allSel;
       this._updateUI();
     });
 
+    // Danger delete button never stacks `mod-cta` — uses semantic danger styling.
     this._countEl = btnRow.createEl("button", {
-      cls: "paperforge-step-btn mod-cta paperforge-orphan-delete-btn",
-      text: t("orphan_delete_selected").replace(
-        "{count}",
-        String(this.orphans.length)
-      ),
-    });
+      cls: "paperforge-step-btn pf-btn-danger paperforge-orphan-delete-btn",
+      attr: { type: "button", "data-pf-testid": "orphan-delete-btn" },
+      text: t("orphan_delete_selected").replace("{count}", "0"),
+    }) as HTMLButtonElement;
 
     btnRow
       .createEl("button", {
         cls: "paperforge-step-btn",
+        attr: { type: "button" },
         text: t("modal_keep_all"),
       })
       .addEventListener("click", () => this.close());
-    this._boundKeydown = (e: KeyboardEvent) =>
-      _trapFocus(contentEl as unknown as HTMLElement, e);
-    contentEl.addEventListener("keydown", this._boundKeydown);
-    this._selectAllBtn.focus();
+
+    this._updateUI();
+    this.installA11y({
+      role: "dialog",
+      titleId: "paperforge-orphan-title",
+      initialFocusEl: this._selectAllBtn,
+      canClose: () => !this._pruning,
+    });
 
     this._countEl.addEventListener("click", () => {
       const selected = this.orphans.filter((o) => o._selected);
@@ -203,90 +590,13 @@ export class PaperForgeOrphanModal extends Modal {
         new Notice(t("orphan_none_selected"));
         return;
       }
-      this._countEl.setText(t("orphan_deleting"));
-      this._countEl.setAttr("disabled", "");
-      this._selectAllBtn.setAttr("disabled", "");
-      const keys = selected.map((o) => o.key);
-      const plugin = ((this.app as any).plugins?.plugins as any)?.[
-        "paperforge"
-      ];
-      const client = plugin?.getClient?.();
-      if (!client) {
-        new Notice(t("orphan_client_unavailable"));
-        this.close();
-        return;
-      }
-
-      client
-        .describeAction("library.prune")
-        .then((desc: any) => {
-          const actionId = desc?.action_id ?? "library.prune";
-          const confirm =
-            desc?.confirmation === "required" ? actionId : undefined;
-          return client.runAction({
-            action_id: actionId,
-            scope: { kind: "papers", keys },
-            confirm,
-          });
-        })
-        .then((res: any) => {
-          const data = (res?.payload?.data ?? {}) as {
-            deleted?: unknown;
-            failed_keys?: unknown;
-          };
-          const deleted = Array.isArray(data.deleted) ? data.deleted : [];
-          const failed = Array.isArray(data.failed_keys)
-            ? data.failed_keys.map(String)
-            : [];
-          if (res?.ok && failed.length === 0) {
-            new Notice(
-              t("orphan_deleted_notice").replace(
-                "{count}",
-                String(deleted.length)
-              )
-            );
-          } else if (failed.length > 0) {
-            new Notice(
-              t("orphan_prune_incomplete")
-                .replace("{count}", String(failed.length))
-                .replace("{keys}", failed.join(", ")),
-              8000
-            );
-          } else {
-            new Notice(t("orphan_prune_failed"), 6000);
-          }
-          this.close();
-        })
-        .catch((err: unknown) => {
-          new Notice(
-            t("orphan_prune_failed_detail").replace(
-              "{detail}",
-              formatHumanError(err)
-            ),
-            6000
-          );
-          this.close();
-        });
+      this._showConfirmBar(selected);
     });
   }
 
   onClose() {
-    for (const el of this._inertedEls) {
-      el.removeAttribute("inert");
-    }
-    this._inertedEls.length = 0;
-    if (this._boundKeydown) {
-      this.contentEl.removeEventListener("keydown", this._boundKeydown);
-    }
+    this.cleanupA11y();
     this.contentEl.empty();
-    if (
-      this._returnFocusEl &&
-      typeof this._returnFocusEl.focus === "function"
-    ) {
-      try {
-        this._returnFocusEl.focus();
-      } catch {}
-    }
   }
 }
 
@@ -343,62 +653,21 @@ export interface ConfirmModalConfig {
   confirmTone?: "warning" | "primary";
 }
 
-function _trapFocus(container: HTMLElement, e: KeyboardEvent): void {
-  if (e.key !== "Tab") return;
-  const focusable = container.querySelectorAll<HTMLElement>(
-    'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])'
-  );
-  if (focusable.length === 0) return;
-  const first = focusable[0];
-  const last = focusable[focusable.length - 1];
-  if (e.shiftKey) {
-    if (document.activeElement === first) {
-      e.preventDefault();
-      last.focus();
-    }
-  } else {
-    if (document.activeElement === last) {
-      e.preventDefault();
-      first.focus();
-    }
-  }
-}
-
-export class PaperForgeConfirmModal extends Modal {
+export class PaperForgeConfirmModal extends PaperForgeModal {
   private _config: ConfirmModalConfig;
   private _onConfirm: (() => void) | undefined;
-  private _returnFocusEl: HTMLElement | null = null;
-  private _inertedEls: HTMLElement[] = [];
-  private _boundKeydown!: (e: KeyboardEvent) => void;
 
   constructor(app: App, config: ConfirmModalConfig, onConfirm?: () => void) {
     super(app);
     this._config = config;
     this._onConfirm = onConfirm;
-    this._returnFocusEl = document.activeElement as HTMLElement | null;
   }
 
   onOpen() {
     const { contentEl } = this;
+    contentEl.empty();
     contentEl.addClass("paperforge-modal");
     contentEl.addClass("paperforge-confirm-modal");
-    contentEl.setAttr("role", "alertdialog");
-    contentEl.setAttr("aria-modal", "true");
-
-    const modalContainer = (contentEl as unknown as HTMLElement).closest(
-      ".modal-container"
-    );
-    if (modalContainer) {
-      const bg = modalContainer.parentElement;
-      if (bg) {
-        for (const child of Array.from(bg.children)) {
-          if (child !== modalContainer && !child.hasAttribute("inert")) {
-            child.setAttribute("inert", "");
-            this._inertedEls.push(child as HTMLElement);
-          }
-        }
-      }
-    }
 
     contentEl.createEl("h2", { text: this._config.title });
     const effect = contentEl.createEl("div", {
@@ -414,44 +683,35 @@ export class PaperForgeConfirmModal extends Modal {
       cls: "paperforge-confirm-actions",
     });
     const cancelBtn = btnRow.createEl("button", {
+      attr: { type: "button" },
       text:
         this._config.cancelLabel || t("maintenance_confirm_cancel") || "Cancel",
-    });
+    }) as HTMLButtonElement;
     cancelBtn.addEventListener("click", () => this.close());
 
     const confirmBtn = btnRow.createEl("button", {
-      cls: this._config.confirmTone === "primary" ? "mod-cta" : "mod-warning",
+      cls:
+        this._config.confirmTone === "primary"
+          ? "mod-cta"
+          : "mod-warning pf-btn-danger",
+      attr: { type: "button" },
       text:
         this._config.confirmLabel || t("maintenance_confirm_ok") || "Proceed",
-    });
+    }) as HTMLButtonElement;
     confirmBtn.addEventListener("click", () => {
       if (this._onConfirm) this._onConfirm();
       this.close();
     });
 
-    this._boundKeydown = (e: KeyboardEvent) =>
-      _trapFocus(contentEl as unknown as HTMLElement, e);
-    contentEl.addEventListener("keydown", this._boundKeydown);
-    cancelBtn.focus();
+    this.installA11y({
+      role: "alertdialog",
+      initialFocusEl: cancelBtn,
+    });
   }
 
   onClose() {
-    for (const el of this._inertedEls) {
-      el.removeAttribute("inert");
-    }
-    this._inertedEls.length = 0;
-    if (this._boundKeydown) {
-      this.contentEl.removeEventListener("keydown", this._boundKeydown);
-    }
+    this.cleanupA11y();
     this.contentEl.empty();
-    if (
-      this._returnFocusEl &&
-      typeof this._returnFocusEl.focus === "function"
-    ) {
-      try {
-        this._returnFocusEl.focus();
-      } catch {}
-    }
   }
 }
 
@@ -466,65 +726,89 @@ export interface IssueDraftFields {
 const REDACT_PATTERNS: Array<{
   pattern: RegExp;
   label: string;
+  labelZh: string;
   class_: string;
 }> = [
   {
     pattern: /\bsk-[A-Za-z0-9_-]{12,}/g,
     label: "API key",
+    labelZh: "API 密钥",
     class_: "credential",
   },
   {
     pattern: /\bgh[pousr]_[A-Za-z0-9_]{16,}/g,
     label: "API key",
+    labelZh: "API 密钥",
     class_: "credential",
   },
   {
     pattern: /\bAIza[A-Za-z0-9_-]{20,}/g,
     label: "API key",
+    labelZh: "API 密钥",
     class_: "credential",
   },
   {
     pattern:
       /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]+)?/g,
     label: "Credential token",
+    labelZh: "凭据令牌",
     class_: "credential",
   },
   {
     pattern: /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi,
     label: "Bearer token",
+    labelZh: "认证令牌",
     class_: "credential",
   },
   {
     pattern: /[A-Za-z0-9+/]{20,}={0,2}/g,
     label: "Credential token",
+    labelZh: "凭据令牌",
     class_: "credential",
   },
   {
     pattern:
       /\b(?:api[_-]?key|token|secret|password|authorization)\s*[=:]\s*['"]?\S+['"]?/gi,
     label: "Credential",
+    labelZh: "凭据",
     class_: "credential",
   },
   {
     pattern: /(?<![A-Za-z])[A-Za-z]:(?:\\|\/(?!\/))[^"'\n,;]+/gi,
     label: "Absolute path",
+    labelZh: "本地路径",
     class_: "vault-path",
   },
   {
     pattern: /(?<=^|\s)\/[^/\s][^"'\n,;]*/g,
     label: "Absolute path",
+    labelZh: "本地路径",
     class_: "vault-path",
   },
   {
     pattern: /Zotero[^"'\s,;]*/gi,
     label: "Zotero path",
+    labelZh: "Zotero 路径",
     class_: "zotero-path",
   },
-  { pattern: /Paper:\s*[^\n]+/gi, label: "Paper title", class_: "paper-title" },
-  { pattern: /Title:\s*[^\n]+/gi, label: "Paper title", class_: "paper-title" },
+  {
+    pattern: /Paper:\s*[^\n]+/gi,
+    label: "Paper title",
+    labelZh: "文献标题",
+    class_: "paper-title",
+  },
+  {
+    pattern: /Title:\s*[^\n]+/gi,
+    label: "Paper title",
+    labelZh: "文献标题",
+    class_: "paper-title",
+  },
 ];
 
-function redactText(text: string): {
+function redactText(
+  text: string,
+  isZh = false
+): {
   clean: string;
   redactions: Array<{ label: string; class_: string; count: number }>;
 } {
@@ -533,7 +817,7 @@ function redactText(text: string): {
     { label: string; class_: string; count: number }
   > = {};
   let clean = text;
-  for (const { pattern, label, class_ } of REDACT_PATTERNS) {
+  for (const { pattern, label, labelZh, class_ } of REDACT_PATTERNS) {
     let count = 0;
     clean = clean.replace(pattern, () => {
       count++;
@@ -541,7 +825,11 @@ function redactText(text: string): {
     });
     if (count > 0) {
       if (!byClass[class_]) {
-        byClass[class_] = { label, class_, count: 0 };
+        byClass[class_] = {
+          label: isZh ? labelZh : label,
+          class_,
+          count: 0,
+        };
       }
       byClass[class_].count += count;
     }
@@ -592,62 +880,61 @@ export function buildRedactedDraft(
     Number.isInteger(paperCount) && paperCount >= 0 && paperCount <= 999999
       ? paperCount
       : 0;
-  const title = `OCR: ${code} (${count} papers)`;
-  const body = [
-    `## Diagnostic Summary`,
-    `- Reason: ${code}`,
-    `- Papers affected: ${count}`,
-    "",
-    `## Environment`,
-    `- Vault: [REDACTED]`,
-    `- Plugin version: PaperForge`,
-    "",
-    `## Steps to reproduce`,
-    `1. Run OCR on affected papers`,
-    `2. Review output quality`,
-    `3. Review this draft, then open GitHub to submit`,
-  ].join("\n");
+  const isZh = getActiveLang() === "zh";
+  const title = isZh
+    ? `OCR 问题反馈：${code}（涉及 ${count} 篇文献）`
+    : `OCR: ${code} (${count} papers)`;
+  const body = isZh
+    ? [
+        `## 诊断摘要`,
+        `- 原因代码：${code}`,
+        `- 受影响文献数：${count}`,
+        "",
+        `## 环境信息`,
+        `- 文献库路径：[REDACTED]`,
+        `- 插件：PaperForge`,
+        "",
+        `## 复现步骤`,
+        `1. 对受影响文献执行 PDF 解析`,
+        `2. 查看解析产物状态与内容质量`,
+        `3. 核对本脱敏草稿后，在 GitHub 提交反馈`,
+      ].join("\n")
+    : [
+        `## Diagnostic Summary`,
+        `- Reason: ${code}`,
+        `- Papers affected: ${count}`,
+        "",
+        `## Environment`,
+        `- Vault: [REDACTED]`,
+        `- Plugin version: PaperForge`,
+        "",
+        `## Steps to reproduce`,
+        `1. Run OCR on affected papers`,
+        `2. Review output quality`,
+        `3. Review this draft, then open GitHub to submit`,
+      ].join("\n");
   const labels = ["ocr", "quality", "auto-generated"];
   return { title, body, labels } as PublicIssueDraft;
 }
 
-export class PaperForgeIssueDraftModal extends Modal {
+export class PaperForgeIssueDraftModal extends PaperForgeModal {
   private _draft: PublicIssueDraft;
   private _githubUrl: string;
   private _titleInput!: HTMLInputElement;
   private _bodyTextarea!: HTMLTextAreaElement;
-  private _returnFocusEl: HTMLElement | null = null;
-  private _inertedEls: HTMLElement[] = [];
-  private _boundKeydown!: (e: KeyboardEvent) => void;
 
   constructor(app: App, draft: PublicIssueDraft, githubUrl: string) {
     super(app);
     this._draft = draft;
     this._githubUrl = githubUrl;
-    this._returnFocusEl = document.activeElement as HTMLElement | null;
   }
 
   onOpen() {
     const { contentEl } = this;
+    contentEl.empty();
     contentEl.addClass("paperforge-modal");
     contentEl.addClass("paperforge-issue-draft-modal");
-    contentEl.setAttr("role", "dialog");
-    contentEl.setAttr("aria-modal", "true");
-
-    const modalContainer = (contentEl as unknown as HTMLElement).closest(
-      ".modal-container"
-    );
-    if (modalContainer) {
-      const bg = modalContainer.parentElement;
-      if (bg) {
-        for (const child of Array.from(bg.children)) {
-          if (child !== modalContainer && !child.hasAttribute("inert")) {
-            child.setAttribute("inert", "");
-            this._inertedEls.push(child as HTMLElement);
-          }
-        }
-      }
-    }
+    const isZhDraft = getActiveLang(this.app) === "zh";
 
     contentEl.createEl("h2", {
       text: t("maintenance_issue_draft_title") || "OCR Issue Draft",
@@ -662,26 +949,37 @@ export class PaperForgeIssueDraftModal extends Modal {
     const titleRow = contentEl.createEl("div", {
       cls: "paperforge-issue-draft-field",
     });
-    titleRow.createEl("label", { text: t("modal_issue_title_label") });
-    const safeTitle = redactText(this._draft.title).clean;
+    titleRow.createEl("label", {
+      text: t("modal_issue_title_label"),
+      attr: { for: "pf-issue-draft-title" },
+    });
+    const safeTitle = redactText(this._draft.title, isZhDraft).clean;
     this._titleInput = titleRow.createEl("input", {
       cls: "paperforge-issue-draft-input",
-      attr: { type: "text", value: safeTitle },
+      attr: {
+        id: "pf-issue-draft-title",
+        type: "text",
+        value: safeTitle,
+      },
     }) as unknown as HTMLInputElement;
 
     const bodyRow = contentEl.createEl("div", {
       cls: "paperforge-issue-draft-field",
     });
-    bodyRow.createEl("label", { text: t("modal_issue_body_label") });
-    const safeBody = redactText(this._draft.body).clean;
+    bodyRow.createEl("label", {
+      text: t("modal_issue_body_label"),
+      attr: { for: "pf-issue-draft-body" },
+    });
+    const safeBody = redactText(this._draft.body, isZhDraft).clean;
     this._bodyTextarea = bodyRow.createEl("textarea", {
       cls: "paperforge-issue-draft-textarea",
-      attr: { rows: "12" },
+      attr: { id: "pf-issue-draft-body", rows: "12" },
       text: safeBody,
     }) as unknown as HTMLTextAreaElement;
 
     const { redactions } = redactText(
-      this._draft.title + "\n" + this._draft.body
+      this._draft.title + "\n" + this._draft.body,
+      isZhDraft
     );
     const preview = contentEl.createEl("div", {
       cls: "paperforge-issue-draft-preview",
@@ -694,7 +992,6 @@ export class PaperForgeIssueDraftModal extends Modal {
       cls: "paperforge-issue-draft-preview-label",
       text: (t("maintenance_issue_draft_included") || "Included") + ": ",
     });
-    const isZhDraft = t("nav_close") === "关闭";
     includedEl.createEl("span", {
       text: isZhDraft
         ? `标题、正文、标签（${this._draft.labels.join("、")}）`
@@ -713,7 +1010,9 @@ export class PaperForgeIssueDraftModal extends Modal {
         t("modal_redaction_scope") +
         (redactions.length > 0
           ? " (" +
-            redactions.map((r) => `${r.count} ${r.label}`).join(", ") +
+            redactions
+              .map((r) => `${r.count} ${r.label}`)
+              .join(isZhDraft ? "、" : ", ") +
             ")"
           : ""),
     });
@@ -722,50 +1021,38 @@ export class PaperForgeIssueDraftModal extends Modal {
       cls: "paperforge-issue-draft-actions",
     });
     const closeBtn = btnRow.createEl("button", {
+      attr: { type: "button" },
       text: t("maintenance_confirm_cancel") || "Cancel",
     });
     closeBtn.addEventListener("click", () => this.close());
 
     const openBtn = btnRow.createEl("button", {
       cls: "mod-cta",
+      attr: { type: "button" },
       text: t("maintenance_issue_draft_open_github") || "Open GitHub Issue",
     });
     openBtn.addEventListener("click", () => {
       const finalTitle = encodeURIComponent(
-        redactText(this._titleInput.value).clean
+        redactText(this._titleInput.value, isZhDraft).clean
       );
       const finalBody = encodeURIComponent(
-        redactText(this._bodyTextarea.value).clean
+        redactText(this._bodyTextarea.value, isZhDraft).clean
       );
       const labels = encodeURIComponent(this._draft.labels.join(","));
       const url = `${this._githubUrl}?title=${finalTitle}&body=${finalBody}&labels=${labels}`;
       window.open(url, "_blank", "noopener,noreferrer");
     });
 
-    this._boundKeydown = (e: KeyboardEvent) =>
-      _trapFocus(contentEl as unknown as HTMLElement, e);
-    contentEl.addEventListener("keydown", this._boundKeydown);
-    this._titleInput.focus();
+    this.installA11y({
+      role: "dialog",
+      initialFocusEl: this._titleInput,
+      fallbackFocusId: "pf-ocr-detail-heading",
+    });
   }
 
   onClose() {
-    for (const el of this._inertedEls) {
-      el.removeAttribute("inert");
-    }
-    this._inertedEls.length = 0;
-    if (this._boundKeydown) {
-      this.contentEl.removeEventListener("keydown", this._boundKeydown);
-    }
+    this.cleanupA11y();
     this.contentEl.empty();
-    // A background status refresh may replace the action button while this draft is open.
-    const focusTarget = this._returnFocusEl?.isConnected
-      ? this._returnFocusEl
-      : document.getElementById("pf-ocr-detail-heading");
-    if (focusTarget && typeof focusTarget.focus === "function") {
-      try {
-        focusTarget.focus();
-      } catch {}
-    }
   }
 }
 
@@ -780,7 +1067,7 @@ export interface SetupJourneyModalHost {
  * Focused Setup Wizard modal so the 4-stage onboarding journey stays inside a
  * dedicated dialog instead of hijacking Settings' native single-page flow.
  */
-export class PaperForgeSetupWizardModal extends Modal {
+export class PaperForgeSetupWizardModal extends PaperForgeModal {
   private readonly _settingTab: SetupJourneyModalHost;
   private _origDisplay: (() => void) | null = null;
   private _closing = false;
@@ -794,6 +1081,7 @@ export class PaperForgeSetupWizardModal extends Modal {
     const { contentEl } = this;
     contentEl.empty();
     this._settingTab._renderSetupJourney(contentEl);
+    this._a11yHandle?.focusInitial();
   }
 
   onOpen(): void {
@@ -822,10 +1110,13 @@ export class PaperForgeSetupWizardModal extends Modal {
       this._renderBody();
     };
     this._renderBody();
+    this.installA11y({ role: "dialog" });
+    this._a11yHandle?.focusInitial();
   }
 
   onClose(): void {
     this._closing = true;
+    this.cleanupA11y();
     if (this._origDisplay) {
       this._settingTab.display = this._origDisplay;
       this._origDisplay = null;

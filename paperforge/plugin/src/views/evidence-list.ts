@@ -2,7 +2,7 @@ import type {
   EvidenceLocalizationTier,
   EvidenceType,
 } from "../client/paperforge-client";
-import { t } from "../i18n";
+import { t, getActiveLang } from "../i18n";
 import { setPfIcon, type PfIconName } from "./icons";
 
 export type EvidenceFilterKind = "all" | "body" | "object";
@@ -382,14 +382,30 @@ export function buildMatchedExcerptWindow(
   };
 }
 
+export async function copyEvidenceClipboard(text: string): Promise<boolean> {
+  if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) {
+    return false;
+  }
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function formatCollectedComparisonMarkdown(
   hits: NormalizedEvidenceHit[],
-  resolveNotePath: (hit: NormalizedEvidenceHit) => string | null = () => null
+  resolveNotePath: (hit: NormalizedEvidenceHit) => string | null = () => null,
+  lang?: "zh" | "en"
 ): string {
-  const lines = [
-    "| 论文 / 来源 | 章节与定位 | 关键证据 |",
-    "| --- | --- | --- |",
-  ];
+  const isZh = (lang ?? (getActiveLang() === "zh" ? "zh" : "en")) === "zh";
+  const lines = isZh
+    ? ["| 论文 / 来源 | 章节与定位 | 关键证据 |", "| --- | --- | --- |"]
+    : [
+        "| Paper / Source | Section & Location | Key Evidence |",
+        "| --- | --- | --- |",
+      ];
   for (const hit of hits) {
     const note = resolveNotePath(hit);
     const target = note

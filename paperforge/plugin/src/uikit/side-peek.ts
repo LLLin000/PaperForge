@@ -54,7 +54,11 @@ export class SidePeekController {
     }
     this._open = true;
     this._mount();
-    this._opts.layerStack?.register(this._layerId, () => this.close());
+    this._opts.layerStack?.register(
+      this._layerId,
+      () => this.close(),
+      "drawer"
+    );
   }
 
   close(): void {
@@ -132,7 +136,7 @@ export class SidePeekController {
     const panel = doc.createElement("div");
     panel.className = "pf-kit-sidepeek-panel";
     if (this._opts.width && this._opts.width > 0) {
-      panel.style.width = `${this._opts.width}px`;
+      panel.style.setProperty("--pf-sidepeek-width", `${this._opts.width}px`);
     }
     applyElevation(panel, "modal");
 
@@ -196,6 +200,7 @@ export class SidePeekController {
 
     // Focus trap inside modal side-peek drawer so Tab / Shift+Tab cannot escape behind scrim
     panel.addEventListener("keydown", (ev: KeyboardEvent) => {
+      if (ev.isComposing || ev.keyCode === 229) return;
       if (ev.key === "Escape" && !this._opts.layerStack) {
         ev.preventDefault();
         ev.stopPropagation();

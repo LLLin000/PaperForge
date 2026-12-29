@@ -17,6 +17,7 @@
  */
 
 import * as fs from "fs";
+import { extractPageImagePreserveRects } from "./pdf-dark-mode";
 
 export type LiveTransMode = "original" | "translated" | "side_by_side";
 
@@ -188,7 +189,11 @@ export interface PdfLiveTranslationOptions {
   isZh?: boolean;
   maxCanvasPixels?: number;
   onModeChange?: (mode: LiveTransMode, prevMode: LiveTransMode) => void;
-  onCanvasRendered?: (canvas: HTMLCanvasElement, pageNumber: number) => void;
+  onCanvasRendered?: (
+    canvas: HTMLCanvasElement,
+    pageNumber: number,
+    imageRects?: number[][]
+  ) => void;
   onScrollPage?: (pageNumber: number) => void;
   onStatusChange?: (status: {
     state: "idle" | "loading" | "ready" | "error";
@@ -249,11 +254,11 @@ export function openTransSettings(app: unknown, plugin: unknown): void {
     settings?: { _navMemory?: { destination: string } };
     saveSettings?: () => Promise<void>;
   };
-  s?.openTabById?.("paperforge");
   if (p?._settingTab) p._settingTab.activeTab = "reading_trans";
   if (p?.settings) p.settings._navMemory = { destination: "reading_trans" };
   void p?.saveSettings?.();
   s?.open?.();
+  s?.openTabById?.("paperforge");
 }
 
 export interface TransBarAction {
@@ -308,11 +313,11 @@ export function buildTransConfirmModel(
     return {
       msg: isIncomplete
         ? z
-          ? `${incompleteZh}；未检测到 PaperForge-trans 伴生组件`
-          : `${incompleteEn}; PaperForge-trans missing`
+          ? `${incompleteZh}；尚未安装翻译引擎组件`
+          : `${incompleteEn}; translation engine not installed`
         : z
-          ? "未检测到 PaperForge-trans 伴生组件"
-          : "PaperForge-trans missing",
+          ? "尚未安装翻译引擎组件"
+          : "Translation engine not installed",
       actions: [t, s],
     };
   if (!st.has_api_key)
@@ -331,8 +336,8 @@ export function buildTransConfirmModel(
   if (st.status === "stale") {
     const msg = ocrMissing
       ? z
-        ? "缺少 OCR 文本包，需重新生成"
-        : "OCR bundle missing — regenerate needed"
+        ? "缺少全文解析数据，需重新生成"
+        : "Parsed full-text data missing — regenerate needed"
       : isIncomplete
         ? z
           ? `${incompleteZh}，请继续补全`
@@ -502,6 +507,7 @@ export class PdfLiveTranslationController {
 
   private _dc = new Map<string, CachedTransDocEntry>();
   private _df = new Map<string, Promise<CachedTransDocEntry | null>>();
+  private _trImgRects = new Map<string, number[][]>();
   private _ov = new Map<number, string>();
   private _sb = new Map<number, string>();
   private _ovT = new Map<number, TransPdfRenderTaskLike>();
@@ -523,7 +529,11 @@ export class PdfLiveTranslationController {
   private _zoomLocked = false;
 
   private _onM?: (mode: LiveTransMode, prevMode: LiveTransMode) => void;
-  private _onR?: (canvas: HTMLCanvasElement, pageNumber: number) => void;
+  private _onR?: (
+    canvas: HTMLCanvasElement,
+    pageNumber: number,
+    imageRects?: number[][]
+  ) => void;
   private _onSp?: (pageNumber: number) => void;
   private _onS?: (status: {
     state: "idle" | "loading" | "ready" | "error";
@@ -577,6 +587,10 @@ export class PdfLiveTranslationController {
       this._dc.delete(key);
     }
     this._df.delete(key);
+    const imgPrefix = `${key}#`;
+    for (const k of Array.from(this._trImgRects.keys())) {
+      if (k.startsWith(imgPrefix)) this._trImgRects.delete(k);
+    }
     if (key === this._cacheKey()) {
       this._ep += 1;
       this._cAll();
@@ -919,10 +933,18 @@ export class PdfLiveTranslationController {
         return false;
       }
       if (!entry) {
+        const failedMode = this._mode;
         const msg = this._isZh
-          ? "暂未生成译文 PDF（请检查 paperforge-trans 与翻译 API 配置）"
-          : "Translated PDF unavailable (check paperforge-trans config)";
-        this._pill(msg, "error");
+          ? "暂未生成译文（请检查翻译引擎与服务配置）"
+          : "Translation unavailable — check translation settings";
+        // Roll back out of blank translated/side_by_side state to original, then show actionable error pill
+        this.setMode("original");
+        this._pill(msg, "error", {
+          onRetry: () => {
+            this.setMode(failedMode);
+            void this.ensureLoadedAndRender(loader, visiblePages, scale);
+          },
+        });
         this._onS?.({ state: "error", message: msg });
         return false;
       }
@@ -980,6 +1002,31 @@ export class PdfLiveTranslationController {
       return await entry.doc.getPage(pageNumber);
     } catch {
       return null;
+    }
+  }
+
+  public getTranslatedPageImageRects(
+    pageNumber: number
+  ): number[][] | undefined {
+    return this._trImgRects.get(`${this._cacheKey()}#${pageNumber}`);
+  }
+
+  public async ensureTranslatedPageImageRects(
+    pageNumber: number,
+    pageHandle?: TransPdfPageLike | null
+  ): Promise<number[][] | undefined> {
+    const imgKey = `${this._cacheKey()}#${pageNumber}`;
+    const cached = this._trImgRects.get(imgKey);
+    if (cached !== undefined) return cached;
+    const page = pageHandle ?? (await this.getTranslatedPage(pageNumber));
+    if (!page || typeof page.getOperatorList !== "function") return undefined;
+    try {
+      const vp = page.getViewport({ scale: 1 });
+      const rects = await extractPageImagePreserveRects(page, vp);
+      this._trImgRects.set(imgKey, rects);
+      return rects;
+    } catch {
+      return undefined;
     }
   }
 
@@ -1093,7 +1140,11 @@ export class PdfLiveTranslationController {
     }
   }
 
-  private _pill(text: string, state: "loading" | "error"): void {
+  private _pill(
+    text: string,
+    state: "loading" | "error",
+    opts?: { onRetry?: () => void }
+  ): void {
     const host = this._rootEl;
     if (!host) return;
     const doc = host.ownerDocument;
@@ -1103,7 +1154,46 @@ export class PdfLiveTranslationController {
       host.appendChild(pill);
       this._pillEl = pill;
     }
-    this._pillEl.textContent = text;
+    this._pillEl.textContent = "";
+    this._pillEl.setAttribute("role", state === "error" ? "alert" : "status");
+    this._pillEl.appendChild(
+      createEl(doc, "span", "pf-trans-status-pill-text", text)
+    );
+    if (state === "error") {
+      const actions = createEl(doc, "div", "pf-trans-status-pill-actions");
+      if (opts?.onRetry) {
+        const retryBtn = createEl(
+          doc,
+          "button",
+          "pf-trans-status-pill-btn is-retry",
+          this._isZh ? "重试翻译" : "Retry"
+        ) as HTMLButtonElement;
+        retryBtn.type = "button";
+        retryBtn.setAttribute("data-pf-testid", "pdf-trans-pill-retry");
+        retryBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          this._noPill();
+          opts.onRetry?.();
+        });
+        actions.appendChild(retryBtn);
+      }
+      const closeBtn = createEl(
+        doc,
+        "button",
+        "pf-trans-status-pill-btn is-close",
+        "×"
+      ) as HTMLButtonElement;
+      closeBtn.type = "button";
+      closeBtn.setAttribute("data-pf-testid", "pdf-trans-pill-close");
+      closeBtn.setAttribute("aria-label", this._isZh ? "关闭提示" : "Dismiss");
+      closeBtn.title = this._isZh ? "关闭提示" : "Dismiss";
+      closeBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        this._noPill();
+      });
+      actions.appendChild(closeBtn);
+      this._pillEl.appendChild(actions);
+    }
     this._pillEl.setAttribute("data-state", state);
     this._pillEl.classList.toggle("is-error", state === "error");
     this._pillEl.classList.toggle("is-ready", false);
@@ -1248,7 +1338,18 @@ export class PdfLiveTranslationController {
       canvas.width = canvas.height = 0;
       return null;
     }
-    this._onR?.(canvas, pageNumber);
+    let transImageRects: number[][] | undefined;
+    if (isDark) {
+      transImageRects = await this.ensureTranslatedPageImageRects(
+        pageNumber,
+        page
+      );
+      if (epoch !== this._ep || this._mode !== mode) {
+        canvas.width = canvas.height = 0;
+        return null;
+      }
+    }
+    this._onR?.(canvas, pageNumber, transImageRects);
     return canvas;
   }
 
@@ -1954,6 +2055,7 @@ export class PdfLiveTranslationController {
     }
     this._dc.clear();
     this._df.clear();
+    this._trImgRects.clear();
     this._rootEl = null;
     this._srcS = null;
     this._sbH = null;

@@ -1,9 +1,11 @@
-import { App, Modal } from "obsidian";
+import { App } from "obsidian";
 import type {
   OcrPaperRow,
   PaperForgeClient,
 } from "../client/paperforge-client";
-import { t } from "../i18n";
+import { getActiveLang, t } from "../i18n";
+import { formatHumanError } from "../services/feedback";
+import { PaperForgeModal } from "./modals";
 
 export type OcrDiagnosticPrimaryAction =
   "local_upgrade" | "local_repair" | "rerun_ocr" | "healthy";
@@ -50,24 +52,30 @@ export function resolveOcrDiagnosticAction(
   return "rerun_ocr";
 }
 
-function isZhDiag(): boolean {
-  return t("nav_close") === "关闭";
+function isZhDiag(app?: App): boolean {
+  return getActiveLang(app) === "zh";
 }
 
+// Aligned with DESIGN-SYSTEM.md §4.1 Base 6-state unified vocabulary
 const OCR_STATUS_LABELS: Record<string, [string, string]> = {
-  done: ["解析完成", "Parsed"],
-  done_degraded: ["降级解析", "Degraded OCR"],
+  indexed: ["已索引", "Indexed"],
+  done: ["已索引", "Indexed"],
+  completed: ["已索引", "Indexed"],
+  ready: ["已索引", "Indexed"],
+  indexed_text_only: ["已 OCR", "OCR Done"],
+  done_degraded: ["部分解析", "Partial OCR"],
   done_incomplete: ["部分解析", "Partial OCR"],
-  completed: ["解析完成", "Parsed"],
-  ready: ["解析完成", "Parsed"],
-  running: ["解析中", "Parsing"],
-  processing: ["解析中", "Parsing"],
-  pending: ["待解析", "Pending"],
-  queued: ["待解析", "Pending"],
-  failed: ["解析失败", "Failed"],
-  error: ["解析失败", "Failed"],
-  no_pdf: ["无 PDF", "No PDF"],
-  nopdf: ["无 PDF", "No PDF"],
+  needs_repair: ["部分解析", "Needs Repair"],
+  indexing: ["索引中", "Indexing"],
+  running: ["索引中", "Indexing"],
+  processing: ["索引中", "Indexing"],
+  pdf_only: ["仅 PDF", "PDF Only"],
+  pending: ["仅 PDF", "PDF Only"],
+  queued: ["索引中", "Indexing"],
+  failed: ["部分解析", "Needs Repair"],
+  error: ["部分解析", "Needs Repair"],
+  no_pdf: ["缺 PDF", "No PDF"],
+  nopdf: ["缺 PDF", "No PDF"],
 };
 
 const OCR_HEALTH_LABELS: Record<string, [string, string]> = {
@@ -183,8 +191,10 @@ export interface OcrPaperDiagnosticModalOptions {
   onOpenVersions?: (paperKey: string) => void;
 }
 
-export class OcrPaperDiagnosticModal extends Modal {
+export class OcrPaperDiagnosticModal extends PaperForgeModal {
   private _opts: OcrPaperDiagnosticModalOptions;
+  private _closed = false;
+  private _loadSeq = 0;
 
   constructor(app: App, opts: OcrPaperDiagnosticModalOptions) {
     super(app);
@@ -192,6 +202,7 @@ export class OcrPaperDiagnosticModal extends Modal {
   }
 
   onOpen(): void {
+    this._closed = false;
     const { contentEl } = this;
     contentEl.empty();
     contentEl.addClass("pf-ocr-diag-modal");
@@ -200,10 +211,19 @@ export class OcrPaperDiagnosticModal extends Modal {
       cls: "pf-ocr-diag-body",
       text: t("ocr_diag_loading"),
     });
+    this.installA11y({ role: "dialog" });
     void this._loadAndRender(statusBody);
   }
 
+  onClose(): void {
+    this._closed = true;
+    this._loadSeq += 1;
+    this.cleanupA11y();
+    this.contentEl.empty();
+  }
+
   private async _loadAndRender(body: HTMLElement): Promise<void> {
+    const seq = ++this._loadSeq;
     const client = this._opts.getClient();
     const capabilityPromise =
       typeof client.sdkOcrCapability === "function"
@@ -213,18 +233,35 @@ export class OcrPaperDiagnosticModal extends Modal {
     let row: OcrPaperRow | null = null;
     try {
       const rows = await client.queryOcrPapers([this._opts.paperKey]);
+      if (this._closed || seq !== this._loadSeq) return;
       row = rows.find((r) => r.key === this._opts.paperKey) ?? rows[0] ?? null;
     } catch (err: unknown) {
+      if (this._closed || seq !== this._loadSeq) return;
+      const isZh = isZhDiag(this.app);
       body.empty();
       body.createDiv({
         cls: "pf-ocr-diag-error",
-        text: err instanceof Error ? err.message : String(err),
+        attr: { role: "alert", "data-pf-testid": "ocr-diag-error" },
+        text: formatHumanError(err),
+      });
+      const retryWrap = body.createDiv({ cls: "pf-ocr-diag-retry-row" });
+      const retryBtn = retryWrap.createEl("button", {
+        cls: "pf-btn pf-btn-secondary",
+        text: t("retry") || (isZh ? "重试" : "Retry"),
+        attr: { type: "button", "data-pf-testid": "ocr-diag-retry" },
+      });
+      retryBtn.addEventListener("click", () => {
+        body.empty();
+        body.textContent = t("ocr_diag_loading");
+        void this._loadAndRender(body);
       });
       this._renderActions(body, null);
+      this._a11yHandle?.focusInitial(retryBtn);
       return;
     }
 
     const sdkCap = await capabilityPromise;
+    if (this._closed || seq !== this._loadSeq) return;
 
     body.empty();
     if (!row) {
@@ -233,10 +270,11 @@ export class OcrPaperDiagnosticModal extends Modal {
         text: t("ocr_diag_no_record"),
       });
       this._renderActions(body, null);
+      this._a11yHandle?.focusInitial();
       return;
     }
 
-    const isZh = isZhDiag();
+    const isZh = isZhDiag(this.app);
     const card = body.createDiv({ cls: "pf-ocr-diag-card" });
     card.createDiv({
       cls: "pf-ocr-diag-title",
@@ -330,6 +368,7 @@ export class OcrPaperDiagnosticModal extends Modal {
     }
 
     this._renderActions(body, row);
+    this._a11yHandle?.focusInitial();
   }
 
   private _renderActions(
@@ -382,7 +421,7 @@ export class OcrPaperDiagnosticModal extends Modal {
 
     if (this._opts.onOpenPdf) {
       const pdfBtn = actions.createEl("button", {
-        text: isZhDiag() ? "打开 PDF" : "Open PDF",
+        text: isZhDiag(this.app) ? "打开 PDF" : "Open PDF",
         attr: { type: "button", "data-pf-testid": "ocr-diag-open-pdf" },
       });
       pdfBtn.addEventListener("click", () => {
@@ -401,9 +440,5 @@ export class OcrPaperDiagnosticModal extends Modal {
         this._opts.onOpenNote?.(this._opts.paperKey);
       });
     }
-  }
-
-  onClose(): void {
-    this.contentEl.empty();
   }
 }

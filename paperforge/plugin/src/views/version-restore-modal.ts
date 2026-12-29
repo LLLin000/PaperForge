@@ -1,24 +1,17 @@
-import { Modal, Notice, MarkdownRenderer, Component } from "obsidian";
+import { Notice, MarkdownRenderer, Component } from "obsidian";
 import * as fs from "fs";
 import { diffParagraphs } from "../services/version-diff";
 import type {
   PaperForgeClient,
   VersionEntryDTO,
 } from "../client/paperforge-client";
-import { t } from "../i18n";
+import { getActiveLang, t } from "../i18n";
 import { formatHumanError } from "../services/feedback";
+import { PaperForgeModal } from "./modals";
 
 /* ── Version Restore Modal ── */
 
-interface VersionEntry {
-  label: string;
-  created_at: string;
-  source: string;
-  renderer_version?: string;
-  fulltext_size: number;
-}
-
-export class VersionRestoreModal extends Modal {
+export class VersionRestoreModal extends PaperForgeModal {
   private versions: VersionEntryDTO[];
   private currentLabel: string;
   private paperKey: string;
@@ -27,10 +20,11 @@ export class VersionRestoreModal extends Modal {
     label: string
   ) => ReturnType<PaperForgeClient["versionsRestore"]>;
   private resetLive:
-    | (() => ReturnType<PaperForgeClient["versionsResetLive"]>)
-    | null;
+    (() => ReturnType<PaperForgeClient["versionsResetLive"]>) | null;
   private restoreFeedback: string | null = null;
   private pendingRestoreVer: VersionEntryDTO | null = null;
+  private pendingResetLive = false;
+  private _busy = false;
   private selectedIdx: number = 0;
   private onRestored: (() => void) | null;
   private contentCache: Map<string, string> = new Map();
@@ -49,7 +43,7 @@ export class VersionRestoreModal extends Modal {
   ) {
     super(app);
     this.paperKey = paperKey;
-    this.versions = versions;
+    this.versions = Array.isArray(versions) ? versions : [];
     this.currentLabel = currentLabel;
     this.currentPath = currentPath;
     this.restore = restore;
@@ -70,7 +64,7 @@ export class VersionRestoreModal extends Modal {
     }
   }
 
-  /** Presentation only: read the Python-returned canonical artifact path. */
+  /** Presentation only: read the daemon-returned canonical artifact path. */
   private getContent(label: string): string {
     const cached = this.contentCache.get(label);
     if (cached !== undefined) return cached;
@@ -96,7 +90,7 @@ export class VersionRestoreModal extends Modal {
       if (innerModal) innerModal.classList.add("pf-modal-wide");
     } catch {}
 
-    // Cache current render content (Python-returned canonical path)
+    // Cache current render content (daemon-returned canonical path)
     try {
       if (this.currentPath && fs.existsSync(this.currentPath)) {
         this.contentCache.set(
@@ -107,10 +101,16 @@ export class VersionRestoreModal extends Modal {
     } catch {}
 
     this.renderAll();
+    this.installA11y({
+      role: "dialog",
+      canClose: () => !this._busy,
+    });
+    this._a11yHandle?.focusInitial();
   }
 
-  private renderAll() {
+  private renderAll(focusEntryIdx?: number) {
     const { contentEl } = this;
+    const isZhVr = getActiveLang(this.app) === "zh";
     contentEl.empty();
     if (this.restoreFeedback) {
       contentEl.createEl("p", {
@@ -120,36 +120,105 @@ export class VersionRestoreModal extends Modal {
       });
     }
 
+    // Empty versions array guard (prevents TypeError when no backups exist)
+    if (this.versions.length === 0) {
+      const emptyWrap = contentEl.createDiv({ cls: "pf-vr-empty" });
+      emptyWrap.createEl("h2", {
+        text:
+          t("ocr_ws_restore_versions") || (isZhVr ? "版本历史" : "Versions"),
+      });
+      emptyWrap.createEl("p", {
+        cls: "paperforge-meta",
+        text:
+          t("ocr_ws_restore_unavailable") ||
+          (isZhVr ? "暂无可恢复的备份版本" : "No backup versions available"),
+      });
+      const closeBtn = emptyWrap.createEl("button", {
+        cls: "btn-secondary pf-vr-btn",
+        attr: { type: "button" },
+        text: t("nav_close") || (isZhVr ? "关闭" : "Close"),
+      });
+      closeBtn.addEventListener("click", () => this.close());
+      return;
+    }
+
+    if (this.selectedIdx < 0 || this.selectedIdx >= this.versions.length) {
+      this.selectedIdx = 0;
+    }
+
     const layout = contentEl.createDiv({ cls: "pf-vr-layout" });
     const sidebar = layout.createDiv({ cls: "pf-vr-sidebar" });
     const preview = layout.createDiv({ cls: "pf-vr-preview" });
 
     // ── Sidebar ──
-    sidebar.createEl("div", {
+    sidebar.createEl("h2", {
       cls: "pf-vr-sidebar-title",
       text: t("ocr_ws_restore_versions") || "Versions",
     });
-    const timeline = sidebar.createDiv({ cls: "pf-vr-timeline" });
+    const timeline = sidebar.createDiv({
+      cls: "pf-vr-timeline",
+      attr: {
+        role: "listbox",
+        "aria-label": t("ocr_ws_restore_versions") || "Versions",
+      },
+    });
+    const entryEls: HTMLElement[] = [];
     this.versions.forEach((ver, i) => {
       const date = new Date(ver.created_at).toLocaleDateString();
+      const isSelected = i === this.selectedIdx;
       const entry = timeline.createDiv({
         cls:
           "pf-vr-entry" +
-          (i === this.selectedIdx ? " pf-vr-entry--active" : "") +
+          (isSelected ? " pf-vr-entry--active" : "") +
           (ver.label === this.currentLabel ? " pf-vr-entry--current" : ""),
-        attr: { "data-idx": String(i) },
+        attr: {
+          "data-idx": String(i),
+          role: "option",
+          tabindex: isSelected ? "0" : "-1",
+          "aria-selected": isSelected ? "true" : "false",
+        },
       });
+      entryEls.push(entry);
       entry.createEl("span", { cls: "pf-vr-entry-label", text: ver.label });
-      entry.createEl("span", { cls: "pf-vr-entry-date", text: date });
+      entry.createEl("span", { cls: "pf-vr-entry-date pf-tnum", text: date });
       if (ver.label === this.currentLabel)
         entry.createEl("span", {
           cls: "pf-vr-entry-badge",
           text: t("ocr_ws_restore_current") || "current",
         });
-      entry.addEventListener("click", () => {
-        this.selectedIdx = i;
+      const selectIndex = (nextIdx: number, focusTarget = false) => {
+        if (this._busy) return;
+        const clamped = Math.max(
+          0,
+          Math.min(this.versions.length - 1, nextIdx)
+        );
+        this.selectedIdx = clamped;
         this.pendingRestoreVer = null;
-        this.renderAll();
+        this.pendingResetLive = false;
+        this.renderAll(focusTarget ? clamped : undefined);
+      };
+      entry.addEventListener("click", () => selectIndex(i, false));
+      entry.addEventListener("keydown", (ev: KeyboardEvent) => {
+        if (ev.isComposing || ev.keyCode === 229) return;
+        if (ev.key === "ArrowDown") {
+          ev.preventDefault();
+          selectIndex((i + 1) % this.versions.length, true);
+        } else if (ev.key === "ArrowUp") {
+          ev.preventDefault();
+          selectIndex(
+            (i - 1 + this.versions.length) % this.versions.length,
+            true
+          );
+        } else if (ev.key === "Home") {
+          ev.preventDefault();
+          selectIndex(0, true);
+        } else if (ev.key === "End") {
+          ev.preventDefault();
+          selectIndex(this.versions.length - 1, true);
+        } else if (ev.key === "Enter" || ev.key === " ") {
+          ev.preventDefault();
+          selectIndex(i, true);
+        }
       });
     });
 
@@ -177,17 +246,16 @@ export class VersionRestoreModal extends Modal {
     }
     info.createEl("br");
     info.createEl("span", {
-      cls: "pf-vr-info-meta",
+      cls: "pf-vr-info-meta pf-tnum",
       text: `${date} · ${sizeStr}`,
     });
 
-    // Inline confirmation bar (eliminates modal-over-modal stacking!)
+    // Inline confirmation bar for version restore (eliminates modal-over-modal stacking!)
     if (
       this.pendingRestoreVer &&
       this.pendingRestoreVer.label === ver.label &&
       !isCurrent
     ) {
-      const isZhVr = t("nav_close") === "关闭";
       const confirmBar = preview.createDiv({
         cls: "pf-inline-confirm-bar",
         attr: {
@@ -206,20 +274,77 @@ export class VersionRestoreModal extends Modal {
         cls: "btn-secondary pf-vr-btn",
         text: isZhVr ? "取消" : "Cancel",
         attr: { type: "button" },
-      });
+      }) as HTMLButtonElement;
+      cancelBtn.disabled = this._busy;
       cancelBtn.addEventListener("click", () => {
+        if (this._busy) return;
         this.pendingRestoreVer = null;
         this.renderAll();
       });
       const confirmBtn = cActions.createEl("button", {
-        cls: "btn-primary pf-vr-btn mod-warning",
+        cls: "pf-vr-btn mod-warning pf-btn-danger",
         attr: { type: "button", "data-pf-testid": "version-restore-confirm" },
-        text: t("ocr_ws_restore_confirm_btn"),
-      });
+        text: this._busy
+          ? isZhVr
+            ? "恢复中…"
+            : "Restoring…"
+          : t("ocr_ws_restore_confirm_btn"),
+      }) as HTMLButtonElement;
+      confirmBtn.disabled = this._busy;
       confirmBtn.addEventListener("click", () => {
+        if (this._busy) return;
         const target = this.pendingRestoreVer;
-        this.pendingRestoreVer = null;
         if (target) void this._executeRestore(target);
+      });
+    }
+
+    // Inline confirmation bar for destructive resetLive ("Restore latest auto-parsed version")
+    if (this.pendingResetLive && this.resetLive) {
+      const confirmBar = preview.createDiv({
+        cls: "pf-inline-confirm-bar",
+        attr: {
+          role: "alert",
+          "data-pf-testid": "version-reset-live-inline-confirm",
+        },
+      });
+      confirmBar.createEl("span", {
+        cls: "pf-inline-confirm-msg",
+        text: isZhVr
+          ? "确认用最新自动解析版本覆盖当前全文？当前恢复的版本标记将被清除。"
+          : "Overwrite the live fulltext with the latest auto-parsed version? The current restored version pin will be cleared.",
+      });
+      const cActions = confirmBar.createDiv({
+        cls: "pf-inline-confirm-actions",
+      });
+      const cancelBtn = cActions.createEl("button", {
+        cls: "btn-secondary pf-vr-btn",
+        text: isZhVr ? "取消" : "Cancel",
+        attr: { type: "button", "data-pf-testid": "version-reset-live-cancel" },
+      }) as HTMLButtonElement;
+      cancelBtn.disabled = this._busy;
+      cancelBtn.addEventListener("click", () => {
+        if (this._busy) return;
+        this.pendingResetLive = false;
+        this.renderAll();
+      });
+      const confirmBtn = cActions.createEl("button", {
+        cls: "pf-vr-btn mod-warning pf-btn-danger",
+        attr: {
+          type: "button",
+          "data-pf-testid": "version-reset-live-confirm",
+        },
+        text: this._busy
+          ? isZhVr
+            ? "恢复中…"
+            : "Restoring…"
+          : isZhVr
+            ? "确认覆盖恢复"
+            : "Confirm Reset",
+      }) as HTMLButtonElement;
+      confirmBtn.disabled = this._busy;
+      confirmBtn.addEventListener("click", () => {
+        if (this._busy) return;
+        void this._executeResetLive();
       });
     }
 
@@ -237,8 +362,10 @@ export class VersionRestoreModal extends Modal {
     if (!isCurrent) {
       const compareBtn = actionsDiv.createEl("button", {
         cls: "btn-secondary pf-vr-btn",
+        attr: { type: "button" },
         text: t("ocr_ws_restore_compare") || "Compare with current",
-      });
+      }) as HTMLButtonElement;
+      compareBtn.disabled = this._busy;
       compareBtn.addEventListener("click", () => {
         const textA = this.getContent("__current__");
         const textB = this.getContent(ver.label);
@@ -279,6 +406,7 @@ export class VersionRestoreModal extends Modal {
           });
         const backBtn = diffArea.createEl("button", {
           cls: "btn-secondary pf-vr-btn",
+          attr: { type: "button" },
           text: t("ocr_ws_restore_back") || "Back",
         });
         backBtn.addEventListener("click", () => {
@@ -290,37 +418,55 @@ export class VersionRestoreModal extends Modal {
 
       const restoreBtn = actionsDiv.createEl("button", {
         cls: "btn-primary pf-vr-btn",
-        attr: { "data-pf-testid": "version-restore" },
+        attr: { type: "button", "data-pf-testid": "version-restore" },
         text: t("ocr_ws_restore_btn") || "Restore this version",
-      });
+      }) as HTMLButtonElement;
+      restoreBtn.disabled = this._busy;
       restoreBtn.addEventListener("click", () => this.doRestore(ver));
     }
     if (this.resetLive) {
-      const isZhVr = t("nav_close") === "关闭";
       const resetLiveBtn = actionsDiv.createEl("button", {
         cls: "btn-secondary pf-vr-btn pf-vr-reset-live-btn",
-        attr: { "data-pf-testid": "version-reset-live" },
-        text: isZhVr ? "恢复最新解析版本" : "Restore latest auto-parsed version",
-      });
+        attr: { type: "button", "data-pf-testid": "version-reset-live" },
+        text: isZhVr
+          ? "恢复最新解析版本"
+          : "Restore latest auto-parsed version",
+      }) as HTMLButtonElement;
+      resetLiveBtn.disabled = this._busy;
       resetLiveBtn.addEventListener("click", () => {
-        void this._executeResetLive();
+        if (this._busy) return;
+        this.pendingRestoreVer = null;
+        this.pendingResetLive = true;
+        this.renderAll();
       });
+    }
+
+    if (
+      focusEntryIdx !== undefined &&
+      entryEls[focusEntryIdx] &&
+      typeof entryEls[focusEntryIdx].focus === "function"
+    ) {
+      entryEls[focusEntryIdx].focus();
     }
   }
 
   private doRestore(ver: VersionEntryDTO) {
-    if (ver.label === this.currentLabel) return;
+    if (this._busy || ver.label === this.currentLabel) return;
     // Inline confirmation inside the same modal — never stack modal-over-modal
+    this.pendingResetLive = false;
     this.pendingRestoreVer = ver;
     this.renderAll();
   }
 
   private async _executeRestore(ver: VersionEntryDTO): Promise<void> {
-    if (ver.label === this.currentLabel) return;
+    if (this._busy || ver.label === this.currentLabel) return;
+    this._busy = true;
+    this.renderAll();
     try {
-      // Python owns the copy AND the restore-provenance mutation.
       const result = await this.restore(ver.label);
       this.currentLabel = result.label;
+      this.pendingRestoreVer = null;
+      this._busy = false;
       if (result.provenance_persisted) {
         this.restoreFeedback = null;
         new Notice(
@@ -336,38 +482,53 @@ export class VersionRestoreModal extends Modal {
         this.contentCache.delete("__current__");
         this.contentCache.delete(ver.label);
         if (this.contentEl.isConnected) {
-          this.onOpen();
+          this.renderAll();
         } else {
           new Notice(message, 6000);
         }
       }
       this.onRestored?.();
     } catch (err: any) {
-      new Notice(
-        t("ocr_ws_restore_failed").replace("{detail}", formatHumanError(err)),
-        6000
+      this._busy = false;
+      this.pendingRestoreVer = null;
+      const msg = t("ocr_ws_restore_failed").replace(
+        "{detail}",
+        formatHumanError(err)
       );
+      this.restoreFeedback = msg;
+      new Notice(msg, 6000);
+      if (this.contentEl.isConnected) this.renderAll();
     }
   }
 
   private async _executeResetLive(): Promise<void> {
-    if (!this.resetLive) return;
+    if (this._busy || !this.resetLive) return;
+    this._busy = true;
+    this.renderAll();
     try {
       await this.resetLive();
       this.contentCache.delete("__current__");
       this.restoreFeedback = null;
+      this.pendingResetLive = false;
+      this._busy = false;
       new Notice(t("ocr_ws_reset_done"));
       this.close();
       this.onRestored?.();
     } catch (err: any) {
-      new Notice(
-        t("ocr_ws_reset_failed").replace("{detail}", formatHumanError(err)),
-        6000
+      this._busy = false;
+      this.pendingResetLive = false;
+      const msg = t("ocr_ws_reset_failed").replace(
+        "{detail}",
+        formatHumanError(err)
       );
+      this.restoreFeedback = msg;
+      new Notice(msg, 6000);
+      if (this.contentEl.isConnected) this.renderAll();
     }
   }
 
   onClose() {
+    this.cleanupA11y();
     try {
       this.contentEl.empty();
     } catch {}

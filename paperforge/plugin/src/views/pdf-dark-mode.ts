@@ -36,6 +36,12 @@ export interface DarkModeOptions {
   imageRects?: number[][];
   /** Protect embedded photos / histology / darkfield regions on mixed pages (default true). */
   preserveEmbeddedPhotos?: boolean;
+  /**
+   * Optional normalized [x0, y0, x1, y1] sub-viewport rect when transforming a
+   * cropped high-zoom tile so full-page `imageRects` / `preserveRects` project
+   * accurately into tile-local coordinates.
+   */
+  tileNormRect?: readonly [number, number, number, number];
 }
 
 export interface DarkImageStats {
@@ -348,6 +354,7 @@ export interface PdfOpsMap {
   paintFormXObjectBegin: number;
   paintFormXObjectEnd: number;
   paintJpegXObject: number;
+  paintImageMaskXObject: number;
   paintImageXObject: number;
   paintInlineImageXObject: number;
   paintImageXObjectRepeat: number;
@@ -361,6 +368,7 @@ export const DEFAULT_PDF_OPS: PdfOpsMap = {
   paintFormXObjectBegin: 74,
   paintFormXObjectEnd: 75,
   paintJpegXObject: 82,
+  paintImageMaskXObject: 83,
   paintImageXObject: 85,
   paintInlineImageXObject: 86,
   paintImageXObjectRepeat: 88,
@@ -444,6 +452,7 @@ export function extractImageXObjectBBoxes(
       if (stack.length > 0) ctm = stack.pop()!;
     } else if (
       fn === OP.paintImageXObject ||
+      fn === OP.paintImageMaskXObject ||
       fn === OP.paintInlineImageXObject ||
       fn === OP.paintJpegXObject ||
       fn === OP.paintImageXObjectRepeat
@@ -497,6 +506,48 @@ export async function extractPageImagePreserveRects(
   } catch {
     return [];
   }
+}
+
+/**
+ * Project full-page normalized `[x0, y0, x1, y1]` rectangles into the local
+ * `[0..1]` coordinate space of a cropped sub-viewport tile `tileNormRect`.
+ * Rectangles that do not intersect the tile are discarded cleanly.
+ */
+export function projectRectsToTile(
+  rects: number[][] | undefined,
+  tileNormRect?: readonly [number, number, number, number]
+): number[][] | undefined {
+  if (!Array.isArray(rects) || rects.length === 0) return rects;
+  if (!tileNormRect || tileNormRect.length < 4) return rects;
+  const [tx0, ty0, tx1, ty1] = tileNormRect;
+  const tw = tx1 - tx0;
+  const th = ty1 - ty0;
+  if (
+    !Number.isFinite(tx0) ||
+    !Number.isFinite(ty0) ||
+    !Number.isFinite(tw) ||
+    !Number.isFinite(th) ||
+    tw <= 1e-6 ||
+    th <= 1e-6
+  ) {
+    return rects;
+  }
+  const out: number[][] = [];
+  for (const r of rects) {
+    if (!Array.isArray(r) || r.length < 4) continue;
+    const ix0 = Math.max(r[0], tx0);
+    const iy0 = Math.max(r[1], ty0);
+    const ix1 = Math.min(r[2], tx1);
+    const iy1 = Math.min(r[3], ty1);
+    if (ix1 <= ix0 || iy1 <= iy0) continue;
+    out.push([
+      Math.max(0, Math.min(1, (ix0 - tx0) / tw)),
+      Math.max(0, Math.min(1, (iy0 - ty0) / th)),
+      Math.max(0, Math.min(1, (ix1 - tx0) / tw)),
+      Math.max(0, Math.min(1, (iy1 - ty0) / th)),
+    ]);
+  }
+  return out;
 }
 
 /**
@@ -573,9 +624,12 @@ export function resolveProtectedPixelRects(
   width: number,
   height: number,
   imageRects?: number[][],
-  preserveRects?: number[][]
+  preserveRects?: number[][],
+  tileNormRect?: readonly [number, number, number, number]
 ): PixelRect[] {
   if (width < 16 || height < 16) return [];
+  const projImages = projectRectsToTile(imageRects, tileNormRect);
+  const projPreserves = projectRectsToTile(preserveRects, tileNormRect);
   const out: PixelRect[] = [];
   const pushNorm = (r: number[], verifyContent: boolean) => {
     if (!Array.isArray(r) || r.length < 4) return;
@@ -594,13 +648,13 @@ export function resolveProtectedPixelRects(
     out.push(rect);
   };
 
-  if (Array.isArray(imageRects)) {
-    for (const r of imageRects) {
+  if (Array.isArray(projImages)) {
+    for (const r of projImages) {
       pushNorm(r, false);
     }
   }
-  if (Array.isArray(preserveRects)) {
-    for (const r of preserveRects) {
+  if (Array.isArray(projPreserves)) {
+    for (const r of projPreserves) {
       pushNorm(r, true);
     }
   }
@@ -654,7 +708,8 @@ export function applyOklabDarkModeToImageData(
         width,
         height,
         opts?.imageRects,
-        opts?.preserveRects
+        opts?.preserveRects,
+        opts?.tileNormRect
       )
     : [];
   const hasRects = protectedRects.length > 0;

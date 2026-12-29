@@ -6,7 +6,7 @@
 
 import { t } from "../i18n";
 import { setPfIcon } from "../views/icons";
-import { applyElevation } from "./elevation";
+import { applyElevation, applyFocusRing } from "./elevation";
 import type { LayerStack } from "./layer-stack";
 import { renderListItem } from "./primitives";
 
@@ -38,6 +38,8 @@ export class FilterBarState {
   savedViewId = "";
   pickerOpen = false;
   pickerField = "";
+  /** Internal focus handoff across functional re-renders ("popover" | "trigger" | null). */
+  _pendingFocus: "popover" | "trigger" | null = null;
 
   hasFilter(fieldKey: string, value: string): boolean {
     return this.active.some(
@@ -124,11 +126,17 @@ export function renderFilterBar(
     searchInput.value = st.query;
     searchInput.placeholder =
       opts.searchPlaceholder ?? t("uikit_filter_search_placeholder");
+    searchInput.setAttribute(
+      "aria-label",
+      opts.searchPlaceholder ?? t("uikit_filter_search_placeholder")
+    );
+    applyFocusRing(searchInput);
     searchInput.addEventListener("input", () => {
       st.query = searchInput.value;
       opts.onChange?.();
     });
     searchInput.addEventListener("keydown", (ev) => {
+      if (ev.isComposing || ev.keyCode === 229) return;
       if (
         ev.key === "Backspace" &&
         searchInput.value === "" &&
@@ -160,6 +168,7 @@ export function renderFilterBar(
       btn.type = "button";
       btn.className = `pf-kit-btn ${active ? "pf-kit-btn--toolbar is-active" : "pf-kit-btn--ghost"} pf-tnum`;
       btn.textContent = sv.label;
+      applyFocusRing(btn);
       btn.addEventListener("click", () => {
         st.applySavedView(sv);
         if (st.pickerOpen) {
@@ -173,15 +182,33 @@ export function renderFilterBar(
     mainRow.appendChild(viewsRow);
   }
 
+  let focusTargetOnMount: HTMLElement | null = null;
+
   if (opts.fields.length > 0) {
     const pickerWrap = doc.createElement("div");
     pickerWrap.className = "pf-kit-filterbar-picker-wrap";
 
-    const dismissPicker = () => {
+    const dismissPicker = (restoreFocus = true) => {
       if (!st.pickerOpen) return;
       st.pickerOpen = false;
+      if (restoreFocus) {
+        st._pendingFocus = "trigger";
+      }
       opts.layerStack?.unregister(layerId);
       opts.onChange?.();
+      // Fallback when caller does not synchronously re-render onChange
+      if (
+        restoreFocus &&
+        st._pendingFocus === "trigger" &&
+        addBtn.isConnected
+      ) {
+        st._pendingFocus = null;
+        try {
+          addBtn.focus();
+        } catch {
+          // Ignore detached trigger
+        }
+      }
     };
 
     const addBtn = doc.createElement("button");
@@ -189,7 +216,9 @@ export function renderFilterBar(
     addBtn.className = "pf-kit-btn pf-kit-btn--secondary";
     addBtn.textContent = opts.addButtonLabel ?? t("uikit_filter_add");
     addBtn.setAttribute("aria-expanded", String(st.pickerOpen));
+    addBtn.setAttribute("aria-haspopup", "dialog");
     addBtn.setAttribute("data-pf-testid", "base-filter-add");
+    applyFocusRing(addBtn);
     addBtn.addEventListener("click", (ev) => {
       ev.stopPropagation();
       st.pickerOpen = !st.pickerOpen;
@@ -197,18 +226,32 @@ export function renderFilterBar(
         st.pickerField = opts.fields[0].key;
       }
       if (st.pickerOpen) {
-        opts.layerStack?.register(layerId, dismissPicker);
+        st._pendingFocus = "popover";
+        opts.layerStack?.register(
+          layerId,
+          () => dismissPicker(true),
+          "popover"
+        );
       } else {
+        st._pendingFocus = "trigger";
         opts.layerStack?.unregister(layerId);
       }
       opts.onChange?.();
     });
     pickerWrap.appendChild(addBtn);
 
+    if (!st.pickerOpen && st._pendingFocus === "trigger") {
+      st._pendingFocus = null;
+      focusTargetOnMount = addBtn;
+    }
+
     if (st.pickerOpen) {
       const popover = doc.createElement("div");
       popover.className = "pf-kit-filterbar-popover";
+      popover.setAttribute("role", "dialog");
+      popover.setAttribute("aria-label", t("uikit_filter_popover_title"));
       popover.setAttribute("data-pf-testid", "filterbar-popover");
+      popover.tabIndex = -1;
       applyElevation(popover, "floating");
       popover.addEventListener("click", (ev) => ev.stopPropagation());
 
@@ -219,18 +262,25 @@ export function renderFilterBar(
 
       const fieldTabs = doc.createElement("div");
       fieldTabs.className = "pf-kit-filterbar-field-tabs";
+      fieldTabs.setAttribute("role", "tablist");
+      const tabButtons: HTMLButtonElement[] = [];
       for (const fd of opts.fields) {
         const ftBtn = doc.createElement("button");
         ftBtn.type = "button";
         const on = st.pickerField === fd.key;
         ftBtn.className = `pf-kit-btn ${on ? "pf-kit-btn--toolbar is-active" : "pf-kit-btn--ghost"}`;
         ftBtn.textContent = fd.label;
+        ftBtn.setAttribute("role", "tab");
+        ftBtn.setAttribute("aria-selected", String(on));
         ftBtn.setAttribute("data-pf-filter-tab", fd.key);
+        applyFocusRing(ftBtn);
         ftBtn.addEventListener("click", (ev) => {
           ev.stopPropagation();
           st.pickerField = fd.key;
+          st._pendingFocus = "popover";
           opts.onChange?.();
         });
+        tabButtons.push(ftBtn);
         fieldTabs.appendChild(ftBtn);
       }
       popover.appendChild(fieldTabs);
@@ -239,9 +289,10 @@ export function renderFilterBar(
       optList.className = "pf-kit-filterbar-opt-list";
       const curField =
         opts.fields.find((f) => f.key === st.pickerField) ?? opts.fields[0];
+      const optionItems: HTMLElement[] = [];
       for (const opt of curField.options) {
         const selected = st.hasFilter(curField.key, opt.value);
-        renderListItem(optList, {
+        const itemEl = renderListItem(optList, {
           title: opt.label,
           selected,
           compact: true,
@@ -253,13 +304,77 @@ export function renderFilterBar(
             opts.onChange?.();
           },
         });
+        optionItems.push(itemEl);
       }
       popover.appendChild(optList);
+
+      popover.addEventListener("keydown", (ev: KeyboardEvent) => {
+        if (ev.isComposing || ev.keyCode === 229) return;
+        const active = doc.activeElement as HTMLElement | null;
+        if (ev.key === "Escape") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          dismissPicker(true);
+          return;
+        }
+        const tabIdx = active
+          ? tabButtons.indexOf(active as HTMLButtonElement)
+          : -1;
+        if (
+          tabIdx >= 0 &&
+          (ev.key === "ArrowRight" || ev.key === "ArrowLeft")
+        ) {
+          ev.preventDefault();
+          const delta = ev.key === "ArrowRight" ? 1 : -1;
+          const nextTab =
+            tabButtons[
+              (tabIdx + delta + tabButtons.length) % tabButtons.length
+            ];
+          nextTab?.focus();
+          return;
+        }
+        if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+          if (optionItems.length === 0) return;
+          ev.preventDefault();
+          const curIdx = active ? optionItems.indexOf(active) : -1;
+          let nextIdx: number;
+          if (curIdx < 0) {
+            nextIdx = ev.key === "ArrowDown" ? 0 : optionItems.length - 1;
+          } else {
+            nextIdx =
+              (curIdx +
+                (ev.key === "ArrowDown" ? 1 : -1) +
+                optionItems.length) %
+              optionItems.length;
+          }
+          optionItems[nextIdx]?.focus();
+          return;
+        }
+        if (ev.key === "Home" && optionItems.length > 0) {
+          ev.preventDefault();
+          optionItems[0]?.focus();
+          return;
+        }
+        if (ev.key === "End" && optionItems.length > 0) {
+          ev.preventDefault();
+          optionItems[optionItems.length - 1]?.focus();
+        }
+      });
+
       pickerWrap.appendChild(popover);
+
+      if (st._pendingFocus === "popover") {
+        st._pendingFocus = null;
+        focusTargetOnMount = optionItems[0] ?? tabButtons[0] ?? popover;
+      }
+
       const win = doc.defaultView || window;
-      const checkFlip = () => {
+      const clampViewport = () => {
         if (typeof popover.getBoundingClientRect !== "function") return;
+        popover.style.removeProperty("--pf-filter-pop-shift-x");
+        popover.classList.remove("is-h-clamped");
         const rect = popover.getBoundingClientRect();
+        const vw = win.innerWidth || 1024;
         const vh = win.innerHeight || 900;
         if (
           rect.height > 0 &&
@@ -268,11 +383,30 @@ export function renderFilterBar(
         ) {
           popover.classList.add("is-flipped-up");
         }
+        if (rect.width > 0) {
+          let shiftX = 0;
+          if (rect.left < 8) {
+            shiftX = 8 - rect.left;
+          }
+          if (rect.right + shiftX > vw - 8) {
+            shiftX -= rect.right + shiftX - (vw - 8);
+          }
+          if (rect.left + shiftX < 8) {
+            shiftX = 8 - rect.left;
+          }
+          if (Math.abs(shiftX) >= 1) {
+            popover.style.setProperty(
+              "--pf-filter-pop-shift-x",
+              `${Math.round(shiftX)}px`
+            );
+            popover.classList.add("is-h-clamped");
+          }
+        }
       };
       if (typeof win.requestAnimationFrame === "function") {
-        win.requestAnimationFrame(checkFlip);
+        win.requestAnimationFrame(clampViewport);
       } else {
-        checkFlip();
+        clampViewport();
       }
     } else {
       opts.layerStack?.unregister(layerId);
@@ -292,6 +426,7 @@ export function renderFilterBar(
       pill.type = "button";
       pill.className = "pf-kit-filterbar-pill";
       pill.title = t("uikit_filter_remove_pill");
+      applyFocusRing(pill);
 
       const txt = doc.createElement("span");
       txt.textContent = `${fieldLabel}: ${optLabel}`;
@@ -313,6 +448,7 @@ export function renderFilterBar(
     clearBtn.type = "button";
     clearBtn.className = "pf-kit-btn pf-kit-btn--ghost pf-kit-filterbar-clear";
     clearBtn.textContent = t("uikit_filter_clear");
+    applyFocusRing(clearBtn);
     clearBtn.addEventListener("click", () => {
       st.query = "";
       st.clearFilters();
@@ -327,5 +463,14 @@ export function renderFilterBar(
   }
 
   parent.appendChild(root);
+
+  if (focusTargetOnMount && typeof focusTargetOnMount.focus === "function") {
+    try {
+      focusTargetOnMount.focus();
+    } catch {
+      // Ignore in detached/headless environments
+    }
+  }
+
   return root;
 }

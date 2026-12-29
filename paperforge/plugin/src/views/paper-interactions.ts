@@ -1,6 +1,6 @@
 import { Notice } from "obsidian";
 import * as obsidian from "obsidian";
-import { t } from "../i18n";
+import { getActiveLang, t } from "../i18n";
 
 export interface SafeOpenVaultFileOptions {
   filePath?: string | null;
@@ -210,7 +210,11 @@ export function openUnifiedPaperContextMenu(
   event.preventDefault();
   event.stopPropagation();
 
-  const isZh = t("nav_close") === "关闭";
+  const isZh = getActiveLang() === "zh";
+  const tr = (key: string, fallback: string): string => {
+    const val = t(key);
+    return val && val !== key ? val : fallback;
+  };
   const st = opts.indexStatus;
   const isNoPdf = st === "no_pdf" || !opts.hasPdf;
   const isRepair = st === "needs_repair" || Boolean(opts.needsDiagnostic);
@@ -229,13 +233,20 @@ export function openUnifiedPaperContextMenu(
 
   // Primary state-specific actions first
   if (isNoPdf && opts.onFetchPdf) {
-    add(isZh ? "抓取原文 PDF" : "Fetch PDF", "download", () =>
-      opts.onFetchPdf?.()
+    add(
+      tr("ctx_fetch_pdf", isZh ? "抓取原文 PDF" : "Fetch PDF"),
+      "download",
+      () => opts.onFetchPdf?.()
     );
   }
   if (isRepair && opts.onOpenDiagnostic) {
-    add(isZh ? "诊断与修复 OCR" : "Diagnose & Repair OCR", "stethoscope", () =>
-      opts.onOpenDiagnostic?.()
+    add(
+      tr(
+        "ctx_diag_repair_ocr",
+        isZh ? "诊断与修复 OCR" : "Diagnose & Repair OCR"
+      ),
+      "stethoscope",
+      () => opts.onOpenDiagnostic?.()
     );
   }
   if (!isNoPdf && opts.onOpenPdf) {
@@ -258,17 +269,17 @@ export function openUnifiedPaperContextMenu(
   };
   if (isOcrOnly && opts.onEmbedPaper) {
     ensureSep();
-    add(isZh ? "补全语义向量" : "Build Vectors", "sparkles", () =>
-      opts.onEmbedPaper?.()
+    add(
+      tr("ctx_build_vectors", isZh ? "补全语义向量" : "Build Vectors"),
+      "sparkles",
+      () => opts.onEmbedPaper?.()
     );
   }
   if (!isNoPdf && !isIndexing && opts.onRunOcr) {
     ensureSep();
     const ocrLbl =
       isRepair || isOcrOnly || isIndexed
-        ? isZh
-          ? "重新解析 OCR"
-          : "Re-run OCR"
+        ? tr("ctx_rerun_ocr", isZh ? "重新解析 OCR" : "Re-run OCR")
         : t("base_run_selected_ocr");
     add(
       ocrLbl,
@@ -282,17 +293,30 @@ export function openUnifiedPaperContextMenu(
   }
   if (opts.onAssignProject) {
     ensureSep();
-    add(isZh ? "归入项目文件夹…" : "Assign to Project…", "folder-plus", () =>
-      opts.onAssignProject?.()
+    add(
+      tr("ctx_assign_project", isZh ? "归入项目文件夹…" : "Assign to Project…"),
+      "folder-plus",
+      () => opts.onAssignProject?.()
     );
   }
   if (opts.key) {
     menu.addSeparator?.();
     add(t("ctx_copy_key").replace("{key}", opts.key), "copy", () => {
+      const failMsg = tr(
+        "ctx_copy_key_failed",
+        isZh ? "无法复制到剪贴板" : "Could not copy key to clipboard"
+      );
       if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-        void navigator.clipboard.writeText(opts.key).then(() => {
-          new Notice(t("ctx_copied_key").replace("{key}", opts.key));
-        });
+        void navigator.clipboard
+          .writeText(opts.key)
+          .then(() => {
+            new Notice(t("ctx_copied_key").replace("{key}", opts.key));
+          })
+          .catch(() => {
+            new Notice(failMsg);
+          });
+      } else {
+        new Notice(failMsg);
       }
     });
   }

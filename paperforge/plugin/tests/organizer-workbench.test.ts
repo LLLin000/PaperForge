@@ -580,9 +580,12 @@ describe("Literature Organizer Workbench (Tree, Card View, Export, LayerStack, S
       });
     });
 
-    // Click [补抓缺失 PDF (1)] inside popover -> invokes nativeFetchRun & surfaces Zotero offline fallback toast
+    // Duplicate fill-PDF button inside Move popover was removed (W2-01); use main dock button directly
+    expect(
+      container.querySelector('[data-pf-testid="dock-fill-missing-pdf-btn"]')
+    ).toBeNull();
     const fillBtn = container.querySelector<HTMLButtonElement>(
-      '[data-pf-testid="dock-fill-missing-pdf-btn"]'
+      '[data-pf-testid="dock-fill-pdf-direct"]'
     )!;
     fillBtn.click();
     await vi.waitFor(() => {

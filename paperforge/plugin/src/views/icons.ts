@@ -567,14 +567,15 @@ const SVG_TEMPLATE_CACHE = new WeakMap<Document, Map<string, SVGSVGElement>>();
 function getIconTemplate(
   doc: Document,
   name: PfIconName,
-  size: number
+  size: number,
+  extraCls?: string
 ): SVGSVGElement {
   let docMap = SVG_TEMPLATE_CACHE.get(doc);
   if (!docMap) {
     docMap = new Map();
     SVG_TEMPLATE_CACHE.set(doc, docMap);
   }
-  const cacheKey = `${name}:${size}`;
+  const cacheKey = extraCls ? `${name}:${size}:${extraCls}` : `${name}:${size}`;
   let cached = docMap.get(cacheKey);
   if (cached) return cached;
 
@@ -588,7 +589,12 @@ function getIconTemplate(
   svg.setAttribute("stroke-linecap", "round");
   svg.setAttribute("stroke-linejoin", "round");
   svg.setAttribute("aria-hidden", "true");
-  svg.classList.add("pf-svg-icon", `pf-icon-${name}`);
+  svg.setAttribute(
+    "class",
+    extraCls
+      ? `pf-svg-icon pf-icon-${name} ${extraCls}`
+      : `pf-svg-icon pf-icon-${name}`
+  );
   const specs = ICON_PATHS[name] ?? [];
   for (const spec of specs) {
     const node = doc.createElementNS(SVG_NS, spec.tag);
@@ -610,6 +616,21 @@ export function setPfIcon(
   const doc = el.ownerDocument || document;
   el.textContent = "";
   const svg = getIconTemplate(doc, name, size).cloneNode(true) as SVGSVGElement;
+  el.appendChild(svg);
+  return svg;
+}
+
+/** Append a cached Lucide SVG icon directly to `el` without clearing siblings or wrapping in a span. */
+export function appendPfIcon(
+  el: HTMLElement,
+  name: PfIconName,
+  size = 15,
+  extraCls?: string
+): SVGSVGElement {
+  const doc = el.ownerDocument || document;
+  const svg = getIconTemplate(doc, name, size, extraCls).cloneNode(
+    true
+  ) as SVGSVGElement;
   el.appendChild(svg);
   return svg;
 }

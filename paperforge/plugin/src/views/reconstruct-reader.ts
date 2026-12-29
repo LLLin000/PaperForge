@@ -51,6 +51,7 @@ export interface ReconstructMountOptions {
   force?: boolean;
   embed?: boolean;
   isZh?: boolean;
+  defaultHighlightColor?: AnnotationColor;
   initialHighlights?: ReconstructHighlightItem[];
   onCreateAnnotation?: (
     payload: ReconstructSelectionPayload
@@ -196,6 +197,7 @@ export class ReconstructReaderController {
   private _popoverEl: HTMLElement | null = null;
   private _lightboxEl: HTMLElement | null = null;
   private _lightboxSrc = "";
+  private _lightboxPrevFocus: HTMLElement | null = null;
   private _lightboxRevealTimer: ReturnType<typeof setTimeout> | null = null;
   private _onLightboxEsc: ((ev: KeyboardEvent) => void) | null = null;
   private _layerStack: LayerStack | null = null;
@@ -210,6 +212,7 @@ export class ReconstructReaderController {
   private _langMode: ReconstructLangMode = "zh";
   private _theme: ReconstructThemeMode = "system";
   private _fontScale = 1.0;
+  private _highlightColor: AnnotationColor = "yellow";
   private _hasTranslation = false;
   private _renderMeta: NativeReconstructRenderDto | null = null;
   private _highlights: ReconstructHighlightItem[] = [];
@@ -257,6 +260,9 @@ export class ReconstructReaderController {
         ? (opts.langMode ?? this._langMode)
         : "en";
       this._theme = opts.theme ?? this._theme;
+      if (opts.defaultHighlightColor) {
+        this._highlightColor = opts.defaultHighlightColor;
+      }
       if (
         typeof opts.fontScale === "number" &&
         Number.isFinite(opts.fontScale)
@@ -292,6 +298,9 @@ export class ReconstructReaderController {
     this._layout = opts.layout ?? "zen";
     this._langMode = opts.langMode ?? "zh";
     this._theme = opts.theme ?? "system";
+    if (opts.defaultHighlightColor) {
+      this._highlightColor = opts.defaultHighlightColor;
+    }
     this._fontScale =
       typeof opts.fontScale === "number" && Number.isFinite(opts.fontScale)
         ? Math.max(0.8, Math.min(1.5, opts.fontScale))
@@ -327,8 +336,8 @@ export class ReconstructReaderController {
 
     if (!res?.html) {
       status.textContent = this._isZh
-        ? "当前文献暂无可重构的 XML / HTML / OCR 数据"
-        : "No reconstructible XML, HTML, or OCR bundle available for this paper.";
+        ? "当前文献暂无可重构的正文内容，请先解析全文后再试"
+        : "No reflowable article content available yet. Parse full text and try again.";
       return null;
     }
 
@@ -389,6 +398,7 @@ export class ReconstructReaderController {
     doc.addEventListener("pointerdown", this._onDocPointerDown);
 
     this._onDocKeyDown = (ev: KeyboardEvent) => {
+      if (ev.isComposing || ev.keyCode === 229) return;
       if (this._layerStack) return;
       if (ev.key === "Escape") {
         if (this._lightboxEl) {
@@ -429,7 +439,7 @@ export class ReconstructReaderController {
    */
   suspend(): void {
     this._dismissPopover();
-    this.closeLightbox();
+    this.closeLightbox(false);
     if (this._mounted) {
       this._suspended = true;
     }
@@ -438,7 +448,7 @@ export class ReconstructReaderController {
   unmount(): void {
     this._mountSeq += 1;
     this._dismissPopover();
-    this.closeLightbox();
+    this.closeLightbox(false);
     if (this._onMessage && this._win) {
       this._win.removeEventListener("message", this._onMessage);
     }
@@ -468,6 +478,7 @@ export class ReconstructReaderController {
     this._renderMeta = null;
     this._pendingScrollId = null;
     this._layerStack = null;
+    this._lightboxPrevFocus = null;
     this._mounted = false;
     this._suspended = false;
     this._bakedHighlightsJson = "";
@@ -487,6 +498,14 @@ export class ReconstructReaderController {
 
   getTheme(): ReconstructThemeMode {
     return this._theme;
+  }
+
+  getHighlightColor(): AnnotationColor {
+    return this._highlightColor;
+  }
+
+  setHighlightColor(color: AnnotationColor): void {
+    this._highlightColor = color;
   }
 
   getFontScale(): number {
@@ -530,6 +549,7 @@ export class ReconstructReaderController {
       }
       this._iframeDoc = idoc;
       this._onIframeKeyDown = (ev: KeyboardEvent) => {
+        if (ev.isComposing || ev.keyCode === 229) return;
         if (ev.key !== "Escape") return;
         if (this._layerStack?.hasOpen()) {
           if (this._layerStack.handleKeyDown(ev)) return;
@@ -589,8 +609,17 @@ export class ReconstructReaderController {
       return;
     }
     this._clearIframeSelection();
-    this.closeLightbox();
     const doc = this._doc;
+    const prevActive = doc.activeElement;
+    const capturedPrevFocus =
+      prevActive instanceof HTMLElement &&
+      prevActive !== doc.body &&
+      prevActive !== doc.documentElement &&
+      (!this._lightboxEl || !this._lightboxEl.contains(prevActive))
+        ? prevActive
+        : (this._iframeEl ?? this._hostEl);
+    this.closeLightbox(false);
+    this._lightboxPrevFocus = capturedPrevFocus;
     let zoom = 1;
 
     const backdrop = doc.createElement("div");
@@ -628,8 +657,29 @@ export class ReconstructReaderController {
 
     const applyZoom = (next: number) => {
       zoom = Math.max(0.5, Math.min(3.0, Math.round(next * 100) / 100));
-      img.style.transform = zoom === 1 ? "" : `scale(${zoom})`;
-      img.classList.toggle("is-zoomed", zoom > 1);
+      const zoomedIn = zoom > 1;
+      imgWrap.classList.toggle("is-zoomed", zoomedIn);
+      img.classList.toggle("is-zoomed", zoomedIn);
+      if (zoomedIn) {
+        if (img.naturalWidth > 0) {
+          const baseW = Math.min(
+            img.naturalWidth,
+            Math.max(240, (imgWrap.clientWidth || 800) - 40)
+          );
+          img.style.setProperty("width", `${Math.round(baseW * zoom)}px`);
+          img.style.removeProperty("transform");
+        } else {
+          img.style.removeProperty("width");
+          img.style.setProperty("transform", `scale(${zoom})`);
+        }
+      } else {
+        img.style.removeProperty("width");
+        if (zoom === 1) {
+          img.style.removeProperty("transform");
+        } else {
+          img.style.setProperty("transform", `scale(${zoom})`);
+        }
+      }
       zoomLabel.textContent = `${Math.round(zoom * 100)}%`;
     };
 
@@ -732,6 +782,7 @@ export class ReconstructReaderController {
     // Direct window capture-phase Escape listener ensures deterministic dismissal
     // even if a background refresh shifts focus away from the lightbox.
     this._onLightboxEsc = (ev: KeyboardEvent) => {
+      if (ev.isComposing || ev.keyCode === 229) return;
       if (ev.key !== "Escape" || !this._lightboxEl) return;
       const topId = this._layerStack?.topId();
       if (topId && topId !== `${this._layerPrefix}:lightbox`) return;
@@ -751,7 +802,8 @@ export class ReconstructReaderController {
     }
   }
 
-  closeLightbox(): void {
+  closeLightbox(restoreFocus = true): void {
+    const wasOpen = this._lightboxEl !== null;
     if (this._lightboxRevealTimer !== null) {
       clearTimeout(this._lightboxRevealTimer);
       this._lightboxRevealTimer = null;
@@ -766,6 +818,28 @@ export class ReconstructReaderController {
     this._layerStack?.unregister(`${this._layerPrefix}:lightbox`);
     this._lightboxEl?.remove();
     this._lightboxEl = null;
+    const target = this._lightboxPrevFocus;
+    this._lightboxPrevFocus = null;
+    if (wasOpen && restoreFocus) {
+      const fallback =
+        target && target.isConnected
+          ? target
+          : this._iframeEl?.isConnected
+            ? this._iframeEl
+            : this._hostEl?.isConnected
+              ? this._hostEl
+              : null;
+      if (fallback) {
+        if (fallback === this._hostEl && fallback.tabIndex < 0) {
+          fallback.tabIndex = -1;
+        }
+        try {
+          fallback.focus({ preventScroll: true });
+        } catch {
+          fallback.focus?.();
+        }
+      }
+    }
   }
 
   isLightboxOpen(): boolean {
@@ -955,7 +1029,9 @@ export class ReconstructReaderController {
     for (const sw of RECONSTRUCT_HIGHLIGHT_SWATCHES) {
       const btn = doc.createElement("button");
       btn.type = "button";
-      btn.className = `pf-reconstruct-swatch is-${sw.id}`;
+      btn.className = `pf-reconstruct-swatch is-${sw.id}${
+        this._highlightColor === sw.id ? " is-selected" : ""
+      }`;
       btn.setAttribute("data-pf-testid", `reconstruct-hl-${sw.id}`);
       const tip = this._isZh
         ? `高亮（${sw.labelZh}）`
@@ -964,6 +1040,7 @@ export class ReconstructReaderController {
       btn.title = tip;
       btn.addEventListener("click", (e) => {
         e.stopPropagation();
+        this._highlightColor = sw.id;
         void this._commitSelection({
           anchor_kind: "block_text",
           block_id: sel.block_id,
@@ -1003,7 +1080,7 @@ export class ReconstructReaderController {
       return btn;
     };
 
-    // Tool 6: Underline
+    // Tool 6: Underline (respects active highlight color)
     addAction(
       "underline",
       "下划线",
@@ -1016,7 +1093,7 @@ export class ReconstructReaderController {
           page: sel.page,
           quote: sel.quote,
           anchor_lang: sel.anchor_lang,
-          color: "yellow",
+          color: this._highlightColor,
           kind: "underline",
         });
       }
@@ -1057,7 +1134,7 @@ export class ReconstructReaderController {
             page: sel.page,
             quote: sel.quote,
             anchor_lang: sel.anchor_lang,
-            color: "yellow",
+            color: this._highlightColor,
             kind: "highlight",
             comment,
           });
@@ -1067,6 +1144,7 @@ export class ReconstructReaderController {
           submitNote();
         });
         input.addEventListener("keydown", (ev) => {
+          if (ev.isComposing || ev.keyCode === 229) return;
           if (ev.key === "Enter") {
             ev.preventDefault();
             ev.stopPropagation();

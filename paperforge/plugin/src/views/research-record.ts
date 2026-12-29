@@ -1,5 +1,7 @@
-import { App, Modal } from "obsidian";
+import { App } from "obsidian";
 import { getActiveLang, t } from "../i18n";
+import { formatHumanError } from "../services/feedback";
+import { PaperForgeModal, type ModalLayerStackLike } from "./modals";
 import type {
   PaperForgeClient,
   ResearchRecord,
@@ -16,7 +18,18 @@ export interface ResearchRecordDraft {
   printed?: string;
 }
 
-export class ResearchRecordCaptureModal extends Modal {
+function getPluginLayerStack(app: App): ModalLayerStackLike | null {
+  const pf = (
+    app as unknown as {
+      plugins?: {
+        plugins?: Record<string, { layerStack?: ModalLayerStackLike }>;
+      };
+    }
+  )?.plugins?.plugins?.paperforge;
+  return pf?.layerStack ?? null;
+}
+
+export class ResearchRecordCaptureModal extends PaperForgeModal {
   constructor(
     app: App,
     private client: PaperForgeClient,
@@ -35,8 +48,14 @@ export class ResearchRecordCaptureModal extends Modal {
     const isZh = getActiveLang(this.app) === "zh";
 
     const head = el.createDiv({ cls: "pf-record-modal-head" });
-    head.createEl("h2", { cls: "pf-record-modal-title", text: t("record_save") });
-    head.createEl("span", { cls: "pf-record-paper-pill pf-tnum", text: this.paper });
+    head.createEl("h2", {
+      cls: "pf-record-modal-title",
+      text: t("record_save"),
+    });
+    head.createEl("span", {
+      cls: "pf-record-paper-pill pf-tnum",
+      text: this.paper,
+    });
 
     const form = el.createEl("form", { cls: "pf-record-form" });
     const fields: Record<string, HTMLInputElement | HTMLTextAreaElement> = {};
@@ -44,10 +63,19 @@ export class ResearchRecordCaptureModal extends Modal {
     const createField = (
       parent: HTMLElement,
       name: string,
-      opts: { multiline?: boolean; required?: boolean; placeholder?: string } = {}
+      opts: {
+        multiline?: boolean;
+        required?: boolean;
+        placeholder?: string;
+      } = {}
     ) => {
-      const wrap = parent.createEl("label", { cls: `pf-record-field pf-record-field--${name}` });
-      wrap.createEl("span", { cls: "pf-record-field-label", text: t("record_" + name) });
+      const wrap = parent.createEl("label", {
+        cls: `pf-record-field pf-record-field--${name}`,
+      });
+      wrap.createEl("span", {
+        cls: "pf-record-field-label",
+        text: t("record_" + name),
+      });
       const input = opts.multiline
         ? wrap.createEl("textarea", {
             cls: "pf-record-textarea",
@@ -129,13 +157,18 @@ export class ResearchRecordCaptureModal extends Modal {
 
     fields.pdf.value = this.pdfPath;
     if (this.initialDraft) {
-      if (this.initialDraft.excerpt) fields.excerpt.value = this.initialDraft.excerpt;
+      if (this.initialDraft.excerpt)
+        fields.excerpt.value = this.initialDraft.excerpt;
       if (this.initialDraft.usage) fields.usage.value = this.initialDraft.usage;
-      if (this.initialDraft.section) fields.section.value = this.initialDraft.section;
-      if (this.initialDraft.context) fields.context.value = this.initialDraft.context;
+      if (this.initialDraft.section)
+        fields.section.value = this.initialDraft.section;
+      if (this.initialDraft.context)
+        fields.context.value = this.initialDraft.context;
       if (this.initialDraft.note) fields.note.value = this.initialDraft.note;
-      if (this.initialDraft.page) fields.page.value = String(this.initialDraft.page);
-      if (this.initialDraft.printed) fields.printed.value = this.initialDraft.printed;
+      if (this.initialDraft.page)
+        fields.page.value = String(this.initialDraft.page);
+      if (this.initialDraft.printed)
+        fields.printed.value = this.initialDraft.printed;
     }
 
     const status = el.createEl("p", {
@@ -157,6 +190,7 @@ export class ResearchRecordCaptureModal extends Modal {
     close.onclick = () => this.close();
 
     form.addEventListener("keydown", (ev) => {
+      if (ev.isComposing || ev.keyCode === 229) return;
       if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter") {
         ev.preventDefault();
         submit.click();
@@ -190,23 +224,33 @@ export class ResearchRecordCaptureModal extends Modal {
         );
         status.classList.remove("is-error");
         status.classList.add("is-ok");
-        // Keep durable identity visible, and prevent accidental duplicate submits.
+        // Prevent accidental duplicate submits after durable save.
         for (const field of Object.values(fields)) field.disabled = true;
         basis.disabled = true;
         this.saved();
       } catch (error) {
-        status.setText(
-          `${t("record_failed")}: ${error instanceof Error ? error.message : String(error)}`
-        );
+        status.setText(`${t("record_failed")}: ${formatHumanError(error)}`);
         status.classList.add("is-error");
         submit.disabled = false;
       }
     };
-    fields.excerpt.focus();
+
+    this.installA11y({
+      role: "dialog",
+      initialFocusEl: fields.excerpt,
+      layerStack: getPluginLayerStack(this.app),
+      layerId: "modal:research-record-capture",
+      onLayerDismiss: () => this.close(),
+    });
+  }
+
+  onClose() {
+    this.cleanupA11y();
+    this.contentEl.empty();
   }
 }
 
-export class ResearchRecordModal extends Modal {
+export class ResearchRecordModal extends PaperForgeModal {
   constructor(
     app: App,
     private client: PaperForgeClient,
@@ -225,7 +269,10 @@ export class ResearchRecordModal extends Modal {
     const record = this.record;
 
     const head = el.createDiv({ cls: "pf-record-modal-head" });
-    head.createEl("h2", { cls: "pf-record-modal-title pf-tnum", text: record.id });
+    head.createEl("h2", {
+      cls: "pf-record-modal-title",
+      text: isZh ? "研究记录详情" : "Research Record",
+    });
     head.createEl("span", {
       cls: `pf-badge-outline ${record.record_status === "corrected" ? "is-warn" : "is-done"}`,
       text: `${record.paper_id} — ${t("record_" + record.record_status)}`,
@@ -274,23 +321,32 @@ export class ResearchRecordModal extends Modal {
       provDl.createEl("dt", { text: k });
       provDl.createEl("dd", { cls: "pf-tnum", text: v || "—" });
     };
-    addDl(isZh ? "溯源状态" : "Verification", t("record_" + record.provenance.status));
+    addDl(
+      isZh ? "溯源状态" : "Verification",
+      t("record_" + record.provenance.status)
+    );
     if (record.source) {
       addDl(isZh ? "源文件" : "Source PDF", record.source.path);
-      addDl(isZh ? "物理页码" : "Physical page", String(record.source.physical_page));
+      addDl(
+        isZh ? "物理页码" : "Physical page",
+        String(record.source.physical_page)
+      );
       addDl(isZh ? "依据方式" : "Basis", t("record_" + record.source.basis));
     }
     addDl(
       isZh ? "更正记录数" : "Corrections",
       String(record.corrections?.length ?? 0)
     );
+    if (record.id) {
+      addDl(isZh ? "内部标识" : "Record ID", record.id);
+    }
 
     if (record.corrections.length > 0) {
       const corrList = el.createDiv({ cls: "pf-record-corrections" });
       for (const correction of record.corrections) {
         corrList.createEl("p", {
           cls: "pf-record-correction-item",
-          text: `${correction.id}: ${correction.correction} — ${correction.reason}`,
+          text: `${correction.correction} — ${correction.reason}`,
         });
       }
     }
@@ -344,15 +400,15 @@ export class ResearchRecordModal extends Modal {
         }
         status.setText(t("record_" + checked.provenance.status));
       } catch (error) {
-        status.setText(
-          `${t("record_failed")}: ${error instanceof Error ? error.message : String(error)}`
-        );
+        status.setText(`${t("record_failed")}: ${formatHumanError(error)}`);
       } finally {
         source.disabled = false;
       }
     };
 
-    const form = el.createEl("form", { cls: "pf-record-form pf-record-correction-form" });
+    const form = el.createEl("form", {
+      cls: "pf-record-form pf-record-correction-form",
+    });
     const correctionLabel = form.createEl("label", { cls: "pf-record-field" });
     correctionLabel.createEl("span", {
       cls: "pf-record-field-label",
@@ -400,11 +456,22 @@ export class ResearchRecordModal extends Modal {
         this.changed();
         this.onOpen();
       } catch (error) {
-        status.setText(
-          `${t("record_failed")}: ${error instanceof Error ? error.message : String(error)}`
-        );
+        status.setText(`${t("record_failed")}: ${formatHumanError(error)}`);
         submit.disabled = false;
       }
     };
+
+    this.installA11y({
+      role: "dialog",
+      initialFocusEl: parent,
+      layerStack: getPluginLayerStack(this.app),
+      layerId: "modal:research-record-detail",
+      onLayerDismiss: () => this.close(),
+    });
+  }
+
+  onClose() {
+    this.cleanupA11y();
+    this.contentEl.empty();
   }
 }

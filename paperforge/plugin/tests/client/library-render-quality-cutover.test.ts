@@ -109,15 +109,18 @@ describe("Library & Render Quality Domain Cutover (Ticket 06)", () => {
         settings: {},
         _embedProgress: null,
       };
-      const tab = new (PaperForgeSettingTab as unknown as new (
-        ...a: unknown[]
-      ) => Record<string, (...args: unknown[]) => unknown> & {
-        _capabilityState: Record<string, Record<string, unknown>>;
-        _refreshAllReadModels: (code?: number) => void;
-        _refreshSnapshots: (vp: string) => void;
-        _resolveRuntimeCommand: (vp: string) => unknown;
-        _lastSyncTime: string | null;
-      })(app, plugin);
+      const tab = new (
+        PaperForgeSettingTab as unknown as new (...a: unknown[]) => Record<
+          string,
+          (...args: unknown[]) => unknown
+        > & {
+          _capabilityState: Record<string, Record<string, unknown>>;
+          _refreshAllReadModels: (code?: number) => void;
+          _refreshSnapshots: (vp: string) => void;
+          _resolveRuntimeCommand: (vp: string) => unknown;
+          _lastSyncTime: string | null;
+        }
+      )(app, plugin);
       tab.containerEl = document.createElement("div");
       tab._capabilityState = {
         library: {
@@ -246,12 +249,11 @@ describe("Library & Render Quality Domain Cutover (Ticket 06)", () => {
     describe("Dashboard sync CTAs", () => {
       function makeDashboardForSync() {
         const leaf = {};
-        const view = new (PaperForgeStatusView as unknown as new (
-          ...a: unknown[]
-        ) => Record<string, unknown>)(leaf) as Record<
-          string,
-          (...args: unknown[]) => unknown
-        > & {
+        const view = new (
+          PaperForgeStatusView as unknown as new (
+            ...a: unknown[]
+          ) => Record<string, unknown>
+        )(leaf) as Record<string, (...args: unknown[]) => unknown> & {
           _contentEl: HTMLElement | null;
           _currentDomain: string;
         };
@@ -395,12 +397,11 @@ describe("Library & Render Quality Domain Cutover (Ticket 06)", () => {
 
     function makeDashboard(clientInstance: PaperForgeClient | null) {
       const leaf = {};
-      const view = new (PaperForgeStatusView as unknown as new (
-        ...a: unknown[]
-      ) => Record<string, unknown>)(leaf) as Record<
-        string,
-        (...args: unknown[]) => unknown
-      > & {
+      const view = new (
+        PaperForgeStatusView as unknown as new (
+          ...a: unknown[]
+        ) => Record<string, unknown>
+      )(leaf) as Record<string, (...args: unknown[]) => unknown> & {
         _currentPaperKey: string | null;
         _qualityStagingCache: {
           key: string;
@@ -469,8 +470,15 @@ describe("Library & Render Quality Domain Cutover (Ticket 06)", () => {
             ".paperforge-version-entry button"
           ) as HTMLButtonElement
         ).click();
+        (
+          host.querySelector(
+            '[data-pf-testid="companion-version-restore-confirm"]'
+          ) as HTMLButtonElement
+        ).click();
         await vi.waitFor(() =>
-          expect(host.querySelector('[role="alert"]')).not.toBeNull()
+          expect(
+            host.querySelector('.pf-version-restore-status[role="alert"]')
+          ).not.toBeNull()
         );
         expect(
           host.querySelector(

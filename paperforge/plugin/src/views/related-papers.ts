@@ -74,8 +74,10 @@ function friendlyTierLabel(tier: string): string {
       return t("rel_tier_page");
     case "L1_section":
       return t("rel_tier_section");
+    case "L0":
+    case "L0_unresolved":
     default:
-      return tier;
+      return t("ev_loc_unresolved");
   }
 }
 
@@ -554,6 +556,8 @@ function renderHubSpokeSvg(
       !isCitation && item.relation_types.includes("suspected_citation");
     const hasBridge = (item.bridge_evidence?.length ?? 0) > 0;
 
+    const yrSuffix = item.year ? ` (${item.year})` : "";
+    const ariaText = `${cleanDisplayTitle(item.title || "") || item.citation_key || item.zotero_key}${yrSuffix}`;
     const g = createSvgEl("g", {
       class: [
         "pf-rel-node",
@@ -564,11 +568,21 @@ function renderHubSpokeSvg(
         .filter(Boolean)
         .join(" "),
       "data-key": item.zotero_key,
+      tabindex: "0",
+      role: "button",
+      "aria-label": ariaText,
+      "aria-pressed": isSelected ? "true" : "false",
     });
     g.addEventListener("click", () => onSelectPaper(item.zotero_key));
+    g.addEventListener("keydown", (ev: KeyboardEvent) => {
+      if (ev.isComposing || ev.keyCode === 229) return;
+      if (ev.key === "Enter" || ev.key === " ") {
+        ev.preventDefault();
+        onSelectPaper(item.zotero_key);
+      }
+    });
 
     const titleTip = createSvgEl("title", {});
-    const yrSuffix = item.year ? ` (${item.year})` : "";
     titleTip.textContent = `${item.title || item.citation_key || item.zotero_key}${yrSuffix} · ${item.score.toFixed(2)}`;
     g.appendChild(titleTip);
 

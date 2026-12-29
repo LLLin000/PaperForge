@@ -56,7 +56,7 @@ import {
   DEFAULT_SETTINGS,
   PaperForgeSettings,
 } from "./constants";
-import { t, setLanguage } from "./i18n";
+import { t, setLanguage, getActiveLang } from "./i18n";
 import {
   classifyVaultUpgradeSyncError,
   formatDaemonNotice,
@@ -519,6 +519,7 @@ export default class PaperForgePlugin extends Plugin {
   public readonly layerStack = new LayerStack();
   public readonly toastQueue = new ToastQueue();
   private readonly _onLayerStackKeyDown = (ev: KeyboardEvent): void => {
+    if (ev.isComposing || ev.keyCode === 229) return;
     if (ev.key !== "Escape") return;
     this.layerStack.handleKeyDown(ev);
   };
@@ -928,7 +929,7 @@ export default class PaperForgePlugin extends Plugin {
             if (job.kind === "embed" || job.kind === "embed.model_install") {
               if (job.status === "failed") {
                 const errDetail = String(job.error ?? "").trim();
-                const isZh = t("nav_close") === "关闭";
+                const isZh = getActiveLang() === "zh";
                 new Notice(
                   `${isZh ? "语义向量索引失败" : "Vector indexing failed"}: ${
                     errDetail
@@ -1830,7 +1831,7 @@ export default class PaperForgePlugin extends Plugin {
         snapshot = { kind: "papers", keys: pendingKeys };
       } else if (inspected) {
         new Notice(
-          t("nav_close") === "关闭"
+          getActiveLang() === "zh"
             ? "当前没有待解析的 PDF 论文。"
             : "No pending PDF papers to parse.",
           4000
@@ -2133,7 +2134,7 @@ export default class PaperForgePlugin extends Plugin {
           this._emitStateChanged(embedKeys);
           this._refreshSettingTabIfOpen();
           if (!submitted) {
-            const isZh = t("nav_close") === "关闭";
+            const isZh = getActiveLang() === "zh";
             new Notice(
               `${isZh ? "语义向量索引启动失败" : "Failed to start vector indexing"}${
                 submitErr ? `: ${submitErr}` : ""
@@ -2414,7 +2415,7 @@ export default class PaperForgePlugin extends Plugin {
     this.addCommand({
       id: "open-inbox-base",
       name:
-        t("nav_close") === "关闭"
+        getActiveLang() === "zh"
           ? "打开文献收件箱 (Inbox)"
           : "Open Literature Inbox",
       callback: () => {
@@ -4077,7 +4078,7 @@ export default class PaperForgePlugin extends Plugin {
   async triggerLocalOcrRepair(): Promise<void> {
     const client = this.getClient();
     if (client.isOperationActive()) {
-      const isZh = t("nav_close") === "关闭";
+      const isZh = getActiveLang() === "zh";
       const activeId = client.activeOperationId || "";
       new Notice(
         isZh
@@ -4087,7 +4088,7 @@ export default class PaperForgePlugin extends Plugin {
       return;
     }
     try {
-      const isZh = t("nav_close") === "关闭";
+      const isZh = getActiveLang() === "zh";
       // No scope=all and no ok-flag success: repair runs only the exact
       // derived-only list from a fresh plan, via the shared upgrade path
       // (which records the outcome only from reported rebuilt keys).
@@ -4192,7 +4193,7 @@ export default class PaperForgePlugin extends Plugin {
       const dropped = [...confirmed].filter((k) => !planSet.has(k)).length;
       const added = planKeys.filter((k) => !confirmed.has(k)).length;
       if (dropped !== 0 || added !== 0) {
-        const isZh = t("nav_close") === "关闭";
+        const isZh = getActiveLang() === "zh";
         this._recordDaemonNotice(
           "ocr.auto_upgrade_plan",
           "warning",
@@ -4340,7 +4341,7 @@ export default class PaperForgePlugin extends Plugin {
         this._ocrUpgradesReport = refreshed;
       }
       if (!this._unloaded) {
-        const isZh = t("nav_close") === "关闭";
+        const isZh = getActiveLang() === "zh";
         const qCount = Number(refreshed?.quarantined_count ?? 0);
         if (cancelled) {
           this._recordDaemonNotice(
@@ -4454,7 +4455,7 @@ export default class PaperForgePlugin extends Plugin {
         ? healData.rebuilt.length
         : 0;
       if (res.ok && rebuiltLen > 0 && !this._unloaded) {
-        const isZh = t("nav_close") === "关闭";
+        const isZh = getActiveLang() === "zh";
         this._recordDaemonNotice(
           "ocr.self_heal",
           "info",
@@ -4716,7 +4717,7 @@ export default class PaperForgePlugin extends Plugin {
     }
     if (this._localFetchTask) {
       const ft = this._localFetchTask;
-      const isZh = t("nav_close") === "关闭";
+      const isZh = getActiveLang() === "zh";
       tasks.push({
         kind: "sync",
         label: isZh ? "补抓 PDF" : "Fetching PDFs",
@@ -4923,7 +4924,7 @@ export default class PaperForgePlugin extends Plugin {
       parent.appendChild(el);
     }
 
-    const isZh = t("nav_close") === "关闭";
+    const isZh = getActiveLang() === "zh";
     const primary = presence.active_sessions[0];
     const clientLabel = formatAgentClientName(primary.client_name);
     const activity = primary.current_tool
@@ -5109,7 +5110,7 @@ export default class PaperForgePlugin extends Plugin {
       this._closeStatusPopover();
       if (compact) this._floatingOrb?.closePopover();
     };
-    const isZh = t("nav_close") === "关闭";
+    const isZh = getActiveLang() === "zh";
     const tasks = this.getActiveBackgroundTasks();
     const settingCapState = (
       this._settingTab as unknown as {
@@ -5783,9 +5784,7 @@ export default class PaperForgePlugin extends Plugin {
         ) {
           await navigator.clipboard.writeText(text);
           new Notice(
-            t("nav_close") === "关闭"
-              ? "已复制到剪贴板"
-              : "Copied to clipboard",
+            getActiveLang() === "zh" ? "已复制到剪贴板" : "Copied to clipboard",
             2200
           );
           return true;
@@ -6019,7 +6018,7 @@ export default class PaperForgePlugin extends Plugin {
   async addZoteroCollectionToSyncScope(collectionPath: string): Promise<void> {
     const clean = String(collectionPath ?? "").trim();
     if (!clean) return;
-    const isZh = t("nav_close") === "关闭";
+    const isZh = getActiveLang() === "zh";
     const current = Array.isArray(this.settings.zotero_selected_collections)
       ? this.settings.zotero_selected_collections
           .map((c) => String(c ?? "").trim())
@@ -6090,7 +6089,7 @@ export default class PaperForgePlugin extends Plugin {
     } = {
       container,
       layerStack: this.layerStack,
-      isZh: () => t("nav_close") === "关闭",
+      isZh: () => getActiveLang() === "zh",
       getClient: () => this.getClient(),
       getPaperCount: () =>
         this._baseSnapshotCache?.rows
@@ -6424,7 +6423,7 @@ export default class PaperForgePlugin extends Plugin {
       this._statusBarEl.addClass?.("pf-status-bar-item");
       this._statusBarEl.setAttribute?.(
         "title",
-        t("nav_close") === "关闭"
+        getActiveLang() === "zh"
           ? "PaperForge 后台活动中心（点击展开）"
           : "PaperForge Background Activity Center (click to open)"
       );
@@ -7700,7 +7699,7 @@ export default class PaperForgePlugin extends Plugin {
     this.addCommand({
       id: "paperforge-orb-search",
       name:
-        t("nav_close") === "关闭"
+        getActiveLang() === "zh"
           ? "PaperForge: 悬浮球快速检索"
           : "PaperForge: Orb Quick Search",
       hotkeys: [{ modifiers: ["Alt"], key: "k" }],
@@ -7760,7 +7759,7 @@ export default class PaperForgePlugin extends Plugin {
     this.addCommand({
       id: "paperforge-open-activity-center",
       name:
-        t("nav_close") === "关闭"
+        getActiveLang() === "zh"
           ? "打开后台活动中心"
           : "Open Background Activity Center",
       callback: () => {

@@ -1310,7 +1310,7 @@ describe("Fetch & WebVPN deep QA fixes (status allowlist, BibTeX, Orb, Settings 
         '[data-pf-testid="floating-orb-webvpn-login"]'
       );
       expect(btn).not.toBeNull();
-      expect(btn?.textContent).toContain("一键登录");
+      expect(btn?.textContent).toContain("前往登录");
     });
 
     mount

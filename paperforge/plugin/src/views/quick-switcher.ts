@@ -53,14 +53,14 @@ export function formatQuickSwitcherStatusBadge(
   }
   if (idx === "indexed_text_only" || raw === "done") {
     return {
-      text: isZh ? "已解析" : "Parsed",
+      text: isZh ? "已 OCR" : "OCR Done",
       variant: "info",
     };
   }
   if (idx === "no_pdf" || raw === "nopdf" || !row.has_pdf) {
     if (!raw || raw === "none") return null;
     return {
-      text: isZh ? "无 PDF" : "No PDF",
+      text: isZh ? "缺 PDF" : "No PDF",
       variant: "muted",
     };
   }
@@ -118,9 +118,12 @@ export interface QuickSwitcherCommandItem {
   command: CommandSpec;
 }
 
+export interface QuickSwitcherLoadingItem {
+  _pfKind: "loading";
+}
+
 export type QuickSwitcherSuggestion =
-  | BasePaperRowDto
-  | QuickSwitcherCommandItem;
+  BasePaperRowDto | QuickSwitcherCommandItem | QuickSwitcherLoadingItem;
 
 export function isCommandSuggestion(
   item: QuickSwitcherSuggestion
@@ -130,6 +133,17 @@ export function isCommandSuggestion(
     item !== null &&
     "_pfKind" in item &&
     (item as QuickSwitcherCommandItem)._pfKind === "command"
+  );
+}
+
+export function isLoadingSuggestion(
+  item: QuickSwitcherSuggestion
+): item is QuickSwitcherLoadingItem {
+  return (
+    typeof item === "object" &&
+    item !== null &&
+    "_pfKind" in item &&
+    (item as QuickSwitcherLoadingItem)._pfKind === "loading"
   );
 }
 
@@ -300,8 +314,7 @@ function resolveSuggestModalBase(): typeof obsidian.SuggestModal {
 }
 
 function resolveMarkdownViewClass():
-  | (new (...args: unknown[]) => obsidian.MarkdownView)
-  | null {
+  (new (...args: unknown[]) => obsidian.MarkdownView) | null {
   try {
     const mod = (obsidian as unknown as Record<string, unknown>)[
       "MarkdownView"
@@ -321,6 +334,7 @@ export class PaperForgeQuickSwitcherModal extends BaseSuggestModal<QuickSwitcher
   plugin: PaperForgeQuickSwitcherHost;
   mode: QuickSwitcherMode;
   private _refreshRequested = false;
+  private _loadingSnapshot = false;
   private _lastQuery = "";
   private _instructionsIsCmd: boolean | null = null;
 
@@ -384,11 +398,15 @@ export class PaperForgeQuickSwitcherModal extends BaseSuggestModal<QuickSwitcher
     }
     if (!this.plugin.getBaseSnapshotCache() && !this._refreshRequested) {
       this._refreshRequested = true;
-      void this.plugin.refreshBaseSnapshot().then(() => {
-        if (this.inputEl) {
-          this.inputEl.dispatchEvent(new Event("input"));
-        }
-      });
+      this._loadingSnapshot = true;
+      void Promise.resolve(this.plugin.refreshBaseSnapshot())
+        .catch(() => null)
+        .finally(() => {
+          this._loadingSnapshot = false;
+          if (this.inputEl) {
+            this.inputEl.dispatchEvent(new Event("input"));
+          }
+        });
     }
   }
 
@@ -410,7 +428,13 @@ export class PaperForgeQuickSwitcherModal extends BaseSuggestModal<QuickSwitcher
     }
 
     const snap = this.plugin.getBaseSnapshotCache();
-    const rows = Object.values(snap?.rows ?? {});
+    if (!snap) {
+      if (this._loadingSnapshot || !this._refreshRequested) {
+        return [{ _pfKind: "loading" }];
+      }
+      return [];
+    }
+    const rows = Object.values(snap.rows ?? {});
     if (rows.length === 0) return [];
     const scored: ScoredPaperMatch[] = [];
     for (const row of rows) {
@@ -429,6 +453,14 @@ export class PaperForgeQuickSwitcherModal extends BaseSuggestModal<QuickSwitcher
   }
 
   renderSuggestion(item: QuickSwitcherSuggestion, el: HTMLElement): void {
+    if (isLoadingSuggestion(item)) {
+      const isZh = getActiveLang(this.app) === "zh";
+      el.classList.add("pf-qs-item", "pf-qs-item-loading");
+      el.setAttribute("role", "status");
+      el.setAttribute("data-pf-testid", "qs-loading-item");
+      el.textContent = isZh ? "正在加载文献库索引…" : "Loading library index…";
+      return;
+    }
     if (isCommandSuggestion(item)) {
       const cmd = item.command;
       el.classList.add("pf-qs-item", "pf-qs-item-cmd");
@@ -535,6 +567,9 @@ export class PaperForgeQuickSwitcherModal extends BaseSuggestModal<QuickSwitcher
     item: QuickSwitcherSuggestion,
     evt: MouseEvent | KeyboardEvent
   ): void {
+    if (isLoadingSuggestion(item)) {
+      return;
+    }
     if (isCommandSuggestion(item)) {
       item.command.run();
       return;

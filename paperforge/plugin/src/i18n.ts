@@ -38,11 +38,11 @@ const LANG: Record<string, Record<string, string>> = {
     record_reason: "Reason",
     record_append_correction: "Append correction",
     record_no_matches: "No matching records",
-    record_searching: "Searching local JSONL…",
+    record_searching: "Searching local records…",
     record_details: "Source evidence and correction history",
     record_cancel: "Close",
     action_running: "Running ",
-    copied: "Copied!",
+    copied: "Copied",
     desc: "Obsidian + Zotero literature pipeline. Sync papers, generate notes, run OCR, and read deeply in one place.",
     feat_build_btn: "Build",
     guide_open: "Open Main Panel",
@@ -455,11 +455,11 @@ const LANG: Record<string, Record<string, string>> = {
       "OCR did not complete. Open Advanced Diagnostics for details.",
     config_save: "Save",
     runtime_not_ready_reason:
-      "AI & OCR engine is not installed yet. Click the Install button below — zero code or terminal setup required.",
+      "AI & OCR engine is not installed yet. Click Install below — no code or terminal setup required.",
     runtime_not_ready_impact:
-      "Reading, search, and vault browsing work right away; OCR, Zotero sync, and AI search need this one-click setup.",
+      "Reading, search, and vault browsing work right away; OCR, Zotero sync, and AI search require engine setup.",
     module_blocked_by_runtime:
-      "Complete Step 1 (one-click install) to unlock AI, Zotero sync, and OCR.",
+      "Complete Step 1 (install compute engine) to unlock AI, Zotero sync, and OCR.",
     runtime_cancel_install_btn: "Cancel installation",
     runtime_stop_watching_btn: "Stop watching",
     runtime_install_btn: "Install PaperForge runtime",
@@ -773,7 +773,13 @@ const LANG: Record<string, Record<string, string>> = {
     base_open_diag: "View Diagnostics",
     base_open_hub: "Open PaperForge Hub Base",
     base_col_status: "Status",
-    base_empty_hint: "No papers match the current filter.",
+    base_empty_hint:
+      "No papers in your library yet. Sync from Zotero to get started.",
+    base_empty_filter_hint: "No papers match the current filter.",
+    base_offline_title: "PaperForge engine is temporarily unavailable",
+    base_offline_desc:
+      "Could not load the library snapshot. Check engine status or retry.",
+    base_offline_retry: "Retry",
     living_memory_title: "Research Memory",
     living_memory_records_title: "Reading Records",
     living_memory_records_empty: "No reading records for this paper yet.",
@@ -846,7 +852,7 @@ const LANG: Record<string, Record<string, string>> = {
     setup_install_cancelled: "Runtime installation cancelled.",
     wizard_cancel: "Cancel",
     err_human_no_python:
-      "Compute engine is not installed yet. Open Settings → PaperForge to enable it with one click.",
+      "Compute engine is not installed yet. Open Settings → Overview to install it.",
     err_human_zotero_locked:
       "Zotero database is busy or unreadable. Close Zotero briefly or retry in a moment.",
     err_human_upgrade_barrier:
@@ -858,12 +864,12 @@ const LANG: Record<string, Record<string, string>> = {
     err_human_api_key_missing:
       "API key is not configured. Enter your key above and save first.",
     err_human_local_conn_refused:
-      "Local service port refused connection (service not listening). Start Ollama or verify the Base URL.",
+      "Local service port refused connection (service not listening). Start Ollama or verify the service URL.",
     err_human_model_not_found_named:
       "Model “{model}” was not found on this provider. Click Fetch to pick an available model.",
     config_migration_banner_title: "Legacy configuration detected (1.x → 2.0)",
     config_migration_banner_desc:
-      "Your existing PaperForge 1.x configuration needs a one-click upgrade before changing providers or saving new settings. Your notes and PDFs remain untouched.",
+      "Your existing PaperForge 1.x configuration needs an upgrade before changing providers or saving new settings. Your notes and PDFs remain untouched.",
     config_migration_banner_btn: "Upgrade config (1.x → 2.0)",
     config_migration_banner_running: "Upgrading configuration…",
     config_migration_banner_done: "Configuration upgraded to 2.0.",
@@ -1014,10 +1020,10 @@ const LANG: Record<string, Record<string, string>> = {
     upgrade_banner_dismiss: "Dismiss for this session",
     upgrade_zotero_heading: "Zotero Import Source & Sync Scope",
     upgrade_zotero_bbt_hint:
-      "Legacy BBT JSON exports detected. Switching to direct Zotero SQLite requires zero Zotero add-ons and preserves all existing notes, OCR outputs, and PDF annotations by Zotero key.",
-    upgrade_zotero_sqlite_title: "Direct Zotero SQLite (Recommended)",
+      "Legacy JSON exports detected. Switching to direct Zotero database reading requires no add-ons and preserves all existing notes, OCR outputs, and PDF annotations.",
+    upgrade_zotero_sqlite_title: "Direct Zotero Library (Recommended)",
     upgrade_zotero_sqlite_desc:
-      "Read-only snapshot from your local Zotero database; no Better BibTeX export needed.",
+      "Read-only snapshot from your local Zotero library; no manual export needed.",
     upgrade_zotero_bbt_title: "Keep legacy BBT JSON mode",
     upgrade_zotero_bbt_desc:
       "Continue syncing only from manually exported JSON files in exports/.",
@@ -1089,7 +1095,7 @@ const LANG: Record<string, Record<string, string>> = {
     storage_clear_selection: "Clear",
     storage_protected_conflict: "Protected conflict backup",
     dt_legacy_after_engine_hint:
-      "Legacy vault detected — one-click lossless migration will appear right after the engine is ready.",
+      "Legacy vault detected — lossless migration will appear right after the engine is ready.",
     base_col_title: "Title",
     base_col_first_author: "First Author",
     base_col_year: "Year",
@@ -1123,7 +1129,13 @@ const LANG: Record<string, Record<string, string>> = {
     ctx_open_pdf: "Open Built-in PDF Viewer",
     ctx_copy_key: "Copy Key ({key})",
     ctx_copied_key: "Copied {key}",
+    ctx_copy_key_failed: "Could not copy key to clipboard",
     ctx_open_diag: "View Parse Diagnostics",
+    ctx_fetch_pdf: "Fetch PDF",
+    ctx_diag_repair_ocr: "Diagnose & Repair OCR",
+    ctx_build_vectors: "Build Vectors",
+    ctx_rerun_ocr: "Re-run OCR",
+    ctx_assign_project: "Assign to Project…",
     dash_needs_attention: "Needs Attention",
     dash_status_attention: "Attention",
     dash_pill_deep: "Deep Read",
@@ -1281,7 +1293,7 @@ const LANG: Record<string, Record<string, string>> = {
     dt_version_mismatch_title:
       "Plugin updated to v{expected}; compute engine is still v{current}",
     dt_version_mismatch_body:
-      "Your Zotero path, notes, and API keys are preserved. Click below to align the compute engine with one click.",
+      "Your Zotero path, notes, and API keys are preserved. Click below to align the compute engine.",
     dt_btn_update_engine: "Update Compute Engine",
     dt_step1_title: "Step 1: Enable the compute engine",
     dt_step1_body:
@@ -1393,11 +1405,11 @@ const LANG: Record<string, Record<string, string>> = {
     agent_overview_standby_sentence:
       "{client} connected previously (standby — reconnects automatically when opened)",
     agent_overview_connected_sentence:
-      "{client} connected via MCP · initializing vault context",
-    agent_overview_ready_sentence: "{client} connected · all MCP tools ready",
+      "{client} connected · initializing vault context",
+    agent_overview_ready_sentence: "{client} connected · all tools ready",
     agent_running_tool: "Running {tool}",
     agent_statusbar_tooltip:
-      "{client} connected via MCP — click to open Agent Integration",
+      "{client} connected — click to open Agent Integration",
     setup_byok_notice:
       "PaperForge itself is free; if you enable OCR or semantic search, you pay your chosen model provider directly by usage.",
     setup_compute_billing_hint:
@@ -1410,7 +1422,7 @@ const LANG: Record<string, Record<string, string>> = {
     pdf_toc_sections_native: "PDF Outline",
     pdf_toc_objects_heading: "Figures & Tables",
     pdf_toc_index_hint:
-      "Index this paper to unlock structured sections and one-click Figure/Table jump",
+      "Index this paper to unlock structured sections and direct Figure/Table jump",
     pdf_toc_index_btn: "Index This Paper",
     uikit_filter_search_placeholder: "Search or filter…",
     uikit_filter_add: "+ Filter",
@@ -1425,8 +1437,18 @@ const LANG: Record<string, Record<string, string>> = {
     orb_tool_search: "Search",
     orb_tool_fetch: "Fetch",
     orb_tool_queue: "Queue",
+    orb_tool_translate: "Translate",
     orb_fetch_title: "Fetch Paper",
+    orb_fetch_project_label: "Project",
+    orb_fetch_chrome_inst: "Institutional Chrome",
     orb_fetch_submit: "Fetch",
+    setup_data_title: "Data ready to read",
+    setup_data_body:
+      "Setup is finished, and the library is usable now. Open the library table to start reading — optional indexing can wait.",
+    setup_data_counts:
+      "Imported {imported} papers · {pdf} with a readable PDF · {missing} missing an attachment",
+    setup_data_counts_partial: "Imported {imported} papers",
+    setup_data_open_first_pdf: "Open the first PDF",
   },
   zh: {
     record_save: "保存研究记录",
@@ -1464,11 +1486,11 @@ const LANG: Record<string, Record<string, string>> = {
     record_reason: "原因",
     record_append_correction: "追加纠正记录",
     record_no_matches: "没有匹配的研究记录",
-    record_searching: "正在查询本地 JSONL…",
+    record_searching: "正在查询本地研究记录…",
     record_details: "来源证据和纠正历史",
     record_cancel: "关闭",
     action_running: "正在执行 ",
-    copied: "已复制！",
+    copied: "已复制",
     desc: "Obsidian + Zotero 文献管理流水线。自动同步文献、生成笔记、OCR 提取全文，一站式文献精读工作流。",
     feat_build_btn: "构建",
     feat_build_complete: "向量构建完成。",
@@ -1804,11 +1826,11 @@ const LANG: Record<string, Record<string, string>> = {
     ocr_failed_notice: "OCR 未完成，请打开高级诊断查看详情。",
     config_save: "保存",
     runtime_not_ready_reason:
-      "AI 与 OCR 计算引擎尚未安装。点击下方一键安装按钮即可自动配置，无需任何命令行操作。",
+      "AI 与 OCR 计算引擎尚未安装。点击下方安装按钮即可自动配置，无需任何命令行操作。",
     runtime_not_ready_impact:
-      "文献库浏览、检索与表格查看现已可直接打开；一键安装后即可解锁全文 OCR、Zotero 同步与智能检索。",
+      "文献库浏览、检索与表格查看现已可直接打开；安装计算引擎后即可解锁全文解析、Zotero 同步与智能检索。",
     module_blocked_by_runtime:
-      "请先完成第 1 步（一键安装计算引擎），即可启用 AI、OCR 与同步功能。",
+      "请先完成第 1 步（安装计算引擎），即可启用 AI、解析与同步功能。",
     runtime_cancel_install_btn: "取消安装",
     runtime_stop_watching_btn: "停止等待",
     runtime_install_btn: "安装 PaperForge 运行环境",
@@ -1902,7 +1924,7 @@ const LANG: Record<string, Record<string, string>> = {
     cc_action_setup: "打开安装向导",
     cc_action_probe: "检测",
     cc_action_set_config: "配置设置",
-    action_ocr_rebuild_derived: "一键本地修复（零 OCR 费用）",
+    action_ocr_rebuild_derived: "本地修复（零 OCR 费用）",
     action_ocr_report_issue: "报告 OCR 问题",
     action_memory_build: "构建文本索引",
     action_embed_build: "构建向量索引",
@@ -2125,7 +2147,11 @@ const LANG: Record<string, Record<string, string>> = {
     base_open_diag: "查看诊断",
     base_open_hub: "打开文献库",
     base_col_status: "状态",
-    base_empty_hint: "当前筛选条件下暂无文献。",
+    base_empty_hint: "文献库暂无文献，同步 Zotero 后将自动显示在此。",
+    base_empty_filter_hint: "当前筛选条件下暂无文献。",
+    base_offline_title: "PaperForge 引擎暂不可用",
+    base_offline_desc: "未能加载文献库快照，请检查引擎状态后重试。",
+    base_offline_retry: "重试",
     living_memory_title: "研究记忆",
     living_memory_records_title: "阅读记录",
     living_memory_records_empty: "暂未沉淀阅读记录。",
@@ -2178,7 +2204,7 @@ const LANG: Record<string, Record<string, string>> = {
     qs_placeholder_command: "输入 PaperForge 命令，或去掉前缀 > 搜索文献...",
     qs_inst_commands_hint: "输入 > 切至命令模式",
     qs_cmd_badge: "命令",
-    base_inline_edit_saved: "属性已写入笔记 Frontmatter",
+    base_inline_edit_saved: "属性已更新",
     base_inline_edit_hint: "双击直接编辑",
     settings_liquid_glass_label: "Liquid Glass 液态玻璃材质",
     settings_liquid_glass_name: "液态玻璃材质",
@@ -2195,24 +2221,23 @@ const LANG: Record<string, Record<string, string>> = {
     retry: "重试",
     setup_install_cancelled: "已取消运行环境安装。",
     wizard_cancel: "取消",
-    err_human_no_python:
-      "计算引擎尚未安装，请前往「设置 → PaperForge」点击一键启用。",
+    err_human_no_python: "计算引擎尚未安装，请前往「设置 → 概览」安装启用。",
     err_human_zotero_locked:
       "Zotero 数据库正被占用或暂时不可读，请稍候片刻重试。",
     err_human_upgrade_barrier: "文献库目录结构正在升级中，请等待数秒后再试。",
     err_human_config_migration_required:
-      "检测到旧版 PaperForge 配置（1.x），请先一键升级配置后再修改服务商。",
+      "检测到旧版 PaperForge 配置（1.x），请先升级配置后再修改服务商。",
     err_secret_save_failed: "保存密钥失败：{reason}",
     err_config_save_failed: "保存配置失败：{reason}",
     err_human_api_key_missing:
       "尚未配置 API 密钥，请先在上方填写并保存密钥后再测试。",
     err_human_local_conn_refused:
-      "本地服务端口未启动（连接被拒绝）。请先启动 Ollama 或检查自定义 Base URL。",
+      "本地服务端口未启动（连接被拒绝）。请先启动 Ollama 或检查自定义接口地址。",
     err_human_model_not_found_named:
       "当前服务商未找到模型「{model}」，请点击「↻ 拉取模型」选择可用模型。",
     config_migration_banner_title: "检测到旧版配置（1.x → 2.0）",
     config_migration_banner_desc:
-      "您当前的 PaperForge 1.x 配置需要一键升级为 2.0 格式后，才能修改服务商或保存新设置。您的笔记与 PDF 不会受到任何影响。",
+      "您当前的 PaperForge 1.x 配置需要升级为 2.0 格式后，才能修改服务商或保存新设置。您的笔记与 PDF 不会受到任何影响。",
     config_migration_banner_btn: "升级旧版配置 (1.x → 2.0)",
     config_migration_banner_running: "正在升级配置…",
     config_migration_banner_done: "配置已成功升级至 2.0。",
@@ -2332,15 +2357,15 @@ const LANG: Record<string, Record<string, string>> = {
       "PaperForge：文献库已完成无损切流，后台正在静默整理细节。",
     upgrade_banner_title: "检测到旧版文献库，请确认升级与同步范围",
     upgrade_banner_desc:
-      "在你确认前，不会自动重组目录或同步 Zotero。可一键核对无损切流、Zotero 数据库直连迁移与同步文件夹范围。",
+      "在你确认前，不会自动重组目录或同步 Zotero。可先核对无损切流、Zotero 本地库直连迁移与同步文件夹范围。",
     upgrade_banner_open: "查看并升级",
     upgrade_banner_dismiss: "本次会话暂不提示",
     upgrade_zotero_heading: "Zotero 导入方式与同步范围",
     upgrade_zotero_bbt_hint:
-      "检测到旧库曾通过 BBT JSON 导出同步。切换为 Zotero SQLite 直连无需 Better BibTeX 插件，且会按 zotero_key 原位继承所有已有笔记、OCR 与 PDF 批注，不会重复建库。",
-    upgrade_zotero_sqlite_title: "Zotero SQLite 直连（推荐）",
+      "检测到旧库曾通过 JSON 导出同步。切换为 Zotero 本地库直连无需第三方插件，且会原位继承所有已有笔记、解析结果与 PDF 批注，不会重复建库。",
+    upgrade_zotero_sqlite_title: "Zotero 本地库直连（推荐）",
     upgrade_zotero_sqlite_desc:
-      "直接只读读取本地 Zotero 数据库快照，无需再手动或自动导出 BBT JSON。",
+      "直接只读读取本地 Zotero 文献库，无需再手动或自动导出 JSON。",
     upgrade_zotero_bbt_title: "保留旧版 BBT JSON 模式",
     upgrade_zotero_bbt_desc: "继续仅同步 exports/ 目录中已导出的 JSON 文件。",
     upgrade_zotero_detecting: "正在读取本地 Zotero 文库与分组列表…",
@@ -2410,7 +2435,7 @@ const LANG: Record<string, Record<string, string>> = {
     storage_clear_selection: "清空选择",
     storage_protected_conflict: "受保护的冲突备份",
     dt_legacy_after_engine_hint:
-      "已检测到旧版文献库，待计算引擎就绪后将自动引导一键无损升级。",
+      "已检测到旧版文献库，待计算引擎就绪后将自动引导无损升级。",
     base_col_title: "文献标题",
     base_col_first_author: "第一作者",
     base_col_year: "年份",
@@ -2444,7 +2469,13 @@ const LANG: Record<string, Record<string, string>> = {
     ctx_open_pdf: "打开内置 PDF 阅读",
     ctx_copy_key: "复制 Key ({key})",
     ctx_copied_key: "已复制 {key}",
+    ctx_copy_key_failed: "无法复制到剪贴板",
     ctx_open_diag: "查看解析诊断",
+    ctx_fetch_pdf: "抓取原文 PDF",
+    ctx_diag_repair_ocr: "诊断与修复 OCR",
+    ctx_build_vectors: "补全语义向量",
+    ctx_rerun_ocr: "重新解析 OCR",
+    ctx_assign_project: "归入项目文件夹…",
     dash_needs_attention: "需要处理",
     dash_status_attention: "需关注",
     dash_pill_deep: "精读",
@@ -2598,9 +2629,9 @@ const LANG: Record<string, Record<string, string>> = {
     dt_version_mismatch_title:
       "插件已更新至 v{expected}，计算引擎待同步（当前 v{current}）",
     dt_version_mismatch_body:
-      "你的 Zotero 路径、笔记与 API 密钥均完整保留，点击下方按钮一键同步更新计算引擎即可。",
-    dt_btn_update_engine: "一键更新计算引擎",
-    dt_step1_title: "第 1 步：一键启用计算引擎",
+      "你的 Zotero 路径、笔记与 API 密钥均完整保留，点击下方按钮更新计算引擎即可。",
+    dt_btn_update_engine: "更新计算引擎",
+    dt_step1_title: "第 1 步：启用计算引擎",
     dt_step1_body:
       "插件已启用，但本地计算引擎尚未安装。点击下方按钮先安装引擎；连接 Zotero 是下一步。",
     dt_btn_install_engine: "安装计算引擎",
@@ -2706,11 +2737,10 @@ const LANG: Record<string, Record<string, string>> = {
     agent_overview_standby_sentence:
       "已接入 {client}（当前未活跃，打开 AI 助手即自动重连）",
     agent_overview_connected_sentence:
-      "{client} 已通过 MCP 连接 · 正在初始化研究库上下文",
+      "{client} 已连接 · 正在初始化研究库上下文",
     agent_overview_ready_sentence: "{client} 已连接 · 全能力工具就绪",
     agent_running_tool: "正在执行 {tool}",
-    agent_statusbar_tooltip:
-      "{client} 已通过 MCP 实时连接 — 点击打开 Agent 集成设置",
+    agent_statusbar_tooltip: "{client} 已实时连接 — 点击打开 AI 助手集成设置",
     setup_byok_notice:
       "PaperForge 本身不收费；需要深度全文检索或图表解析时，直接向所选模型服务商按实际用量付费。",
     setup_compute_billing_hint:
@@ -2722,7 +2752,7 @@ const LANG: Record<string, Record<string, string>> = {
     pdf_toc_reparse_failed: "重新解析结构失败。",
     pdf_toc_sections_native: "PDF 原生大纲",
     pdf_toc_objects_heading: "图表目录",
-    pdf_toc_index_hint: "建立索引后可自动解锁结构化章节目录与图表一键跳转",
+    pdf_toc_index_hint: "建立索引后可解锁结构化章节目录与图表直达跳转",
     pdf_toc_index_btn: "为本篇建立索引",
     uikit_filter_search_placeholder: "搜索或筛选条件…",
     uikit_filter_add: "+ 筛选",
@@ -2737,8 +2767,18 @@ const LANG: Record<string, Record<string, string>> = {
     orb_tool_search: "检索",
     orb_tool_fetch: "抓文献",
     orb_tool_queue: "队列",
+    orb_tool_translate: "翻译",
     orb_fetch_title: "抓取文献",
+    orb_fetch_project_label: "归入项目",
+    orb_fetch_chrome_inst: "Chrome 机构",
     orb_fetch_submit: "抓取",
+    setup_data_title: "数据已可读",
+    setup_data_body:
+      "引导已结束，文献库现已可直接阅读。打开文献总表即可开始阅读 — 可选索引不急于一时。",
+    setup_data_counts:
+      "已导入 {imported} 篇 · {pdf} 篇有 PDF 可读 · {missing} 篇缺附件",
+    setup_data_counts_partial: "已导入 {imported} 篇",
+    setup_data_open_first_pdf: "打开第一篇 PDF",
   },
 };
 
@@ -2784,7 +2824,7 @@ if (typeof process !== "undefined" && process.env.PF_INCLUDE_GALLERY !== "0") {
     dir_notes: "Literature notes folder",
     dir_resources: "Resources folder",
     dir_system: "System folder",
-    feat_api_base_url: "API Base URL",
+    feat_api_base_url: "API Endpoint URL",
     feat_api_model: "API Model",
     feat_openai_key: "OpenAI API Key",
     feat_skills_desc: "Enable or disable individual research skills.",
@@ -2792,7 +2832,7 @@ if (typeof process !== "undefined" && process.env.PF_INCLUDE_GALLERY !== "0") {
       "System Skills ship with PaperForge and are updated alongside PaperForge.",
     field_paddleocr: "PaddleOCR API Key",
     install_btn: "Start Install",
-    install_complete: "Installation complete!",
+    install_complete: "Installation complete.",
     install_failed: "Installation failed: ",
     not_set: "Not entered",
     ocr_privacy_warning:
@@ -2931,7 +2971,7 @@ if (typeof process !== "undefined" && process.env.PF_INCLUDE_GALLERY !== "0") {
       "Vault setup starts once the runtime is ready — install it first.",
     setup_foundation_title: "Step 1: Foundation",
     setup_foundation_desc:
-      "One-click setup for PaperForge's AI & OCR engine inside Obsidian — no coding or terminal required.",
+      "Automatic setup for PaperForge's AI & OCR engine inside Obsidian — no coding or terminal required.",
     runtime_status_not_installed: "Not installed",
     setup_runtime_checking: "Checking the PaperForge compute engine…",
     setup_runtime_ready:
@@ -2957,7 +2997,7 @@ if (typeof process !== "undefined" && process.env.PF_INCLUDE_GALLERY !== "0") {
     setup_step_zotero_placeholder: "Zotero data directory path",
     setup_zotero_use_default: "Fill default (~/Zotero)",
     setup_zotero_progfiles_warn:
-      "Warning: this looks like the Zotero program install folder, not your Zotero Data Directory (which contains zotero.sqlite and storage/). Check Zotero → Settings → Advanced → Files and Folders → Data Directory Location.",
+      "Warning: this looks like the Zotero program install folder, not your Zotero Data Directory (which contains your library database and storage folder). Check Zotero → Settings → Advanced → Files and Folders → Data Directory Location.",
     setup_step_verify_title: "Configure folders",
     folder_help_system: "Indexes and logs.",
     folder_help_resources: "PDF and image copies PaperForge keeps.",
@@ -2971,7 +3011,7 @@ if (typeof process !== "undefined" && process.env.PF_INCLUDE_GALLERY !== "0") {
     setup_optional_ocr_key_hint:
       "Create an API key in the PaddleOCR console, then paste it here. OCR uploads your PDFs to that service.",
     setup_optional_embedding_key_hint:
-      "Any OpenAI-compatible endpoint works: paste its key, then adjust model or base URL if needed.",
+      "Any OpenAI-compatible endpoint works: paste its key, then adjust model or endpoint URL if needed.",
     setup_optional_save_failed:
       "Configuration could not be saved. Check Obsidian secure storage, then try again.",
     setup_opt_ocr_desc: "Extract text and figures from PDFs",
@@ -3053,7 +3093,7 @@ if (typeof process !== "undefined" && process.env.PF_INCLUDE_GALLERY !== "0") {
     settings_zotero_all_cols: " · Sync entire library",
     settings_zotero_scanning_cols: "Scanning Zotero collections…",
     settings_zotero_switch_sqlite:
-      "Switch back to direct zotero.sqlite mode (Recommended)",
+      "Switch back to direct Zotero library mode (Recommended)",
     settings_zotero_switch_bbt: "Switch to legacy JSON export mode",
     settings_ocr_adv_endpoint:
       "Advanced Endpoint Settings (most users keep the official default)",
@@ -3065,28 +3105,21 @@ if (typeof process !== "undefined" && process.env.PF_INCLUDE_GALLERY !== "0") {
     settings_embed_adv_custom:
       "Advanced: custom model, endpoint URL & client mode (optional when using presets)",
     settings_embed_save_test_btn: "Save & Probe Dimension",
-    agent_active_sessions_title: "Active MCP Sessions",
+    agent_active_sessions_title: "Active AI Assistant Sessions",
     agent_onboarding_preview_hint:
       "Send the message below to Claude Code / Cursor / OpenCode / Codex — PaperForge will detect the connection automatically:",
     agent_copy_onboarding_primary: "Copy Onboarding Prompt",
     agent_connect_another: "Connect another AI assistant",
     agent_configured_waiting_hint:
-      "Detected configuration for {platforms}. Open or reload your Agent session so it completes its first MCP handshake.",
+      "Detected configuration for {platforms}. Open or reload your Agent session so it completes its first connection handshake.",
     agent_checklist_title: "Live Auto-Setup Progress",
-    agent_check_1_handshake: "Agent MCP Live Handshake",
-    agent_check_1_waiting: "Waiting for first MCP initialize handshake",
+    agent_check_1_handshake: "AI Assistant Live Handshake",
+    agent_check_1_waiting: "Waiting for first connection handshake",
     agent_check_2_instructions:
-      "Operating instructions auto-injected via MCP (initialize.instructions)",
+      "Operating instructions auto-injected on connection",
     agent_check_3_reconciled: "Vault index & directories reconciled in-place",
     agent_check_4_tools:
       "Full toolset ready (search / read / annotate / OCR & vector jobs)",
-    setup_data_title: "Data ready to read",
-    setup_data_body:
-      "The wizard is finished, and the library is usable now. Open the library table to start reading — optional indexing can wait.",
-    setup_data_counts:
-      "Imported {imported} papers · {pdf} with a readable PDF · {missing} missing an attachment",
-    setup_data_counts_partial: "Imported {imported} papers",
-    setup_data_open_first_pdf: "Open the first PDF",
     uikit_scrub_aria_hint:
       "{label}: drag horizontally to adjust (Shift for fine, Ctrl for fast), click to enter exact value",
   });
@@ -3263,12 +3296,12 @@ if (typeof process !== "undefined" && process.env.PF_INCLUDE_GALLERY !== "0") {
       "运行环境就绪后才会出现库配置这一步——请先安装运行环境。",
     setup_foundation_title: "第 1 步：基础环境",
     setup_foundation_desc:
-      "一键在后台自动配置 OCR 与 Zotero 计算组件，全程图形界面操作，无需打开命令行或编写任何代码。",
+      "在后台自动配置 OCR 与 Zotero 计算组件，全程图形界面操作，无需打开命令行或编写任何代码。",
     runtime_status_not_installed: "未安装",
     setup_runtime_checking: "正在检查 PaperForge 计算引擎…",
     setup_runtime_ready: "PaperForge Core 已就绪。下一步：连接文献库。",
     setup_runtime_missing:
-      "PaperForge Core 尚未安装。点击下面的一键安装按钮即可全自动完成配置。",
+      "PaperForge Core 尚未安装。点击下方的安装按钮即可全自动完成配置。",
     setup_runtime_refresh: "刷新运行环境状态",
     runtime_installing:
       "正在自动下载并配置运行环境…首次可能需要几分钟。保持 Obsidian 打开即可，此面板会自动刷新状态。",
@@ -3287,7 +3320,7 @@ if (typeof process !== "undefined" && process.env.PF_INCLUDE_GALLERY !== "0") {
     setup_step_zotero_placeholder: "Zotero 数据目录路径",
     setup_zotero_use_default: "填入默认 (~/Zotero)",
     setup_zotero_progfiles_warn:
-      "提示：当前路径看起来像是 Zotero 软件安装目录，而不是「数据目录」（正常数据目录通常在用户目录下，里面有 zotero.sqlite 和 storage 文件夹）。请在 Zotero 的 编辑 → 设置 → 高级 → 文件和文件夹 → 数据目录位置 中查看正确路径。",
+      "提示：当前路径看起来像是 Zotero 软件安装目录，而不是「数据目录」（正常数据目录通常在用户目录下，包含 Zotero 数据库与 storage 文件夹）。请在 Zotero 的 编辑 → 设置 → 高级 → 文件和文件夹 → 数据目录位置 中查看正确路径。",
     setup_step_verify_title: "配置文件夹",
     folder_help_system: "索引与日志。",
     folder_help_resources: "PaperForge 保存的 PDF 与图片副本。",
@@ -3300,7 +3333,7 @@ if (typeof process !== "undefined" && process.env.PF_INCLUDE_GALLERY !== "0") {
     setup_optional_ocr_key_hint:
       "在 PaddleOCR 控制台创建 API Key 后填到这里；OCR 会把 PDF 上传到该服务。",
     setup_optional_embedding_key_hint:
-      "支持任意 OpenAI 兼容服务：填入密钥，必要时再改模型或 Base URL。",
+      "支持任意 OpenAI 兼容服务：填入密钥，必要时再改模型或接口地址。",
     setup_optional_save_failed:
       "配置无法保存。请检查 Obsidian 安全存储后重试。",
     setup_opt_ocr_desc: "从 PDF 提取文本和图表",
@@ -3379,7 +3412,7 @@ if (typeof process !== "undefined" && process.env.PF_INCLUDE_GALLERY !== "0") {
     settings_zotero_selected_cols: " · 已选 {count} 个文件夹",
     settings_zotero_all_cols: " · 同步全库",
     settings_zotero_scanning_cols: "正在扫描 Zotero 分类…",
-    settings_zotero_switch_sqlite: "切换回 zotero.sqlite 免插件直连（推荐）",
+    settings_zotero_switch_sqlite: "切换回 Zotero 本地库直连（推荐）",
     settings_zotero_switch_bbt: "切换为旧版 JSON 导出兼容模式",
     settings_ocr_adv_endpoint:
       "高级接口设置（普通用户无需修改，默认使用官方接口）",
@@ -3390,28 +3423,20 @@ if (typeof process !== "undefined" && process.env.PF_INCLUDE_GALLERY !== "0") {
     settings_embed_adv_custom:
       "高级：自定义模型名称、端点地址与兼容模式（选上方预设可免填）",
     settings_embed_save_test_btn: "保存并测通维度",
-    agent_active_sessions_title: "实时在线 Agent 会话",
+    agent_active_sessions_title: "实时在线 AI 助手会话",
     agent_onboarding_preview_hint:
       "把下面这段话发给 Claude Code / Cursor / OpenCode / Codex，发完我会自动检测接入：",
-    agent_copy_onboarding_primary: "一键复制接入指令",
+    agent_copy_onboarding_primary: "复制接入指令",
     agent_connect_another: "接入其他 AI 助手",
     agent_configured_waiting_hint:
-      "已检测到 {platforms} 配置。请打开或重启你的 AI 助手会话，完成首次 MCP 握手后此处会自动变绿。",
+      "已检测到 {platforms} 配置。请打开或重启你的 AI 助手会话，完成首次连接握手后此处会自动变绿。",
     agent_checklist_title: "实时自动接入进度",
-    agent_check_1_handshake: "Agent MCP 实时握手",
-    agent_check_1_waiting: "等待首次 MCP initialize 握手",
-    agent_check_2_instructions:
-      "操作规程已通过 MCP 自动注入（initialize.instructions）",
+    agent_check_1_handshake: "AI 助手实时握手",
+    agent_check_1_waiting: "等待首次连接握手",
+    agent_check_2_instructions: "操作规程已在连接时自动注入",
     agent_check_3_reconciled: "Vault 索引与目录已就地自愈就绪",
     agent_check_4_tools:
       "全能力工具就绪（检索 / 读原文 / 批注 / OCR & 向量控制）",
-    setup_data_title: "数据已可读",
-    setup_data_body:
-      "向导已结束，文献库现已可直接阅读。打开文献总表即可开始读 — 可选索引不急于一时。",
-    setup_data_counts:
-      "已导入 {imported} 篇 · {pdf} 篇有 PDF 可读 · {missing} 篇缺附件",
-    setup_data_counts_partial: "已导入 {imported} 篇",
-    setup_data_open_first_pdf: "打开第一篇 PDF",
     uikit_scrub_aria_hint:
       "{label}: 拖拽横向微调数值（Shift 精细 / Ctrl 快速），点击精确输入",
   });

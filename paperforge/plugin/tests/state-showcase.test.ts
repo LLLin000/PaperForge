@@ -383,11 +383,15 @@ describe("renderDisclosure", () => {
     });
     const header = disc.querySelector(".pf-disclosure-header") as HTMLElement;
     const icon = header.querySelector(".pf-disclosure-icon") as HTMLElement;
-    const initial = icon.textContent;
+    expect(icon.querySelector("svg")).not.toBeNull();
+    expect(icon.classList.contains("is-open")).toBe(false);
+    expect(header.getAttribute("aria-expanded")).toBe("false");
     header.click();
-    expect(icon.textContent).not.toBe(initial);
+    expect(icon.classList.contains("is-open")).toBe(true);
+    expect(header.getAttribute("aria-expanded")).toBe("true");
     header.click();
-    expect(icon.textContent).toBe(initial);
+    expect(icon.classList.contains("is-open")).toBe(false);
+    expect(header.getAttribute("aria-expanded")).toBe("false");
   });
 });
 

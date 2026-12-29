@@ -4,7 +4,7 @@ import type {
   BaseTableSnapshotDto,
 } from "../client/paperforge-client";
 import { citationKeyOf, formatCitationToken } from "./quick-switcher";
-import { t } from "../i18n";
+import { getActiveLang, t } from "../i18n";
 import { deferred } from "../services/deferred";
 
 /** Sentinel row shown while the base snapshot is still initializing on
@@ -12,10 +12,85 @@ import { deferred } from "../services/deferred";
  * Selecting it inserts nothing. */
 export const CITATION_LOADING_KEY = "__paperforge_loading__";
 
+/** Sentinel row shown when cold-start daemon refresh fails so the user sees
+ * an honest hint rather than a silent vanishing popup. */
+export const CITATION_ERROR_KEY = "__paperforge_error__";
+
+const CJK_CHAR_RE = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/;
+
+function appendHighlightedCitationText(
+  el: HTMLElement,
+  text: string,
+  query: string
+): void {
+  const cleanQ = query.trim().toLowerCase();
+  if (!cleanQ || !text) {
+    el.textContent = text;
+    return;
+  }
+  const tokens = Array.from(
+    new Set(
+      cleanQ
+        .split(/\s+/)
+        .filter((tok) => tok.length >= 2 || CJK_CHAR_RE.test(tok))
+    )
+  );
+  if (tokens.length === 0) {
+    el.textContent = text;
+    return;
+  }
+  const escaped = tokens.map((tok) =>
+    tok.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+  );
+  const re = new RegExp(`(${escaped.join("|")})`, "gi");
+  let lastIdx = 0;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(text)) !== null) {
+    if (match.index > lastIdx) {
+      el.appendChild(document.createTextNode(text.slice(lastIdx, match.index)));
+    }
+    const mark = document.createElement("mark");
+    mark.className = "pf-qs-hl";
+    mark.textContent = match[0];
+    el.appendChild(mark);
+    lastIdx = match.index + match[0].length;
+    if (match[0].length === 0) break;
+  }
+  if (lastIdx < text.length) {
+    el.appendChild(document.createTextNode(text.slice(lastIdx)));
+  }
+}
+
 export function citationLoadingRow(): BasePaperRowDto {
   return {
     zotero_key: CITATION_LOADING_KEY,
     title: t("ev_loading_more") || "Loading…",
+    first_author: "",
+    year: "",
+    journal: "",
+    impact_factor: "",
+    domain: "",
+    has_pdf: false,
+    do_ocr: false,
+    analyze: false,
+    ocr_status: "",
+    deep_reading_status: "",
+    main_note_path: "",
+    user_ann_count: 0,
+    agent_ann_count: 0,
+    memory_facet_count: 0,
+    memory_updated_at: "",
+    needs_diagnostic: false,
+  };
+}
+
+export function citationErrorRow(app?: obsidian.App): BasePaperRowDto {
+  const isZh = getActiveLang(app) === "zh";
+  return {
+    zotero_key: CITATION_ERROR_KEY,
+    title: isZh
+      ? "文献库尚未就绪，请检查后台服务或稍后重试"
+      : "Library unavailable — check background service and retry",
     first_author: "",
     year: "",
     journal: "",
@@ -75,7 +150,7 @@ function linesUpTo(editor: obsidian.Editor, line: number): string[] {
 
 function hasUnclosedInlineCode(s: string): boolean {
   let open = 0;
-  for (let i = 0; i < s.length; ) {
+  for (let i = 0; i < s.length;) {
     if (s[i] === "\\") {
       i += 2;
       continue;
@@ -97,7 +172,7 @@ function hasUnclosedInlineCode(s: string): boolean {
 function hasUnclosedMath(prefix: string, currentBefore: string): boolean {
   // $$ may span lines: scan whole prefix. $...$ is line-scoped here.
   let inDisplay = false;
-  for (let i = 0; i < prefix.length; ) {
+  for (let i = 0; i < prefix.length;) {
     if (prefix[i] === "\\") {
       i += 2;
       continue;
@@ -111,7 +186,7 @@ function hasUnclosedMath(prefix: string, currentBefore: string): boolean {
   }
   if (inDisplay) return true;
   let inInline = false;
-  for (let i = 0; i < currentBefore.length; ) {
+  for (let i = 0; i < currentBefore.length;) {
     if (currentBefore[i] === "\\") {
       i += 2;
       continue;
@@ -167,6 +242,7 @@ export function isInNonProseContext(
 export class PaperForgeCitationSuggest extends BaseEditorSuggest<BasePaperRowDto> {
   plugin: CitationSuggestHost;
   private _composing = false;
+  private _lastQuery = "";
 
   constructor(app: obsidian.App, plugin: CitationSuggestHost) {
     super(app);
@@ -181,10 +257,7 @@ export class PaperForgeCitationSuggest extends BaseEditorSuggest<BasePaperRowDto
     if (typeof scope?.register === "function") {
       scope.register([], "Tab", (evt: KeyboardEvent) => {
         if (evt.isComposing || this._composing) return true;
-        if (
-          this.context &&
-          (this as any).suggestions?.useSelectedItem?.(evt)
-        ) {
+        if (this.context && (this as any).suggestions?.useSelectedItem?.(evt)) {
           return false;
         }
         return true;
@@ -208,7 +281,12 @@ export class PaperForgeCitationSuggest extends BaseEditorSuggest<BasePaperRowDto
     }
     // IME guard (CITE-009): track composition; real IME needs manual validation.
     if (typeof document !== "undefined") {
-      const selfReg = (this as any).registerDomEvent;
+      let selfReg: unknown;
+      try {
+        selfReg = (this as any).registerDomEvent;
+      } catch {
+        selfReg = undefined;
+      }
       const hostReg = plugin.registerDomEvent;
       if (typeof selfReg === "function") {
         selfReg.call(this, document, "compositionstart", () => {
@@ -259,41 +337,50 @@ export class PaperForgeCitationSuggest extends BaseEditorSuggest<BasePaperRowDto
 
   /**
    * First-use path: await the snapshot refresh, but never hang the chooser
-   * on a cold daemon. Returns null while still initializing (caller shows
-   * the loading sentinel; the next keystroke re-queries real rows).
+   * on a cold daemon. Returns `"loading"` while still initializing, `"error"`
+   * when daemon refresh fails with no cached snapshot, or the loaded rows.
    */
-  private async _awaitFirstRows(): Promise<BasePaperRowDto[] | null> {
+  private async _awaitFirstRows(): Promise<
+    BasePaperRowDto[] | "loading" | "error"
+  > {
     const refresh = this.plugin.refreshBaseSnapshot;
     if (!refresh) return this._rows();
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let failed = false;
     const refreshed = (async () => {
       try {
         await refresh.call(this.plugin);
       } catch {
-        // Fall through to whatever rows exist now.
+        failed = true;
       }
-      return this._rows();
+      const rows = this._rows();
+      if (failed && rows.length === 0 && !this._snapshot()) {
+        return "error" as const;
+      }
+      return rows;
     })();
-    const timeout = deferred<null>();
-    timer = setTimeout(() => timeout.resolve(null), 500);
+    const timeout = deferred<"loading">();
+    timer = setTimeout(() => timeout.resolve("loading"), 500);
     const raced = await Promise.race([refreshed, timeout.promise]);
     clearTimeout(timer);
-    if (raced !== null) return raced;
+    if (raced !== "loading") return raced;
     // Timed out: a loaded-but-empty snapshot is a genuine empty result;
     // no snapshot at all means still initializing.
-    return this._snapshot() ? this._rows() : null;
+    return this._snapshot() ? this._rows() : "loading";
   }
 
   override async getSuggestions(
     context: obsidian.EditorSuggestContext
   ): Promise<BasePaperRowDto[]> {
+    this._lastQuery = (context.query ?? "").trim();
     let rows = this._rows();
     if (rows.length === 0 && this.plugin.refreshBaseSnapshot) {
       const awaited = await this._awaitFirstRows();
-      if (awaited === null) return [citationLoadingRow()];
+      if (awaited === "loading") return [citationLoadingRow()];
+      if (awaited === "error") return [citationErrorRow(this.app)];
       rows = awaited;
     }
-    const q = (context.query ?? "").trim().toLowerCase();
+    const q = this._lastQuery.toLowerCase();
 
     if (!q) {
       return [...rows]
@@ -348,16 +435,30 @@ export class PaperForgeCitationSuggest extends BaseEditorSuggest<BasePaperRowDto
       el.textContent = row.title || t("ev_loading_more") || "Loading…";
       return;
     }
+    if (row.zotero_key === CITATION_ERROR_KEY) {
+      el.classList.add("pf-cite-suggest-loading", "pf-cite-suggest-error");
+      el.setAttribute("role", "status");
+      el.textContent = row.title;
+      return;
+    }
     const top = document.createElement("div");
     top.className = "pf-cite-suggest-top";
     const keyEl = document.createElement("span");
     keyEl.className = "pf-cite-suggest-key";
-    keyEl.textContent = `[@${citationKeyOf(row)}]`;
+    appendHighlightedCitationText(
+      keyEl,
+      `[@${citationKeyOf(row)}]`,
+      this._lastQuery
+    );
     top.appendChild(keyEl);
     el.appendChild(top);
     const titleEl = document.createElement("div");
     titleEl.className = "pf-cite-suggest-title";
-    titleEl.textContent = row.title || citationKeyOf(row);
+    appendHighlightedCitationText(
+      titleEl,
+      row.title || citationKeyOf(row),
+      this._lastQuery
+    );
     el.appendChild(titleEl);
     const meta = [row.first_author, row.year, row.journal]
       .filter(Boolean)
@@ -365,7 +466,7 @@ export class PaperForgeCitationSuggest extends BaseEditorSuggest<BasePaperRowDto
     if (meta) {
       const metaEl = document.createElement("div");
       metaEl.className = "pf-cite-suggest-meta";
-      metaEl.textContent = meta;
+      appendHighlightedCitationText(metaEl, meta, this._lastQuery);
       el.appendChild(metaEl);
     }
   }
@@ -376,7 +477,13 @@ export class PaperForgeCitationSuggest extends BaseEditorSuggest<BasePaperRowDto
   ): void {
     const ctx = this.context;
     this.close();
-    if (!ctx || row.zotero_key === CITATION_LOADING_KEY) return;
+    if (
+      !ctx ||
+      row.zotero_key === CITATION_LOADING_KEY ||
+      row.zotero_key === CITATION_ERROR_KEY
+    ) {
+      return;
+    }
     // Obsidian auto-closes `[` with a trailing `]` while typing `[@...`.
     // Consume that auto-inserted bracket so the result is `[@key]`, not
     // `[@key]]`.

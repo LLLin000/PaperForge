@@ -948,7 +948,7 @@ describe("Scheme A: Zero-duplicate-PDF in-RAM render & non-blocking confirmation
       status: "none",
       has_trans_bin: false,
     });
-    expect(missingBin.msg).toContain("PaperForge-trans");
+    expect(missingBin.msg).toContain("翻译引擎");
     expect(missingBin.actions.map((a) => a.label)).toEqual([
       "去设置",
       "暂不翻译",

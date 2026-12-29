@@ -14,6 +14,7 @@
     "annotations pdf-info": { "probe_argv": ["annotations", "pdf-info", "DUMMY001", "--json"] },
     "annotations promote": { "probe_argv": ["annotations", "promote", "DUMMY001", "ann_dummy", "--json"] },
     "annotations update": { "probe_argv": ["annotations", "update", "DUMMY001", "ann_dummy", "--note", "x", "--json"] },
+    "auth delete": { "probe_argv": ["auth", "delete", "ocr", "--json"] },
     "auth set": { "probe_argv": ["auth", "set", "ocr", "--profile", "default", "--json"] },
     "auth status": { "probe_argv": ["auth", "status", "--json"] },
     "config list": { "probe_argv": ["config", "list", "--json"] },

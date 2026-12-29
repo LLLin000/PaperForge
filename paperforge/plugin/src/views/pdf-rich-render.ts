@@ -1,5 +1,6 @@
 import * as obsidian from "obsidian";
 import type { App, Component } from "obsidian";
+import { t, getActiveLang } from "../i18n";
 import { setPfIcon } from "./icons";
 
 function resolveMarkdownRenderer(): typeof obsidian.MarkdownRenderer | null {
@@ -72,15 +73,26 @@ export interface RichAnnotationRenderOpts {
   sourcePath: string;
   component: Component;
   compact?: boolean;
+  isZh?: boolean;
   onOpenLightbox?: (
     title: string,
     renderFn: (host: HTMLElement) => void
   ) => void;
 }
 
+function resolveRichIsZh(explicit?: boolean): boolean {
+  if (typeof explicit === "boolean") return explicit;
+  try {
+    return getActiveLang() === "zh";
+  } catch {
+    return false;
+  }
+}
+
 function attachLightboxTrigger(
   wrapper: HTMLElement,
   title: string,
+  ariaLabel: string,
   cloneSource: () => Node | null,
   onOpenLightbox?: RichAnnotationRenderOpts["onOpenLightbox"]
 ): void {
@@ -89,8 +101,8 @@ function attachLightboxTrigger(
   const btn = doc.createElement("button");
   btn.type = "button";
   btn.className = "pf-pdf-visual-zoom-btn";
-  btn.setAttribute("aria-label", title);
-  btn.title = title;
+  btn.setAttribute("aria-label", ariaLabel);
+  btn.title = ariaLabel;
   setPfIcon(btn, "maximize-2", 12);
   btn.addEventListener("click", (ev) => {
     ev.stopPropagation();
@@ -100,6 +112,40 @@ function attachLightboxTrigger(
     });
   });
   wrapper.appendChild(btn);
+}
+
+function attachMermaidLightboxTriggers(
+  mdHost: HTMLElement,
+  isZh: boolean,
+  onOpenLightbox?: RichAnnotationRenderOpts["onOpenLightbox"]
+): void {
+  if (!onOpenLightbox) return;
+  const candidates = Array.from(
+    mdHost.querySelectorAll<HTMLElement>(".mermaid, pre.mermaid")
+  );
+  if (candidates.length === 0) return;
+  // Deduplicate nested `.mermaid` inside `pre.mermaid`
+  const mermaidEls = candidates.filter(
+    (el) => !candidates.some((other) => other !== el && other.contains(el))
+  );
+  const ariaLabel = isZh ? "放大查看图表" : "Expand diagram";
+  const title = isZh ? "Mermaid 图表" : "Mermaid diagram";
+  for (const mermaidEl of mermaidEls) {
+    if (mermaidEl.querySelector(":scope > .pf-pdf-visual-zoom-btn")) continue;
+    attachLightboxTrigger(
+      mermaidEl,
+      title,
+      ariaLabel,
+      () => {
+        const clone = mermaidEl.cloneNode(true) as HTMLElement;
+        clone
+          .querySelectorAll(".pf-pdf-visual-zoom-btn")
+          .forEach((b) => b.remove());
+        return clone;
+      },
+      onOpenLightbox
+    );
+  }
 }
 
 /**
@@ -116,8 +162,10 @@ export function renderRichAnnotationContent(
     sourcePath,
     component,
     compact = false,
+    isZh: explicitIsZh,
     onOpenLightbox,
   } = opts;
+  const isZh = resolveRichIsZh(explicitIsZh);
   const text = String(markdown || "").trim();
   containerEl.textContent = "";
   if (!text) return;
@@ -162,10 +210,11 @@ export function renderRichAnnotationContent(
       } else {
         box.textContent = safeSvg;
       }
-      if (!compact && onOpenLightbox) {
+      if (onOpenLightbox) {
         attachLightboxTrigger(
           box,
-          "SVG",
+          isZh ? "SVG 图表" : "SVG diagram",
+          isZh ? "放大查看图表" : "Expand diagram",
           () => box.querySelector("svg")?.cloneNode(true) ?? null,
           onOpenLightbox
         );
@@ -202,22 +251,7 @@ export function renderRichAnnotationContent(
                 mdHost.textContent = chunk.body;
                 return;
               }
-              if (!compact && onOpenLightbox) {
-                const mermaidEl = mdHost.querySelector(
-                  ".mermaid, pre.mermaid"
-                ) as HTMLElement | null;
-                if (
-                  mermaidEl &&
-                  !mdHost.querySelector(".pf-pdf-visual-zoom-btn")
-                ) {
-                  attachLightboxTrigger(
-                    mdHost,
-                    "Mermaid",
-                    () => mermaidEl.cloneNode(true),
-                    onOpenLightbox
-                  );
-                }
-              }
+              attachMermaidLightboxTriggers(mdHost, isZh, onOpenLightbox);
             })
             .catch(() => {
               if (!fallbackUsed && !mdHost.textContent) {
@@ -225,6 +259,8 @@ export function renderRichAnnotationContent(
                 mdHost.textContent = chunk.body;
               }
             });
+        } else {
+          attachMermaidLightboxTriggers(mdHost, isZh, onOpenLightbox);
         }
         // In mocked JSDOM tests where MarkdownRenderer.render is a no-op vi.fn(),
         // ensure visible fallback text if render produced nothing synchronously.
