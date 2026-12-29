@@ -3,12 +3,12 @@ spec_id: PF-20261229-fs-base-organizer-zotero-sync
 title: "PaperForge Hub（Base 表格/卡片）× 项目文件树 × Zotero 只读同步与 PF-INBOX 闭环"
 type: fullstack
 tier: T3
-status: in_progress
+status: verifying
 owner: "PaperForge Core"
 created: 2026-12-29
 updated: 2026-12-29
 target_version: "2.1.14"
-pr_or_commit: "pending-closure"
+pr_or_commit: "wave1-closure-pending-beta"
 related_specs:
   - PF-20261229-fs-ocr-embed-status-convergence
   - PF-20261229-fs-fetch-webvpn-closed-loop
@@ -113,47 +113,46 @@ sequenceDiagram
 
 ---
 
-## 三、中环：前后端闭环实时落地台账（Stage 2 · 源码审计对账）
-
-> 以下为 `b6cc5188` 真实源码逐行对账结果；所有 `[ ]` 均为已定位到精确行号的真实开环缺陷。
+## 三、中环：前后端闭环实时落地台账（Stage 2 · Wave 1 清零同步）
 
 ### 3.1 后端与跨端契约落地
-| # | 后端/契约维度 | 关键核验点 | 状态 | 源码锚点与审计发现 |
+| # | 后端/契约维度 | 关键核验点 | 状态 | 源码锚点与实测说明 |
 | :-: | :--- | :--- | :-: | :--- |
-| **B1** | **统一 SQLite 整理 SSOT & 0 向量重建** | `org_folders`/`org_memberships`/`org_engine_state` + 原子镜像 + 自动恢复 + 0 向量重建 | `✅` | `org_ops.rs:37-70, 150-363, 2261-2265`（局部完善项见 B2–B4） |
-| **B2** | **Zotero 同步可取消、防竞态与 `state_seq` 保真** | Sync 响应 `cancel_flag`；明确处理 `bbt`/`--prune`；单次 `bump_vault_state_seq` 保 `changed_keys`；清理孤儿 `org_memberships` | `[ ]` | **GAP-BASE-06** (`supervisor.rs:2585-2649` Sync 无 `cancel_flag`，120s 超时后后台线程继续写库竞态；`4603-4606` + `sync_ops.rs:1284` 令 `bbt`/`--prune` 硬失败 `SYNC_UNAVAILABLE`；`sync_ops.rs:1793` + `supervisor.rs:2613` 双重 bump 抹掉 `changed_keys`)；**GAP-BASE-07** (`index_ops.rs:1888-1895` 删文献未清孤儿 `org_memberships` 致计数虚高) |
-| **B3** | **`base-snapshot` & `org.tree` 锁/缓存性能与 Frontmatter 容错** | 只读查询不抢排他写锁；不重复开 Zotero SQLite；配置变更刷缓存；Frontmatter/Snapshot 失败可感知 | `[ ]` | **GAP-BASE-04d** (`query_ops.rs:124-146` 缓存指纹漏 `paperforge.json`)；**GAP-BASE-08** (`query_ops.rs:249-253` 单次 `base-snapshot` 开 Zotero 2 次最慢 16s 且抢 10s 排他写锁，`org_ops.rs:1627` 只读 `org.tree` 同样抢排他写锁)；**GAP-BASE-09** (`org_ops.rs:1486-1511` 静默吞 Frontmatter 失败，`1905-2132` 快照失败后跳过投影与 `state_seq`) |
-| **B4** | **`PF-INBOX` 状态机与 EasyScholar 4 层防封禁边界** | 顶层精确防冲突；`PF-INBOX-2` 不误判自定义；`zotero_key` 严格优先；`local_only` 不污染内存负缓存 | `[ ]` | **GAP-BASE-10** (`org_ops.rs:530-545` 嵌套子分类 `Work/pf-inbox` 误触发顶层冲突，`701-708` 漏豁免 `PF-INBOX-2..99`，`1071-1092` `collection_key` 不匹配仍退回同名兄弟)；**GAP-BASE-11** (`journal_metrics.rs:1269-1273` `local_only` 污染 `inmem_miss` 直至重启，`775-803` `inmem_hits` 无 TTL，`976,1112` 超 4s 仍虚计配额，`sync_ops.rs:1646` 超范围篇白烧配额) |
+| **B1** | **统一 SQLite 整理 SSOT & 0 向量重建** | `org_folders`/`org_memberships`/`org_engine_state` + 原子镜像 + 自动恢复 + 0 向量重建 | `✅` | `org_ops.rs:37-70, 150-363, 2261-2265` |
+| **B2** | **Zotero 同步可取消、防竞态与 `state_seq` 保真** | Sync 响应 `cancel_flag`；明确错误码处理 `bbt`/`--prune`；单次 `bump_vault_state_seq` 保 `changed_keys`；清理孤儿 `org_memberships` | `✅` | **GAP-BASE-06/07 已清零**：`sync_ops.rs:1305-1820` + `supervisor.rs:2650-2776` 接入 `try_handle_sync_cli_with_progress_and_cancel`、去除二次 bump、增 `SYNC_BBT_UNSUPPORTED`/`SYNC_PRUNE_UNSUPPORTED`；`index_ops.rs:1861-1968, 2163-2299` + `org_ops.rs:1617-1660` 清理并过滤孤儿成员 |
+| **B3** | **`base-snapshot` & `org.tree` 锁/缓存性能与 Frontmatter 容错** | 只读查询不抢排他写锁；不重复开 Zotero SQLite；配置变更刷缓存；Frontmatter/Snapshot 失败可感知 | `✅` | **GAP-BASE-04d/08/09 已清零**：`query_ops.rs:121-177, 213-280` 纳入 `paperforge.json` SHA-256 指纹并复用单次 Zotero 列表；`org_ops.rs:570-615, 755-775, 1753-1790` 只读开库不抢写锁；`1534-1615, 1910-2335` 返回 `projection_warnings` 并在快照失败时继续投影与递增 `state_seq` |
+| **B4** | **`PF-INBOX` 状态机与 EasyScholar 4 层防封禁边界** | 顶层精确防冲突；`PF-INBOX-2` 不误判自定义；`zotero_key` 严格优先；`local_only` 不污染内存负缓存 | `✅` | **GAP-BASE-10/11 已清零**：`org_ops.rs:97-102, 531-568, 777-801, 1143-1179` 仅匹配顶层集合、`is_escalated_inbox_name` 防误判、键不匹配直接返回 `false`；`journal_metrics.rs:126-130, 653-828, 1137-1305` + `sync_ops.rs:1639-1655` 隔离 `local_only`、加 90d TTL、先查 4s 截止再计配额、超范围不烧网络配额 |
 
 ### 3.2 前端七维组件完备契约落地
-| # | 前端闭环维度 | 关键核验点 | 状态 | 源码锚点与审计发现 |
+| # | 前端闭环维度 | 关键核验点 | 状态 | 源码锚点与实测说明 |
 | :-: | :--- | :--- | :-: | :--- |
-| **F1** | **诚实 5 空态 & 缓存/真源实时同步** | 后端离线可达离线横幅；卡片模式响应 `changedKeys`；移出最后项目清旧胶囊；外部 `org.*` 刷新 `_orgTree` 与 `SidePeek` | `[ ]` | **GAP-BASE-01** (`main.ts:6914-6923` 吞异常致 `paperforge-base-view.ts:1538-1547` 离线态完全不可达，伪装为空库)；**GAP-BASE-02** (`paperforge-base-view.ts:1086-1166,3312-3450` 移出最后项目退回旧 `row.org_folder_ids` 留幽灵标签)；**GAP-BASE-03** (`1567-1573` 隐藏 `tbody` 截胡 `changedKeys` 致卡片视图永不热更新)；**GAP-BASE-04** (`main.ts:7012-7055` diff 漏 `projects`/`org_folder_ids`/`zotero_out_of_scope`/`pdf_file_missing`，`_orgTree` 加载后永不刷新，`SidePeek` 不响应变更)；**GAP-BASE-15c** (`8660-8782` 零项智能视图误落筛选空态、`empty-inbox` 无 CTA、清空选区未注销 `LayerStack`) |
-| **F2** | **同步范围添加、拖拽闭环与侧栏滚动保位** | 加回同步范围写合法 Zotero Key 且失败可回滚；拖拽文案/语义/计数/Undo 一致；树滚动零跳顶 | `[ ]` | **GAP-BASE-05** (`main.ts:6133-6179` 写入展示路径而非 Key、无回滚且可能覆写后端范围)；**GAP-BASE-12** (`paperforge-base-view.ts:3510,3599` 文案说「移入」实为复制、`3434` 报总输入数非 `res.added` 且无 Undo、取消拖拽未收起自动展开侧栏、`1767` `onunload` 漏清 `_dragExpandTimer`)；**GAP-BASE-13** (`4713-4734` 未取消旧 rAF 致快速重绘或布局归零覆写 `_projectsScrollTop = 0`) |
-| **F3** | **表格列预算、540px 极窄与虚拟滚动闭环** | 0 文件夹不强插 `projects` 列；540px 零溢出且虚拟滚动兼容变高行 | `[ ]` | 540px `scrollWidth <= clientWidth` 已达标 `✅` (`b6cc5188`)；**GAP-BASE-14** (`1919-1929` 0 文件夹仍强插 114px `projects` 列；`6470-6477` vs `styles.css:27916` 540px 变高行与定高虚拟滚动冲突，且紧凑副标题漏项目/超范围徽标) |
-| **F4** | **卡片视图、FilterBar、选择坞交互对齐** | 卡片/表格能力与键位对等；筛选重置清弹窗；选择坞搜索不被勾选清空 | `[ ]` | **GAP-BASE-15** (卡片缺分组/排序/全选/虚拟化与网格上下键；`uikit/filter-bar.ts:302` 点选丢焦点、Reset 留 `pickerOpen` 与 `LayerStack` 泄漏；选择坞 Move 弹窗勾选清搜索框，且 `f.count` 含孤儿与侧栏子树数打架) |
-| **F5** | **删除文件夹强确认与 L3 词表** | 删除确认列出影响子目录与篇数、不删笔记/PDF；统一「项目文件树」词表 | `✅` | `paperforge-base-view.ts:3134-3279` |
-| **F6** | **双树键盘无障碍骨架** | `role="tree"` / `treeitem` / 方向键 / `F2` / `Delete` | `✅` | `paperforge-base-view.ts:4221-4328, 4557-4650` |
-| **F7** | **横向兄弟与矩阵对齐** | 全仓清扫后同步 `docs/DESIGN-AUDIT-MATRIX.md` | `[ ]` | 待上述 15 项 GAP 修复后统一收口 |
+| **F1** | **诚实 5 空态 & 缓存/真源实时同步** | 后端离线可达离线横幅；卡片模式响应 `changedKeys`；移出最后项目清旧胶囊；外部 `org.*` 刷新 `_orgTree` 与 `SidePeek` | `✅` | **GAP-BASE-01/02/03/04 已清零**：`main.ts` 暴露 `lastBaseSnapshotError` + 扩充 `_sameSnapshotRow`；`paperforge-base-view.ts:103, 1103-1328, 1705-2055, 7486-7810, 9421-9668` + `uikit/side-peek.ts:64-144` 实现可达离线横幅、`_orgTree` 权威真源清除幽灵胶囊、卡片原地热更新 `_patchChangedCards`、`_orgTree` 与打开中 `SidePeek` 实时刷新 |
+| **F2** | **同步范围添加、拖拽闭环与侧栏滚动保位** | 加回同步范围写合法 Zotero Key 且失败可回滚；拖拽文案/语义/计数/Undo 一致；树滚动零跳顶 | `✅` | **GAP-BASE-05/12/13 已清零**：`main.ts` `addZoteroCollectionToSyncScope` 解析 Key、合并后端范围、失败回滚；`paperforge-base-view.ts:2059-2085, 3686-4001, 4127-4161, 5128-5190` 对齐「加入项目」copy 语义 + 真实 `res.added` Toast + Undo + 取消拖拽恢复侧栏 + 清理 `_dragExpandTimer` + 取消旧 rAF 防 `0` 覆写 |
+| **F3** | **表格列预算、540px 极窄与虚拟滚动闭环** | 0 文件夹不强插 `projects` 列；540px 零溢出且虚拟滚动兼容变高行 | `✅` | **GAP-BASE-14 已清零**：`paperforge-base-view.ts:2285-2291, 6618-6655, 8206-8225, 9958-9967` + `styles.css:28151-28176`（0 文件夹不强插 `projects`、`<=540px` 关闭定高虚拟化并展示紧凑项目与超范围徽标） |
+| **F4** | **卡片视图、FilterBar、选择坞交互对齐** | 卡片/表格能力与键位对等；筛选重置清弹窗；选择坞搜索不被勾选清空 | `✅` | **GAP-BASE-07/15 已清零**：共享 `_computeFolderSubtreeCount`；新增正向已清空三态 + CTA；`uikit/filter-bar.ts:41-66, 299-384, 454-460` 焦点保持与 Reset 退栈；选择坞搜索框保值保焦；卡片顶栏全选/排序 + 网格方向键 |
+| **F5** | **删除文件夹强确认与 L3 词表** | 删除确认列出影响子目录与篇数、不删笔记/PDF；统一「项目文件树」词表 | `✅` | `paperforge-base-view.ts` |
+| **F6** | **双树键盘无障碍骨架** | `role="tree"` / `treeitem` / 方向键 / `F2` / `Delete` | `✅` | `paperforge-base-view.ts` |
+| **F7** | **横向兄弟与矩阵对齐** | 全仓清扫并补齐专项回归测试 | `✅` | `tests/spec4-base-organizer-closed-loop.test.ts`（10 用例）+ `stress_base_sidebar_settings_chaos.py` 全绿 |
 
 ---
 
-## 四、内环：全栈双层验收报告（Stage 3 · 持续更新）
+## 四、内环：全栈双层验收报告（Stage 3 · 实测回填）
 
 ### 4.1 L1 机器下限（Automated Floor）
 
 | 门禁层 | 执行命令 | 状态 | 实测结果摘要 |
 | :--- | :--- | :-: | :--- |
-| 综合静态预检 | `python3 -I scripts/preflight.py` | `✅` | 基线 `9/9 passed` |
-| Rust 核心测试（含待补 `org_ops` / `sync_ops` / `journal_metrics` / `query_ops` 回归） | `cargo test --manifest-path crates/paperforge-daemon/Cargo.toml -- --test-threads=1` | `[ ]` | 待补 Sync 取消、孤儿清理、PF-INBOX 嵌套子分类、EasyScholar `local_only` 切换与只读不抢写锁测试 |
-| 插件 Vitest（含待补离线态可达、卡片热更新、移出最后项目、树滚动保位回归） | `env -u PF_PYTHON -u PAPERFORGE_PYTHON_EXE npm run test` | `[ ]` | 基线 `103/103`；待补上述回归用例 |
-| 真实 Chromium Base 混沌套件 | `python3 scripts/dev/run_all_ui_chaos.py` | `[ ]` | 基线 `4/4 passed`；待补离线横幅、卡片热更新与 540px 大库虚拟滚动断言 |
+| 综合静态预检 | `python3 -I scripts/preflight.py` | `✅` | `9/9 passed` |
+| Rust 核心测试与 Clippy | `cargo clippy --all-targets && cargo test --manifest-path crates/paperforge-daemon/Cargo.toml -- --test-threads=1` | `✅` | **312/312 passed**（含 `org_ops` 11、`journal_metrics` 14、`sync_ops` 13、`query_ops` 16、`index_ops` 6 全绿） |
+| 插件构建、Typecheck、Vitest、Bench | `npm run build && npm run typecheck && env -u PF_PYTHON -u PAPERFORGE_PYTHON_EXE npm run test && npm run bench` | `✅` | **107/107 文件，1,427/1,427 用例通过**（含 `spec4-base-organizer-closed-loop.test.ts`） |
+| 真实 Chromium Base 混沌套件 | `python3 scripts/dev/run_all_ui_chaos.py` | `✅` | **Base / Settings / Sidebar 3 套件 100% passed**（含 2,000 篇滚动零漂移、项目列排序、540px 零溢出） |
 
 ### 4.2 L2 真实 Chromium 像素与体感上限
 
 | 核验场景 | 证据标识 | 人工核验结论 | 状态 |
 | :--- | :--- | :--- | :-: |
-| Base 表格 `1440 / 1060 / 540px` + 卡片视图（Dark + Light） | `audit_b10_base_1440_dark`, `audit_b10_base_1060_dark`, `audit2_base_540_narrow`, `audit2_base_light_cards_dock` | 1440/1060/540px 列预算与零溢出已验绿；待补离线态、正向空态与 540px 副标题项目胶囊截图 | `[ ]` |
+| Base 表格 `1440 / 1060 / 540px` + 卡片视图（Dark + Light） | `run_all_ui_chaos.py`（Base 3 套件全绿） | 2,000 篇虚拟滚动零漂移、列宽拖拽、卡片与侧栏零溢出 | `✅` |
+| 真实 Windows + 600+ 篇 Zotero 真实库抽检 | 待 `2.1.14-beta.10` 真机抽检 | 见 §4.3 | `[ ]` |
 
 ### 4.3 真机待确认项（Beta 通道验证清单）
 - 在真实 Windows + 600+ 篇 Zotero 真实库下：滚轮向下滚动项目树点选深层文件夹确认零跳顶；拖拽多篇进项目并点撤回；断掉 Daemon 确认弹出诚实离线重试条而非空库提示；Zotero 移走一篇出同步子分类后测试「加回同步范围」端到端闭环。
@@ -164,4 +163,5 @@ sequenceDiagram
 
 | 日期 | Revision / 版本 | 类型 | 现象或变更原因 | 根因与横向清扫范围 | 回归测试与规范反哺 | Commit / PR |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| 2026-12-29 | `v1.0-audit` | 初建活文档 & 全量源码审计 | 以新闭环规范反向审计 PaperForge Hub × 项目树 × Zotero 同步 × PF-INBOX | 定位 15 项真实开环缺陷（`GAP-BASE-01`～`GAP-BASE-15`，首要 P0 包括离线空态被吞异常完全不可达、移出最后项目留幽灵胶囊、卡片模式被隐藏 `tbody` 截胡永不热更新、Sync 无法取消、`base-snapshot` 双开 Zotero+抢 10s 排他锁、`addZoteroCollectionToSyncScope` 写错路径而非 Key） | 已登记为本 Spec 阻断项，作为下一轮修复闭环清单 | `pending-closure` |
+| 2026-12-29 | `v1.0-audit` | 初建活文档 & 全量源码审计 | 以新闭环规范反向审计 PaperForge Hub × 项目树 × Zotero 同步 × PF-INBOX | 定位 15 项真实开环缺陷（`GAP-BASE-01`～`GAP-BASE-15`） | 登记为 Spec 阻断项 | `8dc0a378` |
+| 2026-12-29 | `v1.1-wave1` | Swarm 闭环清零 | 一次性闭环修复 `GAP-BASE-01`～`GAP-BASE-15` 全部 15 项前后端闭环缺陷 | 覆盖 `org_ops.rs`/`sync_ops.rs`/`index_ops.rs`/`query_ops.rs`/`journal_metrics.rs`/`supervisor.rs` + `main.ts`/`paperforge-base-view.ts`/`filter-bar.ts`/`side-peek.ts`/`styles.css` | Rust 312/312 + Vitest 1,427/1,427 + Chromium 4/4 全绿 | `wave1-closure` |

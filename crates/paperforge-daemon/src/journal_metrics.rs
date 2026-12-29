@@ -124,7 +124,7 @@ pub struct EasyScholarGuardStats {
 
 #[derive(Debug, Default)]
 struct CacheState {
-    inmem_hits: HashMap<String, JournalMetric>,
+    inmem_hits: HashMap<(String, String), (JournalMetric, f64)>,
     inmem_miss_offline: HashSet<(String, String)>,
     inmem_miss_network: HashSet<(String, String)>,
 }
@@ -655,7 +655,7 @@ fn read_sqlite_cache_at(
     key: &str,
     journal_name: &str,
     now_wall: f64,
-) -> Option<JournalMetric> {
+) -> Option<(JournalMetric, f64)> {
     let db_path = paperforge_db_path(vault);
     if !db_path.is_file() {
         return None;
@@ -691,11 +691,14 @@ fn read_sqlite_cache_at(
     if now_wall - fetched_at > ttl {
         return None;
     }
-    Some(JournalMetric {
-        impact_factor,
-        impact_factor_source: source,
-        journal_partition: partition,
-    })
+    Some((
+        JournalMetric {
+            impact_factor,
+            impact_factor_source: source,
+            journal_partition: partition,
+        },
+        fetched_at,
+    ))
 }
 
 fn write_sqlite_cache_at(
@@ -772,31 +775,56 @@ fn write_sqlite_cache_at(
     }
 }
 
-fn cache_inmem_hit(cache_key: &str, norm_name: &str, issns: &[String], metric: &JournalMetric) {
+fn cache_inmem_hit(
+    vault_key: &str,
+    cache_key: &str,
+    norm_name: &str,
+    issns: &[String],
+    metric: &JournalMetric,
+    fetched_at: f64,
+) {
     let mut c = cache_lock().lock_recover();
-    c.inmem_hits.insert(cache_key.to_string(), metric.clone());
+    c.inmem_hits.insert(
+        (vault_key.to_string(), cache_key.to_string()),
+        (metric.clone(), fetched_at),
+    );
     if !norm_name.is_empty() {
-        c.inmem_hits.insert(norm_name.to_string(), metric.clone());
+        c.inmem_hits.insert(
+            (vault_key.to_string(), norm_name.to_string()),
+            (metric.clone(), fetched_at),
+        );
     }
     for code in issns {
-        c.inmem_hits
-            .insert(format!("issn:{code}"), metric.clone());
+        c.inmem_hits.insert(
+            (vault_key.to_string(), format!("issn:{code}")),
+            (metric.clone(), fetched_at),
+        );
     }
 }
 
-fn lookup_inmem_hit(cache_key: &str, norm_name: &str, issns: &[String]) -> Option<JournalMetric> {
-    let c = cache_lock().lock_recover();
-    if let Some(m) = c.inmem_hits.get(cache_key) {
-        return Some(m.clone());
-    }
-    if !norm_name.is_empty() {
-        if let Some(m) = c.inmem_hits.get(norm_name) {
-            return Some(m.clone());
-        }
+fn lookup_inmem_hit(
+    vault_key: &str,
+    cache_key: &str,
+    norm_name: &str,
+    issns: &[String],
+    now_wall: f64,
+) -> Option<JournalMetric> {
+    let mut c = cache_lock().lock_recover();
+    let mut candidate_keys: Vec<String> = Vec::with_capacity(2 + issns.len());
+    candidate_keys.push(cache_key.to_string());
+    if !norm_name.is_empty() && norm_name != cache_key {
+        candidate_keys.push(norm_name.to_string());
     }
     for code in issns {
-        if let Some(m) = c.inmem_hits.get(&format!("issn:{code}")) {
-            return Some(m.clone());
+        candidate_keys.push(format!("issn:{code}"));
+    }
+    for key in candidate_keys {
+        let map_key = (vault_key.to_string(), key);
+        if let Some((m, fetched_at)) = c.inmem_hits.get(&map_key) {
+            if now_wall - *fetched_at <= CACHE_TTL_SECONDS {
+                return Some(m.clone());
+            }
+            c.inmem_hits.remove(&map_key);
         }
     }
     None
@@ -1109,6 +1137,9 @@ fn fetch_easyscholar_guarded_with(
         if is_breaker_open_locked(&g, hooks.now_wall_secs()) {
             return (None, FetchStatus::BreakerOpen);
         }
+        if g.batch_deadline.is_some_and(|dl| Instant::now() >= dl) {
+            return (None, FetchStatus::BreakerOpen);
+        }
         let max_per_sync = easyscholar_max_per_sync();
         if !g.batch_queried.contains(&budget_key) {
             if g.batch_queried.len() >= max_per_sync {
@@ -1169,11 +1200,11 @@ fn lookup_journal_metric_with(
     let now_wall = hooks.now_wall_secs();
 
     let mut sqlite_checked = false;
-    let mut cached_sqlite: Option<JournalMetric> = None;
+    let mut cached_sqlite: Option<(JournalMetric, f64)> = None;
     let mut es_negative_cached = false;
     let mut es_attempted = false;
 
-    let mut get_sqlite_once = || -> Option<JournalMetric> {
+    let mut get_sqlite_once = || -> Option<(JournalMetric, f64)> {
         if !sqlite_checked {
             sqlite_checked = true;
             cached_sqlite = read_sqlite_cache_at(vault, &cache_key, journal_name, now_wall);
@@ -1184,18 +1215,18 @@ fn lookup_journal_metric_with(
     // When journal_metrics_mode == "easyscholar", fresh EasyScholar cache/API takes
     // precedence over potentially stale Zotero `extra` text.
     if mode == "easyscholar" {
-        if let Some(hit) = lookup_inmem_hit(&cache_key, &norm_name, &issns) {
+        if let Some(hit) = lookup_inmem_hit(&vault_key, &cache_key, &norm_name, &issns, now_wall) {
             if hit.impact_factor_source == "jcr" && hit.is_hit() {
                 return hit;
             }
         }
         if !is_inmem_miss(true, &vault_key, &cache_key, &norm_name) {
             let cached_es = get_sqlite_once();
-            if let Some(m) = cached_es {
+            if let Some((m, fetched_at)) = cached_es {
                 if m.impact_factor_source == EASYSCHOLAR_MISS_SOURCE {
                     es_negative_cached = true;
                 } else if m.is_hit() && m.impact_factor_source == "jcr" {
-                    cache_inmem_hit(&cache_key, &norm_name, &issns, &m);
+                    cache_inmem_hit(&vault_key, &cache_key, &norm_name, &issns, &m, fetched_at);
                     return m;
                 }
             }
@@ -1206,7 +1237,7 @@ fn lookup_journal_metric_with(
                 let (es_opt, es_status) =
                     fetch_easyscholar_guarded_with(journal_name, issn, hooks);
                 if let Some(es) = es_opt.filter(JournalMetric::is_hit) {
-                    cache_inmem_hit(&cache_key, &norm_name, &issns, &es);
+                    cache_inmem_hit(&vault_key, &cache_key, &norm_name, &issns, &es, now_wall);
                     write_sqlite_cache_at(vault, &cache_key, journal_name, issn, &es, now_wall);
                     return es;
                 }
@@ -1244,31 +1275,40 @@ fn lookup_journal_metric_with(
     }
 
     // 3. In-memory or SQLite cached metric (never leak `easyscholar_miss`!)
-    if let Some(hit) = lookup_inmem_hit(&cache_key, &norm_name, &issns) {
+    if let Some(hit) = lookup_inmem_hit(&vault_key, &cache_key, &norm_name, &issns, now_wall) {
         if hit.is_hit() && hit.impact_factor_source != EASYSCHOLAR_MISS_SOURCE {
             return hit;
         }
     }
 
-    if (allow_network && is_inmem_miss(true, &vault_key, &cache_key, &norm_name))
-        || (!allow_network && is_inmem_miss(false, &vault_key, &cache_key, &norm_name))
+    let effective_network = allow_network && mode != "local_only";
+    if (effective_network && is_inmem_miss(true, &vault_key, &cache_key, &norm_name))
+        || (!effective_network && is_inmem_miss(false, &vault_key, &cache_key, &norm_name))
     {
         return empty;
     }
 
-    if let Some(cached) = get_sqlite_once() {
+    if let Some((cached, fetched_at)) = get_sqlite_once() {
         if cached.impact_factor_source == EASYSCHOLAR_MISS_SOURCE {
             es_negative_cached = true;
             record_inmem_miss(true, &vault_key, &cache_key, &norm_name);
         } else if cached.is_hit() {
-            cache_inmem_hit(&cache_key, &norm_name, &issns, &cached);
+            cache_inmem_hit(
+                &vault_key,
+                &cache_key,
+                &norm_name,
+                &issns,
+                &cached,
+                fetched_at,
+            );
             return cached;
         }
     }
 
     if mode == "local_only" {
+        // Record ONLY local/offline miss — never poison `inmem_miss_network` so switching
+        // to `mode == "easyscholar"` later works immediately without a daemon restart.
         record_inmem_miss(false, &vault_key, &cache_key, &norm_name);
-        record_inmem_miss(true, &vault_key, &cache_key, &norm_name);
         return empty;
     }
 
@@ -1281,7 +1321,7 @@ fn lookup_journal_metric_with(
     if !es_attempted && !es_negative_cached {
         let (es_opt, es_status) = fetch_easyscholar_guarded_with(journal_name, issn, hooks);
         if let Some(es) = es_opt.filter(JournalMetric::is_hit) {
-            cache_inmem_hit(&cache_key, &norm_name, &issns, &es);
+            cache_inmem_hit(&vault_key, &cache_key, &norm_name, &issns, &es, now_wall);
             write_sqlite_cache_at(vault, &cache_key, journal_name, issn, &es, now_wall);
             return es;
         }
@@ -2006,5 +2046,173 @@ mod tests {
             normalize_journal_key("中华肝脏病杂志", ""),
             normalize_journal_key("中华骨科杂志", "")
         );
+    }
+
+    #[test]
+    fn local_only_does_not_poison_easyscholar_network_miss_cache() {
+        let _lock = crate::platform::env_test_lock();
+        let _iv = ScopedEnv::set("PAPERFORGE_EASYSCHOLAR_MIN_INTERVAL_S", "0");
+        reset_all();
+        let vault = temp_vault("local_only_no_poison");
+
+        let hooks = MockHooks::new(Some("test-key"), 1_800_000_000.0, |_url, _| {
+            HttpOutcome::Response {
+                status: 200,
+                body: json!({
+                    "code": 200,
+                    "data": {"officialRank": {"all": {"sciif": "12.4", "sci": "Q1", "sciUp": "医学1区"}}}
+                })
+                .to_string(),
+            }
+        });
+
+        // 1. Lookup in local_only mode -> miss, 0 HTTP calls, must NOT poison network miss cache!
+        let m1 = lookup_journal_metric_with(
+            "Journal of Experimental Medicine",
+            "",
+            &vault,
+            "0022-1007",
+            None,
+            "local_only",
+            true,
+            &hooks,
+        );
+        assert_eq!(m1, JournalMetric::default());
+        assert_eq!(hooks.calls.borrow().len(), 0);
+
+        // 2. Switch immediately to easyscholar mode WITHOUT clearing in-memory caches!
+        let m2 = lookup_journal_metric_with(
+            "Journal of Experimental Medicine",
+            "",
+            &vault,
+            "0022-1007",
+            None,
+            "easyscholar",
+            true,
+            &hooks,
+        );
+        assert_eq!(m2.impact_factor, "12.4");
+        assert_eq!(m2.impact_factor_source, "jcr");
+        assert_eq!(hooks.calls.borrow().len(), 1);
+
+        let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn inmem_hits_respect_90d_ttl_and_vault_scoping() {
+        let _lock = crate::platform::env_test_lock();
+        let _iv = ScopedEnv::set("PAPERFORGE_EASYSCHOLAR_MIN_INTERVAL_S", "0");
+        reset_all();
+        let vault_a = temp_vault("inmem_ttl_a");
+        let vault_b = temp_vault("inmem_ttl_b");
+
+        let call_n = std::sync::atomic::AtomicUsize::new(0);
+        let hooks = MockHooks::new(Some("test-key"), 1_800_000_000.0, |_url, _mono| {
+            let n = call_n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let score = if n == 0 { "10.0" } else { "20.5" };
+            HttpOutcome::Response {
+                status: 200,
+                body: json!({
+                    "code": 200,
+                    "data": {"officialRank": {"all": {"sciif": score, "sci": "Q1"}}}
+                })
+                .to_string(),
+            }
+        });
+
+        // Populate vault_a at t0
+        let a1 = lookup_journal_metric_with(
+            "Nature",
+            "",
+            &vault_a,
+            "0028-0836",
+            None,
+            "easyscholar",
+            true,
+            &hooks,
+        );
+        assert_eq!(a1.impact_factor, "10.0");
+        assert_eq!(hooks.calls.borrow().len(), 1);
+
+        // vault_b with allow_network=false must NOT leak vault_a's inmem_hits!
+        let b1 = lookup_journal_metric_with(
+            "Nature",
+            "",
+            &vault_b,
+            "0028-0836",
+            None,
+            "easyscholar",
+            false,
+            &hooks,
+        );
+        assert_eq!(b1, JournalMetric::default(), "inmem_hits must be scoped by vault");
+
+        // Advance wall clock past 90-day TTL -> vault_a's inmem_hits must expire and re-fetch!
+        *hooks.wall_s.borrow_mut() = 1_800_000_000.0 + CACHE_TTL_SECONDS + 10.0;
+        let a2 = lookup_journal_metric_with(
+            "Nature",
+            "",
+            &vault_a,
+            "0028-0836",
+            None,
+            "easyscholar",
+            true,
+            &hooks,
+        );
+        assert_eq!(a2.impact_factor, "20.5", "expired inmem hit must re-fetch updated metric");
+        assert_eq!(hooks.calls.borrow().len(), 2);
+
+        let _ = fs::remove_dir_all(&vault_a);
+        let _ = fs::remove_dir_all(&vault_b);
+    }
+
+    #[test]
+    fn expired_batch_deadline_does_not_inflate_live_queries() {
+        let _lock = crate::platform::env_test_lock();
+        let _iv = ScopedEnv::set("PAPERFORGE_EASYSCHOLAR_MIN_INTERVAL_S", "0");
+        reset_all();
+        let vault = temp_vault("expired_deadline_budget");
+
+        let hooks = MockHooks::new(Some("test-key"), 1_800_000_000.0, |_url, _| {
+            HttpOutcome::Response {
+                status: 200,
+                body: json!({
+                    "code": 200,
+                    "data": {"officialRank": {"all": {"sciif": "9.9"}}}
+                })
+                .to_string(),
+            }
+        });
+
+        {
+            let _batch = begin_easyscholar_sync_batch();
+            {
+                let mut g = guard_lock().lock_recover();
+                g.batch_deadline = Some(Instant::now() - Duration::from_secs(1));
+            }
+            for i in 0..3 {
+                let m = lookup_journal_metric_with(
+                    &format!("Expired Budget Journal {i}"),
+                    "",
+                    &vault,
+                    "",
+                    None,
+                    "easyscholar",
+                    true,
+                    &hooks,
+                );
+                assert_eq!(m, JournalMetric::default());
+            }
+        }
+
+        assert_eq!(hooks.calls.borrow().len(), 0);
+        let st = get_easyscholar_guard_stats_at(1_800_000_000.0);
+        assert_eq!(
+            st.live_queries, 0,
+            "expired batch deadline must not inflate live_queries"
+        );
+        assert_eq!(st.capped_journals, 0);
+
+        let _ = fs::remove_dir_all(&vault);
     }
 }

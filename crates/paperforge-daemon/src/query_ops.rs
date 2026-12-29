@@ -118,8 +118,38 @@ fn file_mtime_len(p: &Path) -> (u64, u64) {
     (mtime, meta.len())
 }
 
-/// WAL-aware metadata fingerprint used to invalidate the daemon's in-memory `base-snapshot` cache.
-pub type BaseSnapshotFingerprint = (i64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64);
+fn file_mtime_len_sha256(p: &Path) -> (u64, u64, [u8; 32]) {
+    let (mtime, len) = file_mtime_len(p);
+    let hash = match fs::read(p) {
+        Ok(bytes) => {
+            let digest = Sha256::digest(&bytes);
+            let mut out = [0u8; 32];
+            out.copy_from_slice(&digest);
+            out
+        }
+        Err(_) => [0u8; 32],
+    };
+    (mtime, len, hash)
+}
+
+/// WAL- and config-aware metadata fingerprint used to invalidate the daemon's in-memory `base-snapshot` cache.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BaseSnapshotFingerprint {
+    pub seq: i64,
+    pub db_mtime: u64,
+    pub db_len: u64,
+    pub wal_mtime: u64,
+    pub wal_len: u64,
+    pub json_mtime: u64,
+    pub json_len: u64,
+    pub emb_mtime: u64,
+    pub emb_len: u64,
+    pub emb_wal_mtime: u64,
+    pub emb_wal_len: u64,
+    pub cfg_mtime: u64,
+    pub cfg_len: u64,
+    pub cfg_hash: [u8; 32],
+}
 
 pub fn base_snapshot_fingerprint(vault: &Path) -> BaseSnapshotFingerprint {
     let engine = resolve_engine_dir(vault);
@@ -130,7 +160,9 @@ pub fn base_snapshot_fingerprint(vault: &Path) -> BaseSnapshotFingerprint {
     let (json_mtime, json_len) = file_mtime_len(&idx.join("formal-library.json"));
     let (emb_mtime, emb_len) = file_mtime_len(&idx.join("embed.db"));
     let (emb_wal_mtime, emb_wal_len) = file_mtime_len(&idx.join("embed.db-wal"));
-    (
+    let (cfg_mtime, cfg_len, cfg_hash) =
+        file_mtime_len_sha256(&vault.join(crate::config_ops::CONFIG_FILE));
+    BaseSnapshotFingerprint {
         seq,
         db_mtime,
         db_len,
@@ -142,7 +174,10 @@ pub fn base_snapshot_fingerprint(vault: &Path) -> BaseSnapshotFingerprint {
         emb_len,
         emb_wal_mtime,
         emb_wal_len,
-    )
+        cfg_mtime,
+        cfg_len,
+        cfg_hash,
+    }
 }
 
 /// Native `< 2ms` implementation of `paperforge memory-card base-snapshot --json`.
@@ -175,24 +210,14 @@ fn collection_matches_scope_prefix(collection: &str, scope_entry: &str) -> bool 
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
-fn resolve_selected_collection_names(
-    cfg_doc: &Map<String, Value>,
+fn resolve_selected_collection_names_from_live(
+    live_cols: Option<&[crate::org_ops::LiveZoteroCol]>,
     raw_selected: &[String],
 ) -> Vec<String> {
     if raw_selected.is_empty() {
         return Vec::new();
     }
-    let zotero_dir = cfg_doc
-        .get("zotero_data_dir")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
-    let cols = zotero_dir
-        .and_then(|dir| crate::native_engines::list_collections_lock_free(&dir, None).ok())
-        .filter(|l| l.found)
-        .map(|l| l.collections)
-        .unwrap_or_default();
+    let cols = live_cols.unwrap_or(&[]);
     if cols.is_empty() {
         return raw_selected.to_vec();
     }
@@ -214,7 +239,7 @@ fn resolve_selected_collection_names(
             continue;
         }
         let mut matched_any = false;
-        for c in &cols {
+        for c in cols {
             let key_match = c.key.trim().to_ascii_lowercase() == low;
             let path_match = c.path.trim().to_ascii_lowercase() == low;
             let name_match = c.name.trim().to_ascii_lowercase() == low;
@@ -246,9 +271,12 @@ pub fn handle_base_snapshot_with_bg(
         .unwrap_or_default();
     let raw_selected_zotero_collections =
         crate::sync_ops::parse_selected_collections_from_doc(&cfg_doc);
-    let selected_zotero_collections =
-        resolve_selected_collection_names(&cfg_doc, &raw_selected_zotero_collections);
+    // Open Zotero SQLite at most ONCE per base-snapshot and reuse for both scope resolution and PF-INBOX reconciliation.
     let live_zotero_cols = crate::org_ops::live_zotero_cols_from_cfg(&cfg_doc);
+    let selected_zotero_collections = resolve_selected_collection_names_from_live(
+        live_zotero_cols.as_deref(),
+        &raw_selected_zotero_collections,
+    );
     let inbox_state =
         crate::org_ops::reconcile_inbox_state(vault, &cfg_doc, live_zotero_cols.as_deref());
     let inbox_collection = inbox_state.zotero_name.clone();
@@ -5041,5 +5069,75 @@ mod table_columns_tests {
         assert!(!leg.join(".paperforge").join("vault-manifest.json").exists());
 
         let _ = fs::remove_dir_all(&leg);
+    }
+
+    #[test]
+    fn base_snapshot_fingerprint_invalidates_on_paperforge_json_change() {
+        let vault = uniq_dir("fp-config-invalidation");
+        fs::create_dir_all(vault.join(".paperforge").join("indexes")).unwrap();
+        let cfg_path = vault.join("paperforge.json");
+
+        fs::write(
+            &cfg_path,
+            r#"{"schema_version":2,"zotero_selected_collections":["COL00001"],"fetch_default_collection":""}"#,
+        )
+        .unwrap();
+        let fp1 = base_snapshot_fingerprint(&vault);
+
+        // Same byte length rewrite (changing collection key) must STILL invalidate via SHA-256!
+        fs::write(
+            &cfg_path,
+            r#"{"schema_version":2,"zotero_selected_collections":["COL00002"],"fetch_default_collection":""}"#,
+        )
+        .unwrap();
+        let fp2 = base_snapshot_fingerprint(&vault);
+        assert_ne!(
+            fp1, fp2,
+            "changing zotero_selected_collections must invalidate base_snapshot_fingerprint"
+        );
+
+        // Changing fetch_default_collection must also invalidate immediately.
+        fs::write(
+            &cfg_path,
+            r#"{"schema_version":2,"zotero_selected_collections":["COL00002"],"fetch_default_collection":"MyInbox"}"#,
+        )
+        .unwrap();
+        let fp3 = base_snapshot_fingerprint(&vault);
+        assert_ne!(
+            fp2, fp3,
+            "changing fetch_default_collection must invalidate base_snapshot_fingerprint"
+        );
+
+        let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn resolve_selected_collection_names_from_live_reuses_preloaded_list() {
+        let live = vec![
+            crate::org_ops::LiveZoteroCol {
+                key: "RAD00001".into(),
+                name: "Radiology".into(),
+                path: "Clinical/Radiology".into(),
+                parent_key: Some("CLIN0001".into()),
+            },
+            crate::org_ops::LiveZoteroCol {
+                key: "ONC00001".into(),
+                name: "Oncology".into(),
+                path: "Oncology".into(),
+                parent_key: None,
+            },
+        ];
+        let resolved = resolve_selected_collection_names_from_live(
+            Some(&live),
+            &["RAD00001".into(), "Oncology".into(), "UnknownCol".into()],
+        );
+        assert_eq!(
+            resolved,
+            vec![
+                "Clinical/Radiology".to_string(),
+                "Oncology".to_string(),
+                "UnknownCol".to_string()
+            ]
+        );
     }
 }

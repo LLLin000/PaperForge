@@ -411,7 +411,8 @@ function applyAffinePoint(
 export function extractImageXObjectBBoxes(
   opList: PdfOperatorListLike | null | undefined,
   viewport: { width: number; height: number; transform?: number[] },
-  ops: Partial<PdfOpsMap> = DEFAULT_PDF_OPS
+  ops: Partial<PdfOpsMap> = DEFAULT_PDF_OPS,
+  opts?: { includeImageMasks?: boolean }
 ): number[][] {
   if (!opList || !opList.fnArray || !viewport) return [];
   const vw = Number(viewport.width);
@@ -421,6 +422,7 @@ export function extractImageXObjectBBoxes(
   }
 
   const OP: PdfOpsMap = { ...DEFAULT_PDF_OPS, ...ops };
+  const includeMasks = opts?.includeImageMasks ?? true;
   const baseCtm =
     Array.isArray(viewport.transform) && viewport.transform.length === 6
       ? viewport.transform.slice(0, 6)
@@ -452,7 +454,7 @@ export function extractImageXObjectBBoxes(
       if (stack.length > 0) ctm = stack.pop()!;
     } else if (
       fn === OP.paintImageXObject ||
-      fn === OP.paintImageMaskXObject ||
+      (includeMasks && fn === OP.paintImageMaskXObject) ||
       fn === OP.paintInlineImageXObject ||
       fn === OP.paintJpegXObject ||
       fn === OP.paintImageXObjectRepeat
@@ -485,6 +487,8 @@ export function extractImageXObjectBBoxes(
 /**
  * Convenience async extractor for a PDF.js page handle. Safely returns `[]`
  * if `getOperatorList` is unavailable or fails.
+ * Monochrome stencil masks (`paintImageMaskXObject`, opcode 83) are excluded
+ * by default so black-ink stencil text/diagrams invert cleanly in dark mode.
  */
 export async function extractPageImagePreserveRects(
   page: {
@@ -502,7 +506,9 @@ export async function extractPageImagePreserveRects(
   try {
     const vp = viewport ?? page.getViewport({ scale: 1 });
     const opList = await page.getOperatorList();
-    return extractImageXObjectBBoxes(opList, vp, ops);
+    return extractImageXObjectBBoxes(opList, vp, ops, {
+      includeImageMasks: false,
+    });
   } catch {
     return [];
   }
@@ -551,9 +557,9 @@ export function projectRectsToTile(
 }
 
 /**
- * Verify whether an OCR `preserveRect` actually contains photographic, stained,
- * or darkfield raster content (rather than a flat shaded gray vector box or
- * black-on-white line chart).
+ * Verify whether an OCR `preserveRect` or PDF image XObject actually contains
+ * photographic, stained, or darkfield raster content (rather than a flat
+ * shaded gray vector box, monochrome stencil mask, or black-on-white line chart).
  */
 function isRectPhotographicContent(
   data: Uint8ClampedArray,
@@ -567,6 +573,7 @@ function isRectPhotographicContent(
   const gx = 10;
   const gy = 10;
   let n = 0;
+  let paper = 0;
   let dark = 0;
   let vivid = 0;
   let mid = 0;
@@ -595,6 +602,7 @@ function isRectPhotographicContent(
       n++;
       sumLum += lum;
       sumLumSq += lum * lum;
+      if (lum >= 225 && mx - mn <= 16) paper++;
       if (lum <= 64) dark++;
       if (mx - mn >= 28 && lum >= 16 && lum <= 240) vivid++;
       if (lum >= 35 && lum <= 215) mid++;
@@ -604,12 +612,19 @@ function isRectPhotographicContent(
   const mean = sumLum / n;
   const variance = Math.max(0, sumLumSq / n - mean * mean);
   const std = Math.sqrt(variance);
+  const pf = paper / n;
   const df = dark / n;
   const vf = vivid / n;
   const mf = mid / n;
   // Flat light-gray vector shaded boxes (e.g. Page-1 Abstract boxes) have
   // near-zero chroma and low luminance variance — let them invert cleanly!
   if (vf < 0.08 && df < 0.25 && std < 18) return false;
+  // Bi-level monochrome stencil masks / scanned black-on-white text / line art
+  // have white paper + black ink with virtually no color or midtones — invert cleanly!
+  if (pf >= 0.15 && vf < 0.04 && mf < 0.08) return false;
+  // White-background charts/diagrams with sparse strokes — invert cleanly so
+  // they do not leave glaring bright white rectangles in dark mode.
+  if (pf >= 0.62 && vf < 0.14 && df < 0.25) return false;
   return vf >= 0.14 || df >= 0.35 || (mf >= 0.32 && std >= 24);
 }
 
@@ -650,7 +665,7 @@ export function resolveProtectedPixelRects(
 
   if (Array.isArray(projImages)) {
     for (const r of projImages) {
-      pushNorm(r, false);
+      pushNorm(r, true);
     }
   }
   if (Array.isArray(projPreserves)) {
@@ -792,7 +807,7 @@ export function applyOklabDarkModeToImageData(
   return "oklab";
 }
 
-let _probeCanvas64: HTMLCanvasElement | null = null;
+const _probeCanvasByDoc = new WeakMap<Document, HTMLCanvasElement>();
 
 function classifyCanvasFast64(
   canvas: HTMLCanvasElement,
@@ -800,12 +815,14 @@ function classifyCanvasFast64(
   budget: number
 ): DarkImageStats | null {
   try {
-    if (!_probeCanvas64) {
-      _probeCanvas64 = doc.createElement("canvas");
-      _probeCanvas64.width = 64;
-      _probeCanvas64.height = 64;
+    let probe = _probeCanvasByDoc.get(doc);
+    if (!probe) {
+      probe = doc.createElement("canvas");
+      probe.width = 64;
+      probe.height = 64;
+      _probeCanvasByDoc.set(doc, probe);
     }
-    const pctx = _probeCanvas64.getContext("2d", { willReadFrequently: true });
+    const pctx = probe.getContext("2d", { willReadFrequently: true });
     if (!pctx || typeof pctx.drawImage !== "function") return null;
     pctx.clearRect(0, 0, 64, 64);
     pctx.drawImage(canvas, 0, 0, 64, 64);

@@ -38,8 +38,12 @@ export class FilterBarState {
   savedViewId = "";
   pickerOpen = false;
   pickerField = "";
-  /** Internal focus handoff across functional re-renders ("popover" | "trigger" | null). */
-  _pendingFocus: "popover" | "trigger" | null = null;
+  /** Internal focus handoff across functional re-renders ("popover" | "trigger" | option target | null). */
+  _pendingFocus:
+    | "popover"
+    | "trigger"
+    | { kind: "option"; fieldKey: string; value: string }
+    | null = null;
 
   hasFilter(fieldKey: string, value: string): boolean {
     return this.active.some(
@@ -62,6 +66,8 @@ export class FilterBarState {
   clearFilters(): void {
     this.active = [];
     this.savedViewId = "";
+    this.pickerOpen = false;
+    this._pendingFocus = null;
   }
 
   applySavedView(view: SavedFilterView): void {
@@ -290,6 +296,7 @@ export function renderFilterBar(
       const curField =
         opts.fields.find((f) => f.key === st.pickerField) ?? opts.fields[0];
       const optionItems: HTMLElement[] = [];
+      const optionItemByValue = new Map<string, HTMLElement>();
       for (const opt of curField.options) {
         const selected = st.hasFilter(curField.key, opt.value);
         const itemEl = renderListItem(optList, {
@@ -300,11 +307,18 @@ export function renderFilterBar(
             setPfIcon(slot, selected ? "check-circle" : "circle", 14);
           },
           onClick: () => {
+            st._pendingFocus = {
+              kind: "option",
+              fieldKey: curField.key,
+              value: opt.value,
+            };
             st.toggleFilter(curField.key, opt.value);
             opts.onChange?.();
           },
         });
+        itemEl.setAttribute("data-pf-filter-opt", opt.value);
         optionItems.push(itemEl);
+        optionItemByValue.set(opt.value, itemEl);
       }
       popover.appendChild(optList);
 
@@ -366,6 +380,16 @@ export function renderFilterBar(
       if (st._pendingFocus === "popover") {
         st._pendingFocus = null;
         focusTargetOnMount = optionItems[0] ?? tabButtons[0] ?? popover;
+      } else if (
+        st._pendingFocus &&
+        typeof st._pendingFocus === "object" &&
+        st._pendingFocus.kind === "option" &&
+        st._pendingFocus.fieldKey === curField.key
+      ) {
+        const targetVal = st._pendingFocus.value;
+        st._pendingFocus = null;
+        focusTargetOnMount =
+          optionItemByValue.get(targetVal) ?? optionItems[0] ?? popover;
       }
 
       const win = doc.defaultView || window;
@@ -452,10 +476,7 @@ export function renderFilterBar(
     clearBtn.addEventListener("click", () => {
       st.query = "";
       st.clearFilters();
-      if (st.pickerOpen) {
-        st.pickerOpen = false;
-        opts.layerStack?.unregister(layerId);
-      }
+      opts.layerStack?.unregister(layerId);
       opts.onChange?.();
     });
     pillsRow.appendChild(clearBtn);

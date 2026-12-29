@@ -199,20 +199,20 @@ describe("PaperForgeBasesView (AsterLab native Base + multi-select header)", () 
     expect(rows[1].getAttribute("data-paper-key")).toBe("K_WAIT");
     expect(rows[2].getAttribute("data-paper-key")).toBe("K_DONE");
 
-    // Live running progress & calm outline status labels (follows active i18n locale)
+    // Live running progress & canonical 6-state status labels (follows active i18n locale)
     setLanguage({} as any, "zh");
     view.render();
     const rowsZh = Array.from(container.querySelectorAll("tr.pf-base-row"));
-    expect(rowsZh[0].textContent).toContain("解析异常");
-    expect(rowsZh[1].textContent).toContain("解析中 1/2");
+    expect(rowsZh[0].textContent).toContain("待修复");
+    expect(rowsZh[1].textContent).toContain("索引中 1/2");
     expect(rowsZh[2].textContent).toContain("已精读");
     expect(rowsZh[2].textContent).toContain("10 批注 · 4 记忆");
 
     setLanguage({} as any, "en");
     view.render();
     const rowsEn = Array.from(container.querySelectorAll("tr.pf-base-row"));
-    expect(rowsEn[0].textContent).toContain("Failed");
-    expect(rowsEn[1].textContent).toContain("Processing 1/2");
+    expect(rowsEn[0].textContent).toContain("Needs Repair");
+    expect(rowsEn[1].textContent).toContain("Indexing 1/2");
     expect(rowsEn[2].textContent).toContain("Deep Read");
     expect(rowsEn[2].textContent).toContain("10 notes · 4 memory");
 

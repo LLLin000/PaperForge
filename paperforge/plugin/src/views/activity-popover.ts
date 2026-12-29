@@ -157,15 +157,21 @@ function taskDetail(task: ActivityTaskEntry): string {
 }
 
 function paintFill(fill: HTMLElement, task: ActivityTaskEntry): void {
+  const hasPct =
+    typeof task.progressPct === "number" && Number.isFinite(task.progressPct);
   const total = task.total ?? 0;
-  fill.className =
-    total > 0
-      ? "pf-act-progress-fill"
-      : "pf-act-progress-fill is-indeterminate";
-  fill.style.width =
-    total > 0
-      ? `${Math.min(100, Math.max(0, Math.round((100 * (task.current ?? 0)) / total)))}%`
-      : "";
+  const determinate = hasPct || total > 0;
+  fill.className = determinate
+    ? "pf-act-progress-fill"
+    : "pf-act-progress-fill is-indeterminate";
+  if (hasPct) {
+    const pct = Math.min(100, Math.max(0, Math.round(task.progressPct!)));
+    fill.style.width = `${pct}%`;
+  } else if (total > 0) {
+    fill.style.width = `${Math.min(100, Math.max(0, Math.round((100 * (task.current ?? 0)) / total)))}%`;
+  } else {
+    fill.style.removeProperty("width");
+  }
 }
 
 function taskIdentity(task: ActivityTaskEntry): string {

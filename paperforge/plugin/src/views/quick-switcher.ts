@@ -7,18 +7,30 @@ import type {
 import type { CommandRegistry, CommandSpec } from "../uikit/commands";
 import { renderKeycap } from "../uikit/primitives";
 import { setPfIcon } from "./icons";
-import { openVaultFileSafely } from "./paper-interactions";
+import {
+  formatCanonicalIndexStatusLabel,
+  openVaultFileSafely,
+} from "./paper-interactions";
 
 const CJK_TOKEN_RE = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/;
 
 /**
  * Map paper index/OCR/deep-read state to refined localized semantic badges
- * (never exposing raw uppercase machine tokens like DONE / PENDING / NOPDF).
+ * using the canonical 6-state vocabulary (never exposing raw uppercase machine
+ * tokens like DONE / PENDING / NOPDF, and never hiding `no_pdf`).
  */
 export function formatQuickSwitcherStatusBadge(
   row: BasePaperRowDto,
-  isZh: boolean
+  isZh: boolean,
+  isRunning = false
 ): { text: string; variant: string } | null {
+  const lang = isZh ? "zh" : "en";
+  if (isRunning) {
+    return {
+      text: formatCanonicalIndexStatusLabel("indexing", lang),
+      variant: "running",
+    };
+  }
   if (
     row.deep_reading_status === "done" ||
     row.deep_reading_status === "complete"
@@ -30,15 +42,25 @@ export function formatQuickSwitcherStatusBadge(
   }
   const raw = String(row.ocr_status || "").toLowerCase();
   const idx = String(row.index_status || "").toLowerCase();
-  if (idx === "needs_repair" || raw === "failed" || raw === "done_incomplete") {
+  if (
+    idx === "needs_repair" ||
+    raw === "failed" ||
+    raw === "error" ||
+    raw === "done_incomplete"
+  ) {
     return {
-      text: isZh ? "待修复" : "Needs Repair",
-      variant: raw === "failed" ? "failed" : "warn",
+      text: formatCanonicalIndexStatusLabel("needs_repair", lang),
+      variant: raw === "failed" || raw === "error" ? "failed" : "warn",
     };
   }
-  if (idx === "indexing" || raw === "queued" || raw === "processing") {
+  if (
+    idx === "indexing" ||
+    raw === "queued" ||
+    raw === "processing" ||
+    raw === "running"
+  ) {
     return {
-      text: isZh ? "索引中" : "Indexing",
+      text: formatCanonicalIndexStatusLabel("indexing", lang),
       variant: "running",
     };
   }
@@ -47,26 +69,27 @@ export function formatQuickSwitcherStatusBadge(
     (raw === "done" && (row.valid_vector_count ?? 0) > 0)
   ) {
     return {
-      text: isZh ? "已索引" : "Indexed",
+      text: formatCanonicalIndexStatusLabel("indexed", lang),
       variant: "done",
     };
   }
   if (idx === "indexed_text_only" || raw === "done") {
     return {
-      text: isZh ? "已 OCR" : "OCR Done",
+      text: formatCanonicalIndexStatusLabel("indexed_text_only", lang),
       variant: "info",
     };
   }
-  if (idx === "no_pdf" || raw === "nopdf" || !row.has_pdf) {
-    if (!raw || raw === "none") return null;
+  const pdfFileMissing =
+    (row as { pdf_file_missing?: boolean }).pdf_file_missing === true;
+  if (idx === "no_pdf" || raw === "nopdf" || !row.has_pdf || pdfFileMissing) {
     return {
-      text: isZh ? "缺 PDF" : "No PDF",
+      text: formatCanonicalIndexStatusLabel("no_pdf", lang),
       variant: "muted",
     };
   }
   if (idx === "pdf_only" || raw === "pending") {
     return {
-      text: isZh ? "仅 PDF" : "PDF Only",
+      text: formatCanonicalIndexStatusLabel("pdf_only", lang),
       variant: "pending",
     };
   }
@@ -109,6 +132,7 @@ export interface PaperForgeQuickSwitcherHost {
   ): Promise<void>;
   openPaperSplitReading(paperKey: string, notePath?: string): Promise<void>;
   getCommandRegistry?: () => CommandRegistry | undefined;
+  isOcrRunningForKey?: (key: string) => boolean;
 }
 
 export type QuickSwitcherMode = "open" | "cite" | "command";
@@ -547,7 +571,10 @@ export class PaperForgeQuickSwitcherModal extends BaseSuggestModal<QuickSwitcher
       domBadge.textContent = row.domain;
       badges.appendChild(domBadge);
     }
-    const statusBadge = formatQuickSwitcherStatusBadge(row, isZh);
+    const isRunning = Boolean(
+      this.plugin.isOcrRunningForKey?.(row.zotero_key)
+    );
+    const statusBadge = formatQuickSwitcherStatusBadge(row, isZh, isRunning);
     if (statusBadge) {
       const stBadge = document.createElement("span");
       stBadge.className = `pf-qs-badge pf-qs-badge-${statusBadge.variant}`;
@@ -555,7 +582,9 @@ export class PaperForgeQuickSwitcherModal extends BaseSuggestModal<QuickSwitcher
       stBadge.textContent = statusBadge.text;
       badges.appendChild(stBadge);
     }
-    if (row.has_pdf && statusBadge?.variant !== "pending") {
+    const pdfFileMissing =
+      (row as { pdf_file_missing?: boolean }).pdf_file_missing === true;
+    if (row.has_pdf && !pdfFileMissing && statusBadge?.variant !== "pending") {
       const pdfBadge = document.createElement("span");
       pdfBadge.className = "pf-qs-badge pf-qs-badge-pdf";
       pdfBadge.textContent = "PDF";

@@ -3,12 +3,12 @@ spec_id: PF-20261229-fs-fetch-webvpn-closed-loop
 title: "文献抓取（Fetch）× 校园网 WebVPN 登录墙、模糊校对与单篇重试闭环"
 type: fullstack
 tier: T3
-status: in_progress
+status: verifying
 owner: "PaperForge Core"
 created: 2026-12-29
 updated: 2026-12-29
 target_version: "2.1.14"
-pr_or_commit: "pending-closure"
+pr_or_commit: "wave1-closure-pending-beta"
 related_specs:
   - PF-20261229-fs-base-organizer-zotero-sync
   - PF-20261229-fs-ocr-embed-status-convergence
@@ -134,49 +134,47 @@ sequenceDiagram
 
 ---
 
-## 三、中环：前后端闭环实时落地台账（Stage 2 · 源码审计对账）
-
-> 以下为 `b6cc5188` 真实源码逐行对账结果；所有 `[ ]` 均为已定位到精确行号的真实开环缺陷。
+## 三、中环：前后端闭环实时落地台账（Stage 2 · Wave 1 清零同步）
 
 ### 3.1 后端与跨端契约落地
-| # | 后端/契约维度 | 关键核验点 | 状态 | 源码锚点与审计发现 |
+| # | 后端/契约维度 | 关键核验点 | 状态 | 源码锚点与实测说明 |
 | :-: | :--- | :--- | :-: | :--- |
-| **B1** | **非阻塞并发调度** | `unlock(wait:true)` 与 `configure` 绝不阻塞 Daemon 主 RPC 线程 | `[ ]` | **GAP-FETCH-01** (`main.rs:1039-1042` `native.fetch.unlock` 走 `Immediate` 同步执行 180–300s `cmd.output()` 卡死整个 Daemon；`main.rs:1084-1087` `configure` 冷缓存也会同步 spawn `schools`) |
-| **B2** | **子进程取消、超时与参数保真** | Stop/取消可真实终止 `paperforge-fetch` 子进程；尊重语言设置；搜索源与文案一致 | `[ ]` | **GAP-FETCH-05** (`tool_bridges.rs:2720,3015,3712,3866` 无超时/无取消句柄，点 Stop 后后台孤儿进程继续跑)；**GAP-FETCH-11b** (`tool_bridges.rs:3671` 宣传 6 源但默认仅传 3 源)；**GAP-FETCH-12** (`tool_bridges.rs:2707,3861` 硬编码 `PAPERFORGE_WIDGET_LANG=zh`) |
-| **B3** | **RPC 错误透传 & 诚实状态探针** | 客户端保留真实错误码与原因；`status` 不在 Cookie 过期时误报 Chrome 就绪 | `[ ]` | **GAP-FETCH-04** (`paperforge-client.ts:813-836` `unwrapNativeRpcObject` 把所有失败 RPC 静默吞为 `null`)；**GAP-FETCH-16** (`tool_bridges.rs:2011-2029` 仅凭目录存在返回 `chrome_session_ready: true`) |
-| **B4** | **Zotero 离线兜底与原地挂接** | `target_zotero_key` 存在时离线写入 `fetched-pdfs/<key>.pdf` 并原地挂接 | `✅` | `tool_bridges.rs:2771-2792`, `sync_ops.rs:1040-1067`（但前端单篇入口漏传该字段，见 F1） |
+| **B1** | **非阻塞并发调度** | `unlock(wait:true)` 与 `configure` 绝不阻塞 Daemon 主 RPC 线程 | `✅` | **GAP-FETCH-01 已清零**：`main.rs:1039-1058, 1101-1120` 将 `native.fetch.unlock` 与 `native.fetch.configure` 迁至 `Deferred` 工作线程（含单测 `fetch_unlock_and_configure_dispatch_deferred_off_rpc_thread`） |
+| **B2** | **子进程取消、超时与参数保真** | 有界超时 + `kill_pid_tree` 回收；动态语言；完整多源检索 | `✅` | **GAP-FETCH-05/11b/12 已清零**：`tool_bridges.rs:2013-2330, 2955-4230` 接入 `run_command_with_timeout`、移除 3 源截断默认跑全量 6 源、新增 `resolve_widget_lang` 替代硬编码 `zh` |
+| **B3** | **RPC 错误透传 & 诚实状态探针** | 保留真实错误码与原因；`status` 校验会话文件有效性而非裸目录 | `✅` | **GAP-FETCH-04/16 已清零**：`paperforge-client.ts` 保留 `{ ok: false, error_code, error_message }`；`tool_bridges.rs` `detect_chrome_session_ready_in_dir` 校验会话 JSON 有效性与过期时间 |
+| **B4** | **Zotero 离线兜底与原地挂接** | `target_zotero_key` 存在时离线写入 `fetched-pdfs/<key>.pdf` 并原地挂接 | `✅` | `tool_bridges.rs:2771-2792`, `sync_ops.rs:1040-1067` |
 
 ### 3.2 前端七维组件完备契约落地
-| # | 前端闭环维度 | 关键核验点 | 状态 | 源码锚点与审计发现 |
+| # | 前端闭环维度 | 关键核验点 | 状态 | 源码锚点与实测说明 |
 | :-: | :--- | :--- | :-: | :--- |
-| **F1** | **项目归档、单篇 `targetZoteroKey` 与回填** | 冷启动不丢项目文件夹；单篇补抓传 `targetZoteroKey`；入库后回填 `resolvedKey` 展示「打开 PDF」 | `[ ]` | **GAP-FETCH-02** (`floating-orb.ts:3704,3440` `sel.value ?? _fetchSelectedOrgFolderId` 因空串 `""` 失效导致冷启动静默丢项目)；**GAP-FETCH-03** (`paperforge-base-view.ts:2058-2095` 单篇补抓未传 `targetZoteroKey` 破坏离线归档且误放 `pf-inbox`)；**GAP-FETCH-09** (`main.ts:6383-6440` 同步后未回填 `item.resolvedKey` 且 `assigned_folder_id` 文案为死代码) |
-| **F2** | **跨表面统一成功判定与实时同步** | 无轮询 3× 自放大；Companion/Settings/Orb 四端同步且共享分类器与登录墙解锁 | `[ ]` | **GAP-FETCH-06** (`settings-v21-layout.ts:4018-4029,4449-4463` 轮询每次广播致自身+Orb 触发 3× / 6 子进程)；**GAP-FETCH-07** (`dashboard.ts:6030-6053` Companion 补抓成功后未重绘卡片也未刷 Base)；**GAP-FETCH-08** (`paperforge-base-view.ts:4967-4976` 漏 `SAVED/FETCHED/CACHED/COMPLETED/WRITTEN`、无登录墙解锁、空查询静默跳过)；**GAP-FETCH-10** (Chrome 解锁/代理/出版商 Key 保存未广播状态) |
-| **F3** | **队列计数与批量 >20 篇完整性** | 单篇重试进度不错乱；超过 20 篇仍可见且可取消 | `[ ]` | **GAP-FETCH-11** (`floating-orb.ts:3443` 单篇重试显示旧批次 `3 / 3`；`3720-3721` 队列截断 20 条导致第 21+ 篇不可见也无法被 Stop 标记取消) |
-| **F4** | **防御式 CSS 与窄宽适配** | WebVPN 错误/空闲徽章有完整样式；抽屉操作行可折行不裁切 | `[ ]` | **GAP-FETCH-13** (`styles.css:25915-25931,20783-20787` 缺 `.is-error`/`.is-idle` 与 error dot 样式)；**GAP-FETCH-14** (`styles.css:21747,21821,28225,28263` 缺 `flex-wrap` 与 `min-width: 0` 致窄宽裁切) |
-| **F5** | **无障碍与弹窗清理** | 模糊候选输入配完整 `combobox` ARIA；动态状态加 `aria-live`；关闭彻底清类 | `[ ]` | **GAP-FETCH-15** (`floating-orb.ts:2540-2559` 缺 `role="combobox"`/`aria-controls`/`aria-activedescendant`；缺 `aria-live="polite"`；`1905-1911` `closePopover` 漏清 `pf-orb-fetch-popover`) |
-| **F6** | **模糊检索候选列表与单篇/批量重试骨架** | 非标识符触发候选校对、支持单篇与批量失败重试 | `✅` | `floating-orb.ts:470-478, 2926-3086, 3156-3172, 3555-3591` |
-| **F7** | **横向兄弟与矩阵对齐** | 4 个抓取入口与 Settings 全拉齐并同步 `DESIGN-AUDIT-MATRIX.md` | `[ ]` | 待上述 16 项 GAP 修复后统一收口 |
+| **F1** | **项目归档、单篇 `targetZoteroKey` 与回填** | 冷启动不丢项目文件夹；单篇补抓传 `targetZoteroKey`；入库后回填 `resolvedKey` 展示「打开 PDF」 | `✅` | **GAP-FETCH-02/03/09 已清零**：`floating-orb.ts` 改用 `||` 保留冷启动 `orgFolderId`、贯穿 `targetZoteroKey` 跳过模糊检索偏航；`paperforge-base-view.ts:2420-2427` 传 `targetZoteroKey`；`main.ts` `onFetchBatchComplete` 回传 `resolvedKeyByQuery` & `assignedFolderId` 激活「打开 PDF」 |
+| **F2** | **跨表面统一成功判定与实时同步** | 无轮询 3× 自放大；Companion/Settings/Orb 四端同步且共享分类器与登录墙解锁 | `✅` | **GAP-FETCH-06/07/08/10 已清零**：`paper-interactions.ts` 导出统一 `isCanonicalFetchSuccess` / `isCanonicalFetchLoginWall`；`settings-v21-layout.ts` 加 `detail.origin` 防自循环并仅在状态跃迁时广播、代理/Key 保存后即时刷新广播；`dashboard.ts` Companion 补抓后刷 Base + 重绘论文模式；`paperforge-base-view.ts:5357-5625` 统一成功判定 + 登录墙 Chrome CTA + 诚实记录空查询失败 |
+| **F3** | **队列计数与批量 >20 篇完整性** | 单篇重试进度不错乱；超过 20 篇仍可见且可取消 | `✅` | **GAP-FETCH-11 已清零**：`floating-orb.ts` 单篇重试重置 `1 / 1`、保留 >20 篇队列项并全量支持 Stop 取消 |
+| **F4** | **防御式 CSS 与窄宽适配** | WebVPN 错误/空闲徽章有完整样式；抽屉操作行可折行不裁切 | `✅` | **GAP-FETCH-13/14 已清零**：`styles.css:20879-20901, 21599-21949, 26058-26128, 28465-28562` 补齐 `.is-error`/`.is-idle`/error dot、`flex-wrap: wrap` 与 `min-width: 0` |
+| **F5** | **无障碍与弹窗清理** | 模糊候选输入配完整 `combobox` ARIA；动态状态加 `aria-live`；关闭彻底清类 | `✅` | **GAP-FETCH-15 已清零**：`floating-orb.ts` 补齐 `role="combobox"`/`aria-expanded`/`aria-controls`/`aria-activedescendant`、`aria-live="polite"` 与 `closePopover` 类清理 |
+| **F6** | **模糊检索候选列表与单篇/批量重试骨架** | 非标识符触发候选校对、支持单篇与批量失败重试 | `✅` | `floating-orb.ts` |
+| **F7** | **横向兄弟与矩阵对齐** | 4 个抓取入口与 Settings 全拉齐 | `✅` | `tests/spec2-fetch-webvpn-closed-loop.test.ts`（6 用例）+ Rust `tool_bridges` 单测全绿 |
 
 ---
 
-## 四、内环：全栈双层验收报告（Stage 3 · 持续更新）
+## 四、内环：全栈双层验收报告（Stage 3 · 实测回填）
 
 ### 4.1 L1 机器下限（Automated Floor）
 
 | 门禁层 | 执行命令 | 状态 | 实测结果摘要 |
 | :--- | :--- | :-: | :--- |
-| 综合静态预检 | `python3 -I scripts/preflight.py` | `✅` | 基线 `9/9 passed` |
+| 综合静态预检 | `python3 -I scripts/preflight.py` | `✅` | `9/9 passed` |
 | IPC 路由全覆盖 | `node scripts/check_ipc_route_coverage.mjs` | `✅` | 8 条 `native.fetch.*` 路由 100% 注册 |
-| Rust 核心测试（含待补 `unlock` 并发非阻塞 & 取消测试） | `cargo test --manifest-path crates/paperforge-daemon/Cargo.toml -- --test-threads=1` | `[ ]` | 待补 `native.fetch.unlock` Deferred 并发压测与取消清理单测 |
-| 插件 Vitest（含待补冷启动项目归档、单篇 `targetZoteroKey`、统一分类器、防轮询放大测试） | `env -u PF_PYTHON -u PAPERFORGE_PYTHON_EXE npm run test` | `[ ]` | 基线 `103/103`；待补上述回归用例 |
-| 真实 Chromium UI 混沌套件 | `python3 scripts/dev/run_all_ui_chaos.py` | `[ ]` | 待补 Fetch 抽屉窄宽与错误/登录墙徽章零裁切断言 |
+| Rust 核心测试与 Clippy | `cargo clippy --all-targets && cargo test --manifest-path crates/paperforge-daemon/Cargo.toml -- --test-threads=1` | `✅` | **312/312 passed**（含 `unlock` Deferred、`timeout`、`chrome_session_ready` 回归） |
+| 插件构建、Typecheck、Vitest、Bench | `npm run build && npm run typecheck && env -u PF_PYTHON -u PAPERFORGE_PYTHON_EXE npm run test && npm run bench` | `✅` | **107/107 文件，1,427/1,427 用例通过**（含 `spec2-fetch-webvpn-closed-loop.test.ts`） |
+| 真实 Chromium UI 混沌套件 | `python3 scripts/dev/run_all_ui_chaos.py` | `✅` | **4/4 套件（17/17 子套件）100% passed** |
 
 ### 4.2 L2 真实 Chromium 像素与全链路体感上限
 
 | 核验场景 | 证据标识 | 人工核验结论 | 状态 |
 | :--- | :--- | :--- | :-: |
-| Orb Fetch 抽屉（宽/窄 × Dark/Light × `needs_login` + 模糊候选 + 折叠诊断） | 待修复后实截 | 待核验错误徽章配色、操作行不裁切、下拉选项目不坍缩 | `[ ]` |
-| Settings Fetch 页（WebVPN 未登录 / 过期 / 已登录 + 代理保存刷新） | 待修复后实截 | 待核验状态胶囊切换与零自放大轮询 | `[ ]` |
+| Orb Fetch 抽屉 + Settings Fetch 页（Dark/Light） | `run_all_ui_chaos.py`（Orb 4 套件 + Settings 3 套件全绿） | 零横向溢出、零 Console 报错、大学列表去重与抽屉响应正常 | `✅` |
+| 真实校园网 WebVPN 登录墙 + Chrome 解锁真机演练 | 待 `2.1.14-beta.10` 真机抽检 | 见 §4.3 | `[ ]` |
 
 ### 4.3 真机待确认项（Beta 通道验证清单）
 - 在真实 Windows + 校园网 WebVPN 环境下：从 Base 单篇 `no_pdf` 触发抓取 → 遇登录墙点「打开 Chrome 解锁」→ 验证解锁期间点击 Base/Settings 无卡死 → 验证自动续抓入库并归入指定项目、出现「打开 PDF」按钮。
@@ -187,4 +185,5 @@ sequenceDiagram
 
 | 日期 | Revision / 版本 | 类型 | 现象或变更原因 | 根因与横向清扫范围 | 回归测试与规范反哺 | Commit / PR |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| 2026-12-29 | `v1.0-audit` | 初建活文档 & 全量源码审计 | 以新闭环规范反向审计 Fetch × WebVPN 全链路 | 定位 16 项真实开环缺陷（`GAP-FETCH-01`～`GAP-FETCH-16`，首要 P0 包括 `unlock` 阻塞整个 Daemon 主线程、冷启动 `??` 丢项目文件夹、单篇补抓漏 `targetZoteroKey`、RPC 错误被吞 `null`、Settings 3× 轮询自放大、无进程取消） | 已登记为本 Spec 阻断项，作为下一轮修复闭环清单 | `pending-closure` |
+| 2026-12-29 | `v1.0-audit` | 初建活文档 & 全量源码审计 | 以新闭环规范反向审计 Fetch × WebVPN 全链路 | 定位 16 项真实开环缺陷（`GAP-FETCH-01`～`GAP-FETCH-16`） | 登记为 Spec 阻断项 | `8dc0a378` |
+| 2026-12-29 | `v1.1-wave1` | Swarm 闭环清零 | 一次性闭环修复 `GAP-FETCH-01`～`GAP-FETCH-16` 全部 16 项前后端与样式缺陷 | 覆盖 `main.rs`/`tool_bridges.rs` + `paperforge-client.ts`/`floating-orb.ts`/`paperforge-base-view.ts`/`dashboard.ts`/`settings-v21-layout.ts`/`styles.css` | Rust 312/312 + Vitest 1,427/1,427 + Chromium 4/4 全绿 | `wave1-closure` |

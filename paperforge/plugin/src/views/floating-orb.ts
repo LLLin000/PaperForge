@@ -30,6 +30,10 @@ import {
   type LiveTransMode,
   type TransPaperStatusState,
 } from "./pdf-live-translation";
+import {
+  isCanonicalFetchLoginWall,
+  isCanonicalFetchSuccess,
+} from "./paper-interactions";
 
 const ORB_CJK_RE = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/;
 
@@ -261,13 +265,22 @@ export interface OrbFetchQueueItem {
   progress?: number;
   statusText?: string;
   zoteroCollection?: string;
+  targetZoteroKey?: string;
   error?: string;
+  errorCode?: string;
+  needsSettingsCta?: boolean;
   doi?: string;
   agentHint?: string;
   diagnostics?: string[];
   manualUrl?: string;
   localPdfPath?: string;
   resolvedKey?: string;
+}
+
+export interface OrbFetchBatchCompleteReturn {
+  resolvedKeys?: string[];
+  resolvedKeyByQuery?: Record<string, string>;
+  assignedFolderId?: string | null;
 }
 
 export interface FloatingOrbState {
@@ -328,7 +341,10 @@ export interface FloatingOrbOptions {
     orgFolderId: string | null;
     queries?: string[];
     needsSync?: boolean;
-  }) => Promise<void> | void;
+  }) =>
+    | Promise<OrbFetchBatchCompleteReturn | void>
+    | OrbFetchBatchCompleteReturn
+    | void;
   getOrgTree?: () => Promise<{
     folders: Array<{ id: string; name: string; parent_id: string | null }>;
   } | null>;
@@ -549,6 +565,8 @@ export function classifyFetchOutcome(
   diagnostics?: string[];
   manualUrl?: string;
   localPdfPath?: string;
+  needsSettingsCta?: boolean;
+  errorCode?: string;
 } {
   if (!res) {
     return {
@@ -556,11 +574,17 @@ export function classifyFetchOutcome(
       source: "",
       statusTextZh: "未连接到抓取服务",
       statusTextEn: "Fetch service unavailable",
+      needsSettingsCta: true,
+      errorCode: "FETCH_UNAVAILABLE",
     };
   }
   const fetchObj = res.fetch ?? {};
   const rawStatus = String(
-    fetchObj.status ?? fetchObj.outcome ?? fetchObj.code ?? ""
+    fetchObj.status ??
+      fetchObj.outcome ??
+      fetchObj.code ??
+      res.error_code ??
+      ""
   )
     .trim()
     .toUpperCase();
@@ -591,7 +615,9 @@ export function classifyFetchOutcome(
       ? fetchObj.error.trim()
       : typeof fetchObj.message === "string" && fetchObj.message.trim()
         ? fetchObj.message.trim()
-        : "";
+        : typeof res.error_message === "string" && res.error_message.trim()
+          ? res.error_message.trim()
+          : "";
 
   const diagnostics: string[] = [];
   const rawFailures = Array.isArray(fetchObj.source_failures)
@@ -640,6 +666,50 @@ export function classifyFetchOutcome(
     ? rawManualUrl
     : undefined;
 
+  if (rawStatus === "FETCH_UNAVAILABLE") {
+    return {
+      stage: "failed",
+      source: failSource,
+      statusTextZh: "文献抓取组件未安装 · 请前往设置安装",
+      statusTextEn: "Fetch component not installed · Install in Settings",
+      title,
+      doi,
+      agentHint,
+      diagnostics: diagOpt,
+      manualUrl,
+      needsSettingsCta: true,
+      errorCode: "FETCH_UNAVAILABLE",
+    };
+  }
+
+  if (
+    rawStatus === "VALIDATION_ERROR" ||
+    rawStatus === "FETCH_SPAWN_FAILED"
+  ) {
+    return {
+      stage: "failed",
+      source: failSource,
+      statusTextZh:
+        errText && /[\u4e00-\u9fff]/.test(errText)
+          ? errText
+          : rawStatus === "VALIDATION_ERROR"
+            ? "抓取参数无效 · 请检查输入"
+            : "抓取进程启动失败 · 请检查设置",
+      statusTextEn:
+        errText ||
+        (rawStatus === "VALIDATION_ERROR"
+          ? "Invalid fetch request · Check input"
+          : "Failed to start fetch process · Check Settings"),
+      title,
+      doi,
+      agentHint,
+      diagnostics: diagOpt,
+      manualUrl,
+      needsSettingsCta: rawStatus === "FETCH_SPAWN_FAILED",
+      errorCode: rawStatus,
+    };
+  }
+
   if (rawStatus === "WEBVPN_EXPIRED" || fetchObj.webvpn_expired === true) {
     return {
       stage: "needs_login",
@@ -651,6 +721,7 @@ export function classifyFetchOutcome(
       agentHint,
       diagnostics: diagOpt,
       manualUrl,
+      errorCode: "WEBVPN_EXPIRED",
     };
   }
 
@@ -665,6 +736,7 @@ export function classifyFetchOutcome(
       agentHint,
       diagnostics: diagOpt,
       manualUrl,
+      errorCode: "BLOCKED_BY_HOST",
     };
   }
 
@@ -679,16 +751,11 @@ export function classifyFetchOutcome(
       agentHint,
       diagnostics: diagOpt,
       manualUrl,
+      errorCode: "MANUAL_REQUIRED",
     };
   }
 
-  if (
-    rawStatus === "NEEDS_LOGIN" ||
-    rawStatus === "LOGIN_REQUIRED" ||
-    rawStatus === "CAPTCHA_REQUIRED" ||
-    rawStatus === "CHALLENGE_REQUIRED" ||
-    fetchObj.needs_login === true
-  ) {
+  if (isCanonicalFetchLoginWall(res as unknown as Record<string, unknown>)) {
     return {
       stage: "needs_login",
       source: rawSource || chromeInstLabel,
@@ -699,6 +766,7 @@ export function classifyFetchOutcome(
       agentHint,
       diagnostics: diagOpt,
       manualUrl,
+      errorCode: rawStatus || "NEEDS_LOGIN",
     };
   }
 
@@ -717,6 +785,7 @@ export function classifyFetchOutcome(
       agentHint,
       diagnostics: diagOpt,
       manualUrl,
+      errorCode: rawStatus,
     };
   }
 
@@ -738,6 +807,7 @@ export function classifyFetchOutcome(
       agentHint,
       diagnostics: diagOpt,
       manualUrl,
+      errorCode: rawStatus,
     };
   }
 
@@ -756,6 +826,7 @@ export function classifyFetchOutcome(
       agentHint,
       diagnostics: diagOpt,
       manualUrl,
+      errorCode: rawStatus,
     };
   }
 
@@ -770,22 +841,28 @@ export function classifyFetchOutcome(
       agentHint,
       diagnostics: diagOpt,
       manualUrl,
+      errorCode: rawStatus,
     };
   }
 
   if (
+    res.ok === false ||
     rawStatus === "FAILED" ||
     rawStatus === "ERROR" ||
     rawStatus === "TIMEOUT" ||
+    rawStatus === "RPC_TIMEOUT" ||
+    rawStatus === "RPC_ERROR" ||
     rawStatus === "NETWORK_ERROR" ||
     fetchObj.ok === false ||
-    (rawStatus.length > 0 && !isFetchSuccessStatus(rawStatus))
+    (rawStatus.length > 0 &&
+      !isCanonicalFetchSuccess(res as unknown as Record<string, unknown>))
   ) {
+    const isTimeout = rawStatus === "TIMEOUT" || rawStatus === "RPC_TIMEOUT";
     const zhFallback =
       errText && /[\u4e00-\u9fff]/.test(errText)
         ? errText
-        : rawStatus === "TIMEOUT"
-          ? "抓取超时 · 请重试"
+        : isTimeout
+          ? "抓取超时 · 请稍后重试"
           : rawStatus === "NETWORK_ERROR"
             ? "网络异常 · 请检查网络或代理"
             : rawStatus
@@ -796,12 +873,19 @@ export function classifyFetchOutcome(
       source: failSource,
       statusTextZh: zhFallback,
       statusTextEn:
-        errText || (rawStatus ? `Fetch failed (${rawStatus})` : "Fetch failed"),
+        errText ||
+        (isTimeout
+          ? "Fetch timed out · Retry shortly"
+          : rawStatus
+            ? `Fetch failed (${rawStatus})`
+            : "Fetch failed"),
       title,
       doi,
       agentHint,
       diagnostics: diagOpt,
       manualUrl,
+      needsSettingsCta: rawStatus === "RPC_ERROR",
+      errorCode: rawStatus || "FAILED",
     };
   }
 
@@ -915,6 +999,8 @@ export class PaperForgeFloatingOrb {
   }> = [];
   private _fetchSelectedOrgFolderId = "";
   private _fetchExplicitTargetSet = false;
+  private _fetchPendingTargetZoteroKey: string | null = null;
+  private _activeFetchBatchItems: OrbFetchQueueItem[] = [];
   private _chromeSessionReady: boolean | null = null;
   private _fetchAvailable: boolean | null = null;
   private _webvpnValid = false;
@@ -928,7 +1014,7 @@ export class PaperForgeFloatingOrb {
   private _webvpnPollTimer: ReturnType<typeof setInterval> | null = null;
   private _webvpnPollDeadline = 0;
   private _webvpnFocusHandler: (() => void) | null = null;
-  private _fetchStatusEventHandler: (() => void) | null = null;
+  private _fetchStatusEventHandler: ((ev?: Event) => void) | null = null;
   private _fetchInputEl: HTMLTextAreaElement | null = null;
   private _fetchSubmitBtnEl: HTMLButtonElement | null = null;
   private _fetchDetailsBtnEl: HTMLButtonElement | null = null;
@@ -1735,6 +1821,7 @@ export class PaperForgeFloatingOrb {
       orgFolderId?: string | null;
       prefillQueries?: string[];
       autoSubmit?: boolean;
+      targetZoteroKey?: string | null;
     }
   ): void {
     if (this._destroyed) return;
@@ -1752,6 +1839,8 @@ export class PaperForgeFloatingOrb {
         ).trim();
         this._fetchExplicitTargetSet = true;
       }
+      const targetKey = (opts?.targetZoteroKey || "").trim() || null;
+      this._fetchPendingTargetZoteroKey = targetKey;
       this.openPopover("fetch");
       const queries = (opts?.prefillQueries ?? [])
         .map((q) => String(q || "").trim())
@@ -1760,7 +1849,9 @@ export class PaperForgeFloatingOrb {
         this._fetchInputEl.value = queries.join("\n");
         this._syncFetchBarActionLabel();
         if (opts?.autoSubmit) {
-          void this._handleFetchBarSubmit();
+          void this._handleFetchBarSubmit({
+            targetZoteroKey: targetKey ?? undefined,
+          });
         } else {
           this._fetchInputEl.focus();
         }
@@ -1847,6 +1938,7 @@ export class PaperForgeFloatingOrb {
         this._fetchSelectedOrgFolderId = (
           this._opts.getActiveOrgFolderId?.() || ""
         ).trim();
+        this._fetchPendingTargetZoteroKey = null;
       }
       this._renderFetchPopover();
       void this._loadFetchMetadata();
@@ -1874,6 +1966,7 @@ export class PaperForgeFloatingOrb {
     this._lastPopoverSignature = "";
     this._transHighlightAction = false;
     this._transPendingMode = null;
+    this._fetchPendingTargetZoteroKey = null;
     this._rootEl.classList.remove("has-popover");
     this._fetchInputEl = null;
     this._fetchSubmitBtnEl = null;
@@ -1905,6 +1998,7 @@ export class PaperForgeFloatingOrb {
       this._popoverEl.classList.remove(
         "is-closing",
         "pf-orb-capsule-popover",
+        "pf-orb-fetch-popover",
         "pf-orb-trans-popover",
         "pf-orb-toolbox-popover",
         "pf-orb-queue-popover"
@@ -2121,10 +2215,23 @@ export class PaperForgeFloatingOrb {
     this._webvpnPollDeadline = 0;
   }
 
+  private _dispatchFetchStatusChanged(): void {
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(
+        new CustomEvent("paperforge:fetch-status-changed", {
+          detail: { origin: this._layerPrefix },
+        })
+      );
+    }
+  }
+
   private _ensureFetchStatusEventBridge(): void {
     if (this._fetchStatusEventHandler || typeof window === "undefined") return;
-    const handler = () => {
+    const handler = (ev?: Event) => {
       if (this._destroyed) return;
+      const detail = (ev as CustomEvent<{ origin?: string }> | undefined)
+        ?.detail;
+      if (detail?.origin === this._layerPrefix) return;
       this._fetchMetaLoadedAt = 0;
       void this._loadFetchMetadata(true);
     };
@@ -2281,11 +2388,7 @@ export class PaperForgeFloatingOrb {
         if (isValidNow && this._webvpnLoginWaiting) {
           this._webvpnLoginWaiting = false;
           this._stopWebvpnLoginWatch();
-          if (typeof window !== "undefined") {
-            window.dispatchEvent(
-              new CustomEvent("paperforge:fetch-status-changed")
-            );
-          }
+          this._dispatchFetchStatusChanged();
         }
       } else {
         this._fetchAvailable = false;
@@ -2497,7 +2600,9 @@ export class PaperForgeFloatingOrb {
     const raw = input.value.trim();
     const entries = raw ? parseFetchInputEntries(raw) : [];
     const willSearch =
-      entries.length === 1 && !isDirectFetchIdentifier(entries[0]);
+      !this._fetchPendingTargetZoteroKey &&
+      entries.length === 1 &&
+      !isDirectFetchIdentifier(entries[0]);
     btn.textContent = willSearch
       ? zh
         ? "搜索"
@@ -2532,6 +2637,7 @@ export class PaperForgeFloatingOrb {
     );
 
     const shell = this._el(this._popoverEl, "div", "pf-orb-fetch-shell");
+    const candListId = `${this._layerPrefix}-fetch-candidates`;
 
     // 1. Sleek horizontal search/fetch bar (always visible, anchored to Fetch orb button)
     const bar = this._el(shell, "div", "pf-orb-fetch-bar");
@@ -2545,6 +2651,10 @@ export class PaperForgeFloatingOrb {
       "floating-orb-fetch-input"
     );
     input.rows = 1;
+    input.setAttribute("role", "combobox");
+    input.setAttribute("aria-autocomplete", "list");
+    input.setAttribute("aria-expanded", "false");
+    input.setAttribute("aria-controls", candListId);
     input.setAttribute("autocomplete", "off");
     input.setAttribute("spellcheck", "false");
     input.setAttribute(
@@ -2591,6 +2701,7 @@ export class PaperForgeFloatingOrb {
       undefined,
       "floating-orb-fetch-candidates"
     );
+    candEl.id = candListId;
     candEl.hidden = true;
     candEl.setAttribute("role", "listbox");
     candEl.setAttribute("aria-label", zh ? "候选文献列表" : "Candidate papers");
@@ -2716,6 +2827,7 @@ export class PaperForgeFloatingOrb {
       undefined,
       "floating-orb-fetch-priority"
     );
+    this._fetchPriorityEl.setAttribute("aria-live", "polite");
     this._fetchPriorityEl.hidden = true;
 
     this._fetchBatchBarEl = this._el(
@@ -2725,6 +2837,8 @@ export class PaperForgeFloatingOrb {
       undefined,
       "floating-orb-fetch-batch-bar"
     );
+    this._fetchBatchBarEl.setAttribute("aria-live", "polite");
+    this._fetchBatchBarEl.setAttribute("role", "status");
     this._fetchBatchBarEl.hidden = true;
 
     this._fetchQueueEl = this._el(
@@ -2740,6 +2854,7 @@ export class PaperForgeFloatingOrb {
     };
     submitBtn.addEventListener("click", triggerSubmit);
     input.addEventListener("input", () => {
+      this._fetchPendingTargetZoteroKey = null;
       this._syncFetchBarActionLabel();
       this._fetchCandIdx = -1;
       if (!input.value.trim()) {
@@ -2826,17 +2941,26 @@ export class PaperForgeFloatingOrb {
     this._renderFetchQueueRows();
   }
 
-  private async _handleFetchBarSubmit(): Promise<void> {
+  private async _handleFetchBarSubmit(opts?: {
+    targetZoteroKey?: string;
+  }): Promise<void> {
     const input = this._fetchInputEl;
     if (!input) return;
     const entries = parseFetchInputEntries(input.value);
     if (!entries.length) return;
 
+    const targetZoteroKey =
+      (opts?.targetZoteroKey || this._fetchPendingTargetZoteroKey || "").trim() ||
+      undefined;
+    this._fetchPendingTargetZoteroKey = null;
+
     const client = this._opts.getClient?.();
     const canSearch = typeof client?.nativeFetchSearch === "function";
 
-    // Free-form single title/keyword -> 6-source fuzzy search + single-click confirmation (1.B)
+    // Free-form single title/keyword -> 6-source fuzzy search + single-click confirmation (1.B).
+    // Skip fuzzy diversion when targetZoteroKey is explicitly provided for an existing paper!
     if (
+      !targetZoteroKey &&
       entries.length === 1 &&
       !isDirectFetchIdentifier(entries[0]) &&
       canSearch
@@ -2845,14 +2969,14 @@ export class PaperForgeFloatingOrb {
       return;
     }
 
-    // Direct DOI / PMID / PMCID / arXiv / URL or batch list -> fetch immediately
+    // Direct DOI / PMID / PMCID / arXiv / URL, existing paper key, or batch list -> fetch immediately
     this._fetchCandidates = [];
     this._fetchSearchError = null;
     this._renderFetchCandidates();
     input.value = "";
     this._syncFetchBarActionLabel();
     this._setFetchDetailsOpen(true);
-    await this._dispatchFetchEntries(entries);
+    await this._dispatchFetchEntries(entries, undefined, { targetZoteroKey });
   }
 
   private async _runFetchCandidateSearch(query: string): Promise<void> {
@@ -2874,6 +2998,19 @@ export class PaperForgeFloatingOrb {
         this._fetchSearchError = this._isZh()
           ? "检索服务暂不可用，可直接尝试抓取"
           : "Search unavailable — try direct fetch";
+      } else if (res.ok === false) {
+        const code = String(res.error_code ?? "").toUpperCase();
+        if (code === "FETCH_UNAVAILABLE") {
+          this._fetchSearchError = this._isZh()
+            ? "文献抓取组件未安装，请前往「设置 → 抓取」安装"
+            : "Fetch component not installed — install in Settings → Fetch";
+        } else {
+          this._fetchSearchError =
+            res.error_message ||
+            (this._isZh()
+              ? `检索失败 (${code || "ERROR"})，可直接尝试抓取`
+              : `Search failed (${code || "ERROR"}) — try direct fetch`);
+        }
       } else {
         this._fetchCandidates = res.hits.slice(0, 5);
       }
@@ -2900,12 +3037,21 @@ export class PaperForgeFloatingOrb {
       ".pf-orb-fetch-cand-item"
     );
     if (!items) return;
+    let activeId = "";
     items.forEach((btn, idx) => {
       const sel = idx === this._fetchCandIdx;
       btn.classList.toggle("is-selected", sel);
       btn.setAttribute("aria-selected", String(sel));
-      if (sel) btn.scrollIntoView?.({ block: "nearest" });
+      if (sel) {
+        activeId = btn.id;
+        btn.scrollIntoView?.({ block: "nearest" });
+      }
     });
+    if (activeId) {
+      this._fetchInputEl?.setAttribute("aria-activedescendant", activeId);
+    } else {
+      this._fetchInputEl?.removeAttribute("aria-activedescendant");
+    }
   }
 
   private _selectFetchCandidate(hit: OrbFetchCandidateHit): void {
@@ -2942,11 +3088,15 @@ export class PaperForgeFloatingOrb {
     if (!visible) {
       el.hidden = true;
       this._fetchCandIdx = -1;
+      this._fetchInputEl?.setAttribute("aria-expanded", "false");
+      this._fetchInputEl?.removeAttribute("aria-activedescendant");
       return;
     }
     el.hidden = false;
+    this._fetchInputEl?.setAttribute("aria-expanded", "true");
 
     if (this._fetchSearchLoading) {
+      this._fetchInputEl?.removeAttribute("aria-activedescendant");
       this._el(
         el,
         "div",
@@ -2957,6 +3107,7 @@ export class PaperForgeFloatingOrb {
     }
 
     if (this._fetchSearchError || this._fetchCandidates.length === 0) {
+      this._fetchInputEl?.removeAttribute("aria-activedescendant");
       const box = this._el(el, "div", "pf-orb-fetch-cand-empty");
       this._el(
         box,
@@ -2965,6 +3116,24 @@ export class PaperForgeFloatingOrb {
         this._fetchSearchError ||
           (zh ? "未找到候选文献" : "No matching papers found")
       );
+      if (
+        this._fetchSearchError &&
+        /未安装|not installed/i.test(this._fetchSearchError) &&
+        this._opts.onOpenSettings
+      ) {
+        const setBtn = this._el(
+          box,
+          "button",
+          "pf-orb-inline-link",
+          zh ? "前往设置安装" : "Install in Settings",
+          "floating-orb-fetch-search-settings"
+        );
+        setBtn.type = "button";
+        setBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          this._opts.onOpenSettings?.("fetch");
+        });
+      }
       const rawBtn = this._el(
         box,
         "button",
@@ -3032,6 +3201,7 @@ export class PaperForgeFloatingOrb {
         "floating-orb-fetch-candidate"
       );
       btn.type = "button";
+      btn.id = `${this._layerPrefix}-fetch-cand-${idx}`;
       btn.setAttribute("role", "option");
       btn.setAttribute("aria-selected", String(isSelected));
 
@@ -3083,6 +3253,7 @@ export class PaperForgeFloatingOrb {
         this._selectFetchCandidate(hit);
       });
     });
+    this._syncFetchCandSelection();
   }
 
   private _renderFetchBatchBar(): void {
@@ -3113,18 +3284,18 @@ export class PaperForgeFloatingOrb {
       cancelBtn.addEventListener("click", (ev) => {
         ev.stopPropagation();
         this._fetchCancelled = true;
-        let cancelledQueued = 0;
-        for (const it of this._fetchQueue) {
-          if (it.stage === "searching") {
+        const cancelledSet = new Set<OrbFetchQueueItem>();
+        for (const it of [...this._fetchQueue, ...this._activeFetchBatchItems]) {
+          if (it.stage === "searching" && !cancelledSet.has(it)) {
+            cancelledSet.add(it);
             it.stage = "failed";
             it.statusText = zh ? "已取消" : "Cancelled";
-            cancelledQueued += 1;
           }
         }
-        if (cancelledQueued > 0) {
+        if (cancelledSet.size > 0) {
           this._fetchRunningCount = Math.max(
             0,
-            this._fetchRunningCount - cancelledQueued
+            this._fetchRunningCount - cancelledSet.size
           );
         }
         this._renderFetchQueueRows();
@@ -3300,8 +3471,12 @@ export class PaperForgeFloatingOrb {
       const res = await client
         .nativeFetchUnlock({ channel: "browser", wait: false })
         .catch(() => null);
-      if (res?.launched) return;
+      if (res?.launched) {
+        this._startWebvpnLoginWatch();
+        return;
+      }
     }
+    this._startWebvpnLoginWatch();
     this._opts.onOpenChrome?.();
   }
 
@@ -3354,6 +3529,7 @@ export class PaperForgeFloatingOrb {
     if (res?.unlocked || res?.completed) {
       this._fetchMetaLoadedAt = 0;
       void this._loadFetchMetadata(true);
+      this._dispatchFetchStatusChanged();
       await this._retrySingleFetchItem(item);
       return;
     }
@@ -3375,6 +3551,56 @@ export class PaperForgeFloatingOrb {
     this.update();
   }
 
+  private _applyFetchBatchBackfill(
+    items: OrbFetchQueueItem[],
+    batchRes: OrbFetchBatchCompleteReturn | void
+  ): void {
+    if (!batchRes || typeof batchRes !== "object") return;
+    const zh = this._isZh();
+    const byQuery = batchRes.resolvedKeyByQuery ?? {};
+    const keys = Array.isArray(batchRes.resolvedKeys)
+      ? batchRes.resolvedKeys.filter((k) => typeof k === "string" && k.trim())
+      : [];
+    const assignedFolder =
+      typeof batchRes.assignedFolderId === "string" &&
+      batchRes.assignedFolderId.trim()
+        ? batchRes.assignedFolderId.trim()
+        : null;
+    let mutated = false;
+    for (const item of items) {
+      if (item.stage !== "done") continue;
+      const mapped =
+        byQuery[item.query] ||
+        (items.length === 1 && keys.length === 1 ? keys[0] : "");
+      if (mapped && !item.resolvedKey) {
+        item.resolvedKey = mapped;
+        mutated = true;
+      }
+      if (assignedFolder) {
+        const isOffline = Boolean(
+          item.localPdfPath &&
+            item.statusText &&
+            /离线|offline/i.test(item.statusText)
+        );
+        const nextText = isOffline
+          ? zh
+            ? "已本地归档并归入项目 · Zotero 离线"
+            : "Archived locally & assigned · Zotero offline"
+          : zh
+            ? "已入库并归入项目"
+            : "Saved & assigned to project";
+        if (item.statusText !== nextText) {
+          item.statusText = nextText;
+          mutated = true;
+        }
+      }
+    }
+    if (mutated && !this._destroyed) {
+      this._renderFetchQueueRows();
+      this.update();
+    }
+  }
+
   private async _executeSingleFetchItem(
     item: OrbFetchQueueItem,
     inboxCollection: string,
@@ -3389,17 +3615,31 @@ export class PaperForgeFloatingOrb {
 
     let res: NativeFetchRunDto | null = null;
     if (client && typeof client.nativeFetchRun === "function") {
-      res = await client.nativeFetchRun(item.query, {
+      const runOpts: {
+        zoteroCollection: string;
+        autoSync: boolean;
+        orgFolderId?: string;
+        targetZoteroKey?: string;
+        browser: boolean;
+        interactive: boolean;
+      } = {
         zoteroCollection: inboxCollection,
         autoSync: false,
         orgFolderId: targetProjectId || undefined,
         browser: true,
         interactive: this._fetchAutoOpenChrome,
-      });
+      };
+      if (item.targetZoteroKey) {
+        runOpts.targetZoteroKey = item.targetZoteroKey;
+      }
+      res = await client.nativeFetchRun(item.query, runOpts);
     }
     if (this._destroyed) return { key: "", res: null };
 
-    const classified = classifyFetchOutcome(res);
+    const classified = classifyFetchOutcome(
+      res,
+      item.targetZoteroKey ? { targetZoteroKey: item.targetZoteroKey } : undefined
+    );
     item.stage = classified.stage;
     item.source = classified.source;
     item.doi = classified.doi || item.doi;
@@ -3407,6 +3647,8 @@ export class PaperForgeFloatingOrb {
     item.diagnostics = classified.diagnostics;
     item.manualUrl = classified.manualUrl || item.manualUrl;
     item.localPdfPath = classified.localPdfPath;
+    item.needsSettingsCta = classified.needsSettingsCta;
+    item.errorCode = classified.errorCode;
     if (classified.title) item.title = classified.title;
     item.statusText = zh ? classified.statusTextZh : classified.statusTextEn;
 
@@ -3417,7 +3659,9 @@ export class PaperForgeFloatingOrb {
       const fallbackKey = isConn
         ? ""
         : String(res.fetch?.zotero_key ?? res.fetch?.item_key ?? "").trim();
-      const key = String(res.resolved_zotero_key ?? fallbackKey).trim();
+      const key = String(
+        res.resolved_zotero_key ?? fallbackKey ?? item.targetZoteroKey ?? ""
+      ).trim();
       if (key && !/^item-[0-9a-f-]{8,}$/i.test(key)) {
         resolvedKey = key;
         item.resolvedKey = key;
@@ -3436,11 +3680,19 @@ export class PaperForgeFloatingOrb {
     }
     const inboxCollection =
       item.zoteroCollection || this._resolveInboxCollectionName();
-    const rawTargetProject =
-      this._fetchProjectSelectEl?.value ?? this._fetchSelectedOrgFolderId ?? "";
-    const targetProjectId = rawTargetProject.trim() || null;
+    const rawTargetProject = (
+      this._fetchProjectSelectEl?.value ||
+      this._fetchSelectedOrgFolderId ||
+      ""
+    ).trim();
+    const targetProjectId = rawTargetProject || null;
 
-    this._fetchBatchTotal = Math.max(this._fetchBatchTotal, 1);
+    if (this._fetchRunningCount === 0) {
+      this._fetchBatchTotal = 1;
+      this._fetchBatchDone = 0;
+    } else {
+      this._fetchBatchTotal += 1;
+    }
     this._fetchRunningCount += 1;
     this._renderFetchQueueRows();
     this.update();
@@ -3450,6 +3702,7 @@ export class PaperForgeFloatingOrb {
       inboxCollection,
       targetProjectId
     );
+    this._fetchBatchDone += 1;
     this._fetchRunningCount = Math.max(0, this._fetchRunningCount - 1);
     if (this._destroyed) return;
 
@@ -3458,12 +3711,13 @@ export class PaperForgeFloatingOrb {
 
     if (res && item.stage === "done") {
       if (typeof this._opts.onFetchBatchComplete === "function") {
-        await this._opts.onFetchBatchComplete({
+        const batchRes = await this._opts.onFetchBatchComplete({
           resolvedKeys: key ? [key] : [],
           orgFolderId: targetProjectId,
           queries: [item.query],
           needsSync: true,
         });
+        this._applyFetchBatchBackfill([item], batchRes);
       } else if (typeof this._opts.onFetchComplete === "function") {
         this._opts.onFetchComplete(item.query, res);
       }
@@ -3549,6 +3803,31 @@ export class PaperForgeFloatingOrb {
         unlockBtn.addEventListener("click", (ev) => {
           ev.stopPropagation();
           void this._unlockAndRetryFetchItem(item);
+        });
+      }
+
+      if (
+        item.stage === "failed" &&
+        item.needsSettingsCta &&
+        this._opts.onOpenSettings
+      ) {
+        const settingsBtn = this._el(
+          rowActions,
+          "button",
+          "pf-orb-inline-link",
+          item.errorCode === "FETCH_UNAVAILABLE"
+            ? zh
+              ? "前往设置安装"
+              : "Install in Settings"
+            : zh
+              ? "打开设置"
+              : "Open Settings",
+          "floating-orb-fetch-row-settings"
+        );
+        settingsBtn.type = "button";
+        settingsBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          this._opts.onOpenSettings?.("fetch");
         });
       }
 
@@ -3696,13 +3975,21 @@ export class PaperForgeFloatingOrb {
 
   private async _dispatchFetchEntries(
     entries: string[],
-    titleHints?: Record<string, string>
+    titleHints?: Record<string, string>,
+    opts?: { targetZoteroKey?: string }
   ): Promise<void> {
     const zh = this._isZh();
     const inboxCollection = this._resolveInboxCollectionName();
-    const rawTargetProject =
-      this._fetchProjectSelectEl?.value ?? this._fetchSelectedOrgFolderId ?? "";
-    const targetProjectId = rawTargetProject.trim() || null;
+    const rawTargetProject = (
+      this._fetchProjectSelectEl?.value ||
+      this._fetchSelectedOrgFolderId ||
+      ""
+    ).trim();
+    const targetProjectId = rawTargetProject || null;
+    const singleTargetKey =
+      entries.length === 1 && opts?.targetZoteroKey
+        ? opts.targetZoteroKey.trim() || undefined
+        : undefined;
 
     const items: OrbFetchQueueItem[] = entries.map((q, idx) => ({
       id: `fetch-${Date.now()}-${idx}`,
@@ -3712,19 +3999,40 @@ export class PaperForgeFloatingOrb {
       stage: "searching",
       statusText: zh ? "检索中…" : "Searching…",
       zoteroCollection: inboxCollection,
+      ...(singleTargetKey ? { targetZoteroKey: singleTargetKey } : {}),
     }));
 
     this._fetchCancelled = false;
     this._fetchBatchTotal = items.length;
     this._fetchBatchDone = 0;
-    this._fetchQueue = [...items, ...this._fetchQueue].slice(0, 20);
+    this._activeFetchBatchItems = items;
+    const maxQueue = Math.max(20, items.length);
+    const combined = [...items, ...this._fetchQueue];
+    const activeItems = combined.filter(
+      (it) =>
+        it.stage === "searching" ||
+        it.stage === "downloading" ||
+        it.stage === "unlocking"
+    );
+    const settledItems = combined.filter(
+      (it) =>
+        it.stage !== "searching" &&
+        it.stage !== "downloading" &&
+        it.stage !== "unlocking"
+    );
+    const keepSettled = Math.max(0, maxQueue - activeItems.length);
+    this._fetchQueue = [...activeItems, ...settledItems.slice(0, keepSettled)];
     this._fetchRunningCount += items.length;
     this._setFetchDetailsOpen(true);
     this._renderFetchQueueRows();
     this.update();
 
     const resolvedKeys: string[] = [];
-    const succeededItems: Array<{ query: string; res: NativeFetchRunDto }> = [];
+    const succeededItems: Array<{
+      item: OrbFetchQueueItem;
+      query: string;
+      res: NativeFetchRunDto;
+    }> = [];
 
     for (let i = 0; i < items.length; i += 1) {
       const item = items[i];
@@ -3755,20 +4063,28 @@ export class PaperForgeFloatingOrb {
         if (key && !resolvedKeys.includes(key)) {
           resolvedKeys.push(key);
         }
-        succeededItems.push({ query: item.query, res });
+        succeededItems.push({ item, query: item.query, res });
       }
       this._renderFetchQueueRows();
       this.update();
     }
 
+    if (this._activeFetchBatchItems === items) {
+      this._activeFetchBatchItems = [];
+    }
+
     if (!this._destroyed && succeededItems.length > 0) {
       if (typeof this._opts.onFetchBatchComplete === "function") {
-        await this._opts.onFetchBatchComplete({
+        const batchRes = await this._opts.onFetchBatchComplete({
           resolvedKeys,
           orgFolderId: targetProjectId,
           queries: succeededItems.map((s) => s.query),
           needsSync: true,
         });
+        this._applyFetchBatchBackfill(
+          succeededItems.map((s) => s.item),
+          batchRes
+        );
       } else if (typeof this._opts.onFetchComplete === "function") {
         const last = succeededItems[succeededItems.length - 1];
         this._opts.onFetchComplete(last.query, last.res);
@@ -3793,7 +4109,7 @@ export class PaperForgeFloatingOrb {
               .map((it) => `${it.key}=${it.phase ?? ""}:${it.title ?? ""}`)
               .join(";")}]`
           : "";
-        return `${t.kind}:${t.jobId ?? t.key ?? ""}:${t.phase ?? ""}:${t.current ?? ""}:${t.total ?? ""}:${t.label ?? ""}${batchSig}`;
+        return `${t.kind}:${t.jobId ?? t.key ?? ""}:${t.phase ?? ""}:${t.current ?? ""}:${t.total ?? ""}:${t.progressPct ?? ""}:${t.label ?? ""}${batchSig}`;
       })
       .join(",");
     const feed = Array.isArray(extra.feed) ? extra.feed : [];

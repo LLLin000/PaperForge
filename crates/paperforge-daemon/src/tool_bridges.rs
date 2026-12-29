@@ -6,7 +6,7 @@
 
 use crate::auth_ops;
 use crate::config_ops::{load_canonical_config, pf_err, pf_ok, resolve_field_payload, FIELD_SPECS};
-use crate::platform::{atomic_write_bytes, configure_worker_command};
+use crate::platform::{attach_child_to_job, atomic_write_bytes, configure_worker_command, kill_pid_tree};
 use crate::query_ops::resolve_engine_dir;
 use crate::supervisor::{NativeControlDaemon, TranslateJobParams};
 use serde_json::{json, Value};
@@ -14,10 +14,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Mutex;
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn is_existing_executable(path: &Path) -> bool {
     if !path.is_file() {
@@ -2008,24 +2010,249 @@ fn get_env_map_or_proc(cfg_map: &BTreeMap<String, String>, names: &[&str]) -> Op
     None
 }
 
+enum BoundedCommandResult {
+    Exited {
+        status: ExitStatus,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+    },
+    TimedOut,
+}
+
+fn resolve_timeout_with_env_ms(env_name: &str, default_dur: Duration) -> Duration {
+    if let Ok(raw) = env::var(env_name) {
+        if let Ok(ms) = raw.trim().parse::<u64>() {
+            if ms >= 50 {
+                return Duration::from_millis(ms);
+            }
+        }
+    }
+    default_dur
+}
+
+fn resolve_widget_lang(params: &Value) -> String {
+    for key in ["lang", "widget_lang", "locale"] {
+        if let Some(raw) = params.get(key).and_then(Value::as_str) {
+            let clean = raw.trim().to_ascii_lowercase();
+            if !clean.is_empty() {
+                if clean.starts_with("en") {
+                    return "en".to_string();
+                }
+                if clean.starts_with("zh") {
+                    return "zh".to_string();
+                }
+                return clean;
+            }
+        }
+    }
+    if let Ok(raw) = env::var("PAPERFORGE_WIDGET_LANG") {
+        let clean = raw.trim().to_ascii_lowercase();
+        if !clean.is_empty() {
+            return clean;
+        }
+    }
+    for env_key in ["LC_ALL", "LANG"] {
+        if let Ok(raw) = env::var(env_key) {
+            let clean = raw.trim().to_ascii_lowercase();
+            if clean.starts_with("zh") {
+                return "zh".to_string();
+            }
+            if clean.starts_with("en") {
+                return "en".to_string();
+            }
+        }
+    }
+    "zh".to_string()
+}
+
+/// Spawn `cmd` with piped stdout/stderr drained concurrently and wait up to `timeout`.
+/// If the deadline expires, terminates the entire child process tree and reaps the child
+/// so no zombie or orphaned process remains.
+fn run_command_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+) -> std::io::Result<BoundedCommandResult> {
+    let mut child = cmd.spawn()?;
+    attach_child_to_job(&child);
+    let pid = child.id();
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut p) = stdout_pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut p) = stderr_pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            let stdout = stdout_handle.join().unwrap_or_default();
+            let stderr = stderr_handle.join().unwrap_or_default();
+            return Ok(BoundedCommandResult::Exited {
+                status,
+                stdout,
+                stderr,
+            });
+        }
+        if Instant::now() >= deadline {
+            kill_pid_tree(pid);
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stdout_handle.join();
+            let _ = stderr_handle.join();
+            return Ok(BoundedCommandResult::TimedOut);
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn json_session_entry_active(entry: &Value, now_secs: u64) -> bool {
+    let Some(obj) = entry.as_object() else {
+        return false;
+    };
+    if obj.is_empty() {
+        return false;
+    }
+    if obj.get("expired").and_then(Value::as_bool) == Some(true)
+        || obj.get("webvpn_expired").and_then(Value::as_bool) == Some(true)
+        || obj.get("valid").and_then(Value::as_bool) == Some(false)
+        || obj.get("session_valid").and_then(Value::as_bool) == Some(false)
+        || obj.get("webvpn_valid").and_then(Value::as_bool) == Some(false)
+    {
+        return false;
+    }
+    for ts_key in ["expires_at", "expiry", "expires_at_unix", "expired_at"] {
+        if let Some(ts) = obj.get(ts_key).and_then(Value::as_u64) {
+            if ts > 0 && ts <= now_secs {
+                return false;
+            }
+        }
+    }
+    if let Some(cookies) = obj.get("cookies").and_then(Value::as_array) {
+        if cookies.is_empty() {
+            return false;
+        }
+    }
+    true
+}
+
+fn evaluate_session_metadata_json(val: &Value, now_secs: u64) -> bool {
+    match val {
+        Value::Array(arr) => arr.iter().any(|e| json_session_entry_active(e, now_secs)),
+        Value::Object(map) => {
+            if map.is_empty() {
+                return false;
+            }
+            if map.get("expired").and_then(Value::as_bool) == Some(true)
+                || map.get("webvpn_expired").and_then(Value::as_bool) == Some(true)
+                || map.get("valid").and_then(Value::as_bool) == Some(false)
+                || map.get("session_valid").and_then(Value::as_bool) == Some(false)
+                || map.get("chrome_session_ready").and_then(Value::as_bool) == Some(false)
+            {
+                return false;
+            }
+            if let Some(sessions) = map.get("sessions") {
+                return match sessions {
+                    Value::Array(arr) => arr.iter().any(|e| json_session_entry_active(e, now_secs)),
+                    Value::Object(m) => {
+                        !m.is_empty() && m.values().any(|e| json_session_entry_active(e, now_secs))
+                    }
+                    _ => false,
+                };
+            }
+            if let Some(cookies) = map.get("cookies").and_then(Value::as_array) {
+                return !cookies.is_empty();
+            }
+            if map.get("valid").and_then(Value::as_bool) == Some(true)
+                || map.get("session_valid").and_then(Value::as_bool) == Some(true)
+                || map.get("webvpn_valid").and_then(Value::as_bool) == Some(true)
+                || map.get("chrome_session_ready").and_then(Value::as_bool) == Some(true)
+            {
+                return true;
+            }
+            // Map of domain/publisher -> session object
+            if map.values().all(Value::is_object) {
+                return map
+                    .values()
+                    .any(|e| json_session_entry_active(e, now_secs));
+            }
+            json_session_entry_active(val, now_secs)
+        }
+        _ => false,
+    }
+}
+
+fn has_initialized_chrome_profile(profile_dir: &Path) -> bool {
+    if !profile_dir.is_dir() {
+        return false;
+    }
+    let markers = [
+        profile_dir.join("Default").join("Cookies"),
+        profile_dir.join("Default").join("Network").join("Cookies"),
+        profile_dir.join("Cookies"),
+        profile_dir.join("Default").join("Preferences"),
+        profile_dir.join("Local State"),
+    ];
+    markers
+        .iter()
+        .any(|p| fs::metadata(p).map(|m| m.is_file() && m.len() > 0).unwrap_or(false))
+}
+
+fn detect_chrome_session_ready_in_dir(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let mut saw_json_metadata = false;
+    let mut json_metadata_ready = false;
+    for name in ["session_vault.json", "session-vault.json", "sessions.json"] {
+        let p = dir.join(name);
+        if p.is_file() {
+            saw_json_metadata = true;
+            if let Ok(raw) = fs::read_to_string(&p) {
+                if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
+                    if evaluate_session_metadata_json(&parsed, now_secs) {
+                        json_metadata_ready = true;
+                    }
+                }
+            }
+        }
+    }
+    if saw_json_metadata {
+        return json_metadata_ready;
+    }
+
+    let dpapi = dir.join("session_vault.dpapi");
+    if fs::metadata(&dpapi)
+        .map(|m| m.is_file() && m.len() > 0)
+        .unwrap_or(false)
+    {
+        return true;
+    }
+
+    has_initialized_chrome_profile(&dir.join("browser_profile"))
+        || has_initialized_chrome_profile(&dir.join("browser-profile"))
+}
+
 fn detect_chrome_session_ready() -> bool {
     let Some(dir) = resolve_fetch_data_dir() else {
         return false;
     };
-    if !dir.is_dir() {
-        return false;
-    }
-    for name in [
-        "session_vault.dpapi",
-        "session_vault.json",
-        "session-vault.json",
-        "sessions.json",
-    ] {
-        if dir.join(name).is_file() {
-            return true;
-        }
-    }
-    dir.join("browser_profile").is_dir() || dir.join("browser-profile").is_dir()
+    detect_chrome_session_ready_in_dir(&dir)
 }
 
 /// Process-lifetime cache of raw `paperforge-fetch schools --json` presets.
@@ -2070,26 +2297,46 @@ fn load_raw_school_presets(refresh: bool) -> Result<(Vec<Value>, bool), Value> {
         .stderr(Stdio::piped());
     configure_worker_command(&mut cmd);
 
-    let output = cmd.output().map_err(|e| {
-        pf_err(
-            "native.fetch.schools",
-            "FETCH_SPAWN_FAILED",
-            &format!("failed to invoke paperforge-fetch schools: {e}"),
-            json!({ "program": bin.to_string_lossy().into_owned() }),
-            &[],
-        )
-    })?;
-    if !output.status.success() {
-        let rc = output.status.code().unwrap_or(1);
+    let timeout = resolve_timeout_with_env_ms(
+        "PAPERFORGE_FETCH_SCHOOLS_TIMEOUT_MS",
+        Duration::from_secs(20),
+    );
+    let (status, stdout, stderr) = match run_command_with_timeout(&mut cmd, timeout) {
+        Ok(BoundedCommandResult::Exited {
+            status,
+            stdout,
+            stderr,
+        }) => (status, stdout, stderr),
+        Ok(BoundedCommandResult::TimedOut) => {
+            return Err(pf_err(
+                "native.fetch.schools",
+                "TIMEOUT",
+                &format!("paperforge-fetch schools timed out after {}s", timeout.as_secs().max(1)),
+                json!({ "timeout_ms": timeout.as_millis() as u64 }),
+                &[],
+            ));
+        }
+        Err(e) => {
+            return Err(pf_err(
+                "native.fetch.schools",
+                "FETCH_SPAWN_FAILED",
+                &format!("failed to invoke paperforge-fetch schools: {e}"),
+                json!({ "program": bin.to_string_lossy().into_owned() }),
+                &[],
+            ));
+        }
+    };
+    if !status.success() {
+        let rc = status.code().unwrap_or(1);
         return Err(pf_err(
             "native.fetch.schools",
             "FETCH_SCHOOLS_FAILED",
-            &summarize_stderr(&output.stderr, rc),
+            &summarize_stderr(&stderr, rc),
             json!({ "exit_code": rc }),
             &[],
         ));
     }
-    let parsed = parse_json_stdout(&output.stdout).unwrap_or_else(|| json!([]));
+    let parsed = parse_json_stdout(&stdout).unwrap_or_else(|| json!([]));
     let list = parsed
         .as_array()
         .cloned()
@@ -2704,7 +2951,7 @@ impl FetchBridge {
         }
         if interactive {
             cmd.arg("--interactive");
-            cmd.env("PAPERFORGE_WIDGET_LANG", "zh");
+            cmd.env("PAPERFORGE_WIDGET_LANG", resolve_widget_lang(params));
         }
         cmd.arg("--jsonl")
             .arg("--")
@@ -2717,25 +2964,55 @@ impl FetchBridge {
         }
         configure_worker_command(&mut cmd);
 
-        let output = match cmd.output() {
-            Ok(out) => out,
-            Err(e) => {
-                return pf_err(
-                    "native.fetch.run",
-                    "FETCH_SPAWN_FAILED",
-                    &format!("failed to invoke paperforge-fetch: {e}"),
-                    json!({ "program": bin.to_string_lossy().into_owned() }),
-                    &[],
-                );
-            }
-        };
+        let default_run_timeout = Duration::from_secs(
+            params
+                .get("timeout_secs")
+                .and_then(Value::as_u64)
+                .map(|s| s.clamp(15, 600))
+                .unwrap_or(180),
+        );
+        let run_timeout =
+            resolve_timeout_with_env_ms("PAPERFORGE_FETCH_RUN_TIMEOUT_MS", default_run_timeout);
+        let (proc_status, proc_stdout, proc_stderr) =
+            match run_command_with_timeout(&mut cmd, run_timeout) {
+                Ok(BoundedCommandResult::Exited {
+                    status,
+                    stdout,
+                    stderr,
+                }) => (status, stdout, stderr),
+                Ok(BoundedCommandResult::TimedOut) => {
+                    return pf_err(
+                        "native.fetch.run",
+                        "TIMEOUT",
+                        &format!(
+                            "paperforge-fetch timed out after {}s",
+                            run_timeout.as_secs().max(1)
+                        ),
+                        json!({
+                            "query": query,
+                            "timeout_ms": run_timeout.as_millis() as u64,
+                        }),
+                        &[],
+                    );
+                }
+                Err(e) => {
+                    return pf_err(
+                        "native.fetch.run",
+                        "FETCH_SPAWN_FAILED",
+                        &format!("failed to invoke paperforge-fetch: {e}"),
+                        json!({ "program": bin.to_string_lossy().into_owned() }),
+                        &[],
+                    );
+                }
+            };
 
         let parsed_stdout =
-            parse_last_jsonl_object(&output.stdout).or_else(|| parse_json_stdout(&output.stdout));
-        let proc_ok = output.status.success();
+            parse_last_jsonl_object(&proc_stdout).or_else(|| parse_json_stdout(&proc_stdout));
+        let proc_ok = proc_status.success();
+        let proc_exit_code = proc_status.code().unwrap_or(if proc_ok { 0 } else { 1 });
         if !proc_ok && parsed_stdout.is_none() {
-            let rc = output.status.code().unwrap_or(1);
-            let reason = summarize_stderr(&output.stderr, rc);
+            let rc = proc_status.code().unwrap_or(1);
+            let reason = summarize_stderr(&proc_stderr, rc);
             return pf_err(
                 "native.fetch.run",
                 "FETCH_FAILED",
@@ -2918,7 +3195,7 @@ impl FetchBridge {
                 "local_pdf_archived": local_pdf_archived,
                 "local_pdf_path": local_pdf_path,
                 "assigned_folder_id": assigned_folder_id,
-                "exit_code": output.status.code().unwrap_or(if proc_ok { 0 } else { 1 }),
+                "exit_code": proc_exit_code,
                 "fetch": fetch_val,
                 "sync": sync_val,
             }),
@@ -3002,6 +3279,10 @@ impl FetchBridge {
         if let Some(ref exe) = bin {
             // Isolate CWD so read-only `doctor`/`sessions` never pollute daemon CWD with `./out/`.
             let _iso_cwd = IsolatedTempCwd::new("diag");
+            let diag_timeout = resolve_timeout_with_env_ms(
+                "PAPERFORGE_FETCH_DIAG_TIMEOUT_MS",
+                Duration::from_secs(15),
+            );
 
             let mut dcmd = Command::new(exe);
             if let Some(ref iso) = _iso_cwd {
@@ -3012,8 +3293,10 @@ impl FetchBridge {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
             configure_worker_command(&mut dcmd);
-            if let Ok(out) = dcmd.output() {
-                doctor_val = parse_json_stdout(&out.stdout);
+            if let Ok(BoundedCommandResult::Exited { stdout, .. }) =
+                run_command_with_timeout(&mut dcmd, diag_timeout)
+            {
+                doctor_val = parse_json_stdout(&stdout);
             }
 
             let mut scmd = Command::new(exe);
@@ -3025,8 +3308,10 @@ impl FetchBridge {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
             configure_worker_command(&mut scmd);
-            if let Ok(out) = scmd.output() {
-                sessions_val = parse_json_stdout(&out.stdout);
+            if let Ok(BoundedCommandResult::Exited { stdout, .. }) =
+                run_command_with_timeout(&mut scmd, diag_timeout)
+            {
+                sessions_val = parse_json_stdout(&stdout);
             }
         }
 
@@ -3667,8 +3952,7 @@ impl FetchBridge {
             .get("sources")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("openalex,crossref,europepmc");
+            .filter(|s| !s.is_empty());
 
         let Some(bin) = resolve_fetch_binary() else {
             return pf_err(
@@ -3685,10 +3969,11 @@ impl FetchBridge {
         cmd.arg("search")
             .arg(query)
             .arg("--limit")
-            .arg(limit.to_string())
-            .arg("--sources")
-            .arg(sources)
-            .arg("--json");
+            .arg(limit.to_string());
+        if let Some(src) = sources {
+            cmd.arg("--sources").arg(src);
+        }
+        cmd.arg("--json");
         if oa_only {
             cmd.arg("--oa");
         }
@@ -3709,24 +3994,55 @@ impl FetchBridge {
         }
         configure_worker_command(&mut cmd);
 
-        let output = match cmd.output() {
-            Ok(out) => out,
-            Err(e) => {
-                return pf_err(
-                    "native.fetch.search",
-                    "FETCH_SEARCH_SPAWN_FAILED",
-                    &format!("failed to invoke paperforge-fetch search: {e}"),
-                    json!({ "query": query }),
-                    &[],
-                );
-            }
-        };
+        let default_search_timeout = Duration::from_secs(
+            params
+                .get("timeout_secs")
+                .and_then(Value::as_u64)
+                .map(|s| s.clamp(5, 120))
+                .unwrap_or(30),
+        );
+        let search_timeout = resolve_timeout_with_env_ms(
+            "PAPERFORGE_FETCH_SEARCH_TIMEOUT_MS",
+            default_search_timeout,
+        );
+        let (proc_status, proc_stdout, proc_stderr) =
+            match run_command_with_timeout(&mut cmd, search_timeout) {
+                Ok(BoundedCommandResult::Exited {
+                    status,
+                    stdout,
+                    stderr,
+                }) => (status, stdout, stderr),
+                Ok(BoundedCommandResult::TimedOut) => {
+                    return pf_err(
+                        "native.fetch.search",
+                        "TIMEOUT",
+                        &format!(
+                            "paperforge-fetch search timed out after {}s",
+                            search_timeout.as_secs().max(1)
+                        ),
+                        json!({
+                            "query": query,
+                            "timeout_ms": search_timeout.as_millis() as u64,
+                        }),
+                        &[],
+                    );
+                }
+                Err(e) => {
+                    return pf_err(
+                        "native.fetch.search",
+                        "FETCH_SEARCH_SPAWN_FAILED",
+                        &format!("failed to invoke paperforge-fetch search: {e}"),
+                        json!({ "query": query }),
+                        &[],
+                    );
+                }
+            };
 
         let parsed =
-            parse_json_stdout(&output.stdout).or_else(|| parse_last_jsonl_object(&output.stdout));
-        if !output.status.success() && parsed.is_none() {
-            let rc = output.status.code().unwrap_or(1);
-            let reason = summarize_stderr(&output.stderr, rc);
+            parse_json_stdout(&proc_stdout).or_else(|| parse_last_jsonl_object(&proc_stdout));
+        if !proc_status.success() && parsed.is_none() {
+            let rc = proc_status.code().unwrap_or(1);
+            let reason = summarize_stderr(&proc_stderr, rc);
             return pf_err(
                 "native.fetch.search",
                 "FETCH_SEARCH_FAILED",
@@ -3858,21 +4174,30 @@ impl FetchBridge {
                 cmd.current_dir(iso.path());
             }
             cmd.args(&args)
-                .env("PAPERFORGE_WIDGET_LANG", "zh")
+                .env("PAPERFORGE_WIDGET_LANG", resolve_widget_lang(params))
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
             configure_worker_command(&mut cmd);
-            return match cmd.output() {
-                Ok(out) => {
-                    let parsed = parse_last_jsonl_object(&out.stdout)
-                        .or_else(|| parse_json_stdout(&out.stdout));
-                    let ok = out.status.success();
-                    let rc = out.status.code().unwrap_or(1);
+            let default_unlock_timeout = Duration::from_secs(timeout_secs.unwrap_or(180) + 15);
+            let unlock_timeout = resolve_timeout_with_env_ms(
+                "PAPERFORGE_FETCH_UNLOCK_TIMEOUT_MS",
+                default_unlock_timeout,
+            );
+            return match run_command_with_timeout(&mut cmd, unlock_timeout) {
+                Ok(BoundedCommandResult::Exited {
+                    status,
+                    stdout,
+                    stderr,
+                }) => {
+                    let parsed =
+                        parse_last_jsonl_object(&stdout).or_else(|| parse_json_stdout(&stdout));
+                    let ok = status.success();
+                    let rc = status.code().unwrap_or(1);
                     let err_text = if ok {
                         String::new()
                     } else {
-                        summarize_stderr(&out.stderr, rc)
+                        summarize_stderr(&stderr, rc)
                     };
                     pf_ok(
                         "native.fetch.unlock",
@@ -3886,6 +4211,21 @@ impl FetchBridge {
                         }),
                     )
                 }
+                Ok(BoundedCommandResult::TimedOut) => pf_err(
+                    "native.fetch.unlock",
+                    "TIMEOUT",
+                    &format!(
+                        "unlock browser wait timed out after {}s",
+                        unlock_timeout.as_secs().max(1)
+                    ),
+                    json!({
+                        "launched": true,
+                        "completed": true,
+                        "unlocked": false,
+                        "timeout_ms": unlock_timeout.as_millis() as u64,
+                    }),
+                    &[],
+                ),
                 Err(e) => pf_err(
                     "native.fetch.unlock",
                     "FETCH_UNLOCK_SPAWN_FAILED",
@@ -6870,8 +7210,18 @@ mod tests {
         assert_eq!(ok_unlock["data"]["launched"], true);
 
         let logged = fs::read_to_string(&log_file).unwrap_or_default();
-        assert!(logged.contains("search Disrupting Biofilm Tolerance --limit 5 --sources openalex,crossref,europepmc --json --oa"), "logged={logged}");
+        assert!(logged.contains("search Disrupting Biofilm Tolerance --limit 5 --json --oa"), "logged={logged}");
+        assert!(!logged.contains("--sources openalex,crossref,europepmc"), "default search must not truncate to 3 sources: logged={logged}");
         assert!(logged.contains("unlock --url https://onlinelibrary.wiley.com/doi/10.1002/adma.202501234 --doi 10.1002/adma.202501234"), "logged={logged}");
+
+        // Explicit --sources override is still forwarded verbatim
+        let res_explicit = FetchBridge::handle_search(
+            None,
+            &json!({ "query": "Custom Sources", "limit": 3, "sources": "openalex,pubmed" }),
+        );
+        assert_eq!(res_explicit["ok"], true, "res_explicit={res_explicit}");
+        let logged2 = fs::read_to_string(&log_file).unwrap_or_default();
+        assert!(logged2.contains("search Custom Sources --limit 3 --sources openalex,pubmed --json"), "logged2={logged2}");
 
         if let Some(v) = old_fetch {
             env::set_var("PAPERFORGE_FETCH_BIN", v);
@@ -6880,4 +7230,131 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn fetch_bridge_enforces_bounded_timeout_and_passes_widget_lang() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _g = crate::platform::env_test_lock();
+        let old_fetch = env::var_os("PAPERFORGE_FETCH_BIN");
+        let old_search_to = env::var_os("PAPERFORGE_FETCH_SEARCH_TIMEOUT_MS");
+        let old_unlock_to = env::var_os("PAPERFORGE_FETCH_UNLOCK_TIMEOUT_MS");
+        let old_lang = env::var_os("PAPERFORGE_WIDGET_LANG");
+
+        let root = env::temp_dir().join(format!("pf_fetch_timeout_lang_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let fake_bin = root.join("paperforge-fetch");
+        let lang_log = root.join("lang.log");
+        fs::write(
+            &fake_bin,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"search\" ]; then\n  sleep 10\n  exit 0\nfi\nif [ \"$1\" = \"unlock\" ]; then\n  printf '%s' \"$PAPERFORGE_WIDGET_LANG\" > \"{}\"\n  echo '{{\"unlocked\":true}}'\n  exit 0\nfi\nexit 0\n",
+                lang_log.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&fake_bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_bin, perms).unwrap();
+        env::set_var("PAPERFORGE_FETCH_BIN", &fake_bin);
+        env::set_var("PAPERFORGE_FETCH_SEARCH_TIMEOUT_MS", "150");
+
+        // 1. Hanging search process is bounded and reaped cleanly with TIMEOUT
+        let started = Instant::now();
+        let res = FetchBridge::handle_search(None, &json!({ "query": "hanging query" }));
+        let elapsed = started.elapsed();
+        assert_eq!(res["ok"], false, "{res}");
+        assert_eq!(res["error"]["code"], "TIMEOUT", "{res}");
+        assert!(elapsed < Duration::from_secs(3), "timeout took too long: {elapsed:?}");
+
+        // 2. unlock(wait=true) honors explicit lang param (not hardcoded zh)
+        env::set_var("PAPERFORGE_FETCH_UNLOCK_TIMEOUT_MS", "5000");
+        let unlock_res = FetchBridge::handle_unlock(&json!({
+            "url": "https://example.org/paper",
+            "wait": true,
+            "lang": "en-US"
+        }));
+        assert_eq!(unlock_res["ok"], true, "{unlock_res}");
+        assert_eq!(unlock_res["data"]["unlocked"], true);
+        assert_eq!(fs::read_to_string(&lang_log).unwrap_or_default(), "en");
+
+        // 3. Fallback to PAPERFORGE_WIDGET_LANG env var when param omitted
+        env::set_var("PAPERFORGE_WIDGET_LANG", "ja");
+        let unlock_env = FetchBridge::handle_unlock(&json!({
+            "url": "https://example.org/paper",
+            "wait": true
+        }));
+        assert_eq!(unlock_env["ok"], true, "{unlock_env}");
+        assert_eq!(fs::read_to_string(&lang_log).unwrap_or_default(), "ja");
+
+        for (k, old) in [
+            ("PAPERFORGE_FETCH_BIN", old_fetch),
+            ("PAPERFORGE_FETCH_SEARCH_TIMEOUT_MS", old_search_to),
+            ("PAPERFORGE_FETCH_UNLOCK_TIMEOUT_MS", old_unlock_to),
+            ("PAPERFORGE_WIDGET_LANG", old_lang),
+        ] {
+            if let Some(v) = old {
+                env::set_var(k, v);
+            } else {
+                env::remove_var(k);
+            }
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn detect_chrome_session_ready_rejects_empty_profile_and_expired_metadata() {
+        let root = env::temp_dir().join(format!("pf_fetch_chrome_ready_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        // 1. Bare empty browser_profile directory must NOT report ready
+        fs::create_dir_all(root.join("browser_profile")).unwrap();
+        assert!(
+            !detect_chrome_session_ready_in_dir(&root),
+            "empty browser_profile dir alone must not claim chrome_session_ready=true"
+        );
+
+        // 2. Initialized Chrome profile with non-empty Cookies reports ready
+        fs::create_dir_all(root.join("browser_profile").join("Default")).unwrap();
+        fs::write(
+            root.join("browser_profile").join("Default").join("Cookies"),
+            b"SQLite format 3\0",
+        )
+        .unwrap();
+        assert!(detect_chrome_session_ready_in_dir(&root));
+
+        // 3. Explicit expired session metadata overrides profile directory and reports false
+        fs::write(
+            root.join("sessions.json"),
+            r#"{"webvpn_expired":true,"sessions":[]}"#,
+        )
+        .unwrap();
+        assert!(
+            !detect_chrome_session_ready_in_dir(&root),
+            "expired sessions.json must report chrome_session_ready=false"
+        );
+
+        // 4. Past-expiry entry also reports false
+        fs::write(
+            root.join("sessions.json"),
+            r#"{"sessions":[{"domain":"wiley.com","expires_at":1000}]}"#,
+        )
+        .unwrap();
+        assert!(!detect_chrome_session_ready_in_dir(&root));
+
+        // 5. Active non-expired session reports true
+        fs::write(
+            root.join("sessions.json"),
+            r#"{"sessions":[{"domain":"wiley.com","expires_at":4102444800,"cookies":[{"name":"sid"}]}]}"#,
+        )
+        .unwrap();
+        assert!(detect_chrome_session_ready_in_dir(&root));
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }
+

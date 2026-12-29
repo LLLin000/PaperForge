@@ -6,6 +6,8 @@
  * shortcut drift between UI hints and actual behavior.
  */
 
+import { getActiveLang } from "../i18n";
+
 export type PdfKeyScope = "global" | "search" | "selection" | "document";
 
 export type PdfKeyActionId =
@@ -287,11 +289,22 @@ export function formatPdfKeyHint(id: PdfKeyActionId): string {
 
 export function formatPdfShortcutLabel(
   id: PdfKeyActionId,
-  baseLabel?: string
+  baseLabel?: string,
+  lang?: "zh" | "en"
 ): string {
   const entry = ENTRY_BY_ID.get(id);
   if (!entry) return baseLabel || "";
-  const label = baseLabel || entry.labelEn;
+  let isZh = false;
+  if (lang) {
+    isZh = lang === "zh";
+  } else {
+    try {
+      isZh = getActiveLang() === "zh";
+    } catch {
+      isZh = false;
+    }
+  }
+  const label = baseLabel || (isZh ? entry.labelZh : entry.labelEn);
   return entry.hint ? `${label} (${entry.hint})` : label;
 }
 

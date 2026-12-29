@@ -1308,7 +1308,35 @@ pub fn try_handle_sync_cli_with_progress(
     python_available: bool,
     on_progress: &mut dyn FnMut(usize, usize, &str, &str),
 ) -> Option<(i32, String, String)> {
+    try_handle_sync_cli_with_progress_and_cancel(vault, argv, python_available, on_progress, None)
+}
+
+/// Progress-reporting, cancellable native SQLite sync used by background `NativeJobRoute::Sync`.
+pub fn try_handle_sync_cli_with_progress_and_cancel(
+    vault: &Path,
+    argv: &[String],
+    python_available: bool,
+    on_progress: &mut dyn FnMut(usize, usize, &str, &str),
+    cancel_flag: Option<&std::sync::atomic::AtomicBool>,
+) -> Option<(i32, String, String)> {
     let flags = parse_sync_argv(argv)?;
+
+    let is_cancelled =
+        || cancel_flag.is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed));
+    let cancelled_resp = || {
+        let err = pf_err(
+            "sync",
+            "CANCELLED",
+            "Sync cancelled",
+            json!({ "cancelled": true }),
+            &[],
+        );
+        Some((130, format!("{err}\n"), String::new()))
+    };
+
+    if is_cancelled() {
+        return cancelled_resp();
+    }
 
     if flags.dry_run {
         if flags.json_out {
@@ -1354,6 +1382,10 @@ pub fn try_handle_sync_cli_with_progress(
         return None;
     }
 
+    if is_cancelled() {
+        return cancelled_resp();
+    }
+
     let engine = resolve_engine_dir(vault);
     let paths = resolve_vault_paths(vault, &cfg.doc);
     let lit_dir = paths
@@ -1386,6 +1418,10 @@ pub fn try_handle_sync_cli_with_progress(
         return Some((1, format!("{err}\n"), String::new()));
     };
 
+    if is_cancelled() {
+        return cancelled_resp();
+    }
+
     let selected_cols = if flags.all_collections {
         Vec::new()
     } else {
@@ -1404,9 +1440,13 @@ pub fn try_handle_sync_cli_with_progress(
                     key: c.key,
                     name: c.name,
                     path: c.path,
+                    parent_key: c.parent_key,
                 })
                 .collect::<Vec<_>>()
         });
+    if is_cancelled() {
+        return cancelled_resp();
+    }
     let inbox_state =
         crate::org_ops::reconcile_inbox_state(vault, &cfg.doc, live_zotero_cols.as_deref());
     let effective_selected_cols = if selected_cols.is_empty() {
@@ -1449,6 +1489,10 @@ pub fn try_handle_sync_cli_with_progress(
         ..LibraryOptions::default()
     };
 
+    if is_cancelled() {
+        return cancelled_resp();
+    }
+
     let library = match zotero_session.read_library(&opts) {
         Ok(lib) => lib,
         Err(e) => {
@@ -1465,6 +1509,9 @@ pub fn try_handle_sync_cli_with_progress(
             return Some((1, format!("{err}\n"), String::new()));
         }
     };
+    if is_cancelled() {
+        return cancelled_resp();
+    }
     on_progress(2, 5, "sync_notes", "");
 
     let base_att_dir = read_zotero_base_attachment_path(Some(&zotero_dir));
@@ -1494,6 +1541,10 @@ pub fn try_handle_sync_cli_with_progress(
             return Some((1, format!("{err}\n"), String::new()));
         }
     };
+
+    if is_cancelled() {
+        return cancelled_resp();
+    }
 
     let existing_items: Vec<Value> = fs::read_to_string(&idx_path)
         .ok()
@@ -1552,6 +1603,9 @@ pub fn try_handle_sync_cli_with_progress(
     {
         let _es_batch = crate::journal_metrics::begin_easyscholar_sync_batch();
         for zitem in &library.items {
+            if is_cancelled() {
+                return cancelled_resp();
+            }
             if zitem.key.is_empty() || !seen_keys.insert(zitem.key.clone()) {
                 skipped += 1;
                 continue;
@@ -1628,6 +1682,9 @@ pub fn try_handle_sync_cli_with_progress(
                 .cloned()
                 .collect();
             if !missing_existing.is_empty() {
+                if is_cancelled() {
+                    return cancelled_resp();
+                }
                 let full_opts = LibraryOptions {
                     scope: ScopeMode::AllowAll,
                     ..LibraryOptions::default()
@@ -1641,8 +1698,14 @@ pub fn try_handle_sync_cli_with_progress(
                             .map(|it| (it.key.as_str(), it))
                             .collect();
                         for k in missing_existing {
+                            if is_cancelled() {
+                                return cancelled_resp();
+                            }
                             if let Some(live_zitem) = full_by_key.get(k.as_str()) {
                                 let prev = existing_map.get(&k);
+                                // Out-of-scope papers are not note-enriched during selective sync,
+                                // so pass `allow_journal_network = false` to preserve EasyScholar's
+                                // 25-journal per-sync network budget for in-scope papers.
                                 let (mut entry, _ws_dir, _main_note_path) = build_synced_entry(
                                     vault,
                                     &engine,
@@ -1654,7 +1717,7 @@ pub fn try_handle_sync_cli_with_progress(
                                     prev,
                                     &domain_map,
                                     &journal_metrics_mode,
-                                    allow_journal_network,
+                                    false,
                                 );
                                 if let Some(obj) = entry.as_object_mut() {
                                     obj.insert("zotero_out_of_scope".into(), json!(true));
@@ -1683,6 +1746,10 @@ pub fn try_handle_sync_cli_with_progress(
                 }
             }
         }
+    }
+
+    if is_cancelled() {
+        return cancelled_resp();
     }
 
     synced_items.sort_by(|a, b| {
@@ -1714,6 +1781,9 @@ pub fn try_handle_sync_cli_with_progress(
             return Some((1, format!("{err}\n"), String::new()));
         }
     };
+    if is_cancelled() {
+        return cancelled_resp();
+    }
     if let Err(e) = atomic_write_bytes(&idx_path, &payload_bytes) {
         let err = pf_err(
             "sync",
@@ -1733,6 +1803,9 @@ pub fn try_handle_sync_cli_with_progress(
     });
     let prune_missing = effective_selected_cols.is_empty() || pruned_deleted_in_scoped;
     if !flags.selection_only && (!flags.index_only || flags.rebuild_index) {
+        if is_cancelled() {
+            return cancelled_resp();
+        }
         on_progress(3, 5, "build_index", "");
         match finish_post_upgrade_sync(
             vault,
@@ -1774,6 +1847,10 @@ pub fn try_handle_sync_cli_with_progress(
             }
         }
 
+        if is_cancelled() {
+            return cancelled_resp();
+        }
+
         // Day-1 fail-soft local ONNX `:meta_abstract` embedding hook (ADR-021 / D-6):
         // evaluates cheap preconditions synchronously and runs pending local ONNX
         // embedding in a background thread so `sync` never blocks on model load/CPU inference.
@@ -1782,6 +1859,10 @@ pub fn try_handle_sync_cli_with_progress(
             &cfg_val,
             synced_items.clone(),
         );
+    }
+
+    if is_cancelled() {
+        return cancelled_resp();
     }
 
     on_progress(4, 5, "reconcile", "");
@@ -3287,6 +3368,80 @@ mod tests {
         );
         // Idempotent second pass
         assert_eq!(heal_broken_paperforge_bases_in_vault(&root), 0);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_cancel_flag_aborts_cleanly_without_writing_outputs() {
+        let root = make_temp_dir("cancel-flag");
+        let zdir = root.join("zotero");
+        let vault = root.join("vault");
+        fs::create_dir_all(&zdir).unwrap();
+        fs::create_dir_all(&vault).unwrap();
+        seed_minimal_zotero(&zdir);
+        fs::write(
+            vault.join("paperforge.json"),
+            serde_json::to_vec_pretty(&json!({
+                "schema_version": 2,
+                "zotero_data_dir": zdir.to_string_lossy(),
+                "zotero_source_mode": "sqlite",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 1. Pre-cancelled flag aborts immediately with rc=130 and CANCELLED error code.
+        let pre_cancel = std::sync::atomic::AtomicBool::new(true);
+        let mut noop = |_c: usize, _t: usize, _p: &str, _i: &str| {};
+        let (rc1, out1, _err1) = try_handle_sync_cli_with_progress_and_cancel(
+            &vault,
+            &["sync".into(), "--json".into()],
+            false,
+            &mut noop,
+            Some(&pre_cancel),
+        )
+        .expect("sync handled");
+        assert_eq!(rc1, 130);
+        let parsed1: Value = serde_json::from_str(out1.trim()).unwrap();
+        assert_eq!(parsed1["ok"], false);
+        assert_eq!(parsed1["error"]["code"], "CANCELLED");
+        assert_eq!(parsed1["error"]["details"]["cancelled"], true);
+        assert!(
+            !vault
+                .join(".paperforge")
+                .join("indexes")
+                .join("formal-library.json")
+                .exists(),
+            "cancelled sync must not write formal-library.json"
+        );
+
+        // 2. Mid-sync cancellation triggered during `sync_notes` phase aborts before writing DB/JSON.
+        let mid_cancel = std::sync::atomic::AtomicBool::new(false);
+        let mut cancel_on_notes = |_c: usize, _t: usize, phase: &str, _i: &str| {
+            if phase == "sync_notes" {
+                mid_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        };
+        let (rc2, out2, _err2) = try_handle_sync_cli_with_progress_and_cancel(
+            &vault,
+            &["sync".into(), "--json".into()],
+            false,
+            &mut cancel_on_notes,
+            Some(&mid_cancel),
+        )
+        .expect("sync handled");
+        assert_eq!(rc2, 130);
+        let parsed2: Value = serde_json::from_str(out2.trim()).unwrap();
+        assert_eq!(parsed2["error"]["code"], "CANCELLED");
+        assert!(
+            !vault
+                .join(".paperforge")
+                .join("indexes")
+                .join("formal-library.json")
+                .exists(),
+            "mid-sync cancel must not write formal-library.json"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

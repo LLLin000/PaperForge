@@ -1269,7 +1269,7 @@ describe("Wave 2 — Activity Popover, Related Papers & All Modals (W2-03)", () 
       .querySelector<HTMLButtonElement>('[data-pf-testid="ocr-diag-retry"]')!
       .click();
     await vi.waitFor(() => {
-      expect(diagModal.contentEl.textContent).toContain("部分解析");
+      expect(diagModal.contentEl.textContent).toContain("待修复");
     });
     diagModal.onClose();
 

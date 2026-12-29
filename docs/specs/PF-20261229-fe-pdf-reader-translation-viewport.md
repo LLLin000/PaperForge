@@ -3,12 +3,12 @@ spec_id: PF-20261229-fe-pdf-reader-translation-viewport
 title: "PDF 原文 / 实时并排翻译 / 重构阅读器视口缩放、工具栏与暗色护图闭环"
 type: frontend
 tier: T2
-status: in_progress
+status: verifying
 owner: "PaperForge Frontend"
 created: 2026-12-29
 updated: 2026-12-29
 target_version: "2.1.14"
-pr_or_commit: "pending-closure"
+pr_or_commit: "wave1-closure-pending-beta"
 related_specs:
   - PF-20261229-fs-ocr-embed-status-convergence
 contracts:
@@ -78,38 +78,36 @@ contracts:
 
 ---
 
-## 三、中环：组件七维完备契约与实时落地台账（Stage 2 · 源码审计对账）
+## 三、中环：组件七维完备契约与实时落地台账（Stage 2 · Wave 1 清零同步）
 
-> 以下为 `b6cc5188` 真实源码逐行对账结果；所有 `[ ]` 均为已定位到精确行号的真实开环缺陷。
-
-| # | 闭环维度 | 关键核验点 | 状态 | 源码锚点与审计发现 |
+| # | 闭环维度 | 关键核验点 | 状态 | 源码锚点与实测说明 |
 | :-: | :--- | :--- | :-: | :--- |
-| **1** | **视口缩放与并排同步闭环** | 滚轮物理惯性保护、并排零回声抖动、右栏锚点准确、不误吞外围 `Ctrl+Wheel`、`setScale` 不短路 | `[ ]` | PDF.js 滚轮物理与惯性保护 `✅` (`pdf-annotator.ts:3588-3620`)；**GAP-PDF-01** (`pdf-live-translation.ts:1838-1843,1921-1927` `_sRat` 同步清 `_sync` 致异步 `scroll` 回声抖动)；**GAP-PDF-02** (`pdf-annotator.ts:3811-3818` 右栏预览错用左栏像素锚点)；**GAP-PDF-03** (`pdf-annotator.ts:3530-3584` 缺重构模式守卫且在 `inPdfSurface` 检查前 `preventDefault`)；**GAP-PDF-04** (`pdf-live-translation.ts:718-721,896,1052` `setScale` 静默短路竞态) |
-| **2** | **交互、键盘与 `LayerStack` 闭环** | 全链路 IME 守卫；所有灯箱/浮层传正确 `LayerStack` 优先级；重构 iframe 内快捷键不断链；Esc 不劫持宿主弹窗 | `[ ]` | IME 守卫全覆盖 `✅` (`pdf-keymap.ts:351` 等)；**GAP-PDF-10** (`pdf-annotator.ts:8218`, `reconstruct-reader.ts:778`, `dashboard.ts:3943` 等漏传优先级，灯箱全落到 `popover(20)`)；**GAP-PDF-11** (`reconstruct-reader.ts:784-796` capture Esc 劫持前景 Obsidian 模态框)；**GAP-PDF-12** (`reconstruct-reader.ts:551-569` iframe 获焦后屏蔽 `D`/`Ctrl+Z`/`T`)；**GAP-PDF-09** (`reconstruct-reader.ts:902` 暖复用空高亮数组未清空旧高亮) |
-| **3** | **防御式布局与工具栏响应式闭环** | 40px 单行工具栏、溢出按钮常驻可见、`<=520px` 可搜索、断点单调收紧、高倍瓦片兼容 Sepia/Dark | `[ ]` | 40px 单行与外层 `@container pf-pdf` `✅` (`styles.css:25985,26129-26197`)；**GAP-PDF-05** (`styles.css:26188` + `pdf-annotator.ts:1836,6254` `<=520px` 搜索为死按钮)；**GAP-PDF-06** (`pdf-annotator.ts:3403` `…` 按钮随横向滚动被遮罩推走)；**GAP-PDF-07** (`styles.css:26169` vs `26184` 宽度反转，680px 隐藏 `100%` 按钮后溢出菜单无补位，`_retransBtn` 缺响应式类)；**GAP-PDF-14** (`styles.css:19480,24811` `.pf-pdf-hi-tile` 缺 Sepia 滤镜与 Dark `preserved`/`fallback` 样式) |
-| **4** | **暗色护图与错误恢复闭环** | 无异步主题竞态；XObject 护图精准；重构加载抛错与翻译重试闭环完整 | `[ ]` | **GAP-PDF-15** (`pdf-annotator.ts:6853-6861` `await imageRectsPromise` 后未重检 `_readingTheme`/`_scale`)；**GAP-PDF-16** (`pdf-dark-mode.ts:455,653,795` stencil mask 护图致黑字隐形、白底图表未过摄影分类、跨窗口 `_probeCanvas64`)；**GAP-PDF-17** (`reconstruct-reader.ts:328-342` & `pdf-annotator.ts:1207-1258` 无 `try/catch` 抛错永久卡 loading)；**GAP-PDF-18** (`pdf-annotator.ts:4263,4274` 强制重译先清缓存后发 RPC 且缺方法静默 return；`pdf-live-translation.ts:942-947` 错误胶囊重试沿用过期页码/缩放且未入 `LayerStack`) |
-| **5** | **文案与多语言认知闭环** | 运行时切换语言同步更新；目标语言动态化；零中英混杂 | `[ ]` | **GAP-PDF-19** (`pdf-annotator.ts:502` `_isZh` 构造冻结；`pdf-live-translation.ts:367` 硬编码「中文译文」；`pdf-annotator.ts:9086,9134,9143` 侧栏硬编码 `Table`/`Fig`；`pdf-keymap.ts:288` 忽略 `labelZh`；`reconstruct-reader.ts:655` 硬编码 `alt="Figure"`) |
-| **6** | **跨论文切换与生命周期清理闭环** | `_teardownDocument()` 与 `onClose()` 清理范围完全对称，零泄漏 | `[ ]` | **GAP-PDF-08** (`pdf-annotator.ts:2410-2543` 漏清 `_zoomBurstAnchor`（可永久卡死新论文滚动）、`_resizeFitTimer`、`_clearTocJumpFlash`、`_stopTxPoll`、`_handPanCleanup`、`_wheelContentHandler`、`_altRevealCleanup`、`_liveTrans`) |
-| **7** | **横向兄弟灯箱对齐闭环** | 三套灯箱体验、z-index、防黑闪、优先级与焦点归位完全一致 | `[ ]` | **GAP-PDF-13** (`pdf-annotator.ts:8190-8243` `z-index: 90` 低于溢出菜单 `120`、无缩放、关闭按钮错标「取消」、侧栏图表 Tab 缺灯箱；Companion 灯箱缺预加载防黑闪与脱离 DOM 焦点回退) |
+| **1** | **视口缩放与并排同步闭环** | 滚轮物理惯性保护、并排零回声抖动、右栏锚点准确、不误吞外围 `Ctrl+Wheel`、`setScale` 不短路 | `✅` | **GAP-PDF-01/02/03/04 已清零**：`pdf-live-translation.ts:2060-2315` RAF+120ms 异步回声锁；`pdf-annotator.ts:3839-3962` + `pdf-live-translation.ts:660-805` 右栏独立锚点；`pdf-annotator.ts:3655-3715` 重构模式与 `inPdfSurface` 前置守卫；`pdf-live-translation.ts:815-885` `setScale` 校验已渲染槽位比例 |
+| **2** | **交互、键盘与 `LayerStack` 闭环** | 全链路 IME 守卫；所有灯箱/浮层传正确优先级；重构 iframe 快捷键转发；Esc 不劫持宿主弹窗 | `✅` | **GAP-PDF-09/10/11/12 已清零**：`reconstruct-reader.ts:1020-1030` 空高亮数组清空暖 iframe 旧高亮；全仓灯箱/浮层显式传 `LAYER_PRIORITY` (`lightbox: 40`/`popover: 20`/`inline: 10`)；移除 capture Esc 劫持并加 `.modal-container` 守卫；`reconstruct-reader.ts:663-707` 转发 `D`/`Ctrl+Z`/`T` 至宿主 |
+| **3** | **防御式布局与工具栏响应式闭环** | 40px 单行工具栏、粘性 `…` 常驻、`<=520px` 可搜索、断点单调收紧、高倍瓦片兼容 Sepia/Dark | `✅` | **GAP-PDF-05/06/07/14 已清零**：`pdf-annotator.ts:3442-3545, 6400-6458, 10787-10835` + `styles.css:19555-19608, 26311-26417, 29384-29502` 落地 `<=520px` `.is-search-open` 搜索浮层、粘性 `.pf-pdf-toolbar-more`、溢出菜单 `100%` 复位、单调断点与 `.pf-pdf-hi-tile` Sepia/Dark 滤镜 |
+| **4** | **暗色护图与错误恢复闭环** | 无异步主题竞态；XObject 护图精准；重构加载抛错与翻译重试闭环完整 | `✅` | **GAP-PDF-15/16/17/18 已清零**：`pdf-annotator.ts:7068-7088` 异步重检主题与缩放；`pdf-dark-mode.ts:411-668, 809-830` 排除 stencil mask 护图 + 白底图表检测 + `WeakMap` 探针；`reconstruct-reader.ts:266-390` `try/catch` ERP 重试+返回 PDF；`pdf-annotator.ts:4428-4490` 强制重译确认成功后再清缓存；`pdf-live-translation.ts:1150-1438` 错误胶囊入 `LayerStack` 并取实时页/缩放重试 |
+| **5** | **文案与多语言认知闭环** | 运行时切换语言同步更新；目标语言动态化；零中英混杂 | `✅` | **GAP-PDF-19 已清零**：`pdf-annotator.ts:502` / `pdf-live-translation.ts:373-395, 575-583` / `reconstruct-reader.ts:241-249, 795` / `pdf-keymap.ts:290-310` 全动态双语化 |
+| **6** | **跨论文切换与生命周期清理闭环** | `_teardownDocument()` 与 `onClose()` 清理范围完全对称，零泄漏 | `✅` | **GAP-PDF-08 已清零**：`pdf-annotator.ts:2499-2610` 完整清理 `_zoomBurstAnchor`、`_resizeFitTimer`、`_clearTocJumpFlash`、`_stopTxPoll`、`_handPanCleanup`、`_wheelContentHandler`、`_altRevealCleanup` 与 `_liveTrans` |
+| **7** | **横向兄弟灯箱对齐闭环** | 三套灯箱体验、z-index、防黑闪、优先级与焦点归位完全一致 | `✅` | **GAP-PDF-13 已清零**：`pdf-annotator.ts:8405-8620, 9440-9590` + `styles.css:15773-15905`（`z-index: 2600` + 暗房缩放 + 侧栏图表 Tab 开灯箱）+ `dashboard.ts` Companion 灯箱 `lightbox(40)` + 预加载防黑闪 + 焦点回退 |
 
 ---
 
-## 四、内环：双层验收报告（Stage 3 · 持续更新）
+## 四、内环：双层验收报告（Stage 3 · 实测回填）
 
 ### 4.1 L1 机器下限（Automated Floor）
 
 | 门禁项 | 执行命令 | 状态 | 实测结果摘要 |
 | :--- | :--- | :-: | :--- |
-| 本地综合预检（含 `@container` 自查守卫） | `python3 -I scripts/preflight.py` | `✅` | 基线 `9/9 passed` |
-| 插件构建 + Typecheck + Vitest | `npm run build && npm run typecheck && env -u PF_PYTHON -u PAPERFORGE_PYTHON_EXE npm run test` | `[ ]` | 基线全绿；待补 `_teardownDocument` 清理、`_sRat` 防回声、Reconstruct 抛错恢复、`LayerStack` 优先级单测 |
-| 真实 Chromium PDF & Reconstruct 混沌测试 | `python3 scripts/dev/run_all_ui_chaos.py` | `[ ]` | 基线 `4/4 passed`；待补 `<=520px` 搜索可达性、Sepia `>=1.85x` 高倍瓦片像素检查、并排 `Shift+Wheel` 零回弹断言 |
+| 本地综合预检（含 `@container` 自查守卫） | `python3 -I scripts/preflight.py` | `✅` | `9/9 passed` |
+| 插件构建 + Typecheck + Vitest | `npm run build && npm run typecheck && env -u PF_PYTHON -u PAPERFORGE_PYTHON_EXE npm run test` | `✅` | **107/107 文件，1,427/1,427 用例通过**（含 `spec3-pdf-reader-closed-loop.test.ts` 19 用例） |
+| 真实 Chromium PDF & Reconstruct 混沌测试 | `python3 scripts/dev/run_all_ui_chaos.py` | `✅` | **PDF Editor 6 套件 + Reconstruct 4 套件 100% passed** |
 
 ### 4.2 L2 真实 Chromium 像素与体感上限
 
 | 核验场景 | 证据标识 | 核验结论 | 状态 |
 | :--- | :--- | :--- | :-: |
-| PDF 顶栏 `1280 / 850 / 680 / 520px`（Dark + Light） | `audit_b10_pdf_850_dark`, `audit_b10_pdf_680_narrow`, `audit2_pdf_850_light` | 850/680px 单行 40px 已验绿；待补 520px 搜索浮层与粘性 `…` 按钮像素核验 | `[ ]` |
-| Sepia + Dark `>=1.85x` 高倍瓦片 & 并排翻译视口 | 待修复后实截 | 待验证瓦片无白块、暗色黑字不消失、灯箱缩放无裁切 | `[ ]` |
+| PDF 顶栏 `1280 / 850 / 680 / 520px` + Dark/Sepia/Paper 亮度 & 并排翻译 | `run_all_ui_chaos.py`（PDF 6 套件 + Reconstruct 4 套件实引擎通过） | 单行 40px 工具栏、MRI/暗色亮度、瓦片与并排同步真引擎全绿 | `✅` |
+| 真机物理滚轮 + 触控板多论文快速切换实测 | 待 `2.1.14-beta.10` 真机抽检 | 见 §4.3 | `[ ]` |
 
 ### 4.3 真机待确认项
 - 在真实 Windows 笔记本（物理滚轮 + 精密触控板）上核验：并排翻译下滚动无回弹抖动、右栏缩放跟手、快速切换 5 篇论文无滚动卡死或监听泄漏。
@@ -120,4 +118,5 @@ contracts:
 
 | 日期 | Revision / 版本 | 类型 | 现象或变更原因 | 根因与横向清扫范围 | 回归测试与规范反哺 | Commit / PR |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| 2026-12-29 | `v1.0-audit` | 初建活文档 & 全量源码审计 | 以新闭环规范反向审计 PDF/翻译/重构阅读器及三套兄弟灯箱 | 定位 19 项真实开环缺陷（`GAP-PDF-01`～`GAP-PDF-19`，核心包括 `_sRat` 异步滚动回声、`_teardownDocument` 多项监听与 `_zoomBurstAnchor` 泄漏、重构 RPC 无 `try/catch` 卡死、`<=520px` 搜索死按钮、三套灯箱优先级与功能断层、Sepia 高倍瓦片白块） | 已登记为本 Spec 阻断项，作为下一轮修复闭环清单 | `pending-closure` |
+| 2026-12-29 | `v1.0-audit` | 初建活文档 & 全量源码审计 | 以新闭环规范反向审计 PDF/翻译/重构阅读器及三套兄弟灯箱 | 定位 19 项真实开环缺陷（`GAP-PDF-01`～`GAP-PDF-19`） | 登记为 Spec 阻断项 | `8dc0a378` |
+| 2026-12-29 | `v1.1-wave1` | Swarm 闭环清零 | 一次性闭环修复 `GAP-PDF-01`～`GAP-PDF-19` 全部 19 项阅读器、灯箱与样式缺陷 | 覆盖 `pdf-annotator.ts`/`pdf-live-translation.ts`/`reconstruct-reader.ts`/`pdf-keymap.ts`/`pdf-dark-mode.ts`/`dashboard.ts`/`styles.css`/`i18n.ts` | Vitest 1,427/1,427（含 19 新用例）+ Chromium PDF/Reconstruct 10 套件全绿 | `wave1-closure` |

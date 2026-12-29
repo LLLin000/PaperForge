@@ -288,7 +288,11 @@ if (!proto.createSpan) proto.createSpan = function (opts?: any) {{ return this.c
           path: idx === 0 ? "骨科生物力学" : idx <= 5 ? `骨科生物力学/课题分组 #${{idx}}` : `课题分组 #${{idx}}`,
           count: 10 + idx,
         }})),
-        memberships: {{}},
+        memberships: Object.fromEntries(
+          Object.values(rows)
+            .filter((r: any) => Array.isArray(r.org_folder_ids) && r.org_folder_ids.length > 0)
+            .map((r: any) => [r.zotero_key, [...r.org_folder_ids]])
+        ),
         counts: {{ total: 2000, uncategorized: 666, missing_pdf: 0 }},
       }}),
     }}),

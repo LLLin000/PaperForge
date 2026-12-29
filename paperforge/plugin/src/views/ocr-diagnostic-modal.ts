@@ -6,6 +6,10 @@ import type {
 import { getActiveLang, t } from "../i18n";
 import { formatHumanError } from "../services/feedback";
 import { PaperForgeModal } from "./modals";
+import {
+  formatCanonicalIndexStatusLabel,
+  type CanonicalIndexStatus,
+} from "./paper-interactions";
 
 export type OcrDiagnosticPrimaryAction =
   "local_upgrade" | "local_repair" | "rerun_ocr" | "healthy";
@@ -56,27 +60,86 @@ function isZhDiag(app?: App): boolean {
   return getActiveLang(app) === "zh";
 }
 
-// Aligned with DESIGN-SYSTEM.md §4.1 Base 6-state unified vocabulary
-const OCR_STATUS_LABELS: Record<string, [string, string]> = {
-  indexed: ["已索引", "Indexed"],
-  done: ["已索引", "Indexed"],
-  completed: ["已索引", "Indexed"],
-  ready: ["已索引", "Indexed"],
-  indexed_text_only: ["已 OCR", "OCR Done"],
-  done_degraded: ["部分解析", "Partial OCR"],
-  done_incomplete: ["部分解析", "Partial OCR"],
-  needs_repair: ["部分解析", "Needs Repair"],
-  indexing: ["索引中", "Indexing"],
-  running: ["索引中", "Indexing"],
-  processing: ["索引中", "Indexing"],
-  pdf_only: ["仅 PDF", "PDF Only"],
-  pending: ["仅 PDF", "PDF Only"],
-  queued: ["索引中", "Indexing"],
-  failed: ["部分解析", "Needs Repair"],
-  error: ["部分解析", "Needs Repair"],
-  no_pdf: ["缺 PDF", "No PDF"],
-  nopdf: ["缺 PDF", "No PDF"],
-};
+const CANONICAL_STATUS_SET = new Set<CanonicalIndexStatus>([
+  "no_pdf",
+  "pdf_only",
+  "indexing",
+  "needs_repair",
+  "indexed_text_only",
+  "indexed",
+]);
+
+/**
+ * Derive the canonical 6-state index status from an OCR diagnostic row.
+ * Never labels bare OCR `done` / `indexed_text_only` as `indexed` unless
+ * valid semantic vectors are confirmed present.
+ */
+export function resolveOcrRowCanonicalStatus(
+  row: OcrPaperRow | null | undefined
+): CanonicalIndexStatus | null {
+  if (!row) return null;
+  const idx = String(row.index_status ?? "")
+    .trim()
+    .toLowerCase();
+  const validVectors = Number(row.valid_vector_count ?? 0);
+  const semanticReady =
+    row.semantic_ready === true ||
+    (Number.isFinite(validVectors) && validVectors > 0);
+  if (CANONICAL_STATUS_SET.has(idx as CanonicalIndexStatus)) {
+    if (idx === "indexed_text_only" && semanticReady) return "indexed";
+    return idx as CanonicalIndexStatus;
+  }
+  const s = String(row.status ?? "")
+    .trim()
+    .toLowerCase();
+  if (s === "indexed") return "indexed";
+  if (s === "indexed_text_only") {
+    return semanticReady ? "indexed" : "indexed_text_only";
+  }
+  if (s === "done" || s === "completed" || s === "ready") {
+    return semanticReady ? "indexed" : "indexed_text_only";
+  }
+  if (
+    s === "done_degraded" ||
+    s === "done_incomplete" ||
+    s === "needs_repair" ||
+    s === "failed" ||
+    s === "error"
+  ) {
+    return "needs_repair";
+  }
+  if (
+    s === "indexing" ||
+    s === "running" ||
+    s === "processing" ||
+    s === "queued"
+  ) {
+    return "indexing";
+  }
+  if (s === "pdf_only" || s === "pending") {
+    return "pdf_only";
+  }
+  if (
+    s === "no_pdf" ||
+    s === "nopdf" ||
+    row.has_pdf === false ||
+    row.pdf_file_missing === true
+  ) {
+    return "no_pdf";
+  }
+  return null;
+}
+
+export function formatOcrDiagnosticStatusLabel(
+  row: OcrPaperRow,
+  isZh: boolean
+): string {
+  const canonical = resolveOcrRowCanonicalStatus(row);
+  if (canonical) {
+    return formatCanonicalIndexStatusLabel(canonical, isZh ? "zh" : "en");
+  }
+  return String(row.status ?? "").trim();
+}
 
 const OCR_HEALTH_LABELS: Record<string, [string, string]> = {
   green: ["正常", "Healthy"],
@@ -133,16 +196,6 @@ const OCR_REC_COPY: Record<string, [string, string]> = {
     "Multiple PDF attachments found — select the primary PDF to continue.",
   ],
 };
-
-function formatOcrStatusLabel(
-  status: string | undefined,
-  isZh: boolean
-): string {
-  const s = String(status ?? "")
-    .trim()
-    .toLowerCase();
-  return s ? (OCR_STATUS_LABELS[s]?.[isZh ? 0 : 1] ?? s) : "";
-}
 
 function formatOcrHealthLabel(
   health: string | undefined,
@@ -282,7 +335,7 @@ export class OcrPaperDiagnosticModal extends PaperForgeModal {
     });
 
     const badges = card.createDiv({ cls: "pf-ocr-diag-badges" });
-    const statusText = formatOcrStatusLabel(row.status, isZh);
+    const statusText = formatOcrDiagnosticStatusLabel(row, isZh);
     const healthText = formatOcrHealthLabel(row.health, isZh);
     if (statusText) {
       badges.createSpan({

@@ -1858,7 +1858,7 @@ pub fn refresh_papers_in_db_full(
     let now_iso = now_utc_iso();
     let canonical_hash = compute_index_hash(items);
 
-    with_foreign_keys_disabled(
+    let res = with_foreign_keys_disabled(
         &mut conn,
         |e| format!("Failed to pause foreign_keys pragma: {e}"),
         |conn| {
@@ -1868,6 +1868,7 @@ pub fn refresh_papers_in_db_full(
 
             let mut pruned_keys: Vec<String> = Vec::new();
             let mut updated = 0usize;
+            let mut org_memberships_pruned = 0usize;
 
             (|| -> rusqlite::Result<()> {
                 if prune_missing {
@@ -1885,12 +1886,42 @@ pub fn refresh_papers_in_db_full(
                         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
                         rows.filter_map(Result::ok).collect()
                     };
+                    let has_org_memberships: bool = tx
+                        .query_row(
+                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='org_memberships'",
+                            [],
+                            |_| Ok(true),
+                        )
+                        .unwrap_or(false);
                     for old_key in existing_keys {
                         if !live_keys.contains(&old_key) {
                             tx.execute("DELETE FROM paper_assets WHERE paper_id = ?1", [&old_key])?;
                             tx.execute("DELETE FROM paper_aliases WHERE paper_id = ?1", [&old_key])?;
+                            if has_org_memberships {
+                                org_memberships_pruned += tx.execute(
+                                    "DELETE FROM org_memberships WHERE paper_key = ?1",
+                                    [&old_key],
+                                )?;
+                            }
                             tx.execute("DELETE FROM papers WHERE zotero_key = ?1", [&old_key])?;
                             pruned_keys.push(old_key);
+                        }
+                    }
+                    // Also clean any pre-existing orphan memberships whose paper_key is no longer live.
+                    if has_org_memberships {
+                        let mem_keys: Vec<String> = {
+                            let mut stmt =
+                                tx.prepare("SELECT DISTINCT paper_key FROM org_memberships")?;
+                            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                            rows.filter_map(Result::ok).collect()
+                        };
+                        for mk in mem_keys {
+                            if !live_keys.contains(&mk) {
+                                org_memberships_pruned += tx.execute(
+                                    "DELETE FROM org_memberships WHERE paper_key = ?1",
+                                    [&mk],
+                                )?;
+                            }
                         }
                     }
                 }
@@ -1930,9 +1961,13 @@ pub fn refresh_papers_in_db_full(
 
             tx.commit()
                 .map_err(|e| format!("Failed to commit paperforge.db transaction: {e}"))?;
-            Ok((updated, pruned_keys))
+            Ok((updated, pruned_keys, org_memberships_pruned))
         },
-    )
+    )?;
+    if res.2 > 0 {
+        let _ = crate::org_ops::write_org_snapshot(&conn, vault);
+    }
+    Ok((res.0, res.1))
 }
 
 /// Execute native `memory build` on `vault`.
@@ -2125,6 +2160,7 @@ pub fn build_memory_db(vault: &Path, keys: Option<&[String]>) -> (i32, Value) {
                 )
             })?;
 
+            let mut org_pruned_any = false;
             (|| -> rusqlite::Result<()> {
                 if effective_full_build {
                     let live_keys: HashSet<String> = items
@@ -2141,6 +2177,14 @@ pub fn build_memory_db(vault: &Path, keys: Option<&[String]>) -> (i32, Value) {
                         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
                         rows.filter_map(Result::ok).collect()
                     };
+                    let has_org_memberships: bool = tx
+                        .query_row(
+                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='org_memberships'",
+                            [],
+                            |_| Ok(true),
+                        )
+                        .unwrap_or(false);
+                    let mut org_memberships_pruned = 0usize;
                     for old_key in existing_keys {
                         if !live_keys.contains(&old_key) {
                             tx.execute("DELETE FROM paper_assets WHERE paper_id = ?1", [&old_key])?;
@@ -2154,9 +2198,34 @@ pub fn build_memory_db(vault: &Path, keys: Option<&[String]>) -> (i32, Value) {
                                 "DELETE FROM ocr_catalog WHERE zotero_key = ?1",
                                 [&old_key],
                             )?;
+                            if has_org_memberships {
+                                org_memberships_pruned += tx.execute(
+                                    "DELETE FROM org_memberships WHERE paper_key = ?1",
+                                    [&old_key],
+                                )?;
+                            }
                             tx.execute("DELETE FROM papers WHERE zotero_key = ?1", [&old_key])?;
                             deleted_keys.push(old_key);
                         }
+                    }
+                    if has_org_memberships {
+                        let mem_keys: Vec<String> = {
+                            let mut stmt =
+                                tx.prepare("SELECT DISTINCT paper_key FROM org_memberships")?;
+                            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                            rows.filter_map(Result::ok).collect()
+                        };
+                        for mk in mem_keys {
+                            if !live_keys.contains(&mk) {
+                                org_memberships_pruned += tx.execute(
+                                    "DELETE FROM org_memberships WHERE paper_key = ?1",
+                                    [&mk],
+                                )?;
+                            }
+                        }
+                    }
+                    if org_memberships_pruned > 0 {
+                        org_pruned_any = true;
                     }
                 }
 
@@ -2250,10 +2319,15 @@ pub fn build_memory_db(vault: &Path, keys: Option<&[String]>) -> (i32, Value) {
                     ),
                 )
             })?;
-            Ok(total)
+            Ok((total, org_pruned_any))
         },
     ) {
-        Ok(total) => total,
+        Ok((total, org_pruned_any)) => {
+            if org_pruned_any {
+                let _ = crate::org_ops::write_org_snapshot(&conn, vault);
+            }
+            total
+        }
         Err(err_resp) => return err_resp,
     };
 
@@ -3235,6 +3309,68 @@ mod tests {
         let (rc, resp) = build_memory_db(&vault, None);
         assert_eq!(rc, 0, "build_memory_db failed: {resp}");
         assert_eq!(resp["ok"], true);
+
+        let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn refresh_papers_in_db_full_prunes_orphan_org_memberships_and_updates_snapshot() {
+        let vault = make_temp_vault("prune-orphan-org-memberships");
+        let p_keep = json!({
+            "zotero_key": "KEEP0001",
+            "title": "Kept Paper",
+            "year": "2026",
+            "domain": "Med"
+        });
+        let p_del = json!({
+            "zotero_key": "DEL00001",
+            "title": "Deleted Paper",
+            "year": "2025",
+            "domain": "Med"
+        });
+        refresh_papers_in_db_full(&vault, &[p_keep.clone(), p_del], true, "2026-01-01T00:00:00Z")
+            .unwrap();
+
+        let created = crate::org_ops::handle_org_folder_create(&vault, &json!({ "name": "Cohort" }));
+        assert_eq!(created["ok"], true, "{created}");
+        let fid = created["data"]["folder"]["id"].as_str().unwrap().to_string();
+        let assigned = crate::org_ops::handle_org_assign(
+            &vault,
+            &json!({ "folder_id": fid, "add_keys": ["KEEP0001", "DEL00001"] }),
+        );
+        assert_eq!(assigned["ok"], true, "{assigned}");
+        assert_eq!(assigned["data"]["tree"]["folders"][0]["count"], 2);
+
+        // Prune DEL00001 from papers -> its org_memberships row must be deleted too!
+        let (_updated, pruned) =
+            refresh_papers_in_db_full(&vault, &[p_keep], true, "2026-01-02T00:00:00Z").unwrap();
+        assert_eq!(pruned, vec!["DEL00001".to_string()]);
+
+        let db_path = vault.join(".paperforge").join("indexes").join("paperforge.db");
+        let conn = Connection::open(&db_path).unwrap();
+        let orphan_rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM org_memberships WHERE paper_key = 'DEL00001'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(orphan_rows, 0, "orphan org_memberships row must be deleted");
+
+        let tree = crate::org_ops::handle_org_tree(&vault);
+        assert_eq!(tree["data"]["folders"][0]["count"], 1);
+        assert!(tree["data"]["memberships"].get("DEL00001").is_none());
+        assert!(tree["data"]["memberships"].get("KEEP0001").is_some());
+
+        // Snapshot must also no longer contain DEL00001
+        let snap_raw = fs::read_to_string(
+            vault.join(".paperforge").join("config").join("org-snapshot.json"),
+        )
+        .unwrap();
+        assert!(
+            !snap_raw.contains("DEL00001"),
+            "org-snapshot.json should be refreshed without pruned orphan key"
+        );
 
         let _ = fs::remove_dir_all(&vault);
     }

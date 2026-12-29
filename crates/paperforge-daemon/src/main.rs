@@ -1037,6 +1037,23 @@ fn dispatch_request_inner(
             return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
         }
         "native.fetch.unlock" => {
+            if let Some(sink) = frame_sink {
+                let req_owned = req.clone();
+                thread::spawn(move || {
+                    let resp = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        tool_bridges::FetchBridge::handle_unlock(&req_owned)
+                    })) {
+                        Ok(payload) => native_rpc_resp(id, payload),
+                        Err(p) => json_err_resp(
+                            id,
+                            &format!("Internal daemon panic: {}", panic_payload_message(p)),
+                            1,
+                        ),
+                    };
+                    sink(resp);
+                });
+                return DispatchOutcome::Deferred;
+            }
             let payload = tool_bridges::FetchBridge::handle_unlock(req);
             return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
         }
@@ -1082,6 +1099,23 @@ fn dispatch_request_inner(
             return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
         }
         "native.fetch.configure" => {
+            if let Some(sink) = frame_sink {
+                let req_owned = req.clone();
+                thread::spawn(move || {
+                    let resp = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        tool_bridges::FetchBridge::handle_configure(&req_owned)
+                    })) {
+                        Ok(payload) => native_rpc_resp(id, payload),
+                        Err(p) => json_err_resp(
+                            id,
+                            &format!("Internal daemon panic: {}", panic_payload_message(p)),
+                            1,
+                        ),
+                    };
+                    sink(resp);
+                });
+                return DispatchOutcome::Deferred;
+            }
             let payload = tool_bridges::FetchBridge::handle_configure(req);
             return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
         }
@@ -4944,4 +4978,50 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn fetch_unlock_and_configure_dispatch_deferred_off_rpc_thread() {
+        let daemon = NativeControlDaemon::new(None, None);
+        let (tx, rx) = std::sync::mpsc::channel::<Value>();
+        let sink_unlock: PushSink = {
+            let tx = tx.clone();
+            Arc::new(move |frame: Value| {
+                let _ = tx.send(frame);
+            })
+        };
+        let out_unlock = dispatch_request(
+            &daemon,
+            &json!({ "id": "u1", "op": "native.fetch.unlock" }),
+            Some(sink_unlock),
+        );
+        assert!(
+            matches!(out_unlock, DispatchOutcome::Deferred),
+            "native.fetch.unlock must dispatch as Deferred so waiting for Chrome never freezes the RPC loop"
+        );
+        let resp_unlock = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("deferred unlock response delivered");
+        assert_eq!(resp_unlock["id"], "u1");
+
+        let sink_cfg: PushSink = {
+            let tx = tx.clone();
+            Arc::new(move |frame: Value| {
+                let _ = tx.send(frame);
+            })
+        };
+        let out_cfg = dispatch_request(
+            &daemon,
+            &json!({ "id": "c1", "op": "native.fetch.configure", "institution_mode": "invalid_mode_for_fast_validation" }),
+            Some(sink_cfg),
+        );
+        assert!(
+            matches!(out_cfg, DispatchOutcome::Deferred),
+            "native.fetch.configure must dispatch as Deferred so cold preset loading never blocks the RPC loop"
+        );
+        let resp_cfg = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("deferred configure response delivered");
+        assert_eq!(resp_cfg["id"], "c1");
+    }
 }
+

@@ -2375,11 +2375,14 @@ pub fn try_handle_ocr_dry_run_cli(
     }
 
     let mut i = 1usize;
+    let mut force = false;
     if first == "ocr" && matches!(argv.get(1).map(String::as_str), Some("run" | "redo")) {
+        if argv.get(1).map(String::as_str) == Some("redo") {
+            force = true;
+        }
         i = 2;
     }
     let mut keys: Vec<String> = Vec::new();
-    let mut force = false;
     let mut collection: Option<String> = None;
     let mut domain: Option<String> = None;
     let mut limit: Option<usize> = None;
@@ -2388,7 +2391,7 @@ pub fn try_handle_ocr_dry_run_cli(
         let a = argv[i].as_str();
         match a {
             "--dry-run" | "--json" | "--all" => {}
-            "--force" => force = true,
+            "--force" | "--redo" => force = true,
             "--key" => {
                 if let Some(v) = argv.get(i + 1) {
                     let k = v.trim();
@@ -2969,4 +2972,75 @@ mod tests {
 
         let _ = fs::remove_dir_all(&vault);
     }
+
+    #[test]
+    fn test_ocr_dry_run_force_and_redo_include_already_ocrd_keys() {
+        let vault = make_temp_vault("ocr_dry_run_force_redo");
+        let _ = fs::remove_file(vault.join(".paperforge/indexes/paperforge.db"));
+        let pdf_rel = "Resources/Literature/KEY00001/KEY00001.pdf";
+        let pdf_abs = vault.join(pdf_rel);
+        fs::create_dir_all(pdf_abs.parent().unwrap()).unwrap();
+        fs::write(&pdf_abs, b"%PDF-1.4\n%fake\n").unwrap();
+        fs::write(
+            vault.join(".paperforge/indexes/formal-library.json"),
+            json!({
+                "items": [{
+                    "zotero_key": "KEY00001",
+                    "title": "Already OCRd Paper",
+                    "has_pdf": true,
+                    "pdf_path": pdf_rel,
+                    "ocr_status": "done"
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            vault.join(".paperforge/ocr/KEY00001/meta.json"),
+            json!({"zotero_key": "KEY00001", "ocr_status": "done"}).to_string(),
+        )
+        .unwrap();
+
+        // Without --force: already OCR'd paper is skipped
+        let (rc0, out0, _) = try_handle_ocr_dry_run_cli(
+            &vault,
+            &[
+                "ocr".into(),
+                "--dry-run".into(),
+                "--json".into(),
+                "--key".into(),
+                "KEY00001".into(),
+            ],
+        )
+        .expect("handled");
+        assert_eq!(rc0, 0);
+        let p0: Value = serde_json::from_str(&out0).unwrap();
+        assert_eq!(p0["data"]["needs_ocr_keys"], json!([]));
+        assert_eq!(p0["data"]["skip_ocr_keys"], json!(["KEY00001"]));
+
+        // With --force, --redo, or `ocr redo`: already OCR'd paper is forced into needs_ocr_keys
+        for argv in [
+            vec!["ocr", "--dry-run", "--json", "--force", "--key", "KEY00001"],
+            vec!["ocr", "--dry-run", "--json", "--redo", "--key", "KEY00001"],
+            vec!["ocr", "redo", "--dry-run", "--json", "--key", "KEY00001"],
+        ] {
+            let owned: Vec<String> = argv.into_iter().map(String::from).collect();
+            let (rc, out, _) = try_handle_ocr_dry_run_cli(&vault, &owned).expect("handled");
+            assert_eq!(rc, 0, "argv={owned:?} out={out}");
+            let parsed: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(
+                parsed["data"]["needs_ocr_keys"],
+                json!(["KEY00001"]),
+                "argv={owned:?} parsed={parsed}"
+            );
+            assert_eq!(
+                parsed["data"]["skip_ocr_keys"],
+                json!([]),
+                "argv={owned:?} parsed={parsed}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&vault);
+    }
 }
+

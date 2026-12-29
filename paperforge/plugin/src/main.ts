@@ -398,8 +398,11 @@ export default class PaperForgePlugin extends Plugin {
     progressPct?: number;
   } = { current: 0, total: 0, key: "" };
   private _ocrBatch: OcrBatchState | null = null;
+  private _activeIndexBatchKeys = new Set<string>();
   private _settingTab: PaperForgeSettingTab | null = null;
   private _baseSnapshotCache: BaseTableSnapshotDto | null = null;
+  /** Last snapshot refresh error (cleared to null on successful refresh) so Base view can render offline/error state honestly. */
+  lastBaseSnapshotError: string | null = null;
   private _lastStateSeq = -1;
   private _baseReadId = 0;
   private _baseAppliedReadId = 0;
@@ -1891,6 +1894,12 @@ export default class PaperForgePlugin extends Plugin {
       this._indexRunLocal = false;
       this._ocrProgress = { current: 0, total: 0, key: "" };
       this._ocrBatch = null;
+      (this._activeIndexBatchKeys ??= new Set()).clear();
+      if (snapshot.kind === "papers" && Array.isArray(snapshot.keys)) {
+        for (const k of snapshot.keys) {
+          if (k) this._activeIndexBatchKeys.add(k);
+        }
+      }
       this._refreshSettingTabIfOpen();
       this._emitStateChanged();
       void (async () => {
@@ -1929,6 +1938,7 @@ export default class PaperForgePlugin extends Plugin {
               };
               if (event.event === "item_result") {
                 const itemKey = String(event.item_id ?? "").trim();
+                if (itemKey) this._activeIndexBatchKeys?.delete(itemKey);
                 const isItemOk =
                   event.status === "succeeded" ||
                   event.status === "noop" ||
@@ -1938,7 +1948,7 @@ export default class PaperForgePlugin extends Plugin {
                   event.status === "ok";
                 if (isItemOk && itemKey) {
                   succeededKeys.push(itemKey);
-                } else if (!isItemOk) {
+                } else if (!isItemOk && itemKey) {
                   failedKeys.push(itemKey);
                 }
               }
@@ -1956,24 +1966,40 @@ export default class PaperForgePlugin extends Plugin {
         )?.data;
         const payloadKeysRaw =
           ocrData && typeof ocrData === "object"
-            ? Array.isArray(ocrData.changed_keys)
-              ? ocrData.changed_keys
-              : Array.isArray(ocrData.succeeded)
-                ? ocrData.succeeded
+            ? Array.isArray(ocrData.succeeded)
+              ? ocrData.succeeded
+              : Array.isArray(ocrData.changed_keys)
+                ? ocrData.changed_keys
                 : []
             : [];
         const payloadKeys = payloadKeysRaw
           .map((k) => (typeof k === "string" ? k.trim() : ""))
           .filter(Boolean);
+        const failedKeySet = new Set(failedKeys.filter(Boolean));
+        if (ocrData && Array.isArray(ocrData.failed)) {
+          for (const item of ocrData.failed as Array<{
+            key?: unknown;
+            item_id?: unknown;
+          }>) {
+            const fk = String(item?.key ?? item?.item_id ?? "").trim();
+            if (fk) failedKeySet.add(fk);
+          }
+        }
+        const partialSucceeded = [
+          ...new Set([...succeededKeys, ...payloadKeys]),
+        ].filter((k) => !failedKeySet.has(k));
         const embedTargets = result.ok
-          ? succeededKeys.length > 0
-            ? [...new Set(succeededKeys)]
-            : payloadKeys.length > 0
-              ? [...new Set(payloadKeys)]
-              : snapshot.kind === "papers"
-                ? (snapshot.keys ?? [])
-                : []
-          : [];
+          ? partialSucceeded.length > 0
+            ? partialSucceeded
+            : snapshot.kind === "papers"
+              ? (snapshot.keys ?? [])
+              : []
+          : partialSucceeded;
+        const daemonTriggeredEmbed = Boolean(
+          ocrData?.auto_embed_triggered === true ||
+            (typeof ocrData?.embed_job_id === "string" &&
+              ocrData.embed_job_id.trim())
+        );
         if (result.ok) {
           if (embedTargets.length === 0) {
             new Notice(t("ocr_run_complete"));
@@ -1983,7 +2009,8 @@ export default class PaperForgePlugin extends Plugin {
         } else {
           const payload = result.payload as Record<string, unknown> | null;
           const payloadError = payload?.error as
-            { message?: unknown } | undefined;
+            | { message?: unknown }
+            | undefined;
           const failedList = Array.isArray(
             (payload?.data as { failed?: unknown } | undefined)?.failed
           )
@@ -2011,10 +2038,14 @@ export default class PaperForgePlugin extends Plugin {
         this._ocrRunning = false;
         this._indexRunLocal = false;
         this._ocrBatch = null;
+        (this._activeIndexBatchKeys ??= new Set()).clear();
         this._emitStateChanged();
         this._refreshSettingTabIfOpen();
         if (embedTargets.length > 0) {
-          void this._chainEmbedAfterOcr(embedTargets);
+          void this._chainEmbedAfterOcr(embedTargets, {
+            alreadyTriggeredByDaemon: daemonTriggeredEmbed,
+            suppressCompleteNotice: !result.ok,
+          });
         } else if (result.ok) {
           void this.getClient()
             .daemonTriggerAutoEmbed?.()
@@ -2026,6 +2057,7 @@ export default class PaperForgePlugin extends Plugin {
         this._ocrRunning = false;
         this._indexRunLocal = false;
         this._ocrBatch = null;
+        (this._activeIndexBatchKeys ??= new Set()).clear();
         this._emitStateChanged();
         new Notice(
           t("ocr_failed_notice") +
@@ -2054,21 +2086,61 @@ export default class PaperForgePlugin extends Plugin {
     ).open();
   }
 
+  private _isBenignEmbedConflictReason(raw: unknown): boolean {
+    const s = String(raw ?? "")
+      .trim()
+      .toLowerCase();
+    if (!s) return false;
+    return (
+      s.includes("pipeline_job_conflict") ||
+      s.includes("already_running") ||
+      s.includes("already_active") ||
+      s.includes("job_conflict") ||
+      s.includes("coalesced") ||
+      s.includes("duplicate")
+    );
+  }
+
   /**
    * Explicitly chain a targeted `embed build --keys ...` daemon job right after
    * OCR completes. Targeted jobs bypass background auto-embed pause/500-paper
    * safety caps so a user clicking "解析全文" always transitions cleanly from
    * OCR -> 建向量中 -> 已索引 instead of stalling silently at 已 OCR.
    */
-  private async _chainEmbedAfterOcr(keys: string[]): Promise<boolean> {
+  private async _chainEmbedAfterOcr(
+    keys: string[],
+    opts?: {
+      alreadyTriggeredByDaemon?: boolean;
+      suppressCompleteNotice?: boolean;
+    }
+  ): Promise<boolean> {
     const clean = [
       ...new Set(keys.map((k) => String(k || "").trim()).filter(Boolean)),
     ];
     if (clean.length === 0) return false;
     const client = this.getClient();
     const isZh = getActiveLang() === "zh";
+    const daemonEmbedActive = Array.from(this._daemonJobs?.values() ?? []).some(
+      (dj) =>
+        (dj.kind === "embed" || dj.kind === "embed.model_install") &&
+        !["succeeded", "failed", "cancelled"].includes(String(dj.status ?? ""))
+    );
+    if (opts?.alreadyTriggeredByDaemon || daemonEmbedActive) {
+      this._emitStateChanged(clean);
+      if (!opts?.suppressCompleteNotice) {
+        new Notice(
+          isZh
+            ? `全文解析已完成，后台正在为 ${clean.length} 篇文献建立语义向量索引…`
+            : `Fulltext parsed — semantic vector indexing is running for ${clean.length} paper(s)…`,
+          4000
+        );
+      }
+      return true;
+    }
     if (typeof client.daemonSubmitJob !== "function") {
-      new Notice(t("ocr_run_complete"));
+      if (!opts?.suppressCompleteNotice) {
+        new Notice(t("ocr_run_complete"));
+      }
       void client.daemonTriggerAutoEmbed?.().catch(() => false);
       return false;
     }
@@ -2094,11 +2166,30 @@ export default class PaperForgePlugin extends Plugin {
         );
         return true;
       }
+      const resRec = res as {
+        error?: unknown;
+        reason?: unknown;
+        code?: unknown;
+        coalesced?: unknown;
+      } | null;
       const reason = String(
-        (res as { error?: unknown; reason?: unknown } | null)?.error ??
-          (res as { reason?: unknown } | null)?.reason ??
-          ""
+        resRec?.error ?? resRec?.reason ?? resRec?.code ?? ""
       ).trim();
+      if (
+        resRec?.coalesced === true ||
+        this._isBenignEmbedConflictReason(reason) ||
+        this._isBenignEmbedConflictReason(resRec?.reason) ||
+        this._isBenignEmbedConflictReason(resRec?.code)
+      ) {
+        this._emitStateChanged(clean);
+        new Notice(
+          isZh
+            ? `全文解析已完成，语义向量任务已在后台合并运行`
+            : `Fulltext parsed — semantic vector indexing is already running in the background`,
+          4000
+        );
+        return true;
+      }
       new Notice(
         isZh
           ? `全文解析已完成，但语义向量索引未自动启动${reason ? `（${formatHumanError(reason)}）` : ""}，可点击「补全向量」重试`
@@ -2107,6 +2198,17 @@ export default class PaperForgePlugin extends Plugin {
       );
       return true;
     } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err ?? "");
+      if (this._isBenignEmbedConflictReason(errMsg)) {
+        this._emitStateChanged(clean);
+        new Notice(
+          isZh
+            ? `全文解析已完成，语义向量任务已在后台合并运行`
+            : `Fulltext parsed — semantic vector indexing is already running in the background`,
+          4000
+        );
+        return true;
+      }
       new Notice(
         isZh
           ? `全文解析已完成，但语义向量索引提交失败：${formatHumanError(err)}`
@@ -2119,7 +2221,13 @@ export default class PaperForgePlugin extends Plugin {
 
   /** Unified incremental index run path via native Rust OCR -> Memory -> Auto-Embed pipeline. */
   async requestIndexRun(
-    scope: ActionScope | { kind?: ActionScope["kind"]; keys?: string[] } = {
+    scope:
+      | (ActionScope & { force?: boolean })
+      | {
+          kind?: ActionScope["kind"] | "pending";
+          keys?: string[];
+          force?: boolean;
+        } = {
       kind: "all",
     }
   ): Promise<void> {
@@ -2127,6 +2235,7 @@ export default class PaperForgePlugin extends Plugin {
       new Notice(t("ocr_already_running"));
       return;
     }
+    const force = Boolean(scope?.force);
     const isPapersScope =
       scope.kind === "papers" ||
       (!scope.kind && Array.isArray(scope.keys) && scope.keys.length > 0);
@@ -2149,6 +2258,9 @@ export default class PaperForgePlugin extends Plugin {
       total_selected: number;
       needs_ocr_keys: string[];
       skip_ocr_keys: string[];
+      needs_embed_keys?: string[];
+      already_indexed_keys?: string[];
+      no_pdf_keys?: string[];
       needs_ocr_pages: number;
       ocr_configured: boolean;
       target_label: string;
@@ -2157,7 +2269,8 @@ export default class PaperForgePlugin extends Plugin {
     } | null = null;
     try {
       planInfo = await this.getClient().planIndexRun(
-        snapshot.kind === "papers" ? cleanKeys : undefined
+        snapshot.kind === "papers" ? cleanKeys : undefined,
+        force ? { force: true } : undefined
       );
     } catch (err) {
       new Notice(
@@ -2167,11 +2280,14 @@ export default class PaperForgePlugin extends Plugin {
       return;
     }
 
-    if (
-      planInfo &&
-      planInfo.needs_ocr_keys.length > 0 &&
-      !planInfo.ocr_configured
-    ) {
+    const plannedNeedsOcr =
+      planInfo && planInfo.needs_ocr_keys.length > 0
+        ? planInfo.needs_ocr_keys
+        : force && cleanKeys.length > 0
+          ? cleanKeys
+          : [];
+
+    if (planInfo && plannedNeedsOcr.length > 0 && !planInfo.ocr_configured) {
       new Notice(
         t("index_need_ocr_service") ||
           "请先在设置 → 解析与检索 中配置文献解析服务 (OCR)",
@@ -2187,21 +2303,51 @@ export default class PaperForgePlugin extends Plugin {
         return;
       }
       const targetKeys =
-        planInfo && planInfo.needs_ocr_keys.length > 0
-          ? planInfo.needs_ocr_keys
-          : cleanKeys;
-      if (planInfo && planInfo.needs_ocr_keys.length === 0) {
+        plannedNeedsOcr.length > 0 ? plannedNeedsOcr : cleanKeys;
+      if (!force && planInfo && planInfo.needs_ocr_keys.length === 0) {
+        const embedKeys =
+          planInfo.skip_ocr_keys.length > 0
+            ? planInfo.skip_ocr_keys
+            : Array.isArray(planInfo.needs_embed_keys) &&
+                planInfo.needs_embed_keys.length > 0
+              ? planInfo.needs_embed_keys
+              : [];
+        if (embedKeys.length === 0) {
+          const isZh = getActiveLang() === "zh";
+          const noPdfCount = planInfo.no_pdf_keys?.length ?? 0;
+          const alreadyIndexedCount = planInfo.already_indexed_keys?.length ?? 0;
+          if (noPdfCount > 0 && alreadyIndexedCount === 0) {
+            new Notice(
+              isZh
+                ? "所选文献缺少 PDF，请先抓取原文 PDF 后再建立索引"
+                : "Selected paper(s) have no PDF — fetch the PDF before indexing",
+              5000
+            );
+          } else if (alreadyIndexedCount > 0) {
+            new Notice(
+              isZh
+                ? "所选文献均已完成全文解析与语义向量索引，无需重复处理"
+                : "Selected paper(s) are already indexed — nothing to run",
+              4000
+            );
+          } else {
+            new Notice(
+              isZh
+                ? "当前没有待解析或待建向量的文献"
+                : "No papers currently need OCR or vector indexing",
+              4000
+            );
+          }
+          return;
+        }
         void (async () => {
-          const embedKeys =
-            planInfo.skip_ocr_keys.length > 0
-              ? planInfo.skip_ocr_keys
-              : cleanKeys;
           const embedArgv = ["embed", "build"];
           for (const k of embedKeys) {
             if (k && k.trim()) embedArgv.push("--keys", k.trim());
           }
           const client = this.getClient();
           let submitted = false;
+          let benignConflict = false;
           let submitErr = "";
           if (typeof client.daemonSubmitJob === "function") {
             try {
@@ -2215,15 +2361,31 @@ export default class PaperForgePlugin extends Plugin {
                   this._daemonJobs.set(res.job.job_id, res.job);
                 }
               } else {
+                const resRec = res as {
+                  reason?: unknown;
+                  error?: unknown;
+                  code?: unknown;
+                  coalesced?: unknown;
+                } | null;
                 submitErr = String(
-                  (res as { reason?: unknown; error?: unknown } | null)
-                    ?.error ??
-                    (res as { reason?: unknown } | null)?.reason ??
-                    ""
+                  resRec?.error ?? resRec?.reason ?? resRec?.code ?? ""
                 );
+                if (
+                  resRec?.coalesced === true ||
+                  this._isBenignEmbedConflictReason(submitErr)
+                ) {
+                  benignConflict = true;
+                  submitted = true;
+                }
               }
             } catch (err) {
-              submitErr = formatHumanError(err);
+              const msg = err instanceof Error ? err.message : String(err ?? "");
+              if (this._isBenignEmbedConflictReason(msg)) {
+                benignConflict = true;
+                submitted = true;
+              } else {
+                submitErr = formatHumanError(err);
+              }
             }
           } else {
             const ok = await client
@@ -2233,7 +2395,15 @@ export default class PaperForgePlugin extends Plugin {
           }
           this._emitStateChanged(embedKeys);
           this._refreshSettingTabIfOpen();
-          if (!submitted) {
+          if (benignConflict) {
+            const isZh = getActiveLang() === "zh";
+            new Notice(
+              isZh
+                ? "语义向量任务已在后台运行中"
+                : "Semantic vector indexing is already running in the background",
+              3500
+            );
+          } else if (!submitted) {
             const isZh = getActiveLang() === "zh";
             new Notice(
               `${isZh ? "语义向量索引启动失败" : "Failed to start vector indexing"}${
@@ -2253,16 +2423,25 @@ export default class PaperForgePlugin extends Plugin {
         key: targetKeys[0] || "",
         progressPct: 5,
       };
+      this._ocrBatch = null;
+      (this._activeIndexBatchKeys ??= new Set()).clear();
+      for (const k of targetKeys) {
+        if (k) this._activeIndexBatchKeys.add(k);
+      }
       this._refreshSettingTabIfOpen();
-      this._emitStateChanged();
+      this._emitStateChanged(targetKeys);
       void (async () => {
         const dispatchScope: ActionScope =
           targetKeys.length > 0
             ? { kind: "papers", keys: targetKeys }
             : snapshot;
+        const succeededKeys: string[] = [];
+        const failedKeys: string[] = [];
         const result = await this.getClient().runOcrIndex(dispatchScope, {
           planToken: planInfo?.plan_token,
+          ...(force ? { force: true } : {}),
           onEvent: (event) => {
+            this._consumeOcrBatchEvent(event);
             if (
               event.event === "start" ||
               event.event === "phase" ||
@@ -2280,6 +2459,25 @@ export default class PaperForgePlugin extends Plugin {
                   ? rawPct
                   : this._ocrProgress.progressPct,
               };
+              if (event.event === "item_result") {
+                const itemKey = String(event.item_id ?? "").trim();
+                if (itemKey) this._activeIndexBatchKeys?.delete(itemKey);
+                const st = String(event.status ?? "")
+                  .trim()
+                  .toLowerCase();
+                const isItemOk =
+                  st === "succeeded" ||
+                  st === "noop" ||
+                  st === "skipped" ||
+                  st === "done" ||
+                  st === "done_degraded" ||
+                  st === "ok";
+                if (isItemOk && itemKey) {
+                  succeededKeys.push(itemKey);
+                } else if (!isItemOk && itemKey) {
+                  failedKeys.push(itemKey);
+                }
+              }
               this._scheduleThrottledSettingsRefresh();
               this._emitStateChanged(
                 this._ocrProgress.key ? [this._ocrProgress.key] : [],
@@ -2290,13 +2488,14 @@ export default class PaperForgePlugin extends Plugin {
           },
         });
         const data = result.payload?.data as
-          Record<string, unknown> | undefined;
+          | Record<string, unknown>
+          | undefined;
         const changed =
           data && typeof data === "object"
-            ? Array.isArray(data.changed_keys)
-              ? data.changed_keys
-              : Array.isArray(data.succeeded)
-                ? data.succeeded
+            ? Array.isArray(data.succeeded)
+              ? data.succeeded
+              : Array.isArray(data.changed_keys)
+                ? data.changed_keys
                 : undefined
             : undefined;
         const validChanged = Array.isArray(changed)
@@ -2304,17 +2503,36 @@ export default class PaperForgePlugin extends Plugin {
               (k): k is string => typeof k === "string" && k.trim().length > 0
             )
           : [];
+        const failedKeySet = new Set(failedKeys.filter(Boolean));
+        if (data && Array.isArray(data.failed)) {
+          for (const item of data.failed as Array<{
+            key?: unknown;
+            item_id?: unknown;
+          }>) {
+            const fk = String(item?.key ?? item?.item_id ?? "").trim();
+            if (fk) failedKeySet.add(fk);
+          }
+        }
+        const partialSucceeded = [
+          ...new Set([...succeededKeys, ...validChanged]),
+        ].filter((k) => !failedKeySet.has(k));
         const skipKeys = Array.isArray(planInfo?.skip_ocr_keys)
           ? planInfo.skip_ocr_keys
           : [];
         const embedTargets = result.ok
           ? [
               ...new Set([
-                ...(validChanged.length > 0 ? validChanged : targetKeys),
+                ...(partialSucceeded.length > 0
+                  ? partialSucceeded
+                  : targetKeys),
                 ...skipKeys,
               ]),
             ]
-          : [];
+          : [...new Set([...partialSucceeded, ...skipKeys])];
+        const daemonTriggeredEmbed = Boolean(
+          data?.auto_embed_triggered === true ||
+            (typeof data?.embed_job_id === "string" && data.embed_job_id.trim())
+        );
         if (result.ok) {
           if (embedTargets.length === 0) {
             new Notice(t("ocr_run_complete"));
@@ -2324,7 +2542,8 @@ export default class PaperForgePlugin extends Plugin {
         } else {
           const payload = result.payload as Record<string, unknown> | null;
           const payloadErr = payload?.error as
-            { message?: unknown } | undefined;
+            | { message?: unknown }
+            | undefined;
           const detail =
             (typeof payloadErr?.message === "string"
               ? payloadErr.message
@@ -2337,17 +2556,24 @@ export default class PaperForgePlugin extends Plugin {
         }
         this._ocrRunning = false;
         this._indexRunLocal = false;
+        this._ocrBatch = null;
+        (this._activeIndexBatchKeys ??= new Set()).clear();
         this._emitStateChanged();
         this._refreshSettingTabIfOpen();
         if (embedTargets.length > 0) {
-          void this._chainEmbedAfterOcr(embedTargets);
+          void this._chainEmbedAfterOcr(embedTargets, {
+            alreadyTriggeredByDaemon: daemonTriggeredEmbed,
+          });
         }
-        if (validChanged.length > 0) {
+        const refreshKeys = [
+          ...new Set([...partialSucceeded, ...failedKeySet]),
+        ];
+        if (refreshKeys.length > 0) {
           // The worker may publish even when cancelled or partially failed.
           this.getClient().invalidateCache();
           void refreshBaseSnapshotLogged(
             this,
-            validChanged,
+            refreshKeys,
             "ocr.changed-keys"
           );
         }
@@ -2355,6 +2581,7 @@ export default class PaperForgePlugin extends Plugin {
         this._ocrRunning = false;
         this._indexRunLocal = false;
         this._ocrBatch = null;
+        (this._activeIndexBatchKeys ??= new Set()).clear();
         this._emitStateChanged();
         new Notice(
           `${t("ocr_failed_notice")}: ${formatHumanError(error, "ocr_error_notice")}`,
@@ -2556,6 +2783,7 @@ export default class PaperForgePlugin extends Plugin {
                   orgFolderId?: string;
                   prefillQueries?: string[];
                   autoSubmit?: boolean;
+                  targetZoteroKey?: string | null;
                 })
               : {};
           const tool = payload.tool ?? "fetch";
@@ -2576,6 +2804,7 @@ export default class PaperForgePlugin extends Plugin {
                     orgFolderId?: string | null;
                     prefillQueries?: string[];
                     autoSubmit?: boolean;
+                    targetZoteroKey?: string | null;
                   }
                 ) => void;
               })
@@ -2589,6 +2818,7 @@ export default class PaperForgePlugin extends Plugin {
                 orgFolderId: targetFolder,
                 prefillQueries: payload.prefillQueries,
                 autoSubmit: payload.autoSubmit,
+                targetZoteroKey: payload.targetZoteroKey,
               });
             } else if (typeof orb.openFetchForProject === "function") {
               orb.openFetchForProject(targetFolder, payload.prefillQueries);
@@ -4795,11 +5025,31 @@ export default class PaperForgePlugin extends Plugin {
     const active =
       this.getClient().activeOperationId?.replace(/^action\./, "") ?? "";
     const localIndex = this._indexRunLocal || active === "index.run";
-    if (
-      (this._ocrRunning || localIndex || active.startsWith("ocr.")) &&
-      !(daemonClaimsIndex && localIndex) &&
-      !(daemonClaimsOcr && !localIndex)
-    ) {
+    const localOcrOrIndexActive =
+      this._ocrRunning || localIndex || active.startsWith("ocr.");
+    const suppressedByDaemon =
+      daemonClaimsOcr || (daemonClaimsIndex && localIndex);
+    if (localOcrOrIndexActive && suppressedByDaemon) {
+      // Single running OCR/index: enrich daemon task with fresher local stream
+      // progressPct/key instead of projecting a duplicate second row ("运行中 · 2").
+      const prog = this._ocrProgress;
+      const existing = tasks.find((x) =>
+        daemonClaimsOcr ? x.kind === "ocr" : x.kind === "index"
+      );
+      if (existing && prog) {
+        if (
+          typeof prog.progressPct === "number" &&
+          Number.isFinite(prog.progressPct) &&
+          (existing.progressPct === undefined ||
+            prog.progressPct > existing.progressPct)
+        ) {
+          existing.progressPct = prog.progressPct;
+        }
+        if (!existing.key && prog.key) {
+          existing.key = prog.key;
+        }
+      }
+    } else if (localOcrOrIndexActive && !suppressedByDaemon) {
       const prog = this._ocrProgress;
       tasks.push({
         kind: localIndex ? "index" : "ocr",
@@ -4868,11 +5118,96 @@ export default class PaperForgePlugin extends Plugin {
   }
 
   isOcrRunningForKey(key: string): boolean {
-    if (!key) return false;
-    if (this._ocrRunning && this._ocrProgress?.key === key) return true;
+    const clean = String(key ?? "").trim();
+    if (!clean) return false;
+    if (this._ocrRunning && this._ocrProgress?.key === clean) return true;
+    if (this._activeIndexBatchKeys?.has(clean)) return true;
+    const batchItem = this._ocrBatch?.items.get(clean);
+    if (
+      batchItem &&
+      batchItem.phase !== "done" &&
+      batchItem.phase !== "failed" &&
+      !this._ocrBatch?.settled.has(clean)
+    ) {
+      return true;
+    }
+    for (const dj of this._daemonJobs?.values() ?? []) {
+      if (["succeeded", "failed", "cancelled"].includes(String(dj.status ?? ""))) {
+        continue;
+      }
+      const isIndexLike =
+        dj.kind === "ocr" ||
+        dj.kind === "ocr.rebuild_structure" ||
+        dj.kind === "embed" ||
+        dj.kind === "index" ||
+        dj.kind === "index.run" ||
+        dj.kind === "memory";
+      if (!isIndexLike) continue;
+      if (dj.item_id === clean) return true;
+      const djRec = dj as unknown as {
+        priority_key?: unknown;
+        argv?: unknown;
+        keys?: unknown;
+      };
+      if (djRec.priority_key === clean) return true;
+      if (Array.isArray(djRec.keys) && djRec.keys.includes(clean)) return true;
+      if (Array.isArray(djRec.argv) && djRec.argv.includes(clean)) return true;
+    }
     return this.getActiveBackgroundTasks().some(
-      (t) => t.kind === "ocr" && t.key === key
+      (t) =>
+        (t.kind === "ocr" || t.kind === "embed" || t.kind === "index") &&
+        (t.key === clean ||
+          Boolean(
+            t.ocrBatch?.items?.some(
+              (it) =>
+                it.key === clean && it.phase !== "done" && it.phase !== "failed"
+            )
+          ))
     );
+  }
+
+  private async _cancelBackgroundTask(
+    task: ActiveBackgroundTask
+  ): Promise<boolean> {
+    if (task.kind === "ocr") {
+      return this._cancelOcrBackgroundTask(task);
+    }
+    if (task.kind === "embed") {
+      if (task.jobId && typeof this.getClient().daemonCancelJob === "function") {
+        try {
+          const res = await this.getClient().daemonCancelJob(task.jobId);
+          if (res?.ok) {
+            new Notice(t("activity_pause_pending"));
+            return true;
+          }
+        } catch (e) {
+          console.warn("PaperForge daemonCancelJob failed:", e);
+        }
+      }
+      await this.pauseEmbedBuild();
+      return true;
+    }
+    if (task.jobId && typeof this.getClient().daemonCancelJob === "function") {
+      try {
+        const res = await this.getClient().daemonCancelJob(task.jobId);
+        if (res?.ok) {
+          new Notice(t("activity_pause_pending"));
+          return true;
+        }
+        new Notice(t("activity_pause_failed"));
+        return false;
+      } catch (e) {
+        console.warn("PaperForge daemonCancelJob failed:", e);
+        new Notice(t("activity_pause_failed"));
+        return false;
+      }
+    }
+    if (this._cancelOwnedLocalStream(task)) {
+      new Notice(t("activity_pause_pending"));
+      return true;
+    }
+    new Notice(t("activity_pause_failed"));
+    return false;
   }
 
   private _emitStateChanged(
@@ -5488,6 +5823,12 @@ export default class PaperForgePlugin extends Plugin {
           jobId: jid || undefined,
         }).catch((e) => {
           console.warn("PaperForge OCR cancel failed:", e);
+          new Notice(t("activity_pause_failed"));
+        });
+      },
+      onCancelTask: (task) => {
+        this._cancelBackgroundTask(task).catch((e) => {
+          console.warn("PaperForge task cancel failed:", e);
           new Notice(t("activity_pause_failed"));
         });
       },
@@ -6129,33 +6470,123 @@ export default class PaperForgePlugin extends Plugin {
     return this._cachedOrgFolders;
   }
 
-  /** Append a Zotero collection path to the vault's sync scope, persist via configSet, sync, and refresh Base snapshot. */
+  /** Append a Zotero collection (resolved to its immutable Zotero key) to the vault's sync scope, merging with existing backend scope and rolling back on failure. */
   async addZoteroCollectionToSyncScope(collectionPath: string): Promise<void> {
     const clean = String(collectionPath ?? "").trim();
     if (!clean) return;
     const isZh = getActiveLang() === "zh";
-    const current = Array.isArray(this.settings.zotero_selected_collections)
-      ? this.settings.zotero_selected_collections
-          .map((c) => String(c ?? "").trim())
-          .filter(Boolean)
-      : [];
-    const alreadyAll = current.includes("*");
-    const alreadyIncluded =
-      alreadyAll ||
-      current.some((c) => c.toLowerCase() === clean.toLowerCase());
-    const nextCols = alreadyIncluded ? current : [...current, clean];
-    if (!alreadyIncluded) {
-      this.settings.zotero_selected_collections = nextCols;
-      await this.saveSettings().catch(() => undefined);
-    }
     const client = this.getClient();
     if (!client) return;
+
+    // 1. Resolve display path / name to immutable Zotero collection key.
+    let resolvedKey = clean;
+    try {
+      const zoteroDir = (this.settings.zotero_data_dir || "").trim() || undefined;
+      let collections: Array<{
+        key?: string;
+        name?: string;
+        path?: string;
+      }> | null = null;
+      if (typeof client.nativeZoteroCollections === "function") {
+        const res = await client
+          .nativeZoteroCollections(zoteroDir)
+          .catch(() => null);
+        if (res && Array.isArray(res.collections)) {
+          collections = res.collections;
+        }
+      }
+      if (!collections && typeof client.zoteroDetect === "function") {
+        const res = await client.zoteroDetect(zoteroDir).catch(() => null);
+        if (res && Array.isArray(res.collections)) {
+          collections = res.collections;
+        }
+      }
+      if (collections && collections.length > 0) {
+        const lower = clean.toLowerCase();
+        const match =
+          collections.find((c) => String(c.key ?? "").trim() === clean) ??
+          collections.find(
+            (c) =>
+              String(c.path ?? "")
+                .trim()
+                .toLowerCase() === lower
+          ) ??
+          collections.find(
+            (c) =>
+              String(c.name ?? "")
+                .trim()
+                .toLowerCase() === lower
+          );
+        if (match?.key && String(match.key).trim()) {
+          resolvedKey = String(match.key).trim();
+        } else if (!/^[A-Z0-9]{8}$/i.test(clean)) {
+          new Notice(
+            isZh
+              ? `未能解析 Zotero 集合「${clean}」的 Key，未修改同步范围`
+              : `Could not resolve Zotero key for "${clean}" — sync scope unchanged`,
+            6000
+          );
+          return;
+        }
+      }
+    } catch {
+      // If lookup threw, fall through when clean is already a valid key
+    }
+
+    // 2. Read existing backend `zotero_selected_collections` so we merge instead of overwriting.
+    const prevLocalCols = Array.isArray(this.settings.zotero_selected_collections)
+      ? [...this.settings.zotero_selected_collections]
+      : undefined;
+    let backendCols: string[] | null = null;
+    if (typeof client.configList === "function") {
+      try {
+        const list = await client.configList();
+        const rawVal = list?.fields?.find(
+          (f) => f.key === "zotero_selected_collections"
+        )?.value;
+        if (rawVal != null) {
+          const parsed = parseZoteroScopeStoredValue(rawVal);
+          if (parsed) backendCols = parsed;
+        }
+      } catch {
+        // Fall back to snapshot / local below
+      }
+    }
+    if (
+      !backendCols &&
+      Array.isArray(this._baseSnapshotCache?.selected_zotero_collections)
+    ) {
+      backendCols = this._baseSnapshotCache.selected_zotero_collections
+        .map((c) => String(c ?? "").trim())
+        .filter(Boolean);
+    }
+    const baseCols = (
+      backendCols ??
+      (Array.isArray(this.settings.zotero_selected_collections)
+        ? this.settings.zotero_selected_collections
+        : [])
+    )
+      .map((c) => String(c ?? "").trim())
+      .filter(Boolean);
+
+    const alreadyAll = baseCols.includes("*");
+    const alreadyIncluded =
+      alreadyAll ||
+      baseCols.some((c) => c.toLowerCase() === resolvedKey.toLowerCase());
+    const nextCols = alreadyIncluded ? baseCols : [...baseCols, resolvedKey];
+
+    let configUpdated = false;
     try {
       if (!alreadyIncluded && typeof client.configSet === "function") {
         await client.configSet(
           "zotero_selected_collections",
           JSON.stringify(nextCols)
         );
+        configUpdated = true;
+      }
+      if (!alreadyIncluded) {
+        this.settings.zotero_selected_collections = nextCols;
+        await this.saveSettings().catch(() => undefined);
       }
       if (typeof client.sync === "function") {
         await client.sync();
@@ -6169,6 +6600,15 @@ export default class PaperForgePlugin extends Plugin {
         4000
       );
     } catch (err) {
+      if (!alreadyIncluded) {
+        this.settings.zotero_selected_collections = prevLocalCols;
+        await this.saveSettings().catch(() => undefined);
+        if (configUpdated && typeof client.configSet === "function") {
+          await client
+            .configSet("zotero_selected_collections", JSON.stringify(baseCols))
+            .catch(() => undefined);
+        }
+      }
       new Notice(
         isZh
           ? `加入同步范围失败：${formatHumanError(err)}`
@@ -6195,12 +6635,6 @@ export default class PaperForgePlugin extends Plugin {
       getOrgTree?: () => Promise<OrgTreeDto | null>;
       getActiveOrgFolderId?: () => string | null;
       getInboxCollectionName?: () => string;
-      onFetchBatchComplete?: (result: {
-        resolvedKeys?: string[];
-        orgFolderId?: string | null;
-        queries?: string[];
-        needsSync?: boolean;
-      }) => Promise<void>;
     } = {
       container,
       layerStack: this.layerStack,
@@ -6293,6 +6727,12 @@ export default class PaperForgePlugin extends Plugin {
           jobId: jid || undefined,
         }).catch((e) => {
           console.warn("PaperForge OCR cancel failed:", e);
+          new Notice(t("activity_pause_failed"));
+        });
+      },
+      onCancelTask: (task) => {
+        this._cancelBackgroundTask(task).catch((e) => {
+          console.warn("PaperForge task cancel failed:", e);
           new Notice(t("activity_pause_failed"));
         });
       },
@@ -6410,34 +6850,46 @@ export default class PaperForgePlugin extends Plugin {
             .replace(/\/+$/, "");
         const normTitle = (v: string) =>
           v.toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, "");
-        const qDois = new Set<string>();
-        const qPmids = new Set<string>();
-        const qTitles = new Set<string>();
+        const qDois = new Map<string, string>();
+        const qPmids = new Map<string, string>();
+        const qTitles = new Map<string, string>();
+        const resolvedKeyByQuery: Record<string, string> = {};
         for (const q of result?.queries ?? []) {
           const s = String(q ?? "").trim();
           if (!s) continue;
           const d = normDoi(s);
-          if (d.startsWith("10.") && d.includes("/")) qDois.add(d);
+          if (d.startsWith("10.") && d.includes("/")) qDois.set(d, s);
           const p = normPmid(s);
-          if (/^\d{4,12}$/.test(p)) qPmids.add(p);
+          if (/^\d{4,12}$/.test(p)) qPmids.set(p, s);
           const nt = normTitle(s);
-          if (nt.length >= 8) qTitles.add(nt);
+          if (nt.length >= 8) qTitles.set(nt, s);
         }
         if (qDois.size || qPmids.size || qTitles.size) {
           for (const [k, row] of Object.entries(afterRows)) {
             const rd = row.doi ? normDoi(row.doi) : "";
             const rp = row.pmid ? normPmid(row.pmid) : "";
             const rt = row.title ? normTitle(row.title) : "";
-            if (
-              (rd && qDois.has(rd)) ||
-              (rp && qPmids.has(rp)) ||
-              (rt && qTitles.has(rt))
-            ) {
+            const matchedQuery =
+              (rd && qDois.get(rd)) ||
+              (rp && qPmids.get(rp)) ||
+              (rt && qTitles.get(rt)) ||
+              "";
+            if (matchedQuery) {
               addKeySet.add(k);
+              resolvedKeyByQuery[matchedQuery] = k;
             }
           }
         }
         const addKeys = Array.from(addKeySet);
+        if (
+          Array.isArray(result?.queries) &&
+          result.queries.length === 1 &&
+          addKeys.length === 1 &&
+          !resolvedKeyByQuery[result.queries[0]]
+        ) {
+          resolvedKeyByQuery[result.queries[0]] = addKeys[0];
+        }
+        let assignedFolderId: string | null = null;
         if (
           client &&
           targetFolderId &&
@@ -6460,6 +6912,7 @@ export default class PaperForgePlugin extends Plugin {
                   : "文献已同步，但归入项目失败"
               );
             } else {
+              assignedFolderId = targetFolderId;
               await this.refreshBaseSnapshot().catch(() => undefined);
             }
           } catch (err) {
@@ -6472,7 +6925,12 @@ export default class PaperForgePlugin extends Plugin {
           }
         }
         void this.refreshOrgFoldersCache().catch(() => undefined);
-        this._emitStateChanged();
+        this._emitStateChanged(addKeys);
+        return {
+          resolvedKeys: addKeys,
+          resolvedKeyByQuery,
+          assignedFolderId,
+        };
       },
       onSaveDefaultCollection: (col) => {
         (this.settings as unknown as Record<string, unknown>)[
@@ -6885,6 +7343,7 @@ export default class PaperForgePlugin extends Plugin {
       let retainPending = false;
       this._baseAppliedReadId = readId;
       this._baseSnapshotCache = snap;
+      this.lastBaseSnapshotError = null;
       if (snapSeq !== null) {
         this._lastStateSeq = snapSeq;
         if (pending !== null) {
@@ -6912,6 +7371,9 @@ export default class PaperForgePlugin extends Plugin {
       if (retainPending) this._scheduleStateSeqRetry();
       return snap;
     } catch (err) {
+      this.lastBaseSnapshotError =
+        formatHumanError(err) ||
+        (err instanceof Error ? err.message : String(err || "Snapshot error"));
       this._logBackgroundError("refreshBaseSnapshot", err);
       if (
         this._pendingStateSeq !== null &&
@@ -7026,7 +7488,11 @@ export default class PaperForgePlugin extends Plugin {
       "impact_factor_source",
       "journal_partition",
       "domain",
+      "abstract",
+      "doi",
+      "pmid",
       "has_pdf",
+      "pdf_file_missing",
       "do_ocr",
       "analyze",
       "ocr_status",
@@ -7041,15 +7507,25 @@ export default class PaperForgePlugin extends Plugin {
       "memory_facet_count",
       "memory_updated_at",
       "needs_diagnostic",
+      "zotero_out_of_scope",
+      "inbox_collection",
     ];
     for (const field of fields) {
       if (left[field] !== right[field]) return false;
     }
-    const lc = Array.isArray(left.collections) ? left.collections : [];
-    const rc = Array.isArray(right.collections) ? right.collections : [];
-    if (lc.length !== rc.length) return false;
-    for (let i = 0; i < lc.length; i += 1) {
-      if (lc[i] !== rc[i]) return false;
+    const arrayFields = [
+      "collections",
+      "projects",
+      "org_folder_ids",
+      "out_of_scope_collections",
+    ];
+    for (const field of arrayFields) {
+      const la = Array.isArray(left[field]) ? (left[field] as unknown[]) : [];
+      const ra = Array.isArray(right[field]) ? (right[field] as unknown[]) : [];
+      if (la.length !== ra.length) return false;
+      for (let i = 0; i < la.length; i += 1) {
+        if (la[i] !== ra[i]) return false;
+      }
     }
     return true;
   }
@@ -7234,7 +7710,7 @@ export default class PaperForgePlugin extends Plugin {
         await this.requestOcrRebuildDerived(k);
       },
       onRerunOcr: async (k) => {
-        await this.requestOcrRun({ kind: "papers", keys: [k] });
+        await this.requestIndexRun({ kind: "papers", keys: [k], force: true });
       },
       onOpenNote: (k) => {
         void openVaultFileSafely(this.app, { zoteroKey: k });

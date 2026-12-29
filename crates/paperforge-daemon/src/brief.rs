@@ -12,7 +12,9 @@ use crate::config_ops::{
     PF_VERSION,
 };
 use crate::platform::is_pid_alive;
-use crate::query_ops::{handle_base_snapshot, open_readonly_db, read_state_seq, resolve_engine_dir};
+use crate::query_ops::{
+    handle_base_snapshot, open_readonly_db, read_state_seq, resolve_engine_dir, table_columns,
+};
 use rusqlite::Connection;
 use serde_json::{json, Map, Value};
 use std::cell::Cell;
@@ -380,35 +382,168 @@ fn read_vector_status(vault: &Path, conn_opt: Option<&Connection>) -> (bool, boo
     )
 }
 
-fn query_paper_brief(conn: &Connection, engine_dir: &Path, identifier: &str) -> Option<Value> {
+/// Derive unified `index_status`, `pdf_file_missing`, and `ocr_asset_state` using the exact
+/// same artifact-validity and PDF-presence rules as `board_ops.rs` / `query_ops.rs`.
+#[allow(clippy::too_many_arguments)]
+fn derive_authoritative_status_for_paper(
+    vault_root: &Path,
+    ocr_root: &Path,
+    zkey: &str,
+    has_pdf: bool,
+    raw_pdf_path: &str,
+    raw_paper_root: &str,
+    ocr_status: &str,
+    body_units_count: i64,
+    valid_vector_count: i64,
+    check_pdf_sha256: bool,
+) -> (&'static str, bool, &'static str, bool) {
+    let resolved_pdf = if !raw_pdf_path.trim().is_empty() {
+        crate::board_ops::resolve_pdf_path_for_paper(vault_root, raw_pdf_path, None, zkey)
+    } else {
+        None
+    }
+    .or_else(|| {
+        if raw_paper_root.trim().is_empty() {
+            None
+        } else {
+            let ws_dir = crate::board_ops::resolve_ws_dir(vault_root, raw_paper_root);
+            crate::board_ops::resolve_pdf_path_for_paper(vault_root, "", ws_dir.as_deref(), zkey)
+        }
+    });
+    let pdf_exists = resolved_pdf.is_some() || raw_pdf_path.trim().is_empty();
+
+    let ocr_dir = ocr_root.join(zkey);
+    let mut body_cnt = body_units_count;
+    let mut vec_cnt = valid_vector_count;
+    let mut has_blocks =
+        body_cnt > 0 || crate::ocr_artifact::resolve_structured_blocks(&ocr_dir).is_some();
+    let mut eff_ocr_status = ocr_status.to_string();
+    let ocr_asset_state: &'static str;
+
+    if ocr_dir.is_dir() {
+        let v = crate::board_ops::inspect_ocr_asset_validity(
+            &ocr_dir,
+            resolved_pdf.as_deref(),
+            ocr_status,
+            check_pdf_sha256,
+        );
+        ocr_asset_state = v.state;
+        has_blocks = v.usable;
+        if !v.usable {
+            body_cnt = 0;
+            vec_cnt = 0;
+            let missing_ocr_is_incomplete =
+                v.state == "missing" && crate::board_ops::is_ocr_claimed_complete(ocr_status);
+            if matches!(v.state, "pdf_replaced" | "corrupt" | "stale")
+                || missing_ocr_is_incomplete
+            {
+                eff_ocr_status = "done_incomplete".to_string();
+            } else if v.state == "not_applicable" && !has_pdf {
+                eff_ocr_status = "nopdf".to_string();
+            }
+        }
+    } else if crate::board_ops::is_ocr_claimed_complete(ocr_status) && body_cnt == 0 {
+        // Claimed done in DB/manifest, but OCR directory is missing and no indexable body units exist.
+        ocr_asset_state = "missing";
+        has_blocks = false;
+        vec_cnt = 0;
+        eff_ocr_status = "done_incomplete".to_string();
+    } else {
+        ocr_asset_state = if has_blocks { "unverified" } else { "missing" };
+    }
+
+    let pdf_file_missing = has_pdf && !pdf_exists && !has_blocks;
+    let index_status = crate::board_ops::derive_index_status(
+        has_pdf && !pdf_file_missing,
+        &eff_ocr_status,
+        body_cnt,
+        vec_cnt,
+        has_blocks,
+    );
+    (index_status, pdf_file_missing, ocr_asset_state, has_blocks)
+}
+
+fn query_paper_brief(
+    conn: &Connection,
+    vault_root: &Path,
+    engine_dir: &Path,
+    ocr_root: &Path,
+    identifier: &str,
+) -> Option<Value> {
     if !table_exists(conn, "papers") {
         return None;
     }
+    let pcols = table_columns(conn, "papers");
+    let has_col = |name: &str| pcols.iter().any(|c| c == name);
+    let sel_text = |name: &str, def: &str| {
+        if has_col(name) {
+            format!("COALESCE({name},'{def}')")
+        } else {
+            format!("'{def}'")
+        }
+    };
+    let sql = format!(
+        "SELECT zotero_key, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {} \
+         FROM papers WHERE zotero_key = ?1{}LIMIT 1",
+        sel_text("title", ""),
+        sel_text("first_author", ""),
+        if has_col("year") {
+            "COALESCE(CAST(year AS TEXT),'')"
+        } else {
+            "''"
+        },
+        sel_text("journal", ""),
+        sel_text("domain", ""),
+        sel_text("ocr_status", "pending"),
+        sel_text("deep_reading_status", "pending"),
+        if has_col("has_pdf") {
+            "COALESCE(has_pdf, 0)"
+        } else {
+            "0"
+        },
+        sel_text("main_note_path", ""),
+        sel_text("pdf_path", ""),
+        sel_text("paper_root", ""),
+        match (has_col("citation_key"), has_col("doi")) {
+            (true, true) => " OR citation_key = ?1 OR doi = ?1 ",
+            (true, false) => " OR citation_key = ?1 ",
+            (false, true) => " OR doi = ?1 ",
+            (false, false) => " ",
+        }
+    );
     let key_row = conn
-        .query_row(
-            "SELECT zotero_key, COALESCE(title,''), COALESCE(first_author,''), COALESCE(CAST(year AS TEXT),''), \
-             COALESCE(journal,''), COALESCE(domain,''), COALESCE(ocr_status,'pending'), \
-             COALESCE(deep_reading_status,'pending'), COALESCE(has_pdf, 0), COALESCE(main_note_path,'') \
-             FROM papers WHERE zotero_key = ?1 OR citation_key = ?1 OR doi = ?1 LIMIT 1",
-            [identifier],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, String>(5)?,
-                    r.get::<_, String>(6)?,
-                    r.get::<_, String>(7)?,
-                    r.get::<_, i64>(8).unwrap_or(0) != 0,
-                    r.get::<_, String>(9)?,
-                ))
-            },
-        )
+        .query_row(&sql, [identifier], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, i64>(8).unwrap_or(0) != 0,
+                r.get::<_, String>(9)?,
+                r.get::<_, String>(10)?,
+                r.get::<_, String>(11)?,
+            ))
+        })
         .ok()?;
 
-    let (zkey, title, first_author, year, journal, domain, ocr_status, deep_reading_status, has_pdf, mut main_note_path) = key_row;
+    let (
+        zkey,
+        title,
+        first_author,
+        year,
+        journal,
+        domain,
+        ocr_status,
+        deep_reading_status,
+        has_pdf,
+        mut main_note_path,
+        pdf_path,
+        paper_root,
+    ) = key_row;
     if main_note_path.is_empty() && table_exists(conn, "workspace_registry") {
         if let Ok(rel) = conn.query_row(
             "SELECT COALESCE(main_note_relpath,'') FROM workspace_registry WHERE zotero_key = ?1 LIMIT 1",
@@ -416,17 +551,13 @@ fn query_paper_brief(conn: &Connection, engine_dir: &Path, identifier: &str) -> 
             |r| r.get::<_, String>(0),
         ) {
             let norm = rel.replace('\\', "/");
-            if !norm.is_empty() && engine_dir.parent().map_or(true, |v| v.join(&norm).is_file()) {
+            if !norm.is_empty() && vault_root.join(&norm).is_file() {
                 main_note_path = norm;
             }
         }
     }
 
-    let ocr_dir = engine_dir.join("ocr").join(&zkey);
-    let has_blocks_structured = crate::ocr_artifact::resolve_structured_blocks(&ocr_dir).is_some();
-    let fulltext_ready =
-        crate::ocr_artifact::resolve_fulltext_md(&ocr_dir).is_some() || has_blocks_structured;
-
+    let ocr_dir = ocr_root.join(&zkey);
     let mut body_units_count: i64 = 0;
     if table_exists(conn, "body_units") {
         body_units_count = conn
@@ -465,13 +596,21 @@ fn query_paper_brief(conn: &Connection, engine_dir: &Path, identifier: &str) -> 
         }
         legacy
     };
-    let index_status = crate::board_ops::derive_index_status(
-        has_pdf,
-        &ocr_status,
-        body_units_count,
-        valid_vector_count,
-        has_blocks_structured,
-    );
+    let (index_status, pdf_file_missing, ocr_asset_state, has_usable_blocks) =
+        derive_authoritative_status_for_paper(
+            vault_root,
+            ocr_root,
+            &zkey,
+            has_pdf,
+            &pdf_path,
+            &paper_root,
+            &ocr_status,
+            body_units_count,
+            valid_vector_count,
+            true,
+        );
+    let fulltext_ready =
+        has_usable_blocks && crate::ocr_artifact::has_nonempty_fulltext(&ocr_dir);
 
     let mut user_ann_count: i64 = 0;
     let mut user_question_count: i64 = 0;
@@ -522,12 +661,14 @@ fn query_paper_brief(conn: &Connection, engine_dir: &Path, identifier: &str) -> 
         "domain": domain,
         "index_status": index_status,
         "ocr_status": ocr_status,
+        "ocr_asset_state": ocr_asset_state,
         "deep_reading_status": deep_reading_status,
         "has_pdf": has_pdf,
+        "pdf_file_missing": pdf_file_missing,
         "main_note_path": main_note_path,
         "fulltext_ready": fulltext_ready,
-        "body_units_count": body_units_count,
-        "valid_vector_count": valid_vector_count,
+        "body_units_count": if has_usable_blocks { body_units_count } else { 0 },
+        "valid_vector_count": if has_usable_blocks { valid_vector_count } else { 0 },
         "user_ann_count": user_ann_count,
         "user_question_count": user_question_count,
         "agent_ann_count": agent_ann_count,
@@ -694,26 +835,45 @@ pub fn build_agent_brief(vault: &Path, paper_key: Option<&str>) -> Value {
                     }
                 }
             }
+            let ocr_root = paths_map
+                .get("ocr")
+                .and_then(Value::as_str)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| engine_dir.join("ocr"));
+            let pcols = table_columns(conn, "papers");
+            let has_col = |name: &str| pcols.iter().any(|c| c == name);
+            let idx_sql = format!(
+                "SELECT zotero_key, {}, {}, {}, {} FROM papers",
+                if has_col("has_pdf") { "COALESCE(has_pdf, 0)" } else { "0" },
+                if has_col("ocr_status") { "COALESCE(ocr_status, 'pending')" } else { "'pending'" },
+                if has_col("pdf_path") { "COALESCE(pdf_path, '')" } else { "''" },
+                if has_col("paper_root") { "COALESCE(paper_root, '')" } else { "''" },
+            );
             let mut idx_tallies: BTreeMap<&'static str, i64> = BTreeMap::new();
-            if let Ok(mut st) = conn.prepare(
-                "SELECT zotero_key, COALESCE(has_pdf, 0), COALESCE(ocr_status, 'pending') FROM papers",
-            ) {
+            if let Ok(mut st) = conn.prepare(&idx_sql) {
                 if let Ok(rows) = st.query_map([], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, i64>(1).unwrap_or(0) != 0,
                         r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
                     ))
                 }) {
-                    for (zk, hp, os) in rows.flatten() {
+                    for (zk, hp, os, pp, pr) in rows.flatten() {
                         let bu_cnt = if bu_set.contains(&zk) { 1 } else { 0 };
                         let vec_cnt = if vec_set.contains(&zk) { 1 } else { 0 };
-                        let ist = crate::board_ops::derive_index_status(
+                        let (ist, _, _, _) = derive_authoritative_status_for_paper(
+                            &clean_vault,
+                            &ocr_root,
+                            &zk,
                             hp,
+                            &pp,
+                            &pr,
                             &os,
                             bu_cnt,
                             vec_cnt,
-                            bu_cnt > 0,
+                            true,
                         );
                         *idx_tallies.entry(ist).or_insert(0) += 1;
                     }
@@ -725,7 +885,12 @@ pub fn build_agent_brief(vault: &Path, paper_key: Option<&str>) -> Value {
         }
 
         if let Some(pk) = paper_key.map(str::trim).filter(|s| !s.is_empty()) {
-            paper_brief = query_paper_brief(conn, &engine_dir, pk);
+            let ocr_root = paths_map
+                .get("ocr")
+                .and_then(Value::as_str)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| engine_dir.join("ocr"));
+            paper_brief = query_paper_brief(conn, &clean_vault, &engine_dir, &ocr_root, pk);
         }
     }
 
@@ -1244,38 +1409,19 @@ pub fn query_library_filtered(vault: &Path, args: &Value) -> Value {
     };
     let truncated = end < total_matched;
 
-    let eng = resolve_engine_dir(vault);
-    let db_conn = open_readonly_db(&eng.join("indexes").join("paperforge.db"));
-    let mut bu_set: HashSet<String> = HashSet::new();
-    let mut vec_set: HashSet<String> = HashSet::new();
-    let embed_snap = crate::embed_bridge::read_embed_db_coverage(vault);
-    let has_embed_vecs = embed_snap.has_vectors();
-    if has_embed_vecs {
-        vec_set = embed_snap.doc_ids;
-    }
-    if let Some(ref conn) = db_conn {
-        if table_exists(conn, "body_units") {
-            if let Ok(mut st) =
-                conn.prepare("SELECT DISTINCT paper_id FROM body_units WHERE indexable = 1")
-            {
-                if let Ok(rows) = st.query_map([], |r| r.get::<_, String>(0)) {
-                    bu_set.extend(rows.flatten());
-                }
-            }
-        }
-        if !has_embed_vecs {
-            for vtbl in ["vec_body_meta", "vec_objects_meta"] {
-                if table_exists(conn, vtbl) {
-                    let vsql = format!("SELECT DISTINCT paper_id FROM {vtbl} WHERE unit_id <> ''");
-                    if let Ok(mut st) = conn.prepare(&vsql) {
-                        if let Ok(rows) = st.query_map([], |r| r.get::<_, String>(0)) {
-                            vec_set.extend(rows.flatten());
-                        }
-                    }
-                }
-            }
-        }
-    }
+    let clean_vault = strip_verbatim_prefix(
+        &fs::canonicalize(vault).unwrap_or_else(|_| vault.to_path_buf()),
+    );
+    let eng = resolve_engine_dir(&clean_vault);
+    let ocr_root = load_canonical_config(&clean_vault)
+        .ok()
+        .and_then(|c| {
+            resolve_vault_paths(&clean_vault, &c.doc)
+                .get("ocr")
+                .and_then(Value::as_str)
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| eng.join("ocr"));
 
     let items: Vec<Value> = slice
         .iter()
@@ -1289,8 +1435,10 @@ pub fn query_library_filtered(vault: &Path, args: &Value) -> Value {
                 "journal",
                 "domain",
                 "ocr_status",
+                "ocr_asset_state",
                 "deep_reading_status",
                 "has_pdf",
+                "pdf_file_missing",
                 "user_ann_count",
                 "agent_ann_count",
                 "memory_facet_count",
@@ -1303,9 +1451,42 @@ pub fn query_library_filtered(vault: &Path, args: &Value) -> Value {
             let zk = row.get("zotero_key").and_then(|v| v.as_str()).unwrap_or("");
             let hp = row.get("has_pdf").and_then(|v| v.as_bool()).unwrap_or(false);
             let os = row.get("ocr_status").and_then(|v| v.as_str()).unwrap_or("pending");
-            let bu_cnt = if bu_set.contains(zk) || os == "done" { 1 } else { 0 };
-            let vec_cnt = if vec_set.contains(zk) { 1 } else { 0 };
-            let ist = crate::board_ops::derive_index_status(hp, os, bu_cnt, vec_cnt, bu_cnt > 0);
+            let bu_cnt = row.get("body_units_count").and_then(|v| v.as_i64()).unwrap_or(0);
+            let vec_cnt = row.get("valid_vector_count").and_then(|v| v.as_i64()).unwrap_or(0);
+            let claimed_done_dir_missing = !zk.is_empty()
+                && crate::board_ops::is_ocr_claimed_complete(os)
+                && bu_cnt == 0
+                && !ocr_root.join(zk).is_dir();
+
+            let ist = if claimed_done_dir_missing {
+                compact.insert("ocr_asset_state", json!("missing"));
+                compact.insert("needs_diagnostic", json!(true));
+                "needs_repair"
+            } else if let Some(snap_ist) = row
+                .get("index_status")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                snap_ist
+            } else {
+                let raw_pp = row.get("pdf_path").and_then(|v| v.as_str()).unwrap_or("");
+                let raw_pr = row.get("paper_root").and_then(|v| v.as_str()).unwrap_or("");
+                let (derived, pdf_missing, asset_state, _) = derive_authoritative_status_for_paper(
+                    &clean_vault,
+                    &ocr_root,
+                    zk,
+                    hp,
+                    raw_pp,
+                    raw_pr,
+                    os,
+                    bu_cnt,
+                    vec_cnt,
+                    true,
+                );
+                compact.insert("pdf_file_missing", json!(pdf_missing));
+                compact.insert("ocr_asset_state", json!(asset_state));
+                derived
+            };
             compact.insert("index_status", json!(ist));
             json!(compact)
         })
@@ -1400,4 +1581,161 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn brief_status_parity_detects_corrupt_stale_pdf_replaced_claimed_done_missing_and_pdf_file_missing() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = env::temp_dir().join(format!("pf-brief-parity-{}-{nanos}", std::process::id()));
+        let idx = dir.join(".paperforge").join("indexes");
+        let ocr_root = dir.join(".paperforge").join("ocr");
+        fs::create_dir_all(&idx).unwrap();
+        fs::create_dir_all(&ocr_root).unwrap();
+        fs::write(
+            dir.join("paperforge.json"),
+            r#"{"schema_version":2,"vault_config":{"system_dir":".paperforge"}}"#,
+        )
+        .unwrap();
+
+        // Create real PDFs for REPL01, CORR01, STAL01, MISS01
+        let lit = dir.join("Resources").join("Literature");
+        fs::create_dir_all(&lit).unwrap();
+        fs::write(lit.join("REPL01.pdf"), b"%PDF-1.4\nnew-content\n").unwrap();
+        fs::write(lit.join("CORR01.pdf"), b"%PDF-1.4\ncorrupt\n").unwrap();
+        fs::write(lit.join("STAL01.pdf"), b"%PDF-1.4\nstale\n").unwrap();
+        fs::write(lit.join("MISS01.pdf"), b"%PDF-1.4\nmissing-ocr\n").unwrap();
+        // PDFM01 has pdf_path pointing to a file that does NOT exist on disk!
+
+        // 1. REPL01: stored sha256 does not match REPL01.pdf -> pdf_replaced -> needs_repair
+        let d_repl = ocr_root.join("REPL01");
+        fs::create_dir_all(&d_repl).unwrap();
+        fs::write(
+            d_repl.join("meta.json"),
+            r#"{"ocr_status":"done","pdf_fingerprint":"sha256:0000000000000000000000000000000000000000000000000000000000000000"}"#,
+        )
+        .unwrap();
+        fs::write(d_repl.join("fulltext.md"), "# Body\n").unwrap();
+        fs::write(
+            d_repl.join("blocks.structured.jsonl"),
+            "{\"block_id\":\"b1\",\"text\":\"hello\"}\n",
+        )
+        .unwrap();
+
+        // 2. CORR01: corrupt meta.json -> corrupt -> needs_repair
+        let d_corr = ocr_root.join("CORR01");
+        fs::create_dir_all(&d_corr).unwrap();
+        fs::write(d_corr.join("meta.json"), "{not-valid-json").unwrap();
+        fs::write(d_corr.join("fulltext.md"), "# Body\n").unwrap();
+
+        // 3. STAL01: derived_stale: true -> stale -> needs_repair
+        let d_stal = ocr_root.join("STAL01");
+        fs::create_dir_all(&d_stal).unwrap();
+        fs::write(
+            d_stal.join("meta.json"),
+            r#"{"ocr_status":"done","derived_stale":true}"#,
+        )
+        .unwrap();
+        fs::write(d_stal.join("fulltext.md"), "# Body\n").unwrap();
+        fs::write(
+            d_stal.join("blocks.structured.jsonl"),
+            "{\"block_id\":\"b1\",\"text\":\"hello\"}\n",
+        )
+        .unwrap();
+
+        // 4. MISS01: claimed ocr_status="done", ocr dir does NOT exist -> claimed_done_missing -> needs_repair
+        // 5. PDFM01: has_pdf=true, pdf_path points to deleted file, pending OCR -> pdf_file_missing -> no_pdf
+
+        let items = vec![
+            json!({
+                "zotero_key": "REPL01",
+                "title": "Replaced PDF Paper",
+                "has_pdf": true,
+                "pdf_path": "Resources/Literature/REPL01.pdf",
+                "ocr_status": "done"
+            }),
+            json!({
+                "zotero_key": "CORR01",
+                "title": "Corrupt Meta Paper",
+                "has_pdf": true,
+                "pdf_path": "Resources/Literature/CORR01.pdf",
+                "ocr_status": "done"
+            }),
+            json!({
+                "zotero_key": "STAL01",
+                "title": "Stale Derived Paper",
+                "has_pdf": true,
+                "pdf_path": "Resources/Literature/STAL01.pdf",
+                "ocr_status": "done"
+            }),
+            json!({
+                "zotero_key": "MISS01",
+                "title": "Claimed Done Missing OCR",
+                "has_pdf": true,
+                "pdf_path": "Resources/Literature/MISS01.pdf",
+                "ocr_status": "done"
+            }),
+            json!({
+                "zotero_key": "PDFM01",
+                "title": "Missing PDF File",
+                "has_pdf": true,
+                "pdf_path": "Resources/Literature/GONE.pdf",
+                "ocr_status": "pending"
+            }),
+        ];
+        crate::index_ops::refresh_papers_in_db_full(&dir, &items, true, "2026-01-01T00:00:00Z")
+            .unwrap();
+
+        // Check agent-brief index_counts + per-paper brief
+        let brief_repl = build_agent_brief(&dir, Some("REPL01"));
+        assert_eq!(brief_repl["ok"], true, "{brief_repl}");
+        assert_eq!(
+            brief_repl["data"]["library"]["index_counts"]["needs_repair"], 4,
+            "REPL01/CORR01/STAL01/MISS01 must all tally as needs_repair: {brief_repl}"
+        );
+        assert_eq!(
+            brief_repl["data"]["library"]["index_counts"]["no_pdf"], 1,
+            "PDFM01 must tally as no_pdf: {brief_repl}"
+        );
+        assert_eq!(brief_repl["data"]["paper"]["index_status"], "needs_repair");
+        assert_eq!(brief_repl["data"]["paper"]["ocr_asset_state"], "pdf_replaced");
+
+        let brief_corr = build_agent_brief(&dir, Some("CORR01"));
+        assert_eq!(brief_corr["data"]["paper"]["index_status"], "needs_repair");
+        assert_eq!(brief_corr["data"]["paper"]["ocr_asset_state"], "corrupt");
+
+        let brief_stal = build_agent_brief(&dir, Some("STAL01"));
+        assert_eq!(brief_stal["data"]["paper"]["index_status"], "needs_repair");
+        assert_eq!(brief_stal["data"]["paper"]["ocr_asset_state"], "stale");
+
+        let brief_miss = build_agent_brief(&dir, Some("MISS01"));
+        assert_eq!(brief_miss["data"]["paper"]["index_status"], "needs_repair");
+
+        let brief_pdfm = build_agent_brief(&dir, Some("PDFM01"));
+        assert_eq!(brief_pdfm["data"]["paper"]["index_status"], "no_pdf");
+        assert_eq!(brief_pdfm["data"]["paper"]["pdf_file_missing"], true);
+
+        // Check library-query parity
+        let lq = query_library_filtered(&dir, &json!({ "limit": 20 }));
+        assert_eq!(lq["ok"], true, "{lq}");
+        let by_key: HashMap<String, Value> = lq["data"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| (v["zotero_key"].as_str().unwrap().to_string(), v.clone()))
+            .collect();
+        for k in ["REPL01", "CORR01", "STAL01", "MISS01"] {
+            assert_eq!(
+                by_key[k]["index_status"], "needs_repair",
+                "library-query mismatch for {k}: {}",
+                by_key[k]
+            );
+        }
+        assert_eq!(by_key["PDFM01"]["index_status"], "no_pdf");
+        assert_eq!(by_key["PDFM01"]["pdf_file_missing"], true);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
+

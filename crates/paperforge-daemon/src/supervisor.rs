@@ -368,27 +368,11 @@ pub fn infer_kind_and_scope(
             .unwrap_or_else(|| "task".to_string())
     };
 
-    if let Some(pk) = priority_key.filter(|s| !s.trim().is_empty()) {
-        return (kind, format!("key:{}", pk.trim()));
-    }
-    let mut keys: Vec<String> = Vec::new();
-    let mut i = 0;
-    while i < argv.len() {
-        let arg = argv[i].as_str();
-        if matches!(arg, "--keys" | "--key" | "--paper" | "--priority-key") {
-            if let Some(val) = argv.get(i + 1) {
-                keys.push(val.trim().to_string());
-                i += 1;
-            }
-        } else if let Some(rest) = arg
-            .strip_prefix("--keys=")
-            .or_else(|| arg.strip_prefix("--key="))
-            .or_else(|| arg.strip_prefix("--paper="))
-            .or_else(|| arg.strip_prefix("--priority-key="))
-        {
-            keys.push(rest.trim().to_string());
+    let mut keys = parse_argv_keys(argv);
+    if let Some(pk) = priority_key.map(str::trim).filter(|s| !s.is_empty()) {
+        if !keys.iter().any(|k| k == pk) {
+            keys.push(pk.to_string());
         }
-        i += 1;
     }
     let scope_key = if !keys.is_empty() {
         keys.sort();
@@ -398,6 +382,43 @@ pub fn infer_kind_and_scope(
         "vault".to_string()
     };
     (kind, scope_key)
+}
+
+fn parse_scope_key_set(scope: &str) -> Option<std::collections::HashSet<&str>> {
+    let rest = scope
+        .strip_prefix("keys:")
+        .or_else(|| scope.strip_prefix("key:"))?;
+    let set: std::collections::HashSet<&str> = rest
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    (!set.is_empty()).then_some(set)
+}
+
+/// Returns `(coalesces, has_uncovered_keys)` when an incoming `embed` job meets an active
+/// `embed` job on the same vault. Overlapping key sets and vault-wide scopes coalesce
+/// cleanly instead of surfacing a scary `pipeline_job_conflict` error.
+pub(crate) fn embed_scopes_coalesce(incoming_scope: &str, active_scope: &str) -> (bool, bool) {
+    if incoming_scope == active_scope {
+        return (true, false);
+    }
+    if active_scope == "vault" {
+        return (true, false);
+    }
+    if incoming_scope == "vault" {
+        return (true, true);
+    }
+    if let (Some(inc), Some(act)) = (
+        parse_scope_key_set(incoming_scope),
+        parse_scope_key_set(active_scope),
+    ) {
+        if inc.iter().any(|k| act.contains(k)) {
+            let uncovered = !inc.is_subset(&act);
+            return (true, uncovered);
+        }
+    }
+    (false, false)
 }
 
 /// Extract `--plan-token` from worker argv and hash it into a non-reversible
@@ -2421,19 +2442,56 @@ impl NativeControlDaemon {
                     | "memory"
                     | "embed.model_install"
             );
+            let mut coalesced_resp: Option<Value> = None;
+            let mut need_deferred_embed = false;
             for active in g.active_jobs.values() {
                 let aj = active.lock_recover();
+                let is_active_unsettled = matches!(aj.status, JobStatus::Queued | JobStatus::Running);
                 let same_bucket = stream_id.is_none()
                     && aj.vault == vkey
                     && aj.kind == eff_kind
                     && aj.scope_key == scope_key
-                    && aj.status == JobStatus::Running;
+                    && is_active_unsettled;
                 if same_bucket {
-                    return Some(json!({
+                    coalesced_resp = Some(json!({
                         "accepted": true,
                         "coalesced": true,
+                        "reason": "already_running",
+                        "job_id": aj.job_id,
+                        "trace_id": trace_id,
                         "job": aj.to_json(),
                     }));
+                    break;
+                }
+                if eff_kind == "embed"
+                    && aj.kind == "embed"
+                    && aj.vault == vkey
+                    && is_active_unsettled
+                {
+                    let (coalesces, uncovered) = embed_scopes_coalesce(scope_key, &aj.scope_key);
+                    if coalesces {
+                        need_deferred_embed = uncovered;
+                        if stream_id.is_none() {
+                            coalesced_resp = Some(json!({
+                                "accepted": true,
+                                "coalesced": true,
+                                "reason": "already_running",
+                                "job_id": aj.job_id,
+                                "trace_id": trace_id,
+                                "job": aj.to_json(),
+                            }));
+                        } else {
+                            coalesced_resp = Some(json!({
+                                "accepted": false,
+                                "coalesced": true,
+                                "reason": "already_running",
+                                "job_id": aj.job_id,
+                                "trace_id": trace_id,
+                                "active_job": aj.to_json(),
+                            }));
+                        }
+                        break;
+                    }
                 }
                 if (stream_id.is_some() || is_pipeline_group)
                     && aj.vault == vkey
@@ -2449,6 +2507,12 @@ impl NativeControlDaemon {
                         "active_job": aj.to_json(),
                     }));
                 }
+            }
+            if let Some(resp) = coalesced_resp {
+                if need_deferred_embed {
+                    g.deferred_auto_embed.insert(vkey.clone());
+                }
+                return Some(resp);
             }
             if is_raster_capable_kind(eff_kind)
                 && Self::count_active_raster_locked(&g.active_jobs) >= MAX_CONCURRENT_RASTER_JOBS
@@ -2581,108 +2645,331 @@ impl NativeControlDaemon {
                 update_progress_pct(cur, tot, None, phase, item_id);
             };
 
-            let (rc, cancelled, err_msg) = match route {
+            let (rc, cancelled, err_msg, ocr_succeeded_keys) = match route {
                 NativeJobRoute::Sync => {
-                    update_progress(0, 5, "read_zotero", "");
-                    let mut sync_argv = argv_owned.clone();
-                    if !sync_argv.iter().any(|a| a == "--json") {
-                        sync_argv.push("--json".to_string());
-                    }
-                    let mut forward_progress = |cur: usize, tot: usize, phase: &str, item: &str| {
-                        update_progress(cur as i64, tot as i64, phase, item);
-                    };
-                    match crate::sync_ops::try_handle_sync_cli_with_progress(
-                        &vault_owned,
-                        &sync_argv,
-                        false,
-                        &mut forward_progress,
-                    ) {
-                        Some((code, stdout, stderr)) => {
-                            let parsed = serde_json::from_str::<Value>(stdout.trim())
-                                .unwrap_or_else(
-                                    |_| json!({"ok": code == 0, "stdout": stdout.trim()}),
-                                );
-                            if code == 0 {
-                                update_progress(5, 5, "done", "");
-                                emit_ndjson(json!({
-                                    "schema_version": 1,
-                                    "event": "result",
-                                    "operation": "sync",
-                                    "result": parsed,
-                                }));
-                                let _ = crate::mcp::bump_vault_state_seq(&vault_owned, "sync", &[]);
-                                (0, false, String::new())
-                            } else {
-                                let msg = parsed
-                                    .get("error")
-                                    .and_then(|e| e.get("message"))
-                                    .and_then(Value::as_str)
-                                    .filter(|s| !s.is_empty())
-                                    .map(ToOwned::to_owned)
-                                    .unwrap_or_else(|| {
-                                        if stderr.trim().is_empty() {
-                                            format!("native sync exited with code {code}")
-                                        } else {
-                                            stderr.trim().to_string()
-                                        }
-                                    });
+                    if cancel_flag.load(Ordering::SeqCst) {
+                        emit_ndjson(json!({
+                            "schema_version": 1,
+                            "event": "cancelled",
+                            "operation": "sync",
+                            "result": {"ok": false, "cancelled": true, "command": "sync"},
+                        }));
+                        (130, true, String::new(), Vec::new())
+                    } else {
+                        update_progress(0, 5, "read_zotero", "");
+                        let mut sync_argv = argv_owned.clone();
+                        if !sync_argv.iter().any(|a| a == "--json") {
+                            sync_argv.push("--json".to_string());
+                        }
+                        let mut forward_progress = |cur: usize, tot: usize, phase: &str, item: &str| {
+                            update_progress(cur as i64, tot as i64, phase, item);
+                        };
+                        match crate::sync_ops::try_handle_sync_cli_with_progress_and_cancel(
+                            &vault_owned,
+                            &sync_argv,
+                            false,
+                            &mut forward_progress,
+                            Some(cancel_flag.as_ref()),
+                        ) {
+                            Some((code, stdout, stderr)) => {
+                                let parsed = serde_json::from_str::<Value>(stdout.trim())
+                                    .unwrap_or_else(
+                                        |_| json!({"ok": code == 0, "stdout": stdout.trim()}),
+                                    );
+                                let was_cancelled = code == 130
+                                    || cancel_flag.load(Ordering::SeqCst)
+                                    || parsed
+                                        .get("error")
+                                        .and_then(|e| e.get("code"))
+                                        .and_then(Value::as_str)
+                                        == Some("CANCELLED");
+                                if was_cancelled {
+                                    emit_ndjson(json!({
+                                        "schema_version": 1,
+                                        "event": "cancelled",
+                                        "operation": "sync",
+                                        "result": {"ok": false, "cancelled": true, "command": "sync"},
+                                    }));
+                                    (130, true, String::new(), Vec::new())
+                                } else if code == 0 {
+                                    update_progress(5, 5, "done", "");
+                                    emit_ndjson(json!({
+                                        "schema_version": 1,
+                                        "event": "result",
+                                        "operation": "sync",
+                                        "result": parsed,
+                                    }));
+                                    // Note: sync_ops.rs already bumps vault_state_seq once with exact `changed_keys`.
+                                    (0, false, String::new(), Vec::new())
+                                } else {
+                                    let msg = parsed
+                                        .get("error")
+                                        .and_then(|e| e.get("message"))
+                                        .and_then(Value::as_str)
+                                        .filter(|s| !s.is_empty())
+                                        .map(ToOwned::to_owned)
+                                        .unwrap_or_else(|| {
+                                            if stderr.trim().is_empty() {
+                                                format!("native sync exited with code {code}")
+                                            } else {
+                                                stderr.trim().to_string()
+                                            }
+                                        });
+                                    emit_ndjson(json!({
+                                        "schema_version": 1,
+                                        "event": "error",
+                                        "operation": "sync",
+                                        "result": parsed,
+                                    }));
+                                    (code, false, msg, Vec::new())
+                                }
+                            }
+                            None => {
+                                let has_prune = sync_argv
+                                    .iter()
+                                    .any(|a| a == "--prune" || a == "--prune-force");
+                                let argv_bbt = sync_argv.windows(2).any(|w| {
+                                    matches!(w[0].as_str(), "--source-mode" | "--zotero-source-mode")
+                                        && w[1].trim().eq_ignore_ascii_case("bbt")
+                                }) || sync_argv.iter().any(|a| {
+                                    a.strip_prefix("--source-mode=")
+                                        .or_else(|| a.strip_prefix("--zotero-source-mode="))
+                                        .is_some_and(|v| v.trim().eq_ignore_ascii_case("bbt"))
+                                });
+                                let cfg_bbt = crate::config_ops::load_canonical_config(&vault_owned)
+                                    .ok()
+                                    .and_then(|c| {
+                                        c.doc
+                                            .get("zotero_source_mode")
+                                            .and_then(Value::as_str)
+                                            .map(|s| s.trim().eq_ignore_ascii_case("bbt"))
+                                    })
+                                    .unwrap_or(false);
+                                let (err_code, msg) = if has_prune {
+                                    (
+                                        "SYNC_PRUNE_UNSUPPORTED",
+                                        "--prune / --prune-force is not supported in Zero-Python native SQLite sync. Native sync is read-only against Zotero and preserves local notes; rerun without --prune.".to_string(),
+                                    )
+                                } else if argv_bbt || cfg_bbt {
+                                    (
+                                        "SYNC_BBT_UNSUPPORTED",
+                                        "Better BibTeX (BBT) sync mode is not supported in Zero-Python native mode. Switch `zotero_source_mode` to `sqlite` in Settings -> Zotero Sync (or pass `--source-mode sqlite`).".to_string(),
+                                    )
+                                } else {
+                                    (
+                                        "SYNC_UNAVAILABLE",
+                                        "Native SQLite sync could not handle the requested arguments or configuration. Verify `zotero_source_mode` is `sqlite` and `zotero.sqlite` is readable.".to_string(),
+                                    )
+                                };
                                 emit_ndjson(json!({
                                     "schema_version": 1,
                                     "event": "error",
                                     "operation": "sync",
-                                    "result": parsed,
+                                    "result": {"ok": false, "error": {"code": err_code, "message": msg}},
                                 }));
-                                (code, false, msg)
+                                (1, false, msg, Vec::new())
                             }
-                        }
-                        None => {
-                            let msg = "Native SQLite sync unavailable for this configuration (BBT mode or missing zotero.sqlite).".to_string();
-                            emit_ndjson(json!({
-                                "schema_version": 1,
-                                "event": "error",
-                                "operation": "sync",
-                                "result": {"ok": false, "error": {"code": "SYNC_UNAVAILABLE", "message": msg}},
-                            }));
-                            (1, false, msg)
                         }
                     }
                 }
                 NativeJobRoute::Embed => {
-                    let keys_filter = parse_argv_keys(&argv_owned);
-                    let keys_slice = (!keys_filter.is_empty()).then_some(keys_filter.as_slice());
-                    let force_rebuild = argv_owned.get(1).map(String::as_str) == Some("rebuild")
-                        || argv_owned
-                            .iter()
-                            .any(|a| a == "--force" || a == "--rebuild");
-                    match sup
-                        .embed_bridge()
-                        .sync_vault_units_to_embed_db_with_options(
-                            &vault_owned,
-                            keys_slice,
-                            force_rebuild,
-                            |cur, tot, item_id| {
-                                update_progress(cur as i64, tot as i64, "embed", item_id);
-                            },
-                        ) {
-                        Ok(res) => {
-                            emit_ndjson(json!({
-                                "schema_version": 1,
-                                "event": "result",
-                                "operation": "embed",
-                                "result": {"ok": true, "command": "embed", "data": res},
-                            }));
-                            sup.invalidate_vault(Some(&vault_owned));
-                            let _ = crate::mcp::bump_vault_state_seq(&vault_owned, "embed", &[]);
-                            (0, false, String::new())
-                        }
-                        Err(e) => {
-                            emit_ndjson(json!({
-                                "schema_version": 1,
-                                "event": "error",
-                                "operation": "embed",
-                                "result": {"ok": false, "error": {"code": "EMBED_FAILED", "message": e}},
-                            }));
-                            (1, false, e)
+                    if cancel_flag.load(Ordering::SeqCst) {
+                        emit_ndjson(json!({
+                            "schema_version": 1,
+                            "event": "cancelled",
+                            "operation": "embed",
+                            "result": {"ok": false, "cancelled": true, "command": "embed"},
+                        }));
+                        (130, true, String::new(), Vec::new())
+                    } else {
+                        let keys_filter = parse_argv_keys(&argv_owned);
+                        let force_rebuild = argv_owned.get(1).map(String::as_str) == Some("rebuild")
+                            || argv_owned
+                                .iter()
+                                .any(|a| a == "--force" || a == "--rebuild");
+                        let target_keys: Vec<String> = if !keys_filter.is_empty() {
+                            keys_filter.clone()
+                        } else {
+                            let pf_db = resolve_engine_dir(&vault_owned)
+                                .join("indexes")
+                                .join("paperforge.db");
+                            open_readonly_db(&pf_db)
+                                .map(|conn| {
+                                    let mut ids = std::collections::BTreeSet::new();
+                                    for tbl in ["body_units", "object_units"] {
+                                        if crate::query_ops::table_exists(&conn, tbl) {
+                                            let sql = format!(
+                                                "SELECT DISTINCT paper_id FROM {tbl} WHERE indexable != 0"
+                                            );
+                                            if let Ok(mut st) = conn.prepare(&sql) {
+                                                if let Ok(rows) =
+                                                    st.query_map([], |r| r.get::<_, String>(0))
+                                                {
+                                                    for pid in rows.flatten() {
+                                                        let clean = pid.trim();
+                                                        if !clean.is_empty() {
+                                                            ids.insert(clean.to_string());
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    ids.into_iter().collect()
+                                })
+                                .unwrap_or_default()
+                        };
+
+                        let run_res: Result<(Value, bool), String> = if target_keys.len() > 1 {
+                            let total_papers = target_keys.len();
+                            let mut total_indexed_units = 0u64;
+                            let mut total_skipped_units = 0u64;
+                            let mut total_indexed_papers = 0u64;
+                            let mut last_res = json!({});
+                            let mut was_cancelled = false;
+                            let mut err_opt: Option<String> = None;
+
+                            for (idx, paper_key) in target_keys.iter().enumerate() {
+                                if cancel_flag.load(Ordering::SeqCst) {
+                                    was_cancelled = true;
+                                    break;
+                                }
+                                update_progress(
+                                    idx as i64,
+                                    total_papers as i64,
+                                    "embed",
+                                    paper_key,
+                                );
+                                match sup
+                                    .embed_bridge()
+                                    .sync_vault_units_to_embed_db_with_options(
+                                        &vault_owned,
+                                        Some(std::slice::from_ref(paper_key)),
+                                        force_rebuild,
+                                        |_cur, _tot, item_id| {
+                                            let label = if item_id.is_empty() {
+                                                paper_key.as_str()
+                                            } else {
+                                                item_id
+                                            };
+                                            update_progress(
+                                                (idx + 1) as i64,
+                                                total_papers as i64,
+                                                "embed",
+                                                label,
+                                            );
+                                        },
+                                    ) {
+                                    Ok(r) => {
+                                        total_indexed_units += r
+                                            .get("indexed_units")
+                                            .and_then(Value::as_u64)
+                                            .unwrap_or(0);
+                                        total_skipped_units += r
+                                            .get("skipped_units")
+                                            .and_then(Value::as_u64)
+                                            .unwrap_or(0);
+                                        total_indexed_papers += r
+                                            .get("indexed_papers")
+                                            .and_then(Value::as_u64)
+                                            .unwrap_or(0);
+                                        last_res = r;
+                                    }
+                                    Err(e) => {
+                                        if cancel_flag.load(Ordering::SeqCst) {
+                                            was_cancelled = true;
+                                        } else {
+                                            err_opt = Some(e);
+                                        }
+                                        break;
+                                    }
+                                }
+                                if cancel_flag.load(Ordering::SeqCst) {
+                                    was_cancelled = true;
+                                    break;
+                                }
+                            }
+                            if was_cancelled {
+                                if total_indexed_units > 0 {
+                                    sup.invalidate_vault(Some(&vault_owned));
+                                    let _ = crate::mcp::bump_vault_state_seq(
+                                        &vault_owned,
+                                        "embed",
+                                        &[],
+                                    );
+                                }
+                                Ok((last_res, true))
+                            } else if let Some(e) = err_opt {
+                                Err(e)
+                            } else {
+                                if let Some(obj) = last_res.as_object_mut() {
+                                    obj.insert("indexed_units".into(), json!(total_indexed_units));
+                                    obj.insert("skipped_units".into(), json!(total_skipped_units));
+                                    obj.insert(
+                                        "indexed_papers".into(),
+                                        json!(total_indexed_papers),
+                                    );
+                                }
+                                Ok((last_res, false))
+                            }
+                        } else {
+                            let keys_slice =
+                                (!keys_filter.is_empty()).then_some(keys_filter.as_slice());
+                            sup.embed_bridge()
+                                .sync_vault_units_to_embed_db_with_options(
+                                    &vault_owned,
+                                    keys_slice,
+                                    force_rebuild,
+                                    |cur, tot, item_id| {
+                                        update_progress(cur as i64, tot as i64, "embed", item_id);
+                                    },
+                                )
+                                .map(|res| (res, cancel_flag.load(Ordering::SeqCst)))
+                        };
+
+                        match run_res {
+                            Ok((_, true)) => {
+                                emit_ndjson(json!({
+                                    "schema_version": 1,
+                                    "event": "cancelled",
+                                    "operation": "embed",
+                                    "result": {"ok": false, "cancelled": true, "command": "embed"},
+                                }));
+                                (130, true, String::new(), Vec::new())
+                            }
+                            Ok((res, false)) => {
+                                emit_ndjson(json!({
+                                    "schema_version": 1,
+                                    "event": "result",
+                                    "operation": "embed",
+                                    "result": {"ok": true, "command": "embed", "data": res},
+                                }));
+                                sup.invalidate_vault(Some(&vault_owned));
+                                let key_refs: Vec<&str> =
+                                    keys_filter.iter().map(String::as_str).collect();
+                                let _ =
+                                    crate::mcp::bump_vault_state_seq(&vault_owned, "embed", &key_refs);
+                                (0, false, String::new(), Vec::new())
+                            }
+                            Err(e) => {
+                                if cancel_flag.load(Ordering::SeqCst) {
+                                    emit_ndjson(json!({
+                                        "schema_version": 1,
+                                        "event": "cancelled",
+                                        "operation": "embed",
+                                        "result": {"ok": false, "cancelled": true, "command": "embed"},
+                                    }));
+                                    (130, true, String::new(), Vec::new())
+                                } else {
+                                    emit_ndjson(json!({
+                                        "schema_version": 1,
+                                        "event": "error",
+                                        "operation": "embed",
+                                        "result": {"ok": false, "error": {"code": "EMBED_FAILED", "message": e}},
+                                    }));
+                                    (1, false, e, Vec::new())
+                                }
+                            }
                         }
                     }
                 }
@@ -2695,10 +2982,18 @@ impl NativeControlDaemon {
                     &emit_ndjson,
                 ),
                 NativeJobRoute::EmbedModelInstall => {
-                    run_native_embed_model_install(&cancel_flag, &update_progress, &emit_ndjson)
+                    let (c, can, e) =
+                        run_native_embed_model_install(&cancel_flag, &update_progress, &emit_ndjson);
+                    (c, can, e, Vec::new())
                 }
                 NativeJobRoute::Setup => {
-                    run_native_setup_cli(&vault_owned, &argv_owned, &update_progress, &emit_ndjson)
+                    let (c, can, e) = run_native_setup_cli(
+                        &vault_owned,
+                        &argv_owned,
+                        &update_progress,
+                        &emit_ndjson,
+                    );
+                    (c, can, e, Vec::new())
                 }
                 NativeJobRoute::UpgradeHeal => {
                     update_progress(0, 1, "upgrade.heal", "");
@@ -2728,7 +3023,7 @@ impl NativeControlDaemon {
                         "result": parsed,
                     }));
                     if code == 0 {
-                        (0, false, String::new())
+                        (0, false, String::new(), Vec::new())
                     } else {
                         (
                             code,
@@ -2738,6 +3033,7 @@ impl NativeControlDaemon {
                             } else {
                                 stderr.trim().to_string()
                             },
+                            Vec::new(),
                         )
                     }
                 }
@@ -2801,7 +3097,7 @@ impl NativeControlDaemon {
                 }));
             }
 
-            if final_status == JobStatus::Succeeded
+            if (final_status == JobStatus::Succeeded || !ocr_succeeded_keys.is_empty())
                 && matches!(
                     kind_owned.as_str(),
                     "embed" | "ocr" | "index" | "ocr.rebuild_structure" | "sync" | "setup"
@@ -2836,7 +3132,7 @@ impl NativeControlDaemon {
                 ) {
                     sup.clear_auto_embed_throttle(&vault_owned);
                 }
-                if matches!(kind_owned.as_str(), "ocr" | "ocr.rebuild_structure") {
+                if kind_owned == "ocr.rebuild_structure" && ocr_succeeded_keys.is_empty() {
                     let ocr_keys = parse_argv_keys(&argv_owned);
                     sup.trigger_post_ocr_embed(&vault_owned, &ocr_keys);
                 } else if matches!(kind_owned.as_str(), "sync" | "embed.model_install") {
@@ -2845,9 +3141,27 @@ impl NativeControlDaemon {
                 if kind_owned == "embed" {
                     sup.clear_interrupted_pause_on_success(&vault_owned);
                     sup.record_auto_embed_settled(&vault_owned);
+                    let had_deferred = sup
+                        .inner
+                        .lock_recover()
+                        .deferred_auto_embed
+                        .remove(&vkey_owned);
+                    if had_deferred {
+                        sup.clear_auto_embed_throttle(&vault_owned);
+                        sup.maybe_trigger_auto_embed(&vault_owned);
+                    }
                 }
             } else if final_status == JobStatus::Cancelled && kind_owned == "embed" {
                 sup.mark_auto_embed_interrupted(&vault_owned);
+            }
+
+            // GAP-OCR-02: Converge all succeeded OCR keys into post-OCR embed even when
+            // other items in the batch failed or the batch was cancelled mid-way.
+            if matches!(kind_owned.as_str(), "ocr" | "ocr.rebuild_structure")
+                && !ocr_succeeded_keys.is_empty()
+            {
+                sup.clear_auto_embed_throttle(&vault_owned);
+                sup.trigger_post_ocr_embed(&vault_owned, &ocr_succeeded_keys);
             }
         });
 
@@ -2897,7 +3211,14 @@ impl NativeControlDaemon {
             }
         };
 
-        let (vault_str, snap, transitioned, is_runtime_job, is_native_trans, rt_child_pid) = {
+        let (
+            vault_str,
+            snap,
+            transitioned,
+            is_runtime_job,
+            supports_graceful_child_cancel,
+            rt_child_pid,
+        ) = {
             let mut j = job_arc.lock_recover();
             let ok = j.transition(JobStatus::Cancelling).is_ok();
             let mut rt_pid = 0u32;
@@ -2916,6 +3237,9 @@ impl NativeControlDaemon {
                 }
             }
             let is_native_trans = j.source == "native_trans";
+            let is_native_ocr = j.kind == "ocr"
+                && matches!(j.source.as_str(), "stream_native" | "native_rust");
+            let supports_graceful_child_cancel = is_native_trans || is_native_ocr;
             let is_cooperative_native = j.source == "runtime"
                 || is_native_trans
                 || (j.cancel_flag.is_some() && j.child.is_none());
@@ -2924,7 +3248,7 @@ impl NativeControlDaemon {
                 j.to_json(),
                 ok,
                 is_cooperative_native,
-                is_native_trans,
+                supports_graceful_child_cancel,
                 rt_pid,
             )
         };
@@ -2936,18 +3260,23 @@ impl NativeControlDaemon {
                 "status": snap["status"],
             });
         }
-        if is_runtime_job && !is_native_trans && rt_child_pid != 0 {
+        if is_runtime_job && !supports_graceful_child_cancel && rt_child_pid != 0 {
             kill_pid_tree(rt_child_pid);
         }
         self.emit_push("task.updated", Some(&vault_str), snap);
 
         let escalate = move || {
-            let deadline = Instant::now() + Duration::from_millis(grace_ms.max(200));
+            let effective_grace_ms = if grace_ms == 0 {
+                3000
+            } else {
+                grace_ms.max(200)
+            };
+            let deadline = Instant::now() + Duration::from_millis(effective_grace_ms);
             while Instant::now() < deadline {
                 let done = {
                     let mut j = job_arc.lock_recover();
                     if is_runtime_job {
-                        if !is_native_trans {
+                        if !supports_graceful_child_cancel {
                             if let Some(ref rpid) = j.runtime_child_pid {
                                 let p = rpid.load(Ordering::SeqCst);
                                 if p != 0 {
@@ -2970,7 +3299,7 @@ impl NativeControlDaemon {
             }
             let mut j = job_arc.lock_recover();
             if is_runtime_job {
-                if is_native_trans {
+                if supports_graceful_child_cancel {
                     if let Some(ref rpid) = j.runtime_child_pid {
                         let p = rpid.load(Ordering::SeqCst);
                         if p != 0 {
@@ -3501,8 +3830,14 @@ impl NativeControlDaemon {
             .doc
             .get("vector_db_provider_type")
             .and_then(|v| v.as_str())
-            .unwrap_or("openai_sdk");
-        if !enabled || ptype != "onnx_local" {
+            .unwrap_or("openai_sdk")
+            .trim()
+            .to_ascii_lowercase();
+        let cloud_cfg = crate::embed_bridge::resolve_vault_embed_runtime_config(vault);
+        let cloud_ready = cloud_cfg.is_cloud_openai
+            && (cloud_cfg.api_key.is_some() || cloud_cfg.is_keyless_local_http);
+        let local_ready_cfg = enabled && ptype == "onnx_local";
+        if !cloud_ready && !local_ready_cfg {
             // Failure keeps the original persisted state.
             return fail("local_embedding_disabled", paused_now);
         }
@@ -3523,12 +3858,16 @@ impl NativeControlDaemon {
             }
             return fail("previous_job_still_stopping", paused_now);
         }
-        let spec = Self::resolve_local_model_spec(Some(vault));
-        let (files_ready, _) = spec.files_ready_and_bytes();
-        let kind = if !files_ready {
-            "embed.model_install"
-        } else {
+        let kind = if cloud_ready {
             "embed"
+        } else {
+            let spec = Self::resolve_local_model_spec(Some(vault));
+            let (files_ready, _) = spec.files_ready_and_bytes();
+            if !files_ready {
+                "embed.model_install"
+            } else {
+                "embed"
+            }
         };
         // Clear the stale failure circuit first so a fresh attempt is not
         // reported as the previous error, then release the pause. A failed
@@ -3546,7 +3885,7 @@ impl NativeControlDaemon {
                 .and_then(|v| v.as_str())
                 .unwrap_or("submit_failed")
                 .to_string();
-            if paused_now && !cleared {
+            if paused_now && cleared {
                 let _ = self.set_auto_embed_paused(vault, true, &pause_reason);
             }
             return fail(&reason, self.is_auto_embed_paused(vault));
@@ -5279,6 +5618,118 @@ fn compute_ocr_progress_pct(idx: usize, total: i64, item_frac: f64) -> f64 {
     (((idx as f64) + item_frac.clamp(0.0, 1.0)) / denom * 100.0).clamp(1.0, 99.0)
 }
 
+/// Persist a single paper's OCR failure durably across `meta.json`, SQLite `papers`/`ocr_catalog`,
+/// `formal-library.json`, and `vault_state_seq` so failures surface persistently as `needs_repair`
+/// instead of vanishing back to `pdf_only` on refresh (GAP-OCR-03).
+fn persist_ocr_item_failure(
+    vault: &Path,
+    ocr_root: &Path,
+    key: &str,
+    provider: &str,
+    err: &str,
+) {
+    let concise_err: String = err.trim().chars().take(500).collect();
+    let now_iso = crate::mcp::format_unix_iso_utc(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+    );
+
+    // 1. Persist concise failure metadata into `<ocr_root>/<key>/meta.json`.
+    let out_dir = ocr_root.join(key);
+    let _ = fs::create_dir_all(&out_dir);
+    let meta_path = out_dir.join("meta.json");
+    let mut meta_map = fs::read_to_string(&meta_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    meta_map.insert("zotero_key".into(), json!(key));
+    meta_map.insert("provider".into(), json!(provider));
+    meta_map.insert("ocr_status".into(), json!("failed"));
+    meta_map.insert("error".into(), json!(concise_err));
+    meta_map.insert("error_summary".into(), json!(concise_err));
+    meta_map.insert("ocr_failed_at".into(), json!(now_iso));
+    if let Ok(bytes) = serde_json::to_vec_pretty(&Value::Object(meta_map)) {
+        let _ = atomic_write_bytes(&meta_path, &bytes);
+    }
+
+    // 2. Persist `ocr_status = 'failed'` in SQLite `paperforge.db` (`papers` & `ocr_catalog`).
+    let engine_root = resolve_engine_dir(vault);
+    let db_path = engine_root.join("indexes").join("paperforge.db");
+    if db_path.is_file() {
+        let lock_path = PathBuf::from(format!("{}.write.lock", db_path.to_string_lossy()));
+        if let Ok(_guard) = crate::platform::acquire_advisory_lock(&lock_path, 5000) {
+            if let Ok(conn) = rusqlite::Connection::open_with_flags(
+                &db_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            ) {
+                let _ = conn.busy_timeout(Duration::from_millis(3000));
+                if crate::query_ops::table_exists(&conn, "papers") {
+                    let cols = crate::query_ops::table_columns(&conn, "papers");
+                    if cols.iter().any(|c| c == "ocr_status") {
+                        if cols.iter().any(|c| c == "updated_at") {
+                            let _ = conn.execute(
+                                "UPDATE papers SET ocr_status = 'failed', updated_at = ?1 WHERE zotero_key = ?2",
+                                rusqlite::params![now_iso, key],
+                            );
+                        } else {
+                            let _ = conn.execute(
+                                "UPDATE papers SET ocr_status = 'failed' WHERE zotero_key = ?1",
+                                rusqlite::params![key],
+                            );
+                        }
+                    }
+                }
+                if crate::query_ops::table_exists(&conn, "ocr_catalog") {
+                    let cols = crate::query_ops::table_columns(&conn, "ocr_catalog");
+                    if cols.iter().any(|c| c == "ocr_status") {
+                        let _ = conn.execute(
+                            "UPDATE ocr_catalog SET ocr_status = 'failed', updated_at = ?1 WHERE zotero_key = ?2",
+                            rusqlite::params![now_iso, key],
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Keep `formal-library.json` aligned so JSON-fallback readers also see `"failed"`.
+    let idx_path = engine_root.join("indexes").join("formal-library.json");
+    if idx_path.is_file() {
+        let lock_path = PathBuf::from(format!("{}.lock", idx_path.to_string_lossy()));
+        if let Ok(_guard) = crate::platform::acquire_advisory_lock(&lock_path, 5000) {
+            if let Ok(raw) = fs::read_to_string(&idx_path) {
+                if let Ok(mut doc) = serde_json::from_str::<Value>(&raw) {
+                    let mut changed = false;
+                    if let Some(arr) = doc.get_mut("items").and_then(Value::as_array_mut) {
+                        for entry in arr.iter_mut() {
+                            if entry.get("zotero_key").and_then(Value::as_str) == Some(key) {
+                                if let Some(obj) = entry.as_object_mut() {
+                                    obj.insert("ocr_status".into(), json!("failed"));
+                                    obj.insert("ocr_error".into(), json!(concise_err));
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                    if changed {
+                        if let Ok(mut bytes) = serde_json::to_vec_pretty(&doc) {
+                            bytes.push(b'\n');
+                            let _ = atomic_write_bytes(&idx_path, &bytes);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Bump vault state sequence so all surfaces refresh to `needs_repair`.
+    let _ = crate::mcp::bump_vault_state_seq(vault, "ocr.failed", &[key]);
+}
+
 fn run_native_ocr_queue(
     vault: &Path,
     argv: &[String],
@@ -5286,7 +5737,7 @@ fn run_native_ocr_queue(
     runtime_child_pid: &AtomicU32,
     update_progress: &(dyn Fn(i64, i64, Option<f64>, &str, &str) + Sync),
     emit_ndjson: &(dyn Fn(Value) + Sync),
-) -> (i32, bool, String) {
+) -> (i32, bool, String, Vec<String>) {
     let Some(ocr_rs_bin) = crate::sdk_bridge::resolve_standalone_ocr_rs_bin() else {
         let msg = "Standalone paperforge-ocr-rs binary not found.".to_string();
         emit_ndjson(json!({
@@ -5295,11 +5746,11 @@ fn run_native_ocr_queue(
             "operation": "ocr",
             "result": {"ok": false, "error": {"code": "OCR_RS_NOT_FOUND", "message": msg}},
         }));
-        return (1, false, msg);
+        return (1, false, msg, Vec::new());
     };
 
     let filter = parse_ocr_queue_filter(argv);
-    let redo = filter.force;
+    let _redo = filter.force;
     let requested_keys = parse_argv_keys(argv);
     let queue = collect_ocr_queue_items_filtered(vault, &requested_keys, &filter);
     let provider = filter
@@ -5382,7 +5833,7 @@ fn run_native_ocr_queue(
     for (idx, (key, pdf_path)) in queue.into_iter().enumerate() {
         if cancel_flag.load(Ordering::SeqCst) {
             emit_cancelled(idx as i64, &key, &succeeded, &failed);
-            return (130, true, String::new());
+            return (130, true, String::new(), succeeded);
         }
         update_progress(
             idx as i64,
@@ -5393,6 +5844,7 @@ fn run_native_ocr_queue(
         );
         if !Path::new(&pdf_path).is_file() {
             let err = format!("PDF file not found: {pdf_path}");
+            persist_ocr_item_failure(vault, &ocr_root, &key, &provider, &err);
             failed.push(json!({"key": key, "exit_code": 1, "error": err}));
             emit_ndjson(json!({
                 "schema_version": 1,
@@ -5623,11 +6075,15 @@ fn run_native_ocr_queue(
                     Ok(status) if status.success() => {
                         let exp_ft = out_dir.join("exports").join("fulltext.md");
                         let root_ft = out_dir.join("fulltext.md");
-                        if (redo || !root_ft.is_file()) && exp_ft.is_file() {
-                            let _ = fs::copy(&exp_ft, &root_ft);
+                        if exp_ft.is_file() {
+                            if let Ok(bytes) = fs::read(&exp_ft) {
+                                let _ = atomic_write_bytes(&root_ft, &bytes);
+                            } else {
+                                let _ = fs::copy(&exp_ft, &root_ft);
+                            }
                         }
                         let meta_path = out_dir.join("meta.json");
-                        if redo || !meta_path.is_file() {
+                        {
                             let mut meta_map = fs::read_to_string(&meta_path)
                                 .ok()
                                 .and_then(|s| serde_json::from_str::<Value>(&s).ok())
@@ -5638,6 +6094,7 @@ fn run_native_ocr_queue(
                             meta_map.insert("ocr_status".into(), json!("done"));
                             meta_map.remove("error");
                             meta_map.remove("error_summary");
+                            meta_map.remove("ocr_failed_at");
                             let now_iso = crate::mcp::format_unix_iso_utc(
                                 std::time::SystemTime::now()
                                     .duration_since(std::time::UNIX_EPOCH)
@@ -5656,10 +6113,45 @@ fn run_native_ocr_queue(
                             "ocr:memory_index",
                             &key,
                         );
-                        let _ = crate::index_ops::build_memory_db(
+                        let (mem_rc, mem_val) = crate::index_ops::build_memory_db(
                             vault,
                             Some(std::slice::from_ref(&key)),
                         );
+                        if mem_rc != 0
+                            || mem_val.get("ok").and_then(Value::as_bool) == Some(false)
+                        {
+                            let mem_err = mem_val
+                                .get("error")
+                                .and_then(|e| {
+                                    e.get("message")
+                                        .and_then(Value::as_str)
+                                        .or_else(|| e.as_str())
+                                })
+                                .filter(|s| !s.trim().is_empty())
+                                .map(ToOwned::to_owned)
+                                .unwrap_or_else(|| {
+                                    format!("build_memory_db exited with code {mem_rc}")
+                                });
+                            let err = format!(
+                                "OCR succeeded but memory DB indexing failed: {mem_err}"
+                            );
+                            eprintln!(
+                                "[paperforge-daemon] build_memory_db failed after OCR for {key}: {mem_err}"
+                            );
+                            persist_ocr_item_failure(vault, &ocr_root, &key, &provider, &err);
+                            failed.push(json!({"key": key, "exit_code": 1, "error": err}));
+                            emit_ndjson(json!({
+                                "schema_version": 1,
+                                "event": "item_result",
+                                "operation": "ocr",
+                                "current": (idx + 1) as i64,
+                                "total": total,
+                                "item_id": key,
+                                "status": "failed",
+                                "error": err,
+                            }));
+                            continue;
+                        }
                         let _ = crate::mcp::bump_vault_state_seq(vault, "ocr", &[&key]);
                         update_progress(
                             (idx + 1) as i64,
@@ -5686,9 +6178,10 @@ fn run_native_ocr_queue(
                         let code = status.code().unwrap_or(1);
                         if code == 130 || cancel_flag.load(Ordering::Relaxed) {
                             emit_cancelled(idx as i64, &key, &succeeded, &failed);
-                            return (130, true, String::new());
+                            return (130, true, String::new(), succeeded);
                         }
                         let err = summarize_ocr_error(&stderr_text, &stdout_err_hint, code);
+                        persist_ocr_item_failure(vault, &ocr_root, &key, &provider, &err);
                         failed.push(json!({"key": key, "exit_code": code, "error": err}));
                         emit_ndjson(json!({
                             "schema_version": 1,
@@ -5704,9 +6197,10 @@ fn run_native_ocr_queue(
                     Err(e) => {
                         if cancel_flag.load(Ordering::Relaxed) {
                             emit_cancelled(idx as i64, &key, &succeeded, &failed);
-                            return (130, true, String::new());
+                            return (130, true, String::new(), succeeded);
                         }
                         let err = e.to_string();
+                        persist_ocr_item_failure(vault, &ocr_root, &key, &provider, &err);
                         failed.push(json!({"key": key, "exit_code": 1, "error": err}));
                         emit_ndjson(json!({
                             "schema_version": 1,
@@ -5723,6 +6217,7 @@ fn run_native_ocr_queue(
             }
             Err(e) => {
                 let err = format!("Failed to spawn paperforge-ocr-rs: {e}");
+                persist_ocr_item_failure(vault, &ocr_root, &key, &provider, &err);
                 failed.push(json!({"key": key, "exit_code": 1, "error": err}));
                 emit_ndjson(json!({
                     "schema_version": 1,
@@ -5776,9 +6271,9 @@ fn run_native_ocr_queue(
         "result": payload,
     }));
     if ok {
-        (0, false, String::new())
+        (0, false, String::new(), succeeded)
     } else {
-        (1, false, first_err)
+        (1, false, first_err, succeeded)
     }
 }
 
@@ -8447,7 +8942,7 @@ for line in sys.stdin:
         let cf_trigger = cancel_flag.clone();
         let frames_cb = frames.clone();
 
-        let (rc, cancelled, _err) = run_native_ocr_queue(
+        let (rc, cancelled, _err, _succeeded) = run_native_ocr_queue(
             &dir,
             &["ocr".into(), "CAN001".into()],
             &cancel_flag,
@@ -8851,7 +9346,7 @@ for line in sys.stdin:
             let cancel = AtomicBool::new(false);
             let child_pid = AtomicU32::new(0);
             let frames = std::sync::Mutex::new(Vec::<Value>::new());
-            let (rc, cancelled, err_msg) = run_native_ocr_queue(
+            let (rc, cancelled, err_msg, succeeded_keys) = run_native_ocr_queue(
                 &vault,
                 &[
                     "ocr".into(),
@@ -8871,6 +9366,7 @@ for line in sys.stdin:
             }
             assert_eq!(rc, 1);
             assert!(!cancelled);
+            assert!(succeeded_keys.is_empty());
             assert!(
                 err_msg.contains("PaddleOCR upload rejected (401): invalid token"),
                 "err_msg must preserve exact OCR error: {err_msg}"
@@ -8911,4 +9407,673 @@ for line in sys.stdin:
         }
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn gap_ocr_01_scope_normalization_and_embed_coalescing_prevent_false_conflict() {
+        // Post-OCR trigger (with priority_key) and explicit `embed build --keys` share identical canonical scope_key
+        let argv = vec![
+            "embed".to_string(),
+            "build".to_string(),
+            "--keys".to_string(),
+            "KEY001".to_string(),
+        ];
+        let (_, s_auto) = infer_kind_and_scope(&argv, Some("embed"), Some("KEY001"));
+        let (_, s_explicit) = infer_kind_and_scope(&argv, Some("embed"), None);
+        assert_eq!(s_auto, "keys:KEY001");
+        assert_eq!(s_explicit, "keys:KEY001");
+
+        // Multi-key space-separated `--keys A B` and comma-separated `--keys A,B` normalize identically
+        let (_, s_space) = infer_kind_and_scope(
+            &[
+                "embed".into(),
+                "build".into(),
+                "--keys".into(),
+                "B".into(),
+                "A".into(),
+            ],
+            Some("embed"),
+            None,
+        );
+        let (_, s_comma) = infer_kind_and_scope(
+            &["embed".into(), "build".into(), "--keys".into(), "A,B".into()],
+            Some("embed"),
+            Some("A"),
+        );
+        assert_eq!(s_space, "keys:A,B");
+        assert_eq!(s_comma, "keys:A,B");
+
+        // Overlapping / vault-wide scopes coalesce cleanly
+        assert_eq!(embed_scopes_coalesce("keys:A", "keys:A"), (true, false));
+        assert_eq!(embed_scopes_coalesce("keys:A", "vault"), (true, false));
+        assert_eq!(embed_scopes_coalesce("keys:A", "keys:A,B"), (true, false));
+        assert_eq!(embed_scopes_coalesce("keys:A,B", "keys:A"), (true, true));
+        assert_eq!(embed_scopes_coalesce("vault", "keys:A"), (true, true));
+        assert_eq!(embed_scopes_coalesce("keys:C", "keys:A"), (false, false));
+
+        // Live daemon: active embed job for keys:A coalesces overlapping embed submission
+        let sup = NativeControlDaemon::new(None, None);
+        let vault = env::temp_dir().join(format!("pf-gap-ocr01-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&vault);
+        fs::create_dir_all(vault.join(".paperforge/indexes")).unwrap();
+        let vkey = NativeControlDaemon::norm_vault(&vault);
+        {
+            let mut g = sup.inner.lock_recover();
+            let rec = JobRecord {
+                job_id: "job_active_embed".into(),
+                trace_id: "tr_1".into(),
+                vault: vkey.clone(),
+                kind: "embed".into(),
+                scope_key: "keys:KEY001".into(),
+                source: "native_rust".into(),
+                stream_id: None,
+                status: JobStatus::Running,
+                current: 0,
+                total: 1,
+                progress_pct: None,
+                phase: "embed".into(),
+                item_id: "KEY001".into(),
+                priority_key: Some("KEY001".into()),
+                started_at: now_unix_secs(),
+                finished_at: None,
+                exit_code: None,
+                error: String::new(),
+                stderr_tail: String::new(),
+                pid: None,
+                child: None,
+                cancel_flag: Some(Arc::new(AtomicBool::new(false))),
+                runtime_child_pid: Some(Arc::new(AtomicU32::new(0))),
+                plan_token_digest: None,
+            };
+            g.active_jobs
+                .insert("job_active_embed".into(), Arc::new(Mutex::new(rec)));
+        }
+
+        // Only test coalescing directly if embed binary is available; otherwise test scope_key logic above
+        if sup.embed_bridge().status(None)["data"]["available"].as_bool() == Some(true) {
+            let res = sup.submit_job(
+                &vault,
+                "embed",
+                Some(vec![
+                    "embed".into(),
+                    "build".into(),
+                    "--keys".into(),
+                    "KEY001".into(),
+                    "KEY002".into(),
+                ]),
+                None,
+                false,
+            );
+            assert_eq!(res["accepted"], true, "{res}");
+            assert_eq!(res["coalesced"], true, "{res}");
+            assert_eq!(res["reason"], "already_running", "{res}");
+            assert!(
+                sup.inner.lock_recover().deferred_auto_embed.contains(&vkey),
+                "uncovered KEY002 must schedule deferred_auto_embed"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gap_ocr_02_03_08_partial_fail_returns_succeeded_persists_failed_and_force_overwrites() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _g = crate::platform::env_test_lock();
+        let old_ocr = env::var_os("PAPERFORGE_OCR_BIN");
+
+        let root = env::temp_dir().join(format!(
+            "pf-gap-ocr020308-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let vault = root.join("vault");
+        let idx = vault.join(".paperforge/indexes");
+        let lit = vault.join("Resources/Literature");
+        fs::create_dir_all(&idx).unwrap();
+        fs::create_dir_all(&lit).unwrap();
+        fs::write(
+            vault.join("paperforge.json"),
+            r#"{"schema_version":2,"vault_config":{"system_dir":".paperforge"},"ocr_provider":"native_pdf"}"#,
+        )
+        .unwrap();
+        fs::write(lit.join("OK001.pdf"), b"%PDF-1.4\nok\n").unwrap();
+        fs::write(lit.join("FAIL01.pdf"), b"%PDF-1.4\nfail\n").unwrap();
+
+        let items = vec![
+            json!({
+                "zotero_key": "OK001",
+                "title": "Good Paper",
+                "has_pdf": true,
+                "pdf_path": "Resources/Literature/OK001.pdf",
+                "ocr_status": "pending"
+            }),
+            json!({
+                "zotero_key": "FAIL01",
+                "title": "Broken Paper",
+                "has_pdf": true,
+                "pdf_path": "Resources/Literature/FAIL01.pdf",
+                "ocr_status": "pending"
+            }),
+        ];
+        fs::write(
+            idx.join("formal-library.json"),
+            json!({ "items": items }).to_string(),
+        )
+        .unwrap();
+        crate::index_ops::refresh_papers_in_db_full(&vault, &items, true, "2026-01-01T00:00:00Z")
+            .unwrap();
+
+        // Seed stale fulltext.md & meta.json on OK001 to verify --force overwrites both
+        let ok_ocr_dir = vault.join(".paperforge/ocr/OK001");
+        fs::create_dir_all(&ok_ocr_dir).unwrap();
+        fs::write(ok_ocr_dir.join("fulltext.md"), "OLD STALE TEXT\n").unwrap();
+        fs::write(
+            ok_ocr_dir.join("meta.json"),
+            r#"{"zotero_key":"OK001","ocr_status":"failed","error":"previous failure"}"#,
+        )
+        .unwrap();
+
+        let fake_ocr = root.join("fake-ocr-rs");
+        fs::write(
+            &fake_ocr,
+            "#!/bin/sh\n\
+             DOC_ID=\"\"\n\
+             BUNDLE=\"\"\n\
+             while [ $# -gt 0 ]; do\n\
+               case \"$1\" in\n\
+                 --doc-id) DOC_ID=\"$2\"; shift 2 ;;\n\
+                 --bundle) BUNDLE=\"$2\"; shift 2 ;;\n\
+                 *) shift ;;\n\
+               esac\n\
+             done\n\
+             if [ \"$DOC_ID\" = \"FAIL01\" ]; then\n\
+               echo 'error: corrupted PDF cross-reference table' >&2\n\
+               exit 1\n\
+             fi\n\
+             mkdir -p \"$BUNDLE/exports\"\n\
+             printf '# Fresh OCR Output\\n\\nClean paragraph.\\n' > \"$BUNDLE/exports/fulltext.md\"\n\
+             printf '{\"block_id\":\"b1\",\"page\":1,\"text\":\"Clean paragraph.\"}\\n' > \"$BUNDLE/blocks.structured.jsonl\"\n\
+             exit 0\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_ocr, fs::Permissions::from_mode(0o755)).unwrap();
+        env::set_var("PAPERFORGE_OCR_BIN", &fake_ocr);
+
+        let seq_before = crate::query_ops::read_state_seq(&vault).0;
+        let cancel = AtomicBool::new(false);
+        let rpid = AtomicU32::new(0);
+        let (rc, cancelled, err_msg, succeeded_keys) = run_native_ocr_queue(
+            &vault,
+            &[
+                "ocr".into(),
+                "--force".into(),
+                "--keys".into(),
+                "OK001,FAIL01".into(),
+            ],
+            &cancel,
+            &rpid,
+            &|_, _, _, _, _| {},
+            &|_| {},
+        );
+
+        if let Some(v) = old_ocr {
+            env::set_var("PAPERFORGE_OCR_BIN", v);
+        } else {
+            env::remove_var("PAPERFORGE_OCR_BIN");
+        }
+
+        // GAP-OCR-02: partial failure still returns succeeded_keys = ["OK001"]
+        assert_eq!(rc, 1);
+        assert!(!cancelled);
+        assert!(err_msg.contains("corrupted PDF cross-reference table"), "{err_msg}");
+        assert_eq!(succeeded_keys, vec!["OK001".to_string()]);
+
+        // GAP-OCR-08: fulltext.md and meta.json overwritten on OK001 and old error cleared
+        let ft = fs::read_to_string(ok_ocr_dir.join("fulltext.md")).unwrap();
+        assert!(ft.contains("Fresh OCR Output"), "fulltext not overwritten: {ft}");
+        let ok_meta: Value =
+            serde_json::from_str(&fs::read_to_string(ok_ocr_dir.join("meta.json")).unwrap())
+                .unwrap();
+        assert_eq!(ok_meta["ocr_status"], "done");
+        assert!(ok_meta.get("error").is_none());
+
+        // GAP-OCR-03: FAIL01 persisted as ocr_status='failed' in meta.json, SQLite papers, formal-library.json, and seq bumped
+        let fail_meta: Value = serde_json::from_str(
+            &fs::read_to_string(vault.join(".paperforge/ocr/FAIL01/meta.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(fail_meta["ocr_status"], "failed");
+        assert!(fail_meta["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("corrupted PDF cross-reference table"));
+
+        let conn = open_readonly_db(&idx.join("paperforge.db")).unwrap();
+        let db_st: String = conn
+            .query_row(
+                "SELECT ocr_status FROM papers WHERE zotero_key = 'FAIL01'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(db_st, "failed", "SQLite papers.ocr_status must persist 'failed'");
+        let seq_after = crate::query_ops::read_state_seq(&vault).0;
+        assert!(seq_after > seq_before, "state_seq must bump on OCR failure");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gap_ocr_07_cloud_embedding_resume_and_pause_restore_on_submit_failure() {
+        let _g = crate::platform::env_test_lock();
+        let old_api_key = env::var_os("PAPERFORGE_EMBED_API_KEY");
+        env::set_var("PAPERFORGE_EMBED_API_KEY", "sk-test-cloud-embed-key");
+
+        let vault = env::temp_dir().join(format!(
+            "pf-gap-ocr07-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&vault);
+        fs::create_dir_all(vault.join(".paperforge/indexes")).unwrap();
+        fs::write(
+            vault.join("paperforge.json"),
+            json!({
+                "schema_version": 2,
+                "vault_config": { "system_dir": ".paperforge" },
+                "local_embedding_enabled": false,
+                "vector_db_provider_type": "openai_sdk",
+                "vector_db_api_base": "https://api.openai.com/v1",
+                "vector_db_api_model": "text-embedding-3-small"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let sup = NativeControlDaemon::new(None, None);
+        assert!(sup.set_auto_embed_paused(&vault, true, "user"));
+
+        // Set exclusive barrier so submit_job fails cleanly AFTER cloud check passes
+        // -> verifies BOTH: (1) cloud OpenAI embedding is NOT rejected with local_embedding_disabled,
+        // and (2) inverted `if paused_now && !cleared` bug is fixed so pause marker is restored!
+        let vkey = NativeControlDaemon::norm_vault(&vault);
+        sup.inner
+            .lock_recover()
+            .exclusive_barriers
+            .insert(vkey, "upgrade_test".to_string());
+
+        let res = sup.retry_auto_embed(&vault);
+        assert_eq!(res["ok"], false, "{res}");
+        assert_ne!(
+            res["reason"],
+            json!("local_embedding_disabled"),
+            "cloud OpenAI-compatible embedding must be accepted by resume_or_retry_auto_embed: {res}"
+        );
+        // Pause marker MUST be restored when submit fails after clearing it
+        assert!(
+            sup.is_auto_embed_paused(&vault),
+            "persisted pause marker must be restored when submit_job fails: {res}"
+        );
+        assert_eq!(sup.auto_embed_pause_reason(&vault), "user");
+
+        if let Some(v) = old_api_key {
+            env::set_var("PAPERFORGE_EMBED_API_KEY", v);
+        } else {
+            env::remove_var("PAPERFORGE_EMBED_API_KEY");
+        }
+        let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gap_ocr_06_cancel_job_waits_for_graceful_ocr_cancel_stdin_before_kill() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _g = crate::platform::env_test_lock();
+        let old_ocr = env::var_os("PAPERFORGE_OCR_BIN");
+
+        let root = env::temp_dir().join(format!(
+            "pf-gap-ocr06-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let vault = root.join("vault");
+        let idx = vault.join(".paperforge/indexes");
+        let lit = vault.join("Resources/Literature");
+        fs::create_dir_all(&idx).unwrap();
+        fs::create_dir_all(&lit).unwrap();
+        fs::write(
+            vault.join("paperforge.json"),
+            r#"{"schema_version":2,"vault_config":{"system_dir":".paperforge"},"ocr_provider":"native_pdf"}"#,
+        )
+        .unwrap();
+        fs::write(lit.join("GRACE1.pdf"), b"%PDF-1.4\ngrace\n").unwrap();
+        let items = vec![json!({
+            "zotero_key": "GRACE1",
+            "title": "Graceful Cancel Paper",
+            "has_pdf": true,
+            "pdf_path": "Resources/Literature/GRACE1.pdf",
+            "ocr_status": "pending"
+        })];
+        fs::write(
+            idx.join("formal-library.json"),
+            json!({ "items": items }).to_string(),
+        )
+        .unwrap();
+
+        let graceful_marker = root.join("graceful_exit.txt");
+        let fake_ocr = root.join("fake-ocr-graceful");
+        fs::write(
+            &fake_ocr,
+            format!(
+                "#!/bin/sh\n\
+                 echo '{{\"event\":\"stage\",\"stage\":\"L1_provider\",\"status\":\"started\"}}'\n\
+                 read line\n\
+                 if [ \"$line\" = \"cancel\" ]; then\n\
+                   sleep 0.15\n\
+                   printf 'graceful:%s' \"$line\" > \"{}\"\n\
+                   exit 130\n\
+                 fi\n\
+                 exit 1\n",
+                graceful_marker.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_ocr, fs::Permissions::from_mode(0o755)).unwrap();
+        env::set_var("PAPERFORGE_OCR_BIN", &fake_ocr);
+
+        let sup = NativeControlDaemon::new(None, None);
+        let (tx, rx) = std::sync::mpsc::channel::<Value>();
+        let sink: PushSink = Arc::new(move |frame| {
+            let _ = tx.send(frame);
+        });
+        let sub = sup.submit_stream_job(
+            &vault,
+            vec!["ocr".into(), "--stream".into(), "--key".into(), "GRACE1".into()],
+            "st_grace_06".into(),
+            None,
+            false,
+            sink,
+        );
+        assert_eq!(sub["accepted"], true, "{sub}");
+        let jid = sub["job_id"].as_str().unwrap().to_string();
+
+        // Wait briefly for child process to spawn and register runtime_child_pid
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            let has_pid = sup
+                .inner
+                .lock_recover()
+                .active_jobs
+                .get(&jid)
+                .and_then(|a| a.lock().ok())
+                .and_then(|j| j.runtime_child_pid.as_ref().map(|p| p.load(Ordering::SeqCst)))
+                .unwrap_or(0)
+                != 0;
+            if has_pid {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        let cancel_res = sup.cancel_job(&jid, 3000, true);
+        assert_eq!(cancel_res["ok"], true, "{cancel_res}");
+
+        // Wait for stream.end
+        let mut saw_cancelled_end = false;
+        while let Ok(frame) = rx.recv_timeout(Duration::from_secs(3)) {
+            if frame.get("event").and_then(Value::as_str) == Some("stream.end") {
+                saw_cancelled_end = frame.get("cancelled").and_then(Value::as_bool) == Some(true);
+                break;
+            }
+        }
+
+        if let Some(v) = old_ocr {
+            env::set_var("PAPERFORGE_OCR_BIN", v);
+        } else {
+            env::remove_var("PAPERFORGE_OCR_BIN");
+        }
+
+        assert!(saw_cancelled_end, "stream.end must report cancelled=true");
+        assert_eq!(
+            fs::read_to_string(&graceful_marker).unwrap_or_default(),
+            "graceful:cancel",
+            "OCR child must receive cancel\\n and exit gracefully within grace_ms instead of immediate kill_pid_tree"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gap_base_06_sync_legacy_prune_and_bbt_return_actionable_errors() {
+        let root = env::temp_dir().join(format!(
+            "pf-gap-base06-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let vault = root.join("vault");
+        fs::create_dir_all(vault.join(".paperforge/indexes")).unwrap();
+        fs::write(
+            vault.join("paperforge.json"),
+            r#"{"schema_version":2,"vault_config":{"system_dir":".paperforge"}}"#,
+        )
+        .unwrap();
+
+        let sup = NativeControlDaemon::new(None, None);
+
+        // 1. `--prune` returns SYNC_PRUNE_UNSUPPORTED with actionable message
+        let (tx1, rx1) = std::sync::mpsc::channel::<Value>();
+        let sub1 = sup.submit_stream_job(
+            &vault,
+            vec!["sync".into(), "--prune".into()],
+            "st_sync_prune".into(),
+            None,
+            false,
+            Arc::new(move |f| {
+                let _ = tx1.send(f);
+            }),
+        );
+        assert_eq!(sub1["accepted"], true, "{sub1}");
+        let mut prune_code = String::new();
+        while let Ok(frame) = rx1.recv_timeout(Duration::from_secs(5)) {
+            if frame.get("event").and_then(Value::as_str) == Some("stream.chunk") {
+                if let Some(line) = frame.get("line").and_then(Value::as_str) {
+                    if let Ok(v) = serde_json::from_str::<Value>(line) {
+                        if let Some(c) = v["result"]["error"]["code"].as_str() {
+                            prune_code = c.to_string();
+                        }
+                    }
+                }
+            }
+            if frame.get("event").and_then(Value::as_str) == Some("stream.end") {
+                break;
+            }
+        }
+        assert_eq!(prune_code, "SYNC_PRUNE_UNSUPPORTED");
+
+        // 2. `--source-mode bbt` returns SYNC_BBT_UNSUPPORTED with actionable message
+        let (tx2, rx2) = std::sync::mpsc::channel::<Value>();
+        let sub2 = sup.submit_stream_job(
+            &vault,
+            vec!["sync".into(), "--source-mode".into(), "bbt".into()],
+            "st_sync_bbt".into(),
+            None,
+            false,
+            Arc::new(move |f| {
+                let _ = tx2.send(f);
+            }),
+        );
+        assert_eq!(sub2["accepted"], true, "{sub2}");
+        let mut bbt_code = String::new();
+        while let Ok(frame) = rx2.recv_timeout(Duration::from_secs(5)) {
+            if frame.get("event").and_then(Value::as_str) == Some("stream.chunk") {
+                if let Some(line) = frame.get("line").and_then(Value::as_str) {
+                    if let Ok(v) = serde_json::from_str::<Value>(line) {
+                        if let Some(c) = v["result"]["error"]["code"].as_str() {
+                            bbt_code = c.to_string();
+                        }
+                    }
+                }
+            }
+            if frame.get("event").and_then(Value::as_str) == Some("stream.end") {
+                break;
+            }
+        }
+        assert_eq!(bbt_code, "SYNC_BBT_UNSUPPORTED");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gap_ocr_05_native_embed_respects_cancel_flag_and_never_records_succeeded_or_settled() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _g = crate::platform::env_test_lock();
+        let old_embed = env::var_os("PAPERFORGE_EMBED_BIN");
+
+        let root = env::temp_dir().join(format!(
+            "pf-gap-ocr05-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let vault = root.join("vault");
+        let idx = vault.join(".paperforge/indexes");
+        fs::create_dir_all(&idx).unwrap();
+        fs::write(
+            vault.join("paperforge.json"),
+            json!({
+                "schema_version": 2,
+                "vault_config": { "system_dir": ".paperforge" },
+                "local_embedding_enabled": true,
+                "vector_db_provider_type": "onnx_local"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Populate paperforge.db with 3 papers having indexable body_units
+        let db = rusqlite::Connection::open(idx.join("paperforge.db")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE papers (zotero_key TEXT PRIMARY KEY, title TEXT, year TEXT, first_author TEXT, journal TEXT, domain TEXT, ocr_status TEXT);
+             CREATE TABLE body_units (unit_id TEXT PRIMARY KEY, paper_id TEXT, section_path TEXT, unit_text TEXT, page_span_json TEXT, block_span_json TEXT, indexable INTEGER);
+             INSERT INTO papers VALUES ('EMB001','P1','2026','A','J','D','done');
+             INSERT INTO papers VALUES ('EMB002','P2','2026','A','J','D','done');
+             INSERT INTO papers VALUES ('EMB003','P3','2026','A','J','D','done');
+             INSERT INTO body_units VALUES ('u1','EMB001','Intro','Some body text one','[1]','[\"b1\"]',1);
+             INSERT INTO body_units VALUES ('u2','EMB002','Intro','Some body text two','[1]','[\"b2\"]',1);
+             INSERT INTO body_units VALUES ('u3','EMB003','Intro','Some body text three','[1]','[\"b3\"]',1);",
+        )
+        .unwrap();
+        drop(db);
+
+        let fake_embed = root.join("fake-paperforge-embed");
+        let calls_log = root.join("calls.log");
+        let py_script = format!(
+            concat!(
+                "#!/usr/bin/env python3\n",
+                "import json, sys, time\n",
+                "for line in sys.stdin:\n",
+                "    line = line.strip()\n",
+                "    if not line:\n",
+                "        continue\n",
+                "    req = json.loads(line)\n",
+                "    rid = req.get('id')\n",
+                "    op = req.get('op')\n",
+                "    if op == 'shutdown':\n",
+                "        print(json.dumps({{'id': rid, 'status': 'succeeded', 'data': {{'shutdown': True}}}}), flush=True)\n",
+                "        break\n",
+                "    with open(r'{}', 'a') as f:\n",
+                "        f.write((op or '') + '\\n')\n",
+                "    time.sleep(0.25)\n",
+                "    print(json.dumps({{'id': rid, 'status': 'succeeded', 'data': {{'provider': 'mock', 'indexed': 1}}}}), flush=True)\n",
+            ),
+            calls_log.display()
+        );
+        fs::write(&fake_embed, py_script).unwrap();
+        fs::set_permissions(&fake_embed, fs::Permissions::from_mode(0o755)).unwrap();
+        env::set_var("PAPERFORGE_EMBED_BIN", &fake_embed);
+
+        let sup = NativeControlDaemon::new(None, None);
+        let (tx, rx) = std::sync::mpsc::channel::<Value>();
+        let sub = sup.submit_stream_job(
+            &vault,
+            vec![
+                "embed".into(),
+                "build".into(),
+                "--keys".into(),
+                "EMB001".into(),
+                "EMB002".into(),
+                "EMB003".into(),
+            ],
+            "st_embed_cancel_05".into(),
+            None,
+            false,
+            Arc::new(move |frame| {
+                let _ = tx.send(frame);
+            }),
+        );
+        assert_eq!(sub["accepted"], true, "{sub}");
+        let jid = sub["job_id"].as_str().unwrap().to_string();
+
+        // Cancel immediately after first paper begins
+        thread::sleep(Duration::from_millis(80));
+        let cancel_res = sup.cancel_job(&jid, 2000, true);
+        assert_eq!(cancel_res["ok"], true, "{cancel_res}");
+
+        let mut end_frame: Option<Value> = None;
+        while let Ok(frame) = rx.recv_timeout(Duration::from_secs(5)) {
+            if frame.get("event").and_then(Value::as_str) == Some("stream.end") {
+                end_frame = Some(frame);
+                break;
+            }
+        }
+        sup.embed_bridge().shutdown();
+
+        if let Some(v) = old_embed {
+            env::set_var("PAPERFORGE_EMBED_BIN", v);
+        } else {
+            env::remove_var("PAPERFORGE_EMBED_BIN");
+        }
+
+        let end = end_frame.expect("stream.end emitted");
+        assert_eq!(
+            end["cancelled"], true,
+            "cancelled embed must emit stream.end {{ cancelled: true }}: {end}"
+        );
+        let vkey = NativeControlDaemon::norm_vault(&vault);
+        {
+            let g = sup.inner.lock_recover();
+            assert!(
+                !g.auto_embed_settled.contains_key(&vkey),
+                "cancelled embed must NOT call record_auto_embed_settled"
+            );
+            let rec = g
+                .recent_jobs
+                .iter()
+                .find(|r| r.get("job_id").and_then(Value::as_str) == Some(jid.as_str()))
+                .expect("job recorded in recent_jobs");
+            assert_eq!(rec["status"], "cancelled", "job must end in Cancelled, not Succeeded: {rec}");
+        }
+        assert!(
+            sup.is_auto_embed_paused(&vault),
+            "cancelled embed must mark interrupted pause"
+        );
+        assert_eq!(sup.auto_embed_pause_reason(&vault), "interrupted");
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }
+
+

@@ -3789,6 +3789,31 @@ export function renderV21FetchTab(
     }
   };
 
+  const settingsOriginId = `settings-fetch-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  let lastObservedDiagSig: string | null = null;
+  let lastObservedWebvpnValid: boolean | undefined;
+  const computeDiagSig = (d: NativeFetchDiagnosticsDto): string =>
+    [
+      d.available ? "1" : "0",
+      d.network_mode ?? "",
+      d.school_id ?? "",
+      d.institution_mode ?? "",
+      d.webvpn_base ?? "",
+      String(d.webvpn_valid ?? ""),
+      String(d.chrome_ready ?? ""),
+      d.proxy_url ?? "",
+      JSON.stringify(d.configured_keys ?? {}),
+    ].join("|");
+  const dispatchFetchStatusChanged = () => {
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(
+        new CustomEvent("paperforge:fetch-status-changed", {
+          detail: { origin: settingsOriginId },
+        })
+      );
+    }
+  };
+
   const runDiag = (force = false, broadcast = force) => {
     const cachedDiag = cli ? fetchTabCacheByClient.get(cli)?.diag : undefined;
     if (force || !cachedDiag) {
@@ -3797,6 +3822,8 @@ export function renderV21FetchTab(
     if (cli && typeof cli.nativeFetchDiagnostics === "function") {
       void fetchDiagCached(cli, force).then((d) => {
         if (d) {
+          lastObservedDiagSig = computeDiagSig(d);
+          lastObservedWebvpnValid = d.webvpn_valid;
           paintDiag(d);
         } else {
           void safeRpcJson<CompanionStatusSnapshot>(
@@ -3804,10 +3831,8 @@ export function renderV21FetchTab(
             "native.fetch.status"
           ).then((st) => paintDiag(null, st));
         }
-        if (broadcast && typeof window !== "undefined") {
-          window.dispatchEvent(
-            new CustomEvent("paperforge:fetch-status-changed")
-          );
+        if (broadcast) {
+          dispatchFetchStatusChanged();
         }
       });
     } else {
@@ -3815,10 +3840,8 @@ export function renderV21FetchTab(
         cli,
         "native.fetch.status"
       ).then((st) => paintDiag(null, st));
-      if (broadcast && typeof window !== "undefined") {
-        window.dispatchEvent(
-          new CustomEvent("paperforge:fetch-status-changed")
-        );
+      if (broadcast) {
+        dispatchFetchStatusChanged();
       }
     }
   };
@@ -3943,10 +3966,8 @@ export function renderV21FetchTab(
         void cfgP.then(() => {
           if (netPill.isConnected) runDiag(true);
         });
-      } else if (typeof window !== "undefined") {
-        window.dispatchEvent(
-          new CustomEvent("paperforge:fetch-status-changed")
-        );
+      } else {
+        dispatchFetchStatusChanged();
       }
     },
     isZh ? "机构访问模式" : "Institution mode",
@@ -4021,12 +4042,13 @@ export function renderV21FetchTab(
         return;
       }
       if (d) {
+        const nextSig = computeDiagSig(d);
+        const transitioned =
+          d.webvpn_valid !== lastObservedWebvpnValid ||
+          (lastObservedDiagSig !== null && nextSig !== lastObservedDiagSig);
+        lastObservedDiagSig = nextSig;
+        lastObservedWebvpnValid = d.webvpn_valid;
         paintDiag(d);
-        if (typeof window !== "undefined") {
-          window.dispatchEvent(
-            new CustomEvent("paperforge:fetch-status-changed")
-          );
-        }
         if (d.webvpn_valid === true) {
           stopLoginWatch();
           setInlineStatus(
@@ -4034,6 +4056,9 @@ export function renderV21FetchTab(
             "ok",
             isZh ? "WebVPN 登录成功" : "WebVPN signed in"
           );
+          dispatchFetchStatusChanged();
+        } else if (transitioned) {
+          dispatchFetchStatusChanged();
         }
       }
     });
@@ -4281,15 +4306,21 @@ export function renderV21FetchTab(
     cls: "pf-set-inline-status",
   });
   proxyInput.addEventListener("change", () => {
+    if (cli) invalidateV21ClientCaches(cli, "fetch");
     void cli
       ?.nativeFetchConfigure?.({ network_proxy: proxyInput.value.trim() })
-      .then((r) =>
+      .then((r) => {
         setInlineStatus(
           proxyStatus,
           r ? "ok" : "err",
           r ? (isZh ? "已保存" : "Saved") : isZh ? "失败" : "Failed"
-        )
-      );
+        );
+        if (r) {
+          if (cli) invalidateV21ClientCaches(cli, "fetch");
+          if (netPill.isConnected) runDiag(true, true);
+          else dispatchFetchStatusChanged();
+        }
+      });
   });
 
   const emailRow = createRow(advBody, {
@@ -4335,7 +4366,14 @@ export function renderV21FetchTab(
         emailInput.value = prev;
       }
     );
-    void cli?.nativeFetchConfigure?.({ unpaywall_email: v });
+    if (cli) invalidateV21ClientCaches(cli, "fetch");
+    void cli?.nativeFetchConfigure?.({ unpaywall_email: v }).then((r) => {
+      if (r) {
+        if (cli) invalidateV21ClientCaches(cli, "fetch");
+        if (netPill.isConnected) runDiag(true, true);
+        else dispatchFetchStatusChanged();
+      }
+    });
   });
 
   for (const pk of PUBLISHER_KEY_FIELDS) {
@@ -4380,12 +4418,16 @@ export function renderV21FetchTab(
       const val = kInput.value.trim();
       if (!val || !cli?.nativeFetchConfigure) return;
       kSave.disabled = true;
+      if (cli) invalidateV21ClientCaches(cli, "fetch");
       void cli
         .nativeFetchConfigure({ [pk.field]: val })
         .then((r) => {
           if (r) {
             kInput.value = "";
             setInlineStatus(kStatus, "ok", isZh ? "已保存" : "Saved");
+            if (cli) invalidateV21ClientCaches(cli, "fetch");
+            if (netPill.isConnected) runDiag(true, true);
+            else dispatchFetchStatusChanged();
           } else {
             setInlineStatus(kStatus, "err", isZh ? "失败" : "Failed");
           }
@@ -4440,18 +4482,25 @@ export function renderV21FetchTab(
     fillSchools(cachedFetch.schools);
   }
   if (cachedFetch?.diag) {
+    lastObservedDiagSig = computeDiagSig(cachedFetch.diag);
+    lastObservedWebvpnValid = cachedFetch.diag.webvpn_valid;
     paintDiag(cachedFetch.diag);
   }
   runDiag(false);
   loadSchools(false);
 
   if (typeof window !== "undefined") {
-    const onFetchStatusChanged = () => {
+    const onFetchStatusChanged = (ev?: Event) => {
       if (!netPill.isConnected) {
         window.removeEventListener(
           "paperforge:fetch-status-changed",
           onFetchStatusChanged
         );
+        return;
+      }
+      const detail = (ev as CustomEvent<{ origin?: string }> | undefined)
+        ?.detail;
+      if (detail?.origin === settingsOriginId) {
         return;
       }
       if (cli) invalidateV21ClientCaches(cli, "fetch");

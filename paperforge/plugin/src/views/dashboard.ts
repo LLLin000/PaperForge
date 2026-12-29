@@ -106,8 +106,16 @@ import {
   type VaultUpgradePlanDto,
 } from "../client/paperforge-client";
 import { diffFulltext } from "../services/version-diff";
-import { openVaultFileSafely } from "./paper-interactions";
-import { isFetchSuccessStatus } from "./floating-orb";
+import {
+  bindObsidianHoverPreview,
+  formatCanonicalIndexStatusLabel,
+  isCanonicalFetchLoginWall,
+  isCanonicalFetchSuccess,
+  openUnifiedPaperContextMenu,
+  openVaultFileSafely,
+  type CanonicalIndexStatus,
+} from "./paper-interactions";
+import { LAYER_PRIORITY } from "../uikit/layer-stack";
 import { VersionRestoreModal } from "./version-restore-modal";
 import {
   rejectionCode,
@@ -118,10 +126,6 @@ import type { PaperForgeClient } from "../client";
 import { ResearchRecordModal } from "./research-record";
 import { createPfIconBtn, setPfIcon, type PfIconName } from "./icons";
 import { renderUpgradeAvailableBanner } from "./upgrade-modal";
-import {
-  bindObsidianHoverPreview,
-  openUnifiedPaperContextMenu,
-} from "./paper-interactions";
 import {
   copyEvidenceClipboard,
   formatCollectedComparisonMarkdown,
@@ -403,6 +407,9 @@ export class PaperForgeStatusView extends ItemView {
   private _figureZoomPeekCleanup: (() => void) | null = null;
   private _figureLightboxEl: HTMLElement | null = null;
   private _figureLightboxCleanup: (() => void) | null = null;
+  private _figureLightboxRevealTimer: ReturnType<typeof setTimeout> | null =
+    null;
+  private _lastActivePaperRunningState: boolean | null = null;
   private _companionAnnReqSeq = 0;
   private _globalStateReloadInFlight = false;
   private _globalStateReloadPending = false;
@@ -2559,11 +2566,24 @@ export class PaperForgeStatusView extends ItemView {
     const stripRight = strip.createEl("div", {
       cls: "paperforge-status-strip-right",
     });
+    const isRunningLive = Boolean(
+      key && this._pf()?.isOcrRunningForKey?.(key)
+    );
+    this._lastActivePaperRunningState = isRunningLive;
     const hasValidVectors = (entry.valid_vector_count ?? 0) > 0;
-    const derivedStatus: string =
-      entry.index_status &&
-      !(entry.index_status === "indexed_text_only" && hasValidVectors)
-        ? entry.index_status
+    const derivedStatus: CanonicalIndexStatus = isRunningLive
+      ? "indexing"
+      : entry.index_status &&
+          !(entry.index_status === "indexed_text_only" && hasValidVectors) &&
+          [
+            "no_pdf",
+            "pdf_only",
+            "indexing",
+            "needs_repair",
+            "indexed_text_only",
+            "indexed",
+          ].includes(entry.index_status)
+        ? (entry.index_status as CanonicalIndexStatus)
         : ["failed", "blocked", "done_incomplete"].includes(
               entry.ocr_status || ""
             )
@@ -2577,30 +2597,34 @@ export class PaperForgeStatusView extends ItemView {
               : entry.has_pdf
                 ? "pdf_only"
                 : "no_pdf";
-    const statusBadgeMeta: Record<string, { cls: string; text: string }> = {
+    const statusLang = isZh ? "zh" : "en";
+    const statusBadgeMeta: Record<
+      CanonicalIndexStatus,
+      { cls: string; text: string }
+    > = {
       indexed: {
         cls: "is-done",
-        text: t("index_status_indexed") || "已索引",
+        text: formatCanonicalIndexStatusLabel("indexed", statusLang),
       },
       indexed_text_only: {
         cls: "is-info",
-        text: t("index_status_ocr_only") || "已 OCR",
+        text: formatCanonicalIndexStatusLabel("indexed_text_only", statusLang),
       },
       indexing: {
         cls: "is-running",
-        text: t("index_status_indexing") || "索引中",
+        text: formatCanonicalIndexStatusLabel("indexing", statusLang),
       },
       needs_repair: {
         cls: "is-warn",
-        text: t("index_status_needs_repair") || "待修复",
+        text: formatCanonicalIndexStatusLabel("needs_repair", statusLang),
       },
       no_pdf: {
         cls: "is-muted",
-        text: t("index_status_no_pdf") || "无 PDF",
+        text: formatCanonicalIndexStatusLabel("no_pdf", statusLang),
       },
       pdf_only: {
         cls: "is-pending",
-        text: t("index_status_pdf_only") || "仅 PDF",
+        text: formatCanonicalIndexStatusLabel("pdf_only", statusLang),
       },
     };
     const metaBadge =
@@ -2797,6 +2821,53 @@ export class PaperForgeStatusView extends ItemView {
           void pfPlugin.requestIndexRun({ kind: "papers", keys: [key!] });
         } else if (typeof pfPlugin?.requestOcrRun === "function") {
           void pfPlugin.requestOcrRun({ kind: "papers", keys: [key!] });
+        }
+      });
+    } else if (derivedStatus === "needs_repair" && key) {
+      const repairRow = view.createEl("div", {
+        cls: "pf-sb-index-summary is-actionable",
+        attr: { "data-pf-testid": "sidebar-needs-repair-row" },
+      });
+      repairRow.createEl("span", {
+        cls: "pf-sb-vectors-status",
+        text: isZh ? "全文解析待修复" : "OCR needs repair",
+      });
+      const pfPlugin = this._pf();
+      if (typeof pfPlugin?.openOcrDiagnostic === "function") {
+        const diagBtn = repairRow.createEl("button", {
+          cls: "paperforge-contextual-btn pf-sb-vectors-btn",
+          attr: { type: "button", "data-pf-testid": "sidebar-open-diagnostic" },
+        });
+        diagBtn.createEl("span", {
+          text: isZh ? "查看诊断" : "Diagnose",
+        });
+        diagBtn.addEventListener("click", () => {
+          pfPlugin.openOcrDiagnostic?.(key);
+        });
+      }
+      const retryBtn = repairRow.createEl("button", {
+        cls: "paperforge-contextual-btn pf-sb-vectors-btn",
+        attr: { type: "button", "data-pf-testid": "sidebar-retry-ocr" },
+      });
+      retryBtn.createEl("span", {
+        text: isZh ? "重新解析" : "Re-run OCR",
+      });
+      retryBtn.addEventListener("click", () => {
+        retryBtn.disabled = true;
+        if (typeof pfPlugin?.requestIndexRun === "function") {
+          void pfPlugin
+            .requestIndexRun({ kind: "papers", keys: [key], force: true })
+            .finally(() => {
+              retryBtn.disabled = false;
+            });
+        } else if (typeof pfPlugin?.requestOcrRun === "function") {
+          void pfPlugin
+            .requestOcrRun({ kind: "papers", keys: [key] })
+            .finally(() => {
+              retryBtn.disabled = false;
+            });
+        } else {
+          retryBtn.disabled = false;
         }
       });
     } else if (derivedStatus === "indexed_text_only") {
@@ -3928,6 +3999,35 @@ export class PaperForgeStatusView extends ItemView {
 
     backdrop.appendChild(bar);
     backdrop.appendChild(imgWrap);
+
+    // Synchronized reveal matching Reconstruct lightbox: keep backdrop hidden
+    // with `is-preloading` until `img.decode()` settles (capped at 60ms) to
+    // prevent solid-black flash.
+    const alreadyReady = img.complete && img.naturalWidth > 0;
+    if (!alreadyReady) {
+      backdrop.classList.add("is-preloading");
+    }
+    let revealed = alreadyReady;
+    const reveal = () => {
+      if (revealed) return;
+      revealed = true;
+      if (this._figureLightboxRevealTimer !== null) {
+        clearTimeout(this._figureLightboxRevealTimer);
+        this._figureLightboxRevealTimer = null;
+      }
+      if (this._figureLightboxEl === backdrop) {
+        backdrop.classList.remove("is-preloading");
+      }
+    };
+    if (!alreadyReady) {
+      img.addEventListener("load", reveal, { once: true });
+      img.addEventListener("error", reveal, { once: true });
+      if (typeof img.decode === "function") {
+        void img.decode().then(reveal, reveal);
+      }
+      this._figureLightboxRevealTimer = setTimeout(reveal, 60);
+    }
+
     this._figureLightboxReturnFocusEl =
       (doc.activeElement as HTMLElement | null) ?? null;
     doc.body.appendChild(backdrop);
@@ -3939,8 +4039,11 @@ export class PaperForgeStatusView extends ItemView {
     const layerStack = this._pf()?.layerStack;
     const layerId = "companion:figure-lightbox";
     if (typeof layerStack?.register === "function") {
-      // Unified Esc dismissal via LayerStack (never bypass LayerStack in capture phase).
-      layerStack.register(layerId, () => this._closeFigureLightbox());
+      // Unified Esc dismissal via LayerStack at lightbox (40) priority.
+      layerStack.register(layerId, () => this._closeFigureLightbox(), {
+        priority: LAYER_PRIORITY.lightbox,
+        element: backdrop,
+      });
       this._figureLightboxCleanup = () => {
         layerStack.unregister?.(layerId);
       };
@@ -3962,6 +4065,10 @@ export class PaperForgeStatusView extends ItemView {
   }
 
   private _closeFigureLightbox(): void {
+    if (this._figureLightboxRevealTimer !== null) {
+      clearTimeout(this._figureLightboxRevealTimer);
+      this._figureLightboxRevealTimer = null;
+    }
     this._figureLightboxCleanup?.();
     this._figureLightboxCleanup = null;
     this._figureLightboxEl?.remove();
@@ -3971,6 +4078,16 @@ export class PaperForgeStatusView extends ItemView {
     if (ret && ret.isConnected && typeof ret.focus === "function") {
       try {
         ret.focus();
+        return;
+      } catch {}
+    }
+    const fallbackEl = this.containerEl ?? this._contentEl;
+    if (fallbackEl && fallbackEl.isConnected) {
+      if (!fallbackEl.hasAttribute("tabindex")) {
+        fallbackEl.setAttribute("tabindex", "-1");
+      }
+      try {
+        fallbackEl.focus?.();
       } catch {}
     }
   }
@@ -6029,15 +6146,10 @@ export class PaperForgeStatusView extends ItemView {
         });
         void client
           .nativeFetchRun(query, { autoSync: true, targetZoteroKey: key })
-          .then((res) => {
-            const rawSt = String(
-              res?.fetch?.status ?? res?.fetch?.outcome ?? ""
+          .then(async (res) => {
+            const ok = isCanonicalFetchSuccess(
+              res as unknown as Record<string, unknown> | null
             );
-            const ok =
-              res?.fetch?.ok !== false &&
-              (res?.fetch?.pdf_downloaded === true ||
-                res?.local_pdf_archived === true ||
-                isFetchSuccessStatus(rawSt));
             if (ok) {
               labelEl.setText(isZh ? "已获取 PDF" : "PDF fetched");
               new Notice(
@@ -6049,16 +6161,31 @@ export class PaperForgeStatusView extends ItemView {
                     ? "PDF 抓取成功并已触发同步"
                     : "PDF fetched and queued for sync"
               );
-              void this._loadDashboardData(true);
+              const pfPlugin = this._pf();
+              if (typeof pfPlugin?.refreshBaseSnapshot === "function") {
+                await pfPlugin.refreshBaseSnapshot([key]).catch(() => undefined);
+              }
+              await this._loadDashboardData(true).catch(() => undefined);
+              if (this._currentMode === "paper" && this._currentPaperKey === key) {
+                await this._refreshCurrentMode();
+              }
             } else {
               trigger.disabled = false;
               labelEl.setText(isZh ? "抓取 PDF" : "Fetch PDF");
+              const isLoginWall = isCanonicalFetchLoginWall(
+                res as unknown as Record<string, unknown> | null
+              );
               const rawErr =
                 typeof res?.fetch?.error === "string"
                   ? res.fetch.error.trim()
-                  : "";
-              const errMsg =
-                rawErr && (!isZh || /[\u4e00-\u9fff]/.test(rawErr))
+                  : typeof res?.error_message === "string"
+                    ? res.error_message.trim()
+                    : "";
+              const errMsg = isLoginWall
+                ? isZh
+                  ? "需要浏览器验证或校园网 WebVPN 登录，请打开悬浮球抓取抽屉使用 Chrome 解锁"
+                  : "Browser verification or WebVPN sign-in required — open Fetch drawer to unlock in Chrome"
+                : rawErr && (!isZh || /[\u4e00-\u9fff]/.test(rawErr))
                   ? rawErr
                   : isZh
                     ? "未能自动获取 PDF，可尝试通过机构/WebVPN 登录或手动下载"
@@ -9333,7 +9460,19 @@ export class PaperForgeStatusView extends ItemView {
             snapshot?: BaseTableSnapshotDto | null;
           }
         | undefined;
-      // Progress ticks only touch the activity strip; they never publish data.
+      const livePaperRunning =
+        this._currentMode === "paper" && this._currentPaperKey
+          ? Boolean(this._pf()?.isOcrRunningForKey?.(this._currentPaperKey))
+          : null;
+      const liveRunningFlipped =
+        livePaperRunning !== null &&
+        this._lastActivePaperRunningState !== null &&
+        livePaperRunning !== this._lastActivePaperRunningState;
+      if (liveRunningFlipped) {
+        this._lastActivePaperRunningState = livePaperRunning;
+        void this._refreshCurrentMode();
+      }
+      // Progress ticks only touch the activity strip (unless live paper state flipped).
       if (state?.progressOnly) return;
       this._renderUpgradeBanner();
       // Progress can carry a paper key, but it is not an asset publication.
