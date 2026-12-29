@@ -6,7 +6,7 @@
 >
 > **配套活体清单**：每个组件与子界面的当前实现状态、缺口与优先级修复追踪，见 [组件级 UX 规范对标与缺口追踪矩阵](DESIGN-AUDIT-MATRIX.md)（每次 UI 改动必须同步更新该表，直至全表绿灯）。
 >
-> **闭环研发流程**：T2/T3 前端与融合需求开工前必须按 [完整开发流程规范](DEVELOPMENT-WORKFLOW.md) 使用 [前端需求文档模板](specs/templates/frontend-spec.md) 或 [前后端融合模板](specs/templates/fullstack-spec.md) 冻结外环，并在开发中实时同步中环与内环验收。
+> **闭环研发流程**：T2/T3 前端与融合需求开工前必须按 [完整开发流程规范](DEVELOPMENT-WORKFLOW.md) 与三条拆分红线，使用 [前端原子 RFC 模板](rfcs/templates/frontend-rfc.md)、[前后端融合模板](rfcs/templates/fullstack-rfc.md) 或 [跨切面/仲裁契约模板](rfcs/templates/xc-contract.md) 冻结外环，并在开发中实时同步中环与内环验收。
 
 ---
 
@@ -191,7 +191,7 @@
 每次改动 UI、交互、CSS 或状态逻辑，合并前必须全绿通过：
 
 1. **构建完整性**：`paperforge/plugin/main.js` 与 `paperforge/plugin/styles.css` 正常产出非空产物（不再设死 `main.js`/`styles.css` 体积上限，优先保证功能与 UX 完整，同时保持无重复死代码）。
-2. **CSS 与闭环卫生**：`python3 -I scripts/check_closed_loop_hygiene.py` 全绿（`0 !important`、尾部唯一 `.pf-is-hidden` 规则、`0` `@container` 自查询、L3 零黑话、Spec 状态门禁）、`0 bare *`、`0 transition: all`、`0` 非三档圆角（`5/7/8/9px`）、`0` 界面 Emoji、`0` 原始日志前缀。
+2. **CSS 与闭环卫生**：`python3 -I scripts/check_closed_loop_hygiene.py` 全绿（`0 !important`、尾部唯一 `.pf-is-hidden` 规则、`0` `@container` 自查询、L3 零黑话、活 RFC 状态闸门与双向互链）、`0 bare *`、`0 transition: all`、`0` 非三档圆角（`5/7/8/9px`）、`0` 界面 Emoji、`0` 原始日志前缀。
 3. **自动化测试**：Rust Daemon `cargo test` + Plugin `npm run typecheck && npm run build && npm test -- --run` + `check_ipc_route_coverage.mjs` + `verify_obsidian_review.mjs`。
 4. **实机 / 真实浏览器像素验真**：运行 `python3 scripts/dev/run_all_ui_chaos.py`，并在真实 Obsidian / Chromium 中截取 Light + Dark + 窄分栏（`260px` 侧栏 / `540px` Base / `680px` PDF）截图肉眼复核。
-5. **双账本同步**：每修完一项审计缺口或完成一个 T1/T2/T3 需求，必须同步更新对应 `docs/specs/PF-*.md` 的中环/内环记录与 [docs/DESIGN-AUDIT-MATRIX.md](DESIGN-AUDIT-MATRIX.md) 的对应行状态。
+5. **双账本同步**：每修完一项审计缺口或完成一个 T1/T2/T3 需求，必须同步更新对应 `docs/rfcs/` 活 RFC 的中环/内环记录与 [docs/DESIGN-AUDIT-MATRIX.md](DESIGN-AUDIT-MATRIX.md) 的对应行状态。

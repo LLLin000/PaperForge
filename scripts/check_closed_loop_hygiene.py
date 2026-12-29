@@ -1,25 +1,28 @@
 #!/usr/bin/env python3
-"""PaperForge Closed-Loop Development & UI Hygiene Gate.
+r"""PaperForge Closed-Loop Development, Living RFCs & UI Hygiene Gate.
 
 Enforces the machine-verifiable floor of docs/DEVELOPMENT-WORKFLOW.md:
-1. Living Specs Integrity (docs/specs/):
-   - All 4 canonical templates exist and carry valid frontmatter.
-   - Every concrete spec (docs/specs/PF-*.md) has valid metadata, matches its
-     filename, and is indexed in docs/specs/README.md.
-   - Stage-gate discipline: `approved`/`in_progress`/`verifying`/`shipped` specs
-     cannot leave TBD placeholders in the Outer Loop; `shipped` specs cannot
-     leave any TBD or unchecked checklist items (`[ ]`) in Middle/Inner Loops.
+1. Living RFCs Integrity (docs/rfcs/):
+   - All 5 canonical templates exist (`xc-contract.md`, `frontend-rfc.md`,
+     `backend-rfc.md`, `fullstack-rfc.md`, `hotfix-card.md`) with valid frontmatter.
+   - Every concrete RFC under `docs/rfcs/` matches
+     `^(XC|FE|BE|FS|HF)-\d{4}-\d{3}[A-Z]?-[a-z0-9-]+\.md$`, has matching
+     `rfc_id`, valid `type`/`tier`/`status`/ISO dates, and is indexed in
+     `docs/rfcs/README.md`.
+   - **Strict Bidirectional Link Symmetry**: every entry in `related_rfcs` must
+     name an existing RFC in `docs/rfcs/`, AND if RFC A lists B in
+     `related_rfcs`, B MUST list A in `related_rfcs` (zero one-way or dangling
+     cross-references!).
+   - Stage-gate discipline: `approved`/`in_progress`/`verifying`/`shipped` RFCs
+     cannot leave `TBD` placeholders in the Outer Loop; `shipped` RFCs cannot
+     leave any `TBD` or unchecked checklist items (`[ ]`).
 2. Defensive CSS Closed-Loop Guards (paperforge/plugin/styles.css):
    - Zero `!important` declarations.
-   - Canonical global `.pf-is-hidden` utility remains at the tail of styles.css
-     so newly added component display rules can never silently override hiding.
-   - Zero `@container <name>` self-query bugs (a selector declaring
-     `container-name: X` must never be targeted directly as the subject inside
-     `@container X`).
+   - Canonical global `.pf-is-hidden` utility remains within the last 40 lines.
+   - Zero `@container <name>` self-query bugs.
 3. L3 Researcher Copy Hygiene (paperforge/plugin/src/i18n.ts):
-   - Blocks internal companion repo names / runtime jargon (`PaperForge-trans`,
-     `PaperForge-fetch`, `PaperForge-ocr`, `margin_fallback`, `local_query_worker`)
-     from regressing into user-facing copy.
+   - Blocks internal companion repo names / runtime jargon from regressing into
+     user-facing copy.
 """
 
 from __future__ import annotations
@@ -29,22 +32,30 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-SPECS_DIR = REPO_ROOT / "docs" / "specs"
-TEMPLATES_DIR = SPECS_DIR / "templates"
+RFCS_DIR = REPO_ROOT / "docs" / "rfcs"
+TEMPLATES_DIR = RFCS_DIR / "templates"
 STYLES_CSS = REPO_ROOT / "paperforge" / "plugin" / "styles.css"
 I18N_TS = REPO_ROOT / "paperforge" / "plugin" / "src" / "i18n.ts"
 
 REQUIRED_TEMPLATES = (
-    "frontend-spec.md",
-    "backend-spec.md",
-    "fullstack-spec.md",
+    "xc-contract.md",
+    "frontend-rfc.md",
+    "backend-rfc.md",
+    "fullstack-rfc.md",
     "hotfix-card.md",
 )
-VALID_TYPES = {"frontend", "backend", "fullstack", "hotfix"}
+VALID_TYPES = {"xc", "frontend", "backend", "fullstack", "hotfix"}
+PREFIX_TO_TYPE = {
+    "XC": "xc",
+    "FE": "frontend",
+    "BE": "backend",
+    "FS": "fullstack",
+    "HF": "hotfix",
+}
 VALID_TIERS = {"T1", "T2", "T3"}
 VALID_STATUSES = {"draft", "review", "approved", "in_progress", "verifying", "shipped"}
 REQUIRED_FM_KEYS = (
-    "spec_id",
+    "rfc_id",
     "title",
     "type",
     "tier",
@@ -55,7 +66,7 @@ REQUIRED_FM_KEYS = (
     "target_version",
     "pr_or_commit",
 )
-SPEC_FILENAME_RE = re.compile(r"^PF-\d{8}-[a-z0-9-]+\.md$")
+RFC_FILENAME_RE = re.compile(r"^(XC|FE|BE|FS|HF)-\d{4}-\d{3}[A-Z]?-[a-z0-9-]+\.md$")
 ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 FORBIDDEN_L3_TERMS = (
@@ -67,35 +78,63 @@ FORBIDDEN_L3_TERMS = (
 )
 
 
-def parse_frontmatter(text: str) -> tuple[dict[str, str], str]:
-    """Parse minimal flat YAML frontmatter without external dependencies."""
+def parse_frontmatter(text: str) -> tuple[dict[str, str], dict[str, list[str]], str]:
+    """Parse flat YAML frontmatter + simple YAML lists without external deps."""
     lines = text.splitlines()
     if len(lines) < 3 or lines[0].strip() != "---":
-        return {}, text
+        return {}, {}, text
     end_idx = -1
     for i in range(1, len(lines)):
         if lines[i].strip() == "---":
             end_idx = i
             break
     if end_idx == -1:
-        return {}, text
+        return {}, {}, text
 
     meta: dict[str, str] = {}
+    lists: dict[str, list[str]] = {}
+    current_list_key: str | None = None
+
     for raw in lines[1:end_idx]:
         stripped = raw.strip()
         if not stripped or stripped.startswith("#"):
             continue
+        if stripped.startswith("- ") and current_list_key is not None:
+            item = stripped[2:].strip()
+            if not (item.startswith('"') or item.startswith("'")):
+                item = item.split("#", 1)[0].strip()
+            item = item.strip().strip('"').strip("'")
+            if item:
+                lists.setdefault(current_list_key, []).append(item)
+            continue
+        current_list_key = None
         if ":" not in stripped:
             continue
         key, val = stripped.split(":", 1)
-        # Strip inline comments unless quoted
+        key = key.strip()
         val = val.strip()
         if not (val.startswith('"') or val.startswith("'")):
             val = val.split("#", 1)[0].strip()
-        val = val.strip().strip('"').strip("'")
-        meta[key.strip()] = val
+        if val == "":
+            lists.setdefault(key, [])
+            current_list_key = key
+            meta[key] = ""
+            continue
+        if val.startswith("[") and val.endswith("]"):
+            inner = val[1:-1].strip()
+            items: list[str] = []
+            if inner:
+                for tok in inner.split(","):
+                    cleaned = tok.strip().strip('"').strip("'")
+                    if cleaned:
+                        items.append(cleaned)
+            lists[key] = items
+            meta[key] = val
+            continue
+        meta[key] = val.strip().strip('"').strip("'")
+
     body = "\n".join(lines[end_idx + 1 :])
-    return meta, body
+    return meta, lists, body
 
 
 def strip_code_fences(markdown: str) -> str:
@@ -110,15 +149,15 @@ def strip_code_fences(markdown: str) -> str:
     return "\n".join(out)
 
 
-def check_specs(errors: list[str]) -> tuple[int, int]:
-    """Validate templates, registry README, and all concrete PF-*.md specs."""
-    if not SPECS_DIR.is_dir():
-        errors.append("Missing docs/specs/ directory.")
-        return 0, 0
+def check_rfcs(errors: list[str]) -> tuple[int, int, int]:
+    """Validate templates, registry README, all concrete RFCs, and bidirectional links."""
+    if not RFCS_DIR.is_dir():
+        errors.append("Missing docs/rfcs/ directory.")
+        return 0, 0, 0
 
-    readme_path = SPECS_DIR / "README.md"
+    readme_path = RFCS_DIR / "README.md"
     if not readme_path.is_file():
-        errors.append("Missing docs/specs/README.md registry.")
+        errors.append("Missing docs/rfcs/README.md registry.")
         readme_text = ""
     else:
         readme_text = readme_path.read_text(encoding="utf-8")
@@ -128,57 +167,73 @@ def check_specs(errors: list[str]) -> tuple[int, int]:
     for name in REQUIRED_TEMPLATES:
         tpath = TEMPLATES_DIR / name
         if not tpath.is_file():
-            errors.append(f"Missing required spec template: docs/specs/templates/{name}")
+            errors.append(f"Missing required RFC template: docs/rfcs/templates/{name}")
             continue
         template_count += 1
-        meta, _ = parse_frontmatter(tpath.read_text(encoding="utf-8"))
+        meta, _, _ = parse_frontmatter(tpath.read_text(encoding="utf-8"))
         for key in REQUIRED_FM_KEYS:
             if key not in meta:
                 errors.append(f"Template {name} missing YAML frontmatter key `{key}`.")
         if f"templates/{name}" not in readme_text:
-            errors.append(f"docs/specs/README.md does not reference templates/{name}.")
+            errors.append(f"docs/rfcs/README.md does not reference templates/{name}.")
 
-    # 2. Verify concrete specs (docs/specs/PF-*.md)
-    spec_files = sorted(p for p in SPECS_DIR.glob("*.md") if p.name != "README.md")
-    for spath in spec_files:
-        rel = spath.relative_to(REPO_ROOT).as_posix()
-        if not SPEC_FILENAME_RE.match(spath.name):
+    # 2. Verify concrete RFCs under docs/rfcs/
+    rfc_files = sorted(p for p in RFCS_DIR.glob("*.md") if p.name != "README.md")
+    known_ids: set[str] = set()
+    rel_map: dict[str, set[str]] = {}
+
+    for rpath in rfc_files:
+        rel = rpath.relative_to(REPO_ROOT).as_posix()
+        m = RFC_FILENAME_RE.match(rpath.name)
+        if not m:
             errors.append(
-                f"Spec filename `{rel}` does not match required pattern PF-YYYYMMDD-<kebab-slug>.md."
+                f"RFC filename `{rel}` does not match required pattern "
+                "(XC|FE|BE|FS|HF)-YYYY-NNN[A-Z]-<kebab-slug>.md."
             )
-        text = spath.read_text(encoding="utf-8")
-        meta, body = parse_frontmatter(text)
+        prefix = m.group(1) if m else ""
+        text = rpath.read_text(encoding="utf-8")
+        meta, lists, body = parse_frontmatter(text)
         if not meta:
-            errors.append(f"Spec `{rel}` is missing YAML frontmatter.")
+            errors.append(f"RFC `{rel}` is missing YAML frontmatter.")
             continue
         for key in REQUIRED_FM_KEYS:
             if not meta.get(key):
-                errors.append(f"Spec `{rel}` missing or empty frontmatter key `{key}`.")
+                errors.append(f"RFC `{rel}` missing or empty frontmatter key `{key}`.")
 
-        expected_id = spath.stem
-        if meta.get("spec_id") and meta["spec_id"] != expected_id:
+        expected_id = rpath.stem
+        known_ids.add(expected_id)
+        if meta.get("rfc_id") and meta["rfc_id"] != expected_id:
             errors.append(
-                f"Spec `{rel}` frontmatter spec_id `{meta['spec_id']}` != filename stem `{expected_id}`."
+                f"RFC `{rel}` frontmatter rfc_id `{meta['rfc_id']}` != filename stem `{expected_id}`."
             )
-        if meta.get("type") not in VALID_TYPES:
-            errors.append(f"Spec `{rel}` invalid type `{meta.get('type')}`.")
+        rtype = meta.get("type", "")
+        if rtype not in VALID_TYPES:
+            errors.append(f"RFC `{rel}` invalid type `{rtype}`.")
+        elif prefix and PREFIX_TO_TYPE.get(prefix) != rtype:
+            errors.append(
+                f"RFC `{rel}` prefix `{prefix}` mismatches frontmatter type `{rtype}`."
+            )
         if meta.get("tier") not in VALID_TIERS:
-            errors.append(f"Spec `{rel}` invalid tier `{meta.get('tier')}`.")
+            errors.append(f"RFC `{rel}` invalid tier `{meta.get('tier')}`.")
         status = meta.get("status", "")
         if status not in VALID_STATUSES:
-            errors.append(f"Spec `{rel}` invalid status `{status}`.")
+            errors.append(f"RFC `{rel}` invalid status `{status}`.")
         for dk in ("created", "updated"):
             if meta.get(dk) and not ISO_DATE_RE.match(meta[dk]):
-                errors.append(f"Spec `{rel}` key `{dk}` must be YYYY-MM-DD (got `{meta[dk]}`).")
+                errors.append(f"RFC `{rel}` key `{dk}` must be YYYY-MM-DD (got `{meta[dk]}`).")
 
-        if spath.name not in readme_text:
-            errors.append(f"Spec `{rel}` is not indexed in docs/specs/README.md.")
+        if rpath.name not in readme_text:
+            errors.append(f"RFC `{rel}` is not indexed in docs/rfcs/README.md.")
+
+        rel_targets = set(lists.get("related_rfcs", []))
+        if expected_id in rel_targets:
+            errors.append(f"RFC `{rel}` must not self-reference in `related_rfcs`.")
+        rel_map[expected_id] = rel_targets
 
         plain_body = strip_code_fences(body)
 
         # Stage-gate checks
         if status in {"approved", "in_progress", "verifying", "shipped"}:
-            # Extract Outer Loop section (between "## 二、外环" or "## 1. 外环" and next "## ")
             outer_match = re.search(
                 r"^##\s+(?:二、|1\.\s*)外环[^\n]*\n(.*?)(?=^##\s+|\Z)",
                 plain_body,
@@ -186,21 +241,43 @@ def check_specs(errors: list[str]) -> tuple[int, int]:
             )
             if outer_match and re.search(r"\bTBD\b", outer_match.group(1)):
                 errors.append(
-                    f"Spec `{rel}` has status `{status}` but Outer Loop still contains `TBD`."
+                    f"RFC `{rel}` has status `{status}` but Outer Loop still contains `TBD`."
                 )
 
         if status == "shipped":
             if meta.get("pr_or_commit", "").upper() == "TBD":
-                errors.append(f"Shipped spec `{rel}` must replace `pr_or_commit: TBD` with real commit/PR.")
+                errors.append(
+                    f"Shipped RFC `{rel}` must replace `pr_or_commit: TBD` with real commit/PR."
+                )
             if re.search(r"\bTBD\b", plain_body):
-                errors.append(f"Shipped spec `{rel}` still contains `TBD` placeholders.")
-            unchecked = re.findall(r"(?:^\s*-\s*\[\s\]|\|\s*`?\[\s\]`?\s*\|)", plain_body, flags=re.MULTILINE)
+                errors.append(f"Shipped RFC `{rel}` still contains `TBD` placeholders.")
+            unchecked = re.findall(
+                r"(?:^\s*-\s*\[\s\]|\|\s*`?\[\s\]`?\s*\|)",
+                plain_body,
+                flags=re.MULTILINE,
+            )
             if unchecked:
                 errors.append(
-                    f"Shipped spec `{rel}` still has {len(unchecked)} unchecked checklist item(s) (`[ ]`)."
+                    f"Shipped RFC `{rel}` still has {len(unchecked)} unchecked checklist item(s) (`[ ]`)."
                 )
 
-    return template_count, len(spec_files)
+    # 3. Strict Bidirectional Link Symmetry across all RFCs
+    edge_count = 0
+    for src, targets in sorted(rel_map.items()):
+        for dst in sorted(targets):
+            if dst not in known_ids:
+                errors.append(
+                    f"RFC `{src}` references unknown `related_rfcs` target `{dst}` (file not found in docs/rfcs/)."
+                )
+                continue
+            edge_count += 1
+            if src not in rel_map.get(dst, set()):
+                errors.append(
+                    f"Asymmetric `related_rfcs` link: `{src}` -> `{dst}` exists, "
+                    f"but `{dst}` does not link back to `{src}`."
+                )
+
+    return template_count, len(rfc_files), edge_count // 2
 
 
 def _strip_css_comments(css: str) -> str:
@@ -216,12 +293,10 @@ def check_css_closed_loop(errors: list[str]) -> None:
     raw = STYLES_CSS.read_text(encoding="utf-8")
     lines = raw.splitlines()
 
-    # 1. Zero !important
     imp_lines = [i + 1 for i, line in enumerate(lines) if "!important" in line]
     if imp_lines:
         errors.append(f"styles.css contains !important at line(s): {imp_lines[:10]}")
 
-    # 2. Canonical global .pf-is-hidden must stay in the tail of styles.css
     tail_text = "\n".join(lines[-40:])
     canonical_marker = '[class*="pf-"].pf-is-hidden.pf-is-hidden.pf-is-hidden.pf-is-hidden'
     if canonical_marker not in tail_text:
@@ -230,8 +305,6 @@ def check_css_closed_loop(errors: list[str]) -> None:
             "so no component display rule appended after it can silently override hidden states."
         )
 
-    # 3. Detect @container <name> self-query regressions
-    # Find selectors declaring `container-name: <name>;`
     clean = _strip_css_comments(raw)
     container_owners: dict[str, set[str]] = {}
     for m in re.finditer(r"([^{};]+)\{([^{}]*container-name\s*:\s*([a-zA-Z0-9_-]+)[^{}]*)\}", clean):
@@ -239,19 +312,16 @@ def check_css_closed_loop(errors: list[str]) -> None:
         cname = m.group(3).strip()
         for sel in sel_block.split(","):
             subject = sel.strip().split()[-1] if sel.strip() else ""
-            # Strip pseudo-classes like :hover
             subject = subject.split(":", 1)[0]
             if subject.startswith("."):
                 container_owners.setdefault(cname, set()).add(subject)
 
-    # Scan each `@container <name> (...) { ... }` block
     at_re = re.compile(r"@container\s+([a-zA-Z0-9_-]+)\s*\([^)]*\)\s*\{")
     for m in at_re.finditer(clean):
         cname = m.group(1)
         owners = container_owners.get(cname)
         if not owners:
             continue
-        # Brace-match the @container block
         start = m.end()
         depth = 1
         idx = start
@@ -294,7 +364,7 @@ def check_i18n_jargon(errors: list[str]) -> None:
 
 def main() -> int:
     errors: list[str] = []
-    template_count, spec_count = check_specs(errors)
+    template_count, rfc_count, link_pairs = check_rfcs(errors)
     check_css_closed_loop(errors)
     check_i18n_jargon(errors)
 
@@ -306,8 +376,8 @@ def main() -> int:
 
     print(
         f"Closed-loop hygiene gate passed "
-        f"(templates={template_count}/{len(REQUIRED_TEMPLATES)}, specs={spec_count}, "
-        f"css=0-important/tail-hidden/0-self-container, i18n=0-jargon)."
+        f"(templates={template_count}/{len(REQUIRED_TEMPLATES)}, rfcs={rfc_count}, "
+        f"bidirectional_links={link_pairs}, css=0-important/tail-hidden/0-self-container, i18n=0-jargon)."
     )
     return 0
 

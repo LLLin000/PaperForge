@@ -50,10 +50,11 @@ During every design and implementation decision, explicitly weigh **disk storage
 - Never commit machine-identifying paths or secrets into tracked files (`python3 -I scripts/check_machine_paths.py`, `python3 -I scripts/check_no_evidence_tracking.py`). Always use generic placeholders (`<vault>`, `<workspace>/PaperForge`, `~/.paperforge/`).
 - Follow patch-only default bumps (`X.Y.Z -> X.Y.(Z+1)`) across `PaperForge` and companion repos unless explicitly instructed otherwise.
 
-### 6. Enterprise Closed-Loop Development & Living Spec Gate
+### 6. Enterprise Closed-Loop Development & Living RFC Gate (`docs/rfcs/`)
 
-- **Tiered Spec-First Gate (`docs/DEVELOPMENT-WORKFLOW.md`)**: Every non-trivial change must be triaged (`T0`–`T3`) before writing production code. `T2` (Frontend / Backend) and `T3` (Fullstack) requirements MUST freeze their Outer Loop in a dedicated living spec under `docs/specs/PF-YYYYMMDD-<slug>.md` using the matching template (`frontend-spec.md`, `backend-spec.md`, or `fullstack-spec.md`); `T1` defects use `hotfix-card.md` (or append a PDCA Revision to the feature's existing spec).
-- **Live Middle/Inner Loop Synchronization**: Update Middle Loop source anchors and Inner Loop verification evidence in the spec during implementation — never treat specs as after-the-fact paperwork. Any bug or v2 iteration on a shipped feature MUST start from its archived spec and complete the 4-step PDCA loop (root-cause fix → horizontal sibling sweep → automated regression test → spec/lint feedback).
+- **Tiered RFC-First Gate (`docs/DEVELOPMENT-WORKFLOW.md`)**: Every non-trivial change must be triaged (`T0`–`T3`) before writing production code. `T2`/`T3` requirements MUST freeze their Outer Loop in `docs/rfcs/` (`XC-YYYY-NNN-*`, `FE/BE/FS-YYYY-NNNX-*`) using the matching template under `docs/rfcs/templates/`; `T1` defects use `hotfix-card.md` (`HF-YYYY-NNN-*`) or append a PDCA Revision to the feature's RFC.
+- **3 Mandatory Splitting Red Lines**: Never bloat a single RFC or duplicate definitions across RFCs. (1) Any mechanism shared across ≥2 domains/surfaces MUST split into `docs/rfcs/XC-YYYY-NNN-<slug>.md`; (2) any control-authority conflict over state/gestures/data MUST split into an independent `XC-YYYY-NNN` arbitration contract; (3) any complex sub-component with its own lifecycle MUST promote to its own suffixed file (e.g. `FE-2026-003A/B/C`). All `related_rfcs` MUST be strictly bidirectional (enforced by `scripts/check_closed_loop_hygiene.py`).
+- **Live Middle/Inner Loop Synchronization**: Update Middle Loop source anchors and Inner Loop evidence in the RFC during implementation. Any bug or v2 iteration MUST start from its archived RFC/`XC-` contract and complete the 4-step PDCA loop.
 
 ---
 
@@ -105,7 +106,7 @@ The packaged `paperforge/skills/` directory is the source of the PaperForge skil
 | Topic                            | Location                                  |
 | -------------------------------- | ----------------------------------------- |
 | Closed-loop dev workflow (SSOT)  | `docs/DEVELOPMENT-WORKFLOW.md`            |
-| Living specs registry & templates| `docs/specs/README.md`                    |
+| Living RFCs & XC contracts hub   | `docs/rfcs/README.md`                     |
 | Cloud dev handoff & decision log | `docs/HANDOFF.md`                         |
 | Technical reference (compiled)   | `docs/PAPERFORGE-TECHNICAL-REFERENCE.md`  |
 | Subsystem handbook (14 chapters) | `docs/handbook/`                          |

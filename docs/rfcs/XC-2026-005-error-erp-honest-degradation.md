@@ -1,0 +1,134 @@
+---
+rfc_id: XC-2026-005-error-erp-honest-degradation
+title: "统一 ErrorCode → L3 ERP 恢复、禁假绿探针与 5 类空态分治契约"
+type: xc
+tier: T3
+status: in_progress
+owner: "PaperForge Architecture"
+created: 2026-12-29
+updated: 2026-12-29
+target_version: "2.1.14"
+pr_or_commit: "pending-closure"
+related_rfcs:
+  - FS-2026-001B-five-surface-status-and-activity-queue
+  - FS-2026-002A-fetch-fuzzy-search-queue-and-filing
+  - FE-2026-003B-live-translation-overlay-and-side-by-side
+  - FE-2026-003C-reconstruct-reflowable-reader
+  - FE-2026-004A-paperforge-hub-table-cards-and-trees
+  - FS-2026-005A-settings-v21-tabs-and-config-mirror
+  - FS-2026-005C-credentials-keyring-and-companion-updater
+  - FS-2026-006A-hybrid-search-fts5-onnx-and-evidence-filter
+  - FS-2026-006B-spotlight-quick-switcher-and-citations
+  - FS-2026-008B-storage-explorer-trash-orphans-and-repair
+  - BE-2026-009B-rust-mcp-server-and-probe
+contracts:
+  - "PBC-FETCH-RECOVERY"
+  - "PBC-SINGLE-STATUS-TRUTH"
+  - "UI-014"
+  - "CITE-006"
+  - "RT-012"
+  - "RT-013"
+  - "RT-014"
+  - "AGT-008"
+---
+
+# [XC] 统一 `ErrorCode` → L3 ERP 恢复、禁假绿探针与 5 类空态分治契约
+
+> **文档类型**：跨切面共享机制 / 多域控制权仲裁契约（Cross-Cutting & Arbitration Contract）。
+> **触发条件**：跨 ≥2 个产品域/表面的共享机制，或两份及以上 RFC 对同一状态/手势/数据存在控制权冲突时，**严禁在各功能 RFC 中重复定义**，必须在此建立唯一权威裁决。
+> 流程规范见 [docs/DEVELOPMENT-WORKFLOW.md](../DEVELOPMENT-WORKFLOW.md)。
+
+---
+
+## 一、适用边界与冲突背景（Stage 0）
+
+### 1.1 为什么必须独立成 XC 契约
+- **覆盖产品域 / 表面**：五表面状态与队列告警、Fetch/WebVPN 错误分类与诊断、实时翻译与重构阅读器异常出口、PaperForge Hub 5 类空态与离线横幅、Settings V2.1 探针/冷启动内核条/`ui-reaction-registry.ts`、OS 密钥链与伴随组件下载诊断、混合检索 4 类空态与诚实降级、Spotlight/Quick Switcher/`[@` 引用补全、Storage Explorer/`doctor`/`repair`/孤儿检测、以及 Rust MCP 自检探针（`mcp-check --probe-mcp`）。
+- **历史分散定义导致的真实事故**：
+  1. **多处假绿探针误导用户与 Agent**：`native_pdf` / 本地 ONNX 未查文件即报 `reachable: true`；MinerU 误测 PaddleOCR 地址且 HTTP 400 无条件放行；EasyScholar 把 `api_code.is_none()` 判绿；`embed.status` 仅查二进制不查权重；`probe_installation_native` 无条件报 `ready`；冷启动 `kernelState === null` 默认 `daemonOk = true`（`GAP-SET-02`、`GAP-SET-13`）；`mcp-check --probe-mcp` 未配置时回落进程内自测返回 `mcp_handshake_ok: true` 假阳性（`GAP-PROTO-10`）。
+  2. **降级谎报与普通 0 命中误报损坏**：`native.embed.search` 返回 `mode: "fts_fallback", fallback: true`，客户端仅判 `effMode === "bm25"` 而谎报未降级；`retrieve` 漏输出 `crosslingual_retrieval`，导致每一次正常 0 命中证据检索都被劫持成 `runtime-unsupported`（版本 `?`）（`GAP-SEARCH-02`）。
+  3. **吞错变空态与错误码格式失配**：`ui-reaction-registry.ts` 匹配点号 `credential.` 而 Rust `auth_ops.rs` 发下划线 `CREDENTIAL_*`，且 `applyReactionToSlot` 丢弃 `suggestedAction`（`GAP-SET-15`）；`paperforge-client.ts` 多处 `catch` 吞错返回 `null`（`GAP-FETCH-04`、`GAP-SEARCH-08`、`GAP-SET-09`）；`repair --fix` 修完后仍因修复前计数返回 `ok: false, exit_code: 1`（`GAP-UPG-10`）；`services/feedback.ts` 漏映射批注/记忆/锁超时错误码直出英文堆栈（`GAP-ANNO-14b`）。
+  4. **空态混淆与 L3 黑话泄漏**：版本筛选 0 命中误显示「暂无备份」（`GAP-ANNO-13`）；`[@` 无结果静默消失（`GAP-SEARCH-10`）；孤儿检测 0 孤儿静默无反馈（`GAP-UPG-12`）；UI 透出 `margin_fallback`、`BM25`、`Hybrid centroid`、`/pf-deep`、硬编码 `Remove`/`(untitled)`（`GAP-ANNO-14a`、`GAP-SEARCH-15b`、`GAP-OCR-14`）。
+
+### 1.2 唯一权威裁决范围与非目标
+- **本契约唯一裁决（Authoritative Scope）**：
+  1. 后端错误码 → 前端 L3 ERP 三段式（问题 + 原因 + 可执行恢复按钮 Action CTA）统一映射与透传规则（`ui-reaction-registry.ts` + `services/feedback.ts`）；
+  2. 禁假绿探针铁律（覆盖 OCR / Embed / MinerU / PaddleOCR / EasyScholar / `kernelState` / `mcp-check --probe-mcp` / `fetch.status`）；
+  3. 诚实降级契约（混合检索 vs `fts_fallback`、修复后返回码、锁屏/无密钥链态区分）；
+  4. PaperForge Hub 5 类空态、检索 4 类空态与 `[@` / 孤儿 / 版本空态分治规则；
+  5. L3 研究者可读文案红线（零内部枚举、零算法黑话、零硬编码英文、零静默吞错）。
+- **明确不裁决（Non-Goals）**：
+  - 状态总线广播顺序与 6 态文献枚举定义归 [XC-2026-002](XC-2026-002-cross-surface-state-ssot.md)；
+  - 各业务 RPC 内部重试策略与后台调度归 [XC-2026-004](XC-2026-004-daemon-dispatch-cancel-lifecycle.md)。
+
+---
+
+## 二、外环：跨切面唯一契约与控制权仲裁矩阵（Stage 1 · 冻结）
+
+### 2.1 共享机制 / 优先级 / 仲裁总表
+
+| 冲突场景 / 共享触点 | 参与方 A | 参与方 B | 唯一裁决规则（优先级 / 归属权） | 违规兜底与可观测信号 |
+| :--- | :--- | :--- | :--- | :--- |
+| **RPC 失败透传 vs `null` 吞错** | `paperforge-client.ts` | 所有前端视图 / 调用方 | **严禁把结构化 RPC 错误吞成 `null` 或空数组**：保留 `{ ok: false, error_code, error_message }`（仅真非 JSON 坏包可返回 `null`）；下游必须进入 ERP 错误态并保留用户上下文与「重试」CTA | 覆盖 `nativeFetch*`、`nativeProviderModels`、`nativeEmbedSearch`、`authStatusAll`、`getBaseTableSnapshot` |
+| **错误码命名对齐与 Action CTA 渲染** | Rust `ErrorCode`（如 `CREDENTIAL_BACKEND_LOCKED`、`LOCK_TIMEOUT`、`PAPER_NOT_FOUND`） | `ui-reaction-registry.ts` / `services/feedback.ts#formatHumanError` | 统一规范化大小写与分隔符（兼容下划线与点号），**严禁把锁定/权限/无后端态折叠为 `false`「未配置」**；`applyReactionToSlot` **必须**渲染 `rx.suggestedAction` 可执行按钮 | 未登记错误码须记录诊断并给带「复制错误 / 打开诊断」的安全兜底，不直接抛生肉堆栈 |
+| **禁假绿探针裁决（零伪装就绪）** | `probe_ops.rs` / `tool_bridges.rs` / `embed_bridge.rs` / `mcp.rs` / `settings-v21-layout.ts` | 用户配置页与 AI Agent 验收 | **只有真实核验全部运行依赖后才允许返回绿灯**：本地模式必查二进制 + ONNX 权重；MinerU 必用 MinerU 地址与载荷且拒绝 400/422；EasyScholar 必检 `api_code == 200`；`trans`/`embed` 不能仅测免鉴权 `GET /models`；冷启动 `kernelState === null` 默认 `unknown`（绝不 `daemonOk = true`）；`mcp-check` 未配置时 `mcp_handshake_ok` 必须 `false` | `self_test_ok` 与真实外部 `mcp_handshake_ok` 严格分字段 |
+| **诚实降级与真实成功判定** | `native.embed.search` / `retrieve` / `repair --fix` | `parseRetrievalMeta` / Companion / Spotlight | **`mode ∈ {bm25, fts_only, fts_fallback, bm25_metadata_fallback}` 或 `fallback: true` 一律判定为 `degraded: true, crosslingualRetrieval: false`**；Rust `retrieve` 必须输出 `runtime.capabilities.crosslingual_retrieval` 与 `degraded_reason`；`repair --fix` 必须按**修复后**剩余问题数判定 `ok: remaining_issues == 0` | 杜绝正常 0 命中被误报 `runtime-unsupported`（版本 `?`）及成功修复反抛 `VALIDATION_ERROR` |
+| **PaperForge Hub 5 类空态分治** | Base 表格 / 卡片 / 智能视图 | 后端离线 / 全库为空 / 筛选 0 / 正向清空 / 空项目 | **严格按优先级判定**：① 后端离线/快照错误 → 离线横幅+重试；② 全库 0 篇 → 首次引导+同步 Zotero；③ 筛选/搜索 0 → 无匹配+重置筛选；④ 智能视图清空（收件箱/未归类/缺 PDF 为 0）→ 正向完成态；⑤ 空自建项目 → 空项目+抓取到此项目 | 严禁把后端离线伪装成「文献库为空」或把正向清空混入「筛选无结果」 |
+| **检索 4 类空态与 `[@` / 孤儿 / 版本空态** | Companion 检索 / Quick Switcher / `[@` 补全 / `OrphanModal` / Companion Versions | 0 命中 / 未建索引 / 筛选排除 / 真无孤儿 | 检索分治：`empty_vault_not_synced` / `empty_not_indexed` / `empty_no_match` / `empty_filter_excluded`；`[@` 无匹配与空库必须显示明确提示行（禁静默消失）；孤儿检测 0 孤儿给正向 Notice；版本筛选 0 命中提示「重置筛选」而非「暂无备份」 | 杜绝用户误判「功能坏了」或「没反应」 |
+| **L3 人类可读文案红线（Zero Jargon）** | `i18n.ts` / 视图组件 / `health_ops.rs` | 研究者可见 UI（含诊断弹窗、弹层、徽标） | 统一走 `i18n.ts` 双语词条（L3 ≤14 字）；**严禁暴露** `margin_fallback`、`exact_visual`、`workspace_registry`、`BM25`、`Hybrid centroid`、`/pf-deep`、硬编码 `"Remove"`/`"(untitled)"`、裸 `${record.id}` 或未脱敏本机绝对路径 | `scripts/check_closed_loop_hygiene.py` 自动阻断违禁词回归 |
+| **阅读器错误出口（翻译 / 重构）** | `pdf-live-translation.ts` / `reconstruct-reader.ts` | RPC 抛错 / 空 HTML / 翻译失败 | **禁止无限加载骨架**：重构渲染 `try/catch` 后展示报错态 +「重试」+「返回 PDF」；翻译失败回滚 `"original"` 并提供使用当前页/缩放的重试胶囊 + `×`；强制重译确认启动成功后再清旧缓存 | `GAP-PDF-17/18` 已确立该恢复模式为全阅读器标准 |
+
+### 2.2 全生命周期不变量（Invariants）
+1. **三段式 ERP 完备不变量**：面向用户的所有报错必须回答三件事——发生了什么（问题）、为什么（真实原因）、接下来点哪里（可执行 Action CTA）。
+2. **零假绿不变量**：任何探针、状态条或安装回执在依赖缺失、冷启动未回包、未配置或仅检查部分条件时，严禁返回 `ready` / `available: true` / `mcp_handshake_ok: true` / `daemonOk = true`。
+3. **空态 ≠ 错误态 ≠ 降级态不变量**：0 命中不得触发版本不支持报错；后端异常不得渲染为空库；关键词降级不得冒充跨语言混合检索。
+4. **错误上下文保留不变量**：触发报错或降级后，必须保留用户输入的查询词、表单草稿、当前页码或失败项列表，支持原地一键重试。
+5. **诚实文案不变量**：UI 承诺的语义必须与后端真实行为 100% 一致（例如不可声称「自动备份」若后端直接覆写；不可声称「永久移除」若实际移入回收站；不可声称「已就绪」若仅装了二进制缺模型权重）。
+
+### 2.3 受约束的关联 RFC 双向互链清单
+
+| 关联 RFC ID | 角色（生产者 / 消费者 / 仲裁方） | 必须遵守的本契约条款 |
+| :--- | :--- | :--- |
+| `FS-2026-001B-five-surface-status-and-activity-queue` | 消费者 | 五表面禁透 `/pf-deep` 黑话；良性合并 `pipeline_job_conflict`；部分失败不弹矛盾「完成」Toast |
+| `FS-2026-002A-fetch-fuzzy-search-queue-and-filing` | 消费者 / 生产者 | 保留 `{ ok: false, error_code, error_message }` 禁吞成 `null`；`fetch.status` 校验会话文件有效性禁假绿 |
+| `FE-2026-003B-live-translation-overlay-and-side-by-side` | 消费者 | 翻译失败回滚 `"original"`，错误胶囊带实时页/缩放重试与 `×`；强制重译确认启动后再清旧缓存 |
+| `FE-2026-003C-reconstruct-reflowable-reader` | 消费者 | `reconstructRender` 抛错/空 HTML 必出 ERP 报错态 +「重试」+「返回 PDF」 |
+| `FE-2026-004A-paperforge-hub-table-cards-and-trees` | 消费者 | 严格执行 PaperForge Hub 5 类空态分治（离线横幅可达，不把断连吞为空库） |
+| `FS-2026-005A-settings-v21-tabs-and-config-mirror` | 消费者 | `ui-reaction-registry.ts` 兼容 `CREDENTIAL_*` 下划线并渲染 `suggestedAction`；冷启动禁默认 `daemonOk = true` |
+| `FS-2026-005C-credentials-keyring-and-companion-updater` | 生产者 / 消费者 | 消灭全部假绿探针（`native_pdf`/`local_onnx`/MinerU/EasyScholar/`embed.status`/`probe_installation`）；安装失败带真实诊断与恢复 CTA |
+| `FS-2026-006A-hybrid-search-fts5-onnx-and-evidence-filter` | 生产者 / 消费者 | `parseRetrievalMeta` 识别 `fts_fallback` 诚实降级；`retrieve` 必输出 `crosslingual_retrieval`；杜绝 0 命中误报 `runtime-unsupported` |
+| `FS-2026-006B-spotlight-quick-switcher-and-citations` | 消费者 | Spotlight `@` 与 Quick Switcher 冷启动失败显式呈现错误+重试；`[@` 空库/无匹配不静默消失；清除算法黑话与硬编码英文 |
+| `FS-2026-008B-storage-explorer-trash-orphans-and-repair` | 生产者 / 消费者 | `repair --fix` 按修复后计数返 `rc=0`；`doctor` 补 `quick_check` 与升级检查并脱敏路径；0 孤儿正向 Notice；文案与回收站语义一致 |
+| `BE-2026-009B-rust-mcp-server-and-probe` | 生产者 | `mcp-check --probe-mcp` 未配置必返 `mcp_handshake_ok: false`（与 `self_test_ok` 分离）；`skill-sync-all`/`skill sync-hub` 失败必返非零 `rc` |
+
+---
+
+## 三、中环：全仓落地与横向对齐台账（Stage 2 · 实时同步）
+
+| # | 契约条款 / 共享基础设施 | 关键核验点 | 状态 | 源码锚点与对齐说明 |
+| :-: | :--- | :--- | :-: | :--- |
+| **X1** | **OCR/Fetch/阅读器/Hub 首批 ERP 与 5 空态对齐** | Fetch 保留错误对象与会话校验；翻译/重构可重试；Hub 5 空态可达与离线横幅；零 `/pf-deep` 黑话 | `✅` | **GAP-OCR-01/02/14b, GAP-FETCH-04/16, GAP-PDF-17/18, GAP-BASE-01/07 已清零**：`paperforge-client.ts`、`tool_bridges.rs`、`pdf-live-translation.ts:1150-1438`、`reconstruct-reader.ts:266-390`、`paperforge-base-view.ts` |
+| **X2** | **Settings 全部假绿探针清零 & 冷启动诚实状态** | 修复 `native_pdf`/ONNX/MinerU/PaddleOCR 403/EasyScholar/`embed.status`/`probe_installation`/冷启动 `daemonOk` 与安装失败原因透传；`health_ops.rs` 尊重自定义 `configDir` | `[ ]` | **待收口**：`GAP-SET-02`（`tool_bridges.rs:4559-4856`、`probe_ops.rs:977-1298, 1947-1976`、`embed_bridge.rs:1217-1252`）、`GAP-SET-12`（`probe_ops.rs:2457-2459`、`health_ops.rs:36`）、`GAP-SET-13`（`settings-v21-layout.ts:1817, 1912, 3020, 3387, 4463`） |
+| **X3** | **错误码映射引擎统一（`ui-reaction-registry` + `feedback.ts`）** | 兼容 `CREDENTIAL_*` 下划线并渲染 `suggestedAction`；映射批注/记忆/版本/锁超时错误码；`authStatusAll`/`nativeProviderModels` 保留错误态 | `[ ]` | **待收口**：`GAP-SET-09`（`paperforge-client.ts:3560-3578, 7017-7039`）、`GAP-SET-15`（`ui-reaction-registry.ts:86-97`、`settings-v21-layout.ts:454-476, 3021-3027, 4316, 4432`）、`GAP-ANNO-14b`（`services/feedback.ts:60-184`） |
+| **X4** | **混合检索降级诚实度 & 0 命中防误报** | `parseRetrievalMeta` 认 `fts_fallback`；`retrieve` 必出 `crosslingual_retrieval` 与 `degraded_reason`；Spotlight `@` / Quick Switcher 显式呈现错误+重试；`[@` 显示空态行 | `[ ]` | **待收口**：`GAP-SEARCH-02`（`main.rs:941-950`、`paperforge-client.ts:2508, 4724-4735`、`board_ops.rs:4352-4362`、`query_ops.rs:2258-2268`）、`GAP-SEARCH-08`（`paperforge-client.ts:6244-6246`、`floating-orb.ts:4576-4588`）、`GAP-SEARCH-10`（`citation-suggest.ts:343-486`）、`GAP-SEARCH-11`（`quick-switcher.ts:426-460`） |
+| **X5** | **维护诊断与空态/承诺文案诚实化** | `repair --fix` 按修复后计数返 `rc=0`；`doctor` 补 `quick_check` 与脱敏路径；0 孤儿给正向 Notice；版本筛选 0 命中提供重置筛选；修正「永久移除」/「自动备份」误导文案 | `[ ]` | **待收口**：`GAP-UPG-04/06/10/12`（`ops_misc.rs:1555-1588`、`health_ops.rs:683-886`、`modals.ts:352-353, 605-644`）、`GAP-ANNO-06/13`（`dashboard.ts:6889-6899, 7065-7068`） |
+| **X6** | **L3 内部枚举与算法黑话清零** | 移除批注弹层 `grounding_tier` 原词、`BM25`/`Hybrid centroid` 算法黑话、硬编码 `"Remove"`/`"(untitled)"` 与裸 `${record.id}` | `[ ]` | **待收口**：`GAP-ANNO-14a`（`pdf-annotator.ts:8130-8136`）、`GAP-SEARCH-15b`（`dashboard.ts:8249, 8608, 8855`、`evidence-list.ts:140`、`i18n.ts:176-177, 1770-1771`） |
+| **X7** | **MCP 自检与 Skills 返回码去假阳性** | `mcp-check --probe-mcp` 未配置必返 `mcp_handshake_ok: false`（新增 `self_test_ok`）；`skill-sync-all` 与 `skill sync-hub` 错误时返非零 `rc` 与 `PFResult` | `[ ]` | **待收口**：`GAP-PROTO-10`（`mcp.rs:1711-1810`）、`GAP-PROTO-11`（`kernel_router.rs:740-839`、`main.rs:1608-1612`、`mcp.rs:1089-1112`） |
+
+---
+
+## 四、内环：自动化门禁与回归验收（Stage 3 · 实测回填）
+
+| 门禁 / 回归测试 | 执行命令 | 状态 | 实测结果摘要 |
+| :--- | :--- | :-: | :--- |
+| 闭环卫生、双向互链与 L3 词表校验 | `python3 -I scripts/check_closed_loop_hygiene.py` | `[ ]` | 待全量 RFC 建齐后统一复跑 |
+| Rust 诚实探针、检索元数据、`repair` 与 `mcp-check` 单测 | `cargo test --manifest-path crates/paperforge-daemon/Cargo.toml -- --test-threads=1` | `[ ]` | 待补 `X2`/`X4`/`X5`/`X7` 回归单测 |
+| 插件错误映射、`parseRetrievalMeta` 与空态分治 Vitest | `env -u PF_PYTHON -u PAPERFORGE_PYTHON_EXE npm --prefix paperforge/plugin run test` | `[ ]` | 待补 `X3`/`X4`/`X6` 回归用例（含 0 命中非 `runtime-unsupported`、`CREDENTIAL_*` Action CTA、L3 禁漏枚举） |
+
+---
+
+## 五、迭代与仲裁演进日志（Stage 4 · Living Revision Log）
+
+| 日期 | Revision | 类型 | 变更或裁决原因 | 受影响 RFC 范围 | Commit / PR |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| 2026-12-29 | `v1.0` | 初建契约 | 抽离统一 `ErrorCode` → L3 ERP 恢复、全仓禁假绿探针、诚实降级、5 类/4 类空态分治及 L3 零黑话唯一权威契约 | `FS-2026-001B`, `FS-2026-002A`, `FE-2026-003B`, `FE-2026-003C`, `FE-2026-004A`, `FS-2026-005A`, `FS-2026-005C`, `FS-2026-006A`, `FS-2026-006B`, `FS-2026-008B`, `BE-2026-009B` | `pending-closure` |
