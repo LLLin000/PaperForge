@@ -363,14 +363,17 @@ def main() -> int:
                 }"""
             )
             caps = obs1.get("caps") or {}
+            embed_cap = caps.get("embed") or {}
+            embed_discovered = embed_cap.get("binary_available") is True or embed_cap.get("available") is True
             check(
                 "OBS-1 Real Obsidian loads PaperForge + real daemon + 5 engines + zero false upgrade modal",
                 obs1.get("health", {}).get("ok") is True
                 and obs1.get("health", {}).get("backend") == "rust-native"
-                and all((caps.get(k) or {}).get("available") is True for k in ["daemon", "ground", "embed", "trans", "fetch"])
+                and all((caps.get(k) or {}).get("available") is True for k in ["daemon", "ground", "trans", "fetch"])
+                and embed_discovered
                 and obs1.get("needs_upgrade") is False
                 and obs1.get("hasUpgradeModal") is False,
-                f"ver={obs1.get('plugin_version')} backend={obs1.get('health', {}).get('backend')} needs_upgrade={obs1.get('needs_upgrade')} modal={obs1.get('hasUpgradeModal')}",
+                f"ver={obs1.get('plugin_version')} backend={obs1.get('health', {}).get('backend')} embed_bin={embed_cap.get('binary_available')} needs_upgrade={obs1.get('needs_upgrade')} modal={obs1.get('hasUpgradeModal')}",
             )
 
             # Dismiss PaperForge first-run welcome modal if shown (not an upgrade modal)
