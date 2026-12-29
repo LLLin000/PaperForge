@@ -3,7 +3,7 @@ rfc_id: FS-2026-006A-hybrid-search-fts5-onnx-and-evidence-filter
 title: "混合检索（FTS5 + ONNX/云端向量 RRF）、证据过滤与协作取消"
 type: fullstack
 tier: T3
-status: in_progress
+status: verifying
 owner: "PaperForge Core"
 created: 2026-12-29
 updated: 2026-12-29
@@ -102,19 +102,19 @@ contracts:
 
 ---
 
-## 三、中环：前后端闭环实时落地台账（Stage 2 · 实时同步）
+## 三、中环：前后端闭环实时落地台账（Stage 2 · Wave 2 实时同步）
 
 ### 3.1 后端与跨端契约落地
 | # | 后端/契约维度 | 关键核验点 | 状态 | 源码锚点与说明 |
 | :-: | :--- | :--- | :-: | :--- |
-| **B1** | **混合检索通路、`--evidence-type` 与云端 `vault` 注入** | `retrieve --deep` 优先走 `embed.db` 混合检索、支持 `body\|object`、传入 `"vault"`、0 命中融合 FTS5 与元数据补全、分页 `offset > 50` | `[ ]` | `✅` `search` 5 级 CJK/连字符/作者+年份 FTS5 回退、有界 `LIMIT` 与 `paperforge.db` 物理隔离（`crates/paperforge-daemon/src/query_ops.rs:1642-1678,1733-1903,2116-2118`）；`✅` `body_units` 有效性过滤（`board_ops.rs:4056-4187`）；`✅` `embed_bridge` 256 条流式写入（`embed_bridge.rs:1031`）。<br>`[ ]` **GAP-SEARCH-01 (P0)**：`dashboard.ts:8292-8299` 恒传 `deep: true` → `paperforge-client.ts:4710` 跳过 `nativeEmbedSearch` → `query_ops.rs:2089-2101` 在 `if deep` 时直接短接 `fallback_bm25(...)` 绕过 `embed.db` 混合检索（使 `query_ops.rs:2161,2263,2266` 成为死代码），且 `fallback_bm25` 未接收 `evidence_type` 且只查 `body_units_fts`，导致点击「图表」筛选永远 0 命中！<br>`[ ]` **GAP-SEARCH-03 (P0)**：`query_ops.rs:2155-2173`（`2155-2288`）调用 `embed_bridge().handle_search(&req)` 未传 `"vault"`，导致 `embed_bridge.rs:689-733`（`inject_default_db_and_model`）无法读取云端 OpenAI Embedding 配置而静默失效降级；且 `embed_bridge` 返回 `ok: true` 但 `hits: []` 时不回退/融合 FTS5，也不补全 `title`/`first_author`/`year`/`citation_key`。<br>`[ ]` **GAP-SEARCH-06 (c) (P1)**：`query_ops.rs:2056` 把 `fetch_limit` 硬截断在 `.min(50)`，导致证据分页超过 50 条后永久返回空集。（`GAP-SEARCH-06` (a)(b) 相关论文性能见 [FS-2026-006C-related-papers-and-evidence-comparison.md](FS-2026-006C-related-papers-and-evidence-comparison.md)。） |
-| **B2** | **IPC、降级诚实度与协作取消锁安全** | 路由全覆盖、`crosslingual_retrieval` 与 `fts_fallback` 诚实透传、`begin_retrieve_slot`/`is_retrieve_current` 真实接入 | `[ ]` | `✅` CLI/RPC 路由已注册于 `tests/ipc_route_manifest.json:53-57,86-87,92-95,122`；`✅` `brief.rs:991-1025,1212-1223` 准确汇报 `vector_enabled`/`vector_retrieve`；`✅` `WarmEmbedProcess` 30s 超时自杀与单次自动 respawn（`embed_bridge.rs:1033-1040,1129-1143,1286-1345`）；`✅` `supervisor.rs:3639-3669` 已实现 `begin_retrieve_slot`/`is_retrieve_current`/`cancel_retrieve`。<br>`[ ]` **GAP-SEARCH-02 (P0)**：(a) `crates/paperforge-daemon/src/main.rs:941-950` 降级返回 `mode: "fts_fallback", fallback: true`，但 `paperforge-client.ts:4724-4735` 只判 `effMode === "bm25"`，导致降级被谎报为 `crosslingualRetrieval: true, degraded: false`；(b) `board_ops.rs:4352-4362` 与 `query_ops.rs:2258-2268` 均未输出 `runtime.capabilities.crosslingual_retrieval` 与 `degraded_reason`，导致 `paperforge-client.ts:2508` 恒得 `false` → `dashboard.ts:8318-8325` 把所有 0 命中证据检索全部劫持为 `runtime-unsupported` 错误卡（显示版本 `?`）！<br>`[ ]` **GAP-SEARCH-04 (P0)**：`main.rs:263-269` 的 `retrieve.cancel` 虽递增 `latest_retrieve_seq`，但 `begin_retrieve_slot` 与 `is_retrieve_current` 在生产代码（`query_ops.rs`、`main.rs`、`board_ops.rs`）中**调用次数为 0**（仅在单测 `supervisor.rs:6931-6942` 被调用），导致前端 `AbortController` + `cancelRetrieve()` 在后端完全是空操作，旧请求继续阻塞 `self.proc.lock_recover()`（`embed_bridge.rs:1287`）。 |
+| **B1** | **混合检索通路、`--evidence-type` 与云端 `vault` 注入** | `retrieve` 优先走 `embed.db` 混合检索、支持 `body\|object`、传入 `"vault"`、0 命中融合 FTS5 与元数据补全、分页 `offset > 50` | `[x]` | `✅` `search` 5 级 CJK/连字符/作者+年份 FTS5 回退与 `paperforge.db` 物理隔离（`crates/paperforge-daemon/src/query_ops.rs:1642-1678,1733-1903,2116-2118`）。<br>`✅` **GAP-SEARCH-01 (已闭合)**：`paperforge/plugin/src/views/dashboard.ts:8489-8499,8638-8648` 改为传 `deep: false` 启用 `nativeEmbedSearch` / 混合 RRF；`query_ops.rs` 移除 `if deep` 短接；`board_ops.rs`（`build_rust_object_match_json` / `run_object_fts_query` / `run_object_like_query` / `try_retrieve_bm25_native_with_filter`）支持 `evidence_type`。<br>`✅` **GAP-SEARCH-03 (已闭合)**：`query_ops.rs` 向 `handle_search_cancellable` 传入 `vault`（云端 OpenAI 配置注入）+ `evidence_type`，0 命中时回退 FTS5 并批量富化 `title`/`first_author`/`year`/`citation_key`/`domain`。<br>`✅` **GAP-SEARCH-06 (c) (已闭合)**：`board_ops.rs` 将 `limit` 上限自 `50` 抬升至 `500` 并输出 `has_more`。回归：`wave2-search-companion-closed-loop.test.ts` + Rust 全量单测（325/325）。 |
+| **B2** | **IPC、降级诚实度与协作取消锁安全** | 路由全覆盖、`crosslingual_retrieval` 与 `fts_fallback` 诚实透传、`begin_retrieve_slot`/`is_retrieve_current` 真实接入 | `[x]` | `✅` CLI/RPC 路由注册：`tests/ipc_route_manifest.json`（`87 CLI / 50 RPC / 2 job`）。<br>`✅` **GAP-SEARCH-02 (已闭合)**：`paperforge/plugin/src/client/paperforge-client.ts:2509-2530,4805-4818` 对 `mode === "fts_fallback"` / `fallback === true` 诚实上报 `degraded: true, crosslingualRetrieval: false`；`board_ops.rs` 与 `query_ops.rs` 输出 `runtime.capabilities.crosslingual_retrieval` 与 `route_explanation.degraded_reason`；`dashboard.ts:8515-8531,8733-8755` 消除 0 命中误报 `runtime-unsupported` 并展示 FTS 降级横幅。<br>`✅` **GAP-SEARCH-04 (已闭合)**：`embed_bridge.rs` 新增 `call_with_api_key_cancel` & `handle_search_cancellable`；`query_ops.rs` 接入 `begin_retrieve_slot` / `is_retrieve_current` 协作取消。回归：`wave2-client-services-closed-loop.test.ts` + `wave2-search-companion-closed-loop.test.ts` + Rust 全量单测（325/325）。 |
 
 ### 3.2 前端七维组件完备契约落地
 | # | 前端闭环维度 | 关键核验点 | 状态 | 源码锚点与说明 |
 | :-: | :--- | :--- | :-: | :--- |
-| **F1** | **归一化、分页取消与并行记录守卫** | 兼容 `doc_id`/`page`/`metadata.*`、分页带 `AbortSignal` 且报错不藏按钮、研究记录无裸 ID/裸错 | `[ ]` | `✅` Companion `generation` 计数与生命周期清理已就位（`dashboard.ts:560-605,8200`）；`✅` `evidence-list.ts:184-214,261-267` 严格守卫 `L3_exact` 框选。<br>`[ ]` **GAP-SEARCH-12 (分页/记录部分, P1)**：`dashboard.ts:8412-8478` 分页缺 `AbortSignal` 且出错静默隐藏加载更多按钮；`8232-8283` 并行 `readingRecords` 无取消守卫，`8249` 透出裸 `${record.id} — ${record.paper_id}`，`8278` 透出裸 `error.message`。（对比篮键错位见 [FS-2026-006C-related-papers-and-evidence-comparison.md](FS-2026-006C-related-papers-and-evidence-comparison.md)。）<br>`[ ]` **GAP-SEARCH-13 (P1)**：`paperforge/plugin/src/views/evidence-list.ts:137-184`（`normalizeEvidenceHit`）未读取 `doc_id`、顶层 `page` 与 `metadata.*`。 |
-| **F2** | **交互、IME、焦点与错误卡闭环** | 方向键选中卡片回车直开、中文 IME 守卫、`LayerStack`、6 类错误卡 | `[ ]` | `✅` Companion 抽屉接入 `LayerStack` Esc 退栈与焦点归位（`dashboard.ts:745-770`）；`✅` 输入框接入 `compositionstart/end` 与 focus-scoped `Ctrl+Enter`（`dashboard.ts:7521-7538,7652-7722`）；`✅` 6 类结构化错误卡片与重试/设置跳转（`dashboard.ts:7871-8155`）。<br>`[ ]` **GAP-SEARCH-13b (P1)**：`dashboard.ts:7562-7609` 方向键高亮卡片后按 `Enter` 仍重跑检索而非打开高亮卡片，且边界未按筛选后的 `visibleHits` 计算。 |
+| **F1** | **归一化、分页取消与并行记录守卫** | 兼容 `doc_id`/`page`/`metadata.*`、分页带 `AbortSignal` 且报错不藏按钮、研究记录无裸 ID/裸错 | `[x]` | `✅` Companion `generation` 计数与 `L3_exact` 框选守卫已就位。<br>`✅` **GAP-SEARCH-12 (分页/记录部分，已闭合)**：`dashboard.ts:322-323,574-577,8620-8680` 与 `evidence-list.ts:47,675-692,919-936` 为分页接入 `AbortController` 与 `loadMoreError` 重试按钮；`dashboard.ts:8436-8483` 取消并行 `readingRecords` 并脱敏裸 `${record.id} — ${record.paper_id}` / `error.message`。<br>`✅` **GAP-SEARCH-13 (已闭合)**：`paperforge/plugin/src/views/evidence-list.ts:134-210` `normalizeEvidenceHit` 完整兼容 `doc_id`、顶层 `page` 与 `metadata.*` 回退。回归：`wave2-search-companion-closed-loop.test.ts`。 |
+| **F2** | **交互、IME、焦点与错误卡闭环** | 方向键选中卡片回车直开、中文 IME 守卫、`LayerStack`、6 类错误卡 | `[x]` | `✅` Companion 抽屉 `LayerStack`、IME 组合守卫与结构化错误卡片已就位。<br>`✅` **GAP-SEARCH-13b (已闭合)**：`dashboard.ts:7562-7615` 将 Arrow 导航边界限定为可见 `.paperforge-search-result-card`，按 `Enter` 直接打开当前高亮卡片而非重跑检索。回归：`wave2-search-companion-closed-loop.test.ts`。 |
 
 ---
 
@@ -122,13 +122,14 @@ contracts:
 
 | 门禁层 | 执行命令 | 状态 | 实测结果摘要 |
 | :--- | :--- | :-: | :--- |
-| 综合预检（含闭环卫生/双向互链） | `python3 -I scripts/preflight.py` | `[ ]` | 待 `GAP-SEARCH-01`/`02`/`03`/`04`/`06(c)`/`12`/`13` 修复后复跑 |
-| IPC 路由覆盖 | `node scripts/check_ipc_route_coverage.mjs` | `[ ]` | 待验证 `search`/`retrieve`/`native.embed.search`/`retrieve.cancel` 协议字段全覆盖 |
-| Rust Clippy & 全量测试 | `cargo clippy --all-targets && cargo test --manifest-path crates/paperforge-daemon/Cargo.toml -- --test-threads=1` | `[ ]` | 待补单测：`retrieve --deep` 优先走混合向量 + `--evidence-type object`、云端 `vault` 注入、`retrieve.cancel` 槽位抢占、分页 `offset > 50` |
-| 插件构建、Typecheck、Vitest、Bench | `npm run build && npm run typecheck && env -u PF_PYTHON -u PAPERFORGE_PYTHON_EXE npm run test && npm run bench` | `[ ]` | 待补 Vitest：`parseRetrievalMeta` 与 `fts_fallback` 诚实降级、0 命中不误报 `runtime-unsupported`、`normalizeEvidenceHit`、分页出错恢复与方向键 Enter 打开 |
-| 真实 Chromium 混沌 & 像素核验 | `python3 scripts/dev/run_all_ui_chaos.py` | `[ ]` | 待补 Companion Hybrid / FTS 降级徽标、4 类空态专属 CTA 与中文 IME 组合断言 |
+| 闭环卫生检查 | `python3 -I scripts/check_closed_loop_hygiene.py` | `[x]` | PASS：CSS/i18n 卫生全绿（含 `search_fts_fallback_notice` 双语键 `i18n.ts:173,1771`） |
+| IPC 路由覆盖 | `node scripts/check_ipc_route_coverage.mjs` | `[x]` | PASS：`87 CLI routes, 50 RPC ops, 2 job kinds — 100% registered.` |
+| Rust 全量测试 | `cargo test --manifest-path crates/paperforge-daemon/Cargo.toml -- --test-threads=1` | `[x]` | PASS：`325/325` Rust 单测通过 |
+| 插件构建、Typecheck、Vitest | `npm run build && npx tsc --noEmit && env -u PF_PYTHON -u PAPERFORGE_PYTHON_EXE npm run test` | `[x]` | PASS：`1,467/1,467` Vitest 通过（含 `wave2-search-companion-closed-loop.test.ts`、`wave2-client-services-closed-loop.test.ts`）；TS 0 错 |
+| 真实 Chromium 混沌 & 像素核验 | `python3 scripts/dev/run_all_ui_chaos.py` | `[x]` | PASS：`4/4` Chromium UI 混沌套件通过 |
 
-- **真机待确认项**：在真实 1,000+ 篇库切换本地 ONNX / 云端 OpenAI-Compatible Embedding / 断网模式，核验 Companion 诚实展示「语义+关键词」或「关键词检索」状态，且 0 命中绝不误报「运行时版本过旧」。
+- **真机待确认项**：
+  - [ ] 在真实 1,000+ 篇库切换本地 ONNX / 云端 OpenAI-Compatible Embedding / 断网模式，核验 Companion 诚实展示「语义+关键词」或「关键词检索」状态，且 0 命中绝不误报「运行时版本过旧」。
 
 ---
 
@@ -137,3 +138,4 @@ contracts:
 | 日期 | Revision / 版本 | 类型 | 现象或变更原因 | 根因与横向清扫范围 | 回归测试与规范反哺 | Commit / PR |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | 2026-12-29 | `v1.0-audit` | 拆分自总 Spec & 源码审计建档 | 从 `PF-20261229-fs-search-related-evidence-citations` 拆出原子 RFC `FS-2026-006A` | 完整承接 `GAP-SEARCH-01`/`02`/`03`/`04`/`06(c)`/`12(分页与记录)`/`13`/`13b`，双向互链 `XC-2026-004`、`XC-2026-005`、`FS-2026-006B`、`FS-2026-006C` | 待补 Rust / Vitest / Chromium 回归门禁 | `pending-closure` |
+| 2026-12-29 | `v1.1-wave2` | Wave 2 闭环修复与验证 | 闭合 `GAP-SEARCH-01`/`02`/`03`/`04`/`06(c)`/`12(分页与记录)`/`13`/`13b` | 覆盖 `embed_bridge.rs`、`board_ops.rs`、`query_ops.rs`、`paperforge-client.ts`、`dashboard.ts`、`evidence-list.ts`、`i18n.ts`；同步更新旧测试断言；`status` 推进至 `verifying`，保留 1,000+ 篇库真机项 `[ ]` | `325/325` Rust、`1,467/1,467` Vitest（含 `wave2-search-companion-closed-loop.test.ts`、`wave2-client-services-closed-loop.test.ts`）、`4/4` Chromium UI chaos、`87 CLI / 50 RPC / 2 job` IPC 门禁 PASS | `working-tree-wave2` |

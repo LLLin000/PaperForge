@@ -3,7 +3,7 @@ rfc_id: XC-2026-004-daemon-dispatch-cancel-lifecycle
 title: "Daemon 非阻塞调度（Immediate vs Deferred）、协作取消与子进程生命周期契约"
 type: xc
 tier: T3
-status: in_progress
+status: verifying
 owner: "PaperForge Architecture"
 created: 2026-12-29
 updated: 2026-12-29
@@ -109,11 +109,11 @@ contracts:
 | :-: | :--- | :--- | :-: | :--- |
 | **X1** | **OCR / Embed / Sync 协作取消与单源去重** | `--cancel-stdin` 宽限退出；Embed/Sync 轮询 `cancel_flag`；`keys:` 去重返回 `coalesced: true` | `✅` | **GAP-OCR-01/05/06 / GAP-BASE-06 已清零**：`supervisor.rs:345-425, 2445-2513, 2650-2970, 3214-3315`、`sync_ops.rs:1305-1820` |
 | **X2** | **Fetch 全量 `Deferred` 与有界超时** | `native.fetch.{run,search,unlock,schools,diagnostics,configure}` 全部非阻塞并接入 `run_command_with_timeout` | `✅` | **GAP-FETCH-01/05 已清零**：`main.rs:995-1121`、`tool_bridges.rs:2013-2330` |
-| **X3** | **有界工作线程池 & Provider/Trans/Reconstruct/Keyring 非阻塞化** | 迁移 `native.provider.*`、`ocr/embed test-connection`、`native.trans.*`、`native.reconstruct.render`、`vault.reconcile`、`finalize_heavy_cutover` 至 `Deferred`；Linux `secret-tool` ≤5s 超时；看门狗追踪 `in_flight_requests` 且退出前调 `cancel_all_jobs` | `[ ]` | **待收口**：`GAP-SET-01`（`main.rs:1126-1133, 1345-1356`）、`GAP-SET-07`（`auth_ops.rs:643-728`）、`GAP-PROTO-05`（`main.rs:587-643, 969-990, 1126-1141, 1847-1899`） |
-| **X4** | **`retrieve.cancel` 生产链路接入** | 在 `query_ops.rs` / `main.rs` 接入 `begin_retrieve_slot` / `is_retrieve_current` 并及时释放 `WarmEmbedProcess` | `[ ]` | **待收口**：`GAP-SEARCH-04`（`main.rs:263-269`、`supervisor.rs:3639-3669`、`embed_bridge.rs:1287`） |
-| **X5** | **优雅关闭对齐、`cancel_job` 防僵尸与传输层加固** | Rust `cancel_all_jobs` 并发化；前端硬杀窗口 `>= 2000ms`；POSIX `detached: true`；`cancel_job` 超时调 `finalize_job`；`rpc()` 接入退避；`stream.chunk` `try/catch`；ack 超时补发 `job.cancel`；`BrokenPipe` 退出与 `64 MiB` 上限 | `[ ]` | **待收口**：`GAP-PROTO-06`（`node-transport.ts:157-161, 237-247, 761-767, 1251-1265`、`supervisor.rs:3335-3337`）、`GAP-PROTO-07`（`node-transport.ts:829, 1055-1075, 1339-1585`）、`GAP-PROTO-11`（`supervisor.rs:3310-3314`）、`GAP-PROTO-14`（`main.rs:1808`） |
-| **X6** | **Linux `PR_SET_PDEATHSIG` 保活修复 & 8 处 Job Object 补挂** | 常驻 `paperforge-embed` 脱离短命 TID 绑定；`tool_bridges.rs` 8 处 spawn 补齐 `attach_child_to_job` | `[ ]` | **待收口**：`GAP-PROTO-03`（`platform.rs:881-892`、`embed_bridge.rs:1065`、`tool_bridges.rs:1105, 1800, 2298, 2965, 3295, 3310, 3995, 4181`） |
-| **X7** | **二进制热更新排干与 Heavy Finalizer 必重启宿主** | `native-daemon.ts` 常规升级接入 `runWithTransportSwap`；`companion-bins.ts` 免疫 Win 文件锁并记录诊断；`run_finalize_on_parent_exit` 失败/超时仍重拉 Obsidian | `[ ]` | **待收口**：`GAP-SET-08`（`companion-bins.ts:804, 1054, 1195-1208, 1249-1443`、`native-daemon.ts:1049-1054, 1145-1168`）、`GAP-UPG-08`（`main.rs:1541-1579`） |
+| **X3** | **有界工作线程池 & Provider/Trans/Reconstruct/Keyring 非阻塞化** | 迁移 `native.provider.*`、`ocr/embed test-connection`、`native.trans.*`、`native.reconstruct.render`、`vault.reconcile`、`finalize_heavy_cutover` 至 `Deferred`；Linux `secret-tool` ≤5s 超时；看门狗追踪 `in_flight_requests` 且退出前调 `cancel_all_jobs` | `✅` | **GAP-SET-01/07 / GAP-PROTO-05 已清零**：`main.rs:70-141, 740-773, 1145-1365, 1543-1605`（6-worker `Deferred` 线程池 + `spawn_deferred_guarded` `IN_FLIGHT_REQUESTS` RAII guard）、`main.rs:2140-2149`（看门狗检 `IN_FLIGHT_REQUESTS > 0` 并退出前调 `cancel_all_jobs(1000)`）、`auth_ops.rs:615-755`（Linux `secret-tool` 5s 超时）；测：Rust 325/325 |
+| **X4** | **`retrieve.cancel` 生产链路接入** | 在 `query_ops.rs` / `main.rs` 接入 `begin_retrieve_slot` / `is_retrieve_current` 并及时释放 `WarmEmbedProcess` | `✅` | **GAP-SEARCH-04 已清零**：`embed_bridge.rs`（`call_with_api_key_cancel` + `handle_search_cancellable`）、`query_ops.rs`（`begin_retrieve_slot`/`is_retrieve_current` 协作取消）；测：Rust 325/325 |
+| **X5** | **优雅关闭对齐、`cancel_job` 防僵尸与传输层加固** | Rust `cancel_all_jobs` 并发化；前端硬杀窗口 `>= 2000ms`；POSIX `detached: true`；`cancel_job` 超时调 `finalize_job`；`rpc()` 接入退避；`stream.chunk` `try/catch`；ack 超时补发 `job.cancel`；`BrokenPipe` 退出与 `64 MiB` 上限 | `✅` | **GAP-PROTO-06/07/11/14 已清零**：`node-transport.ts:156-180, 267, 789, 854-858, 1091-1110, 1308, 1341, 1395, 1525, 1552, 1569`（`DAEMON_GRACEFUL_SHUTDOWN_TIMEOUT_MS=2500`、`shutdownDaemonAsync` `2800ms`、POSIX `detached`、`rpc()` 退避、`stream.chunk` `try/catch`、ack 超时补发 `job.cancel`、`sanitizeForwardedEnv`）、`supervisor.rs:3138-3142, 3302-3437`（先落盘中断态再发 `stream.end` + `cancel_job` 超时摘除归档 + 并行 `cancel_all_jobs`）、`main.rs:165-199, 1486-1600, 2097-2180`（64 MiB 帧上限 + `BrokenPipe` 标志）；测：Rust `supervisor::tests` 49/49（含 `gap_ocr_05`）、`wave2-client-services-closed-loop.test.ts` |
+| **X6** | **Linux `PR_SET_PDEATHSIG` 保活修复 & 8 处 Job Object 补挂** | 常驻 `paperforge-embed` 脱离短命 TID 绑定；`tool_bridges.rs` 8 处 spawn 补齐 `attach_child_to_job` | `✅` | **GAP-PROTO-03 已清零**：`platform.rs:866-903`（`is_linux_main_thread()` 守卫 `PR_SET_PDEATHSIG` + `configure_persistent_worker_command`）、`main.rs:143-163, 382`（`embed.warmup` 走常驻线程 `enqueue_embed_warmup`）、`tool_bridges.rs:1107-1143, 1821-1851`（`native.trans.pdf`/`render` 改走 `run_command_with_timeout` 统一挂 `attach_child_to_job`）；测：Rust 325/325（跨平台实机 `SIGKILL` 孤儿回收另留 Inner Loop `[ ]`） |
+| **X7** | **二进制热更新排干与 Heavy Finalizer 必重启宿主** | `native-daemon.ts` 常规升级接入 `runWithTransportSwap`；`companion-bins.ts` 免疫 Win 文件锁并记录诊断；`run_finalize_on_parent_exit` 失败仍重拉 Obsidian | `✅` | **`GAP-SET-08` 与 `GAP-UPG-08` 均已清零**：`companion-bins.ts:367, 856, 877, 890, 984, 1140, 1227, 1336, 1553`（`replaceFileAtomicWithRetry` + `hasRequiredBundleAssets` + 保留诊断）、`native-daemon.ts:899, 916, 952, 1166, 1205`（`envWithProxyOverride` + `getLastNativeDaemonError` + `existingPath !== null` 必调 `onReplace`）、`main.rs:1793-1823`（`run_finalize_on_parent_exit` 遇 `finalize_failure` 先记录并重拉 `relaunch_exe` 再退出 `1`）。 |
 
 ---
 
@@ -121,10 +121,10 @@ contracts:
 
 | 门禁 / 回归测试 | 执行命令 | 状态 | 实测结果摘要 |
 | :--- | :--- | :-: | :--- |
-| 闭环卫生与双向互链校验 | `python3 -I scripts/check_closed_loop_hygiene.py` | `[ ]` | 待全量 RFC 建齐后统一复跑校验双向互链对称性 |
-| Wave 1 Fetch `Deferred` 与取消单测 | `cargo test --manifest-path crates/paperforge-daemon/Cargo.toml -- --test-threads=1` | `✅` | Wave 1 已过 `fetch_unlock_and_configure_dispatch_deferred_off_rpc_thread` 等 312/312；待补 `X3`～`X7` 回归 |
-| 队头阻塞、Linux `embed` 保活与跨平台进程树回收压测 | 按 `PF-20261229-be-mcp-skills-cli-protocol` §4.2 执行慢请求并发 `ping`/`cancel` 与 `SIGKILL` 孤儿回收实测 | `[ ]` | 待 `X3`～`X6` 修复后执行（断言 P99 `< 50ms`、3s 内零孤儿、`embed.warmup` 5s 存活） |
-| `node-transport` 退避/异常隔离/宽限窗口单测 | `env -u PF_PYTHON -u PAPERFORGE_PYTHON_EXE npm --prefix paperforge/plugin run test` | `[ ]` | 待补 `GAP-PROTO-06/07` 专项 Vitest 回归后复跑 |
+| 闭环卫生与双向互链校验 | `python3 -I scripts/check_closed_loop_hygiene.py` | `✅` | 已通过：`templates=5/5, rfcs=31, bidirectional_links=73, css=0-important/tail-hidden/0-self-container, i18n=0-jargon`（`9/9` preflight + `5/5` consistency 全绿） |
+| Wave 1+2 Daemon 调度与取消单测 | `cargo test --manifest-path crates/paperforge-daemon/Cargo.toml -- --test-threads=1` | `✅` | Wave 2 已验证：`325/325` Rust 测试通过（含 `supervisor::tests` 49/49、`gap_ocr_05`、`fetch_unlock_and_configure_dispatch_deferred_off_rpc_thread`、`finalize_on_parent_exit_validation_rejects_escapes_and_non_obsidian_exe`） |
+| 队头阻塞、Linux `embed` 保活与跨平台进程树回收压测 | 按 `PF-20261229-be-mcp-skills-cli-protocol` §4.2 执行慢请求并发 `ping`/`cancel` 与 `SIGKILL` 孤儿回收实测 | `[ ]` | 待真机 Windows/macOS/Linux 环境完成 `SIGKILL` 3s 孤儿回收、5s `embed.warmup` 与并发延迟实测 |
+| `node-transport` 退避/异常隔离/宽限窗口单测 | `env -u PF_PYTHON -u PAPERFORGE_PYTHON_EXE npm --prefix paperforge/plugin run test` | `✅` | Wave 2 已验证：`wave2-client-services-closed-loop.test.ts` + 全量 `1,467/1,467` Vitest PASS（`87 CLI / 50 RPC / 2 job` IPC 门禁 PASS；Windows `.exe` 锁替换待真机实测） |
 
 ---
 
@@ -132,4 +132,5 @@ contracts:
 
 | 日期 | Revision | 类型 | 变更或裁决原因 | 受影响 RFC 范围 | Commit / PR |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| 2026-12-29 | `v1.0` | 初建契约 | 抽离 Daemon 非阻塞调度、协作取消、优雅关闭宽限期、跨平台子进程托管及二进制热替换排干唯一权威契约 | `FS-2026-001A`, `FS-2026-002A`, `FS-2026-002B`, `BE-2026-004C`, `FS-2026-005C`, `FS-2026-006A`, `FS-2026-008A`, `BE-2026-009A` | `pending-closure` |
+| 2026-12-29 | `v1.0` | 初建契约 | 抽离 Daemon 非阻塞调度、协作取消、优雅关闭宽限期、跨平台子进程托管及二进制热替换排干唯一权威契约 | `FS-2026-001A`, `FS-2026-002A`, `FS-2026-002B`, `BE-2026-004C`, `FS-2026-005C`, `FS-2026-006A`, `FS-2026-008A`, `BE-2026-009A` | `36ab6249` |
+| 2026-12-29 | `v1.1-wave2` | Wave 2 收口转 `verifying` | 闭环 `X3`～`X7`（含 `GAP-SET-08` 与 `GAP-UPG-08` `main.rs:1793-1823` 失败仍重拉 Obsidian）；回填 `325/325` Rust、`1,467/1,467` Vitest、`9/9` preflight、`87 CLI / 50 RPC / 2 job` IPC 门禁；保留真机跨平台压测 `[ ]` | `FS-2026-005C`, `FS-2026-006A`, `FS-2026-008A`, `BE-2026-009A` | `wave2-closure` |

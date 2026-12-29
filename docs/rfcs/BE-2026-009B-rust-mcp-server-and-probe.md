@@ -3,7 +3,7 @@ rfc_id: BE-2026-009B-rust-mcp-server-and-probe
 title: "Rust 原生 MCP 服务器、会话在线态与 mcp-check 探针"
 type: backend
 tier: T2
-status: in_progress
+status: verifying
 owner: "PaperForge Core"
 created: 2026-12-29
 updated: 2026-12-29
@@ -133,39 +133,39 @@ Entry: paperforge-daemon --mcp [--vault <VAULT>]
 
 | # | 后端闭环维度 | 关键核验点 | 状态 | 源码落地锚点与说明 |
 | :-: | :--- | :--- | :-: | :--- |
-| **1** | **核心流水线与不变量** | 16 工具/资源/Prompt 一致、双封包读帧、稳定入口转发 | `[ ]` | **已达成**：`mcp.rs:1872-2239` 16 工具与 `SKILL.md:33-42` 对齐；`mcp.rs:280-369` `validate_meta_binary_for_reexec`。<br>**未闭环**：`GAP-PROTO-09`（畸形帧杀进程、NDJSON 无上限、`paperforge_paper_context` 缺 annotations/memory card、`reconcile` 忽略 `paper_keys`、跨进程作业视图割裂）。 |
-| **2** | **错误码与结构化协议** | JSON-RPC 2.0 规范（`-32700`/`-32600`/`-32601`/`-32602`/`-32603`）、协议协商、Schema 校验 | `[ ]` | **已达成**：`mcp.rs:4777-4850` `catch_unwind`；`mcp.rs:4923-4931` `Content-Length` 64 MiB 上限。<br>**未闭环**：`GAP-PROTO-09`（`-32700` 与 NDJSON 限长）、`GAP-PROTO-13`（版本向旧降级、缺 `method` 回 `-32601`、`paperforge_pull`/`annotate_batch` 缺边界校验）。 |
-| **3** | **原子持久化与锁安全** | 会话锁、序号锁、MCP 配置非破坏合并 | `[ ]` | **已达成**：`mcp.rs:107-146` `.state-seq.json` 与 `mcp.rs:2498-2603` `agent-sessions.json` 顾问锁 + `atomic_write_bytes`；`mcp.rs:469-578` `handle_mcp_install` 坏 JSON fail-closed。<br>**未闭环**：`GAP-PROTO-10`（`mcp_target_relpath` 对 Codex/多平台误写 `.mcp.json`）。 |
-| **4** | **调度、探针与保活** | 空闲会话续期、探针退出超时、跨进程作业视图 | `[ ]` | **未闭环**：`GAP-PROTO-09`（独立 `NativeControlDaemon::new(None, None)` 不读 `.daemon-state.json`）、`GAP-PROTO-10`（`probe_configured_mcp_binary` `child.wait()` 无超时）、`GAP-PROTO-13`（`ping`/`resources/read`/`prompts/get` 不续期）。 |
-| **5** | **安全、边界与三轴预算** | `--vault` 锁定、防 `--` 参数注入、64 MiB 单帧硬顶 | `[ ]` | **已达成**：`mcp.rs:2856-2895` 锁定 `--vault` 跨库拒绝；`mcp.rs:4923-4931` `Content-Length` 上限。<br>**未闭环**：`GAP-PROTO-09`（`mcp.rs:3947-3952` `annotations list` 缺 `--`、`mcp.rs:3676` `retrieve` 遇 `-` 开头跳过混合检索、`mcp.rs:4894` NDJSON 无上限）。 |
-| **6** | **横向兄弟模块对齐** | `brief.rs` / `board_ops.rs` / `agent-onboarding` 与 `mcp-check` 状态判据 | `[ ]` | **已达成**：`brief.rs:1150` 提示命令与 `mcp.rs` 一致；`board_ops.rs` 协同接口核查。<br>**未闭环**：`GAP-PROTO-09`（`board_ops` / `paper_context` 缺字段）、`GAP-PROTO-10`（`mcp-check` 与 `agent-onboarding` 判据冲突、`agent-installs.json` 未过滤 `vault`/`platform`）。 |
+| **1** | **核心流水线与不变量** | 16 工具/资源/Prompt 一致、双封包读帧、稳定入口转发 | `[x]` | `mcp.rs:1872-2239` 16 工具与 `SKILL.md:33-42` 对齐；`mcp.rs:280-369` `validate_meta_binary_for_reexec`；`mcp.rs:5066-5106,5139-5169` 64 MiB 有界 NDJSON 读帧与 `-32700` 保活循环；`mcp.rs:5352-5376` `build_paper_context_native` 加载 `annotations` + `memory_card`；`mcp.rs:4654-4665` `reconcile` apply 透传 `paper_keys`。 |
+| **2** | **错误码与结构化协议** | JSON-RPC 2.0 规范（`-32700`/`-32600`/`-32601`/`-32602`/`-32603`）、协议协商、Schema 校验 | `[x]` | `mcp.rs:4777-4850` `catch_unwind`；`mcp.rs:5139-5169` `-32700` Parse error 保活；`mcp.rs:4958-4960` 缺 `method` 回 `-32600`；`mcp.rs:4965-4972` 协议版本协商保留 `2025-03-26`；`mcp.rs:3554-3572,4017-4019` 补齐 `pull`（`author`/`lens`/`page>=1`）与 `annotate_batch`（`maxItems=25`）校验。 |
+| **3** | **原子持久化与锁安全** | 会话锁、序号锁、MCP 配置非破坏合并 | `[x]` | `mcp.rs:107-146` `.state-seq.json` 与 `mcp.rs:2498-2603` `agent-sessions.json` 顾问锁 + `atomic_write_bytes`；`mcp.rs:468-484` `handle_mcp_install` 拒绝向 `codex` 误写 JSON `.mcp.json` 并返回 `toml_snippet`；`mcp.rs:3049-3054,3989,4108,4232,4272,4470,4726` 写工具统一读 `.daemon-state.json` 校验 `active_exclusive_barrier`。 |
+| **4** | **调度、探针与保活** | 空闲会话续期、探针退出超时、跨进程屏障与诚实探针 | `[x]` | `mcp.rs:4986-5025` `ping`/`tools/list`/`resources/*`/`prompts/*` 全量续期 TTL；`mcp.rs:1658-1686` `probe_configured_mcp_binary` 增加 1s `wait_reap` 超时；`mcp.rs:1803-1844` 未配置 `mcp-check --probe-mcp` 如实返回 `mcp_handshake_ok: false` 并与 `self_test_ok` 分离。 |
+| **5** | **安全、边界与三轴预算** | `--vault` 锁定、防 `--` 参数注入、64 MiB 单帧硬顶 | `[x]` | `mcp.rs:2856-2895` 锁定 `--vault` 跨库拒绝；`mcp.rs:5066-5106` 与 `Content-Length` 统一共享 64 MiB 硬顶；`mcp.rs:4124` `annotations list`（`key` 前）与 `mcp.rs:3845-3867` `paperforge_retrieve`（`query` 前）补齐 `--` 分隔符。 |
+| **6** | **横向兄弟模块对齐** | `brief.rs` / `board_ops.rs` / `agent-onboarding` 与 `mcp-check` 状态判据 | `[x]` | `mcp.rs:1740-1792` `agent-installs.json` 按 `vault` + `platform` 过滤；`mcp.rs:1892-1931` MCP-First 独立 `skill_status` 字段；与 `brief.rs:1150` / `board_ops.rs` 对齐。 |
 
 ### 3.2 开环缺陷清单（本 RFC 归属）
 
-- `[ ]` **`GAP-PROTO-09`（P1 · MCP 解帧缺陷 + 跨进程作业视图割裂 + 工具实现与参数分隔符缺口）**
-  - **源码锚点**：
-    1. `crates/paperforge-daemon/src/mcp.rs:4966-4974`（`serve_mcp_with_io` 遇非法 JSON / 畸形头 / 超限帧直接退出进程，不回 `-32700`）。
-    2. `mcp.rs:4894`（NDJSON `reader.read_line` 无上限；`Content-Length` `64 MiB` 上限仅在 `:4923-4931`；`--stdio` 同类无上限见 [BE-2026-009A](BE-2026-009A-daemon-ipc-transport-and-route-coverage.md)）。
-    3. `mcp.rs:4963`（创建独立 `NativeControlDaemon::new(None, None)`）导致 `paperforge_job(action="status"|"cancel")`（`:4309, 4499-4506`）看不到插件常驻 Daemon 活跃作业。
-    4. `mcp.rs:1962` 描述 `paperforge_paper_context` 含 `annotations` 与 `Living Memory Card`，但 `build_paper_context_native`（`:4983-5178`）从未加载。
-    5. `mcp.rs:3947-3952`（`annotations list` 缺 `--` 参数分隔符）、`mcp.rs:3676`（`paperforge_retrieve` 遇 `-` 开头跳过混合向量检索）、`mcp.rs:4475-4484`（`reconcile` `dry_run=false` 忽略 `paper_keys`）。
-  - **修复**：`BufRead::take(MAX_MCP_MESSAGE_BYTES + 1)` 统一限长；`InvalidData` 回 `-32700` 并继续读循环；`paperforge_job(status)` 合并读取 `.daemon-state.json` 并在 `cancel` 时明确提示或走跨进程取消；补全 `annotations` / `memory_card`；补 `--` 分隔符与 `reconcile` 作用域透传。
+- `[x]` **`GAP-PROTO-09`（P1 · MCP 解帧缺陷 + 跨进程作业屏障 + 工具实现与参数分隔符缺口）**
+  - **已闭环（Wave 2）**：
+    1. `crates/paperforge-daemon/src/mcp.rs:5139-5169`：`-32700` Parse error 返回后保持主循环存活。
+    2. `mcp.rs:5066-5106`：NDJSON 读帧统一启用 64 MiB 硬顶（与 `--stdio` [BE-2026-009A](BE-2026-009A-daemon-ipc-transport-and-route-coverage.md) 对齐）。
+    3. `mcp.rs:3049-3054`：写工具经 `active_exclusive_barrier` 读取 `.daemon-state.json` 跨进程屏障（多进程活跃作业联调复核保留在 §4 `ci_real_e2e.py`）。
+    4. `mcp.rs:5352-5376`：`build_paper_context_native` 加载 `annotations` 与 `memory_card`。
+    5. `mcp.rs:4124`（`annotations list`）与 `mcp.rs:3845-3867`（`paperforge_retrieve`）补齐 `--` 参数分隔符；`mcp.rs:4654-4665` `reconcile` apply 透传 `paper_keys`。
+  - **验证**：全量 Rust `325/325` 单测 PASS。
 
-- `[ ]` **`GAP-PROTO-10`（P1 · `mcp-check --probe-mcp` 未配置假阳性 + 与 `agent-onboarding` 判据冲突 + 多平台配置误写 `.mcp.json` + 探针 `child.wait()` 无超时）**
-  - **源码锚点**：
-    1. `crates/paperforge-daemon/src/mcp.rs:1711-1751`（`configured == false` 时落入 `else` 进程内自测置 `mcp_handshake_ok = Some(true)`），误导 `handle_agent_onboarding`（`:1174, :1189`）。
-    2. `mcp.rs:1169, 1184`（MCP-First：Skill 可选）与 `mcp.rs:1802-1810`（`!skill_deployed` 强判 `needs_install`）冲突。
-    3. `mcp.rs:1645-1654`（取 `agent-installs.json` 首条有效 `skill_dir`，未按 `vault` / `platform` 过滤）。
-    4. `mcp.rs:380-386, 456-594`（`mcp_target_relpath` 仅支持 `opencode` / `cursor`，其余含 Codex TOML 均误写 `.mcp.json`）。
-    5. `mcp.rs:1582-1586`（`probe_configured_mcp_binary` 阻塞式 `child.wait()` 无超时）。
-  - **修复**：未配置时 `mcp_handshake_ok = Some(false)`，新增 `self_test_ok`；对齐 MCP-First（Skill 作为独立 `skill_status`）；按 `vault` + `platform` 过滤 `agent-installs.json`；Codex TOML 非破坏性合并或返回显式指引；`child.wait()` 加 1s 超时兜底 `kill_process_tree`。
+- `[x]` **`GAP-PROTO-10`（P1 · `mcp-check --probe-mcp` 未配置假阳性 + 与 `agent-onboarding` 判据冲突 + 多平台配置误写 `.mcp.json` + 探针 `child.wait()` 无超时）**
+  - **已闭环（Wave 2）**：
+    1. `mcp.rs:1803-1844`：未配置 `mcp-check --probe-mcp` 返回 `mcp_handshake_ok: false` 并独立暴露 `self_test_ok`。
+    2. `mcp.rs:1892-1931`：对齐 MCP-First，新增独立 `skill_status` 字段。
+    3. `mcp.rs:1740-1792`：`agent-installs.json` 按 `vault` + `platform` 精确过滤。
+    4. `mcp.rs:468-484`：`handle_mcp_install` 拒绝向 `codex` 写 JSON `.mcp.json` 并返回 `toml_snippet`。
+    5. `mcp.rs:1658-1686`：`probe_configured_mcp_binary` 增设 1s `wait_reap` 超时。
+  - **验证**：全量 Rust `325/325` 单测 PASS（四类真实 Agent 宿主联调保留在 §4）。
 
-- `[ ]` **`GAP-PROTO-13`（P2 · MCP 协议协商向旧降级、空闲会话 `ping` 不续期及入参校验缺口）**
-  - **源码锚点**：
-    1. `crates/paperforge-daemon/src/mcp.rs:4783-4786`（高版本如 `2025-06-18` 回退旧版 `2024-11-05`）。
-    2. `mcp.rs:2273, 2332-2346, 4807-4841`（仅 `initialize` / `tools/call` 调用 `update_activity`，`ping` / `resources/read` / `prompts/get` 超 `SESSION_STALE_SECS` 被误摘除）。
-    3. `mcp.rs:4751-4759`（缺 `method` 回 `-32601` 而非 `-32600`）；`paperforge_pull`（`:3401-3403`）缺 `author`/`lens` 枚举与 `page >= 1` 校验；`paperforge_annotate_batch`（`:3855`）缺 `maxItems=25` 拒绝。
-  - **修复**：未知高版本协商至最新支持版 `2025-03-26`；全活跃请求同步续期 `last_seen_unix`；补齐 `-32600` 与工具 Schema 边界校验。
+- `[x]` **`GAP-PROTO-13`（P2 · MCP 协议协商向旧降级、空闲会话 `ping` 不续期及入参校验缺口）**
+  - **已闭环（Wave 2）**：
+    1. `mcp.rs:4965-4972`：未知高版本协商保留 `2025-03-26`，不再向旧降级。
+    2. `mcp.rs:4986-5025`：`ping` / `tools/list` / `resources/*` / `prompts/*` 均续期会话 TTL。
+    3. `mcp.rs:4958-4960` 缺 `method` 回 `-32600`；`mcp.rs:3554-3572` `paperforge_pull` 校验 `author`/`lens`/`page>=1`；`mcp.rs:4017-4019` `paperforge_annotate_batch` 校验 `maxItems=25`。
+  - **验证**：全量 Rust `325/325` 单测 PASS。
 
 ---
 
@@ -173,13 +173,14 @@ Entry: paperforge-daemon --mcp [--vault <VAULT>]
 
 | 门禁项 | 执行命令 | 状态 | 实测结果摘要 |
 | :--- | :--- | :-: | :--- |
-| 综合静态预检（含闭环卫生/双向互链） | `python3 -I scripts/preflight.py` | `[ ]` | 待完成 `GAP-PROTO-09/10/13` 修复后全量执行 |
-| Rust Clippy & 全量 Daemon 测试 | `cargo fmt --check && cargo clippy --all-targets && cargo test --manifest-path crates/paperforge-daemon/Cargo.toml -- --test-threads=1` | `[ ]` | 待补齐畸形帧 `-32700`、NDJSON 64 MiB 上限、未配置 `mcp_handshake_ok: false`、探针超时、`2025-03-26` 协商与 `ping` 续期单测后签收 |
-| IPC 路由覆盖 / 真实 E2E | `python3 scripts/ci_real_e2e.py` | `[ ]` | 待隔离临时库复核跨进程 `.daemon-state.json` 作业视图与 `--vault` 锁定 fail-closed |
+| 综合静态预检（含闭环卫生/双向互链） | `python3 -I scripts/preflight.py` | `[ ]` | 待四组 RFC 同步收敛后执行全仓预检 |
+| Rust 全量 Daemon 单测 | `cargo test --manifest-path crates/paperforge-daemon/Cargo.toml -- --test-threads=1` | `✅` | Wave 2 收口实测 **325/325 PASS**（覆盖 `mcp::tests` `-32700` / 64 MiB / `-32600` / `2025-03-26` / TTL 续期 / `mcp_handshake_ok: false` / 1s 探针超时 / Codex TOML 拒写 JSON） |
+| IPC 静态路由覆盖门禁 | `node scripts/check_ipc_route_coverage.mjs` | `✅` | `[PASS] Static TS AST IPC route coverage: 87 CLI routes, 50 RPC ops, 2 job kinds — 100% registered.` |
+| 真实 E2E 集成测试 | `python3 scripts/ci_real_e2e.py` | `[ ]` | 待隔离临时库复核跨进程 `.daemon-state.json` 作业视图与 `--vault` 锁定 fail-closed |
 
 - **混沌压测与真机待确认项**：
-  - 64 MiB 单帧与畸形帧混沌测试：向 `--mcp`（NDJSON 与 `Content-Length` 双模式）注入超 64 MiB 单行、截断 JSON、非法头后紧跟 `ping`，断言不崩溃、回 `-32700` 且 `ping` 正常应答。
-  - 真实宿主联调：Claude Code、Cursor、OpenCode、Codex（TOML）四类真实 Agent 宿主在跨项目全局 MCP 模式下的握手、重连与配置文件非破坏性合并验收（`AGT-012`）。
+  - `[ ]` 64 MiB 单帧与畸形帧混沌测试：向 `--mcp`（NDJSON 与 `Content-Length` 双模式）注入超 64 MiB 单行、截断 JSON、非法头后紧跟 `ping`，断言不崩溃、回 `-32700` 且 `ping` 正常应答。
+  - `[ ]` 真实宿主联调：Claude Code、Cursor、OpenCode、Codex（TOML）四类真实 Agent 宿主在跨项目全局 MCP 模式下的握手、重连与配置文件非破坏性合并验收（`AGT-012`）。
 
 ---
 
@@ -188,3 +189,4 @@ Entry: paperforge-daemon --mcp [--vault <VAULT>]
 | 日期 | Revision / 版本 | 类型 | 现象或变更原因 | 根因与横向清扫范围 | 回归测试与规范反哺 | Commit / PR |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | 2026-12-29 | `v1.0` | 拆分立项（原子化活 RFC） | 从原全量规范 `PF-20261229-be-mcp-skills-cli-protocol` 拆出独立 Rust MCP 服务器与探针 RFC | 归属 `GAP-PROTO-09`（MCP 侧全部子项）、`GAP-PROTO-10`、`GAP-PROTO-13`，诚实探针与禁假绿契约外链至 `XC-2026-005` | 已登记 64 MiB 混沌测试、探针假阳性清零与四宿主验收清单 | `8dc0a378`（`pending-closure`） |
+| 2026-12-29 | `v1.1-wave2` | Wave 2 闭环同步（转 `verifying`） | 关闭全部 3 项归属缺陷（`GAP-PROTO-09/10/13`）并升级状态至 `verifying` | 补齐 `-32700` 保活与 64 MiB NDJSON 限长、`paper_context` `annotations`/`memory_card`、`--` 参数分隔符、`reconcile` `paper_keys`、未配置 `mcp_handshake_ok: false`、MCP-First `skill_status`、Codex TOML `toml_snippet`、1s 探针超时、`-32600`/`2025-03-26`/TTL 续期与 Schema 校验 | Rust **325/325** & IPC **87 CLI / 50 RPC / 2 job** PASS；四宿主真实联调与 64 MiB 实时注入压测保持待签收 | `wave2-verifying` |

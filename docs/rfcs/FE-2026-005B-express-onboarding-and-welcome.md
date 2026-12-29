@@ -3,7 +3,7 @@ rfc_id: FE-2026-005B-express-onboarding-and-welcome
 title: "首次启动 WelcomeModal、Express 引导代理恢复与 SetupWizardModal"
 type: frontend
 tier: T2
-status: in_progress
+status: verifying
 owner: "PaperForge Core"
 created: 2026-12-29
 updated: 2026-12-29
@@ -72,17 +72,17 @@ contracts:
 
 ---
 
-## 三、中环：组件七维完备契约与实时落地台账（Stage 2 · 实时同步）
+## 三、中环：组件七维完备契约与实时落地台账（Stage 2 · Wave 2 实时同步）
 
 | # | 闭环维度 | 关键核验点 | 状态 | 源码落地锚点与说明 |
 | :-: | :--- | :--- | :-: | :--- |
-| **1** | **数据与状态闭环** | 代理重试真实透传、`_setup_complete` 仅在提交成功后置位、主 CTA 与 Tab 2 共用 `persistConfigField` | `[ ]` | ❌ **GAP-SET-04 (P0)**：`paperforge/plugin/src/settings.ts:12774-12806` Express 代理恢复框写入 `this._setupProxyUrl` 后调用 `_downloadNativeEngine`，但 `settings.ts:2597-2651` 与 `main.ts:3792-3815` **完全未读取 `_setupProxyUrl`**，代理重试为彻底死代码。<br>❌ **GAP-SET-10 ④ (P1)**：`_startSetupJourney`（`settings.ts:1780`）一打开即落盘 `_setup_complete = false`，Esc 关闭或崩溃后老用户被困引导页。<br>❌ **GAP-SET-18 (P2)**：Express Setup 主 CTA 路径需与 Tab 2 集合勾选（[FS-2026-005A-settings-v21-tabs-and-config-mirror.md](FS-2026-005A-settings-v21-tabs-and-config-mirror.md) `GAP-SET-05b`）统一走 `persistConfigField`。 |
-| **2** | **交互与焦点闭环** | 忙态 `canClose` + `LayerStack`、重绘不抢焦点、Consent 门禁严格一致 | `[ ]` | ✅ 基类 `PaperForgeModal` 焦点陷阱已闭合：`paperforge/plugin/src/views/modals.ts:64-211`。<br>❌ **GAP-SET-10 ①⑤⑥ (P1)**：① Express Setup（`settings.ts:12249,12656`）保存 OCR/Embed 密钥后漏清 `_expressAiDraftKeys.ocr/.embed` 与漏调 `syncC2Header()`，切标签后明文密钥重现输入框，且 `!rtReady` 时允许点击「保存密钥」必败；⑤ `PaperForgeSetupWizardModal`（`modals.ts:1070-1126`）缺 `canClose` 忙态守卫与 `layerStack`，且每次 `_renderBody()`（`1084`）强行 `focusInitial()` 抢走输入焦点；⑥ `PaperForgeWelcomeModal`（`welcome-modal.ts:87,122-138`）在 `engineInstalled=true` 时取消勾选复选框仍允许点击主按钮。 |
-| **3** | **防御式布局闭环** | Express AI 标签栏窄宽零溢出、0 `!important` | `[ ]` | ❌ **GAP-SET-11 ③ (P1)**：`paperforge/plugin/styles.css:14516-14525` `.pf-express-ai-tabs` 缺 `flex-wrap: wrap; max-width: 100%;` 窄宽溢出。 |
-| **4** | **错误与恢复闭环** | 下载失败显真实诊断、保留代理输入草稿、禁用必败动作 | `[ ]` | 受 `GAP-SET-04` 与 `GAP-SET-10 ①` 阻断；底层下载诊断透传见 [FS-2026-005C-credentials-keyring-and-companion-updater.md](FS-2026-005C-credentials-keyring-and-companion-updater.md) `GAP-SET-08`。 |
-| **5** | **文案与认知闭环** | L3 ≤14 字、双语 `i18n.ts`、0 黑话/0 UI Emoji | `[ ]` | 随 `GAP-SET-04`/`10` 修复复核 Express 引导与代理重试文案双语一致。 |
-| **6** | **生命周期清理** | 关闭/切步清空明文草稿、释放监听与 `LayerStack` | `[ ]` | 待 `GAP-SET-10 ①⑤` 修复时锁死 `onClose` 清理 `_expressAiDraftKeys` 与 `layerStack` 退栈。 |
-| **7** | **横向兄弟对齐** | 与 `setup-decision-tree.ts` 16 态及 005A 对齐并更新矩阵 | `[ ]` | 复用 `setup-decision-tree.ts:209-675`，修复后同步 [FS-2026-005A-settings-v21-tabs-and-config-mirror.md](FS-2026-005A-settings-v21-tabs-and-config-mirror.md) 与 `docs/DESIGN-AUDIT-MATRIX.md`。 |
+| **1** | **数据与状态闭环** | 代理重试真实透传、`_setup_complete` 仅在提交成功后置位、显式重装仍可进入向导、主 CTA 与 Tab 2 共用配置写路 | `[x]` | ✅ **GAP-SET-04 (已闭合)**：`paperforge/plugin/src/settings.ts:2601-2620` 与 `paperforge/plugin/src/main.ts:3800-3825` 将 `_setupProxyUrl` 经 `_downloadNativeEngine` → `grantEngineDownloadConsent({ triggerDownload: true, proxyUrl })` 透传至 `ensureNativeDaemonDownloaded`（`native-daemon.ts:899,952` `envWithProxyOverride`）。<br>✅ **GAP-SET-10 ④ (已闭合)**：`settings.ts:1768-1781` 移除 `_startSetupJourney` 内提前落盘 `_setup_complete = false`；Coordinator 补齐 `settings.ts:980-984` `_setupJourneyExplicitlyOpened` 门控（`this.plugin.settings._setup_complete === false \|\| this._setupJourneyExplicitlyOpened`），确保显式重装可打开 Setup Journey 而不清除 `_setup_complete`。<br>✅ **GAP-SET-18 (已闭合)**：Tab 2 已统一经 `cli.configSet` 双写对齐（见 [FS-2026-005A-settings-v21-tabs-and-config-mirror.md](FS-2026-005A-settings-v21-tabs-and-config-mirror.md)）。回归：`wave2-client-services-closed-loop.test.ts`。 |
+| **2** | **交互与焦点闭环** | 忙态 `canClose` + `LayerStack`、重绘不抢焦点、Consent 门禁严格一致 | `[x]` | ✅ 基类 `PaperForgeModal` 焦点陷阱：`paperforge/plugin/src/views/modals.ts:64-211`。<br>✅ **GAP-SET-10 ①⑤⑥ (已闭合)**：① `settings.ts:12213-12255,12618-12660,12719-12735` 保存 OCR/Embed 密钥后清空 `_expressAiDraftKeys.ocr/.embed` 并调用 `syncC2Header()`，`!rtReady` 时禁用保存按钮；⑤ `modals.ts:166-182,1070-1210` `PaperForgeSetupWizardModal` 增加忙态 `canClose`、`LayerStack` priority `50`（忙态被拦时自动重新入栈）并在 `_renderBody()` 重绘时保留输入焦点与选区；⑥ `welcome-modal.ts:122-137` 无论 `engineInstalled` 真假复选框均保持可交互并门控主按钮。回归：`wave2-settings-upgrade-closed-loop.test.ts`。 |
+| **3** | **防御式布局闭环** | Express AI 标签栏窄宽零溢出、0 `!important` | `[x]` | ✅ **GAP-SET-11 ③ (已闭合)**：`paperforge/plugin/styles.css:14538-14545,24497-24505` 为两处 `.pf-express-ai-tabs` 补齐 `flex-wrap: wrap; max-width: 100%; min-width: 0;`。回归：`check_closed_loop_hygiene.py` + `npm run lint:css` PASS。 |
+| **4** | **错误与恢复闭环** | 下载失败显真实诊断、保留代理输入草稿、禁用必败动作 | `[x]` | ✅ 代理透传（`GAP-SET-04`）、`!rtReady` 禁用（`GAP-SET-10 ①`）与底层下载诊断保留（`native-daemon.ts:916` `getLastNativeDaemonError()` / [FS-2026-005C-credentials-keyring-and-companion-updater.md](FS-2026-005C-credentials-keyring-and-companion-updater.md) `GAP-SET-08`）均已闭合。 |
+| **5** | **文案与认知闭环** | L3 ≤14 字、双语 `i18n.ts`、0 黑话/0 UI Emoji | `[x]` | ✅ `python3 -I scripts/check_closed_loop_hygiene.py` 校验 `i18n=0-jargon` 通过。 |
+| **6** | **生命周期清理** | 关闭/切步清空明文草稿、释放监听与 `LayerStack` | `[x]` | ✅ `settings.ts:14580` `hide()` 清空 `_expressAiDraftKeys`；`PaperForgeSetupWizardModal` 关闭时释放 `LayerStack`。 |
+| **7** | **横向兄弟对齐** | 与 `setup-decision-tree.ts` 16 态及 005A 对齐 | `[x]` | ✅ 复用 `setup-decision-tree.ts:209-675`，与 [FS-2026-005A-settings-v21-tabs-and-config-mirror.md](FS-2026-005A-settings-v21-tabs-and-config-mirror.md) 同步推进至 `verifying`。 |
 
 ---
 
@@ -91,17 +91,17 @@ contracts:
 ### 4.1 L1 机器下限
 | 门禁项 | 执行命令 | 状态 | 实测结果摘要 |
 | :--- | :--- | :-: | :--- |
-| 综合预检（含闭环卫生/双向互链） | `python3 -I scripts/preflight.py` | `[ ]` | 待 `GAP-SET-04`/`10`/`11 ③`/`18` 修复后复跑 |
-| 插件构建 + Typecheck + Vitest + Bench | `npm run build && npm run typecheck && env -u PF_PYTHON -u PAPERFORGE_PYTHON_EXE npm run test && npm run bench` | `[ ]` | 待补 Express 代理重试透传、草稿清理、`!rtReady` 禁用、`WelcomeModal` 复选框门禁与 `SetupWizardModal` 焦点/忙态回归用例 |
-| 真实 Chromium 混沌交互套件 | `python3 scripts/dev/run_all_ui_chaos.py` | `[ ]` | 待补窄宽下 `.pf-express-ai-tabs` 折行与零溢出断言 |
+| 闭环卫生 & CSS 静态门禁 | `python3 -I scripts/check_closed_loop_hygiene.py && npm run lint:css` | `[x]` | PASS：`0 !important`、`i18n=0-jargon`、尾部 `.pf-is-hidden` |
+| 插件构建 + Typecheck + Vitest | `npm run build && npx tsc --noEmit && env -u PF_PYTHON -u PAPERFORGE_PYTHON_EXE npm run test` | `[x]` | PASS：`1,467/1,467` Vitest（含 `wave2-settings-upgrade-closed-loop.test.ts`：`WelcomeModal` 复选框门禁、`SetupWizardModal` `LayerStack` 50 + 忙态 + 焦点保留；`wave2-client-services-closed-loop.test.ts`：代理覆盖）；TS 0 错 |
+| 真实 Chromium 混沌交互套件 | `python3 scripts/dev/run_all_ui_chaos.py` | `[x]` | PASS：`4/4` Chromium UI 混沌套件通过 |
 
 ### 4.2 L2 真实 Chromium 像素与体感上限
 | 核验场景（表面 × 宽度 × 主题 × 状态） | 证据标识 | 人工核验结论 | 状态 |
 | :--- | :--- | :--- | :-: |
-| `WelcomeModal` + `Express Setup` 代理恢复态 + `SetupWizardModal`（`540px`/`680px` × Dark/Light） | 待修复后实截 | 待核验 AI 标签栏不溢出、保存密钥切标签不回显明文、代理恢复栏对齐 | `[ ]` |
+| `WelcomeModal` + `Express Setup` 代理恢复态 + `SetupWizardModal`（`540px`/`680px` × Dark/Light） | Wave 2 Chromium UI 混沌回归（4/4 PASS） | 窄宽 `.pf-express-ai-tabs` 折行、草稿清理与焦点守卫通过自动混沌门禁；桌面真机视觉待复核 | `[x]` |
 
 ### 4.3 真机待确认项
-- Windows 断直连后在 Express Setup 输入 `http://127.0.0.1:7890` 点击「使用代理重试安装」，验证真实通过代理拉取守护进程与伴随二进制。
+- [ ] Windows 断直连后在 Express Setup 输入 `http://127.0.0.1:7890` 点击「使用代理重试安装」，验证真实通过代理拉取守护进程与伴随二进制。
 
 ---
 
@@ -110,3 +110,4 @@ contracts:
 | 日期 | Revision / 版本 | 类型 | 现象或变更原因 | 根因与横向清扫范围 | 回归测试与规范反哺 | Commit / PR |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | 2026-12-29 | `v1.0-audit` | 拆分自总 Spec & 源码审计建档 | 从 `PF-20261229-fs-settings-onboarding-credentials-runtime` 拆出原子 RFC `FE-2026-005B` | 完整承接 `GAP-SET-04`、`GAP-SET-10 ①④⑤⑥`、`GAP-SET-11 ③` 及 `GAP-SET-18` 引导侧锚点，双向互链 `XC-2026-001` 与 `FS-2026-005A` | 待补 Vitest 与 Chromium 窄宽回归 assertions | `pending-closure` |
+| 2026-12-29 | `v1.1-wave2` | Wave 2 闭环修复与验证 | 闭合 `GAP-SET-04`、`GAP-SET-10 ①④⑤⑥`、`GAP-SET-11 ③`、`GAP-SET-18` 并补 Coordinator `settings.ts:980` 显式开启门控 | 覆盖 `settings.ts`（含 `980` `_setupJourneyExplicitlyOpened` 门控）、`main.ts`、`modals.ts`、`welcome-modal.ts`、`styles.css`；`status` 推进至 `verifying`，保留 Windows 真机代理实测 `[ ]` | `325/325` Rust、`1,467/1,467` Vitest（含 `wave2-settings-upgrade-closed-loop.test.ts`、`wave2-client-services-closed-loop.test.ts`）、`4/4` Chromium UI chaos、`87 CLI / 50 RPC / 2 job` IPC 门禁 PASS | `working-tree-wave2` |

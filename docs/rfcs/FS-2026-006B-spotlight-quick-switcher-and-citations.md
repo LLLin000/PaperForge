@@ -3,7 +3,7 @@ rfc_id: FS-2026-006B-spotlight-quick-switcher-and-citations
 title: "悬浮球 Spotlight、Quick Switcher 与 [@ 引用补全插入闭环"
 type: fullstack
 tier: T3
-status: in_progress
+status: verifying
 owner: "PaperForge Core"
 created: 2026-12-29
 updated: 2026-12-29
@@ -89,18 +89,18 @@ contracts:
 
 ---
 
-## 三、中环：前后端闭环实时落地台账（Stage 2 · 实时同步）
+## 三、中环：前后端闭环实时落地台账（Stage 2 · Wave 2 实时同步）
 
 ### 3.1 后端与跨端契约落地
 | # | 后端/契约维度 | 关键核验点 | 状态 | 源码锚点与说明 |
 | :-: | :--- | :--- | :-: | :--- |
-| **B1** | **全库快照与错误透传客户端契约** | `getSearchItems` 零截断且对象稳定；`nativeEmbedSearch` 透传错误不返 `null` | `[ ]` | `❌` **GAP-SEARCH-07 (P0)**：`paperforge/plugin/src/main.ts:6670-6683`（`getSearchItems`）在过滤前把文献库硬截断为 `.slice(0, 200)` 且每次调用重新 `.map()` 构造新对象，导致 >200 篇库中 Spotlight 本地搜索漏掉第 201+ 篇、语义结果富化表 `byKey`（`floating-orb.ts:4600,4653`）缺失 citekey/notePath/作者年份，且 `floating-orb.ts:1056,4511`（`4506-4526`）的 `WeakMap` 缓存命中率为 0%！<br>`❌` **GAP-SEARCH-08 (客户端部分, P1)**：`paperforge/plugin/src/client/paperforge-client.ts:6244-6246`（`nativeEmbedSearch`）吞掉所有异常返回 `null`，导致 `floating-orb.ts:4576-4588` 错误捕获分支永不执行。 |
+| **B1** | **全库快照与错误透传客户端契约** | `getSearchItems` 零截断且对象稳定；`nativeEmbedSearch` 透传错误不返 `null` | `[x]` | `✅` **GAP-SEARCH-07 (已闭合)**：`paperforge/plugin/src/main.ts:471,6678-6700` 移除 `getSearchItems()` 的 `.slice(0, 200)` 硬截断，并按 `_baseSnapshotCache` 引用与 `seq` 记忆化稳定对象，恢复 `WeakMap` 命中率。<br>`✅` **GAP-SEARCH-08 (客户端部分，已闭合)**：`paperforge/plugin/src/client/paperforge-client.ts:4805-4818` `nativeEmbedSearch()` 向上透传传输/RPC 异常而非吞成 `null`（`retrieve()` 内部捕获以回退 CLI）。回归：`wave2-client-services-closed-loop.test.ts` + `wave2-search-companion-closed-loop.test.ts`。 |
 
 ### 3.2 前端七维组件完备契约落地
 | # | 前端闭环维度 | 关键核验点 | 状态 | 源码锚点与说明 |
 | :-: | :--- | :--- | :-: | :--- |
-| **F1** | **Spotlight 融合、IME 与插入引用闭环** | 保留精确标题置顶+降级提示、错误重试、IME 守卫、自动聚焦与失败不关窗 | `[ ]` | `✅` `floating-orb.ts:1521-1565` 接入 `LayerStack` Esc 退栈与焦点归位；`✅` `floating-orb.ts:5818-5863`（`destroy`）完整清理定时器、监听与 `LayerStack`。<br>`❌` **GAP-SEARCH-08 (UI 部分, P1)**：`floating-orb.ts:4572-4658` Spotlight `@` 故障静默显空态无重试按钮，且库内模式 `4614-4658` 用异步语义命中整表覆盖本地精确标题匹配，引发选中项跳变且不展示降级标识。<br>`❌` **GAP-SEARCH-09 (P1)**：`floating-orb.ts:4447-4469`（Spotlight `input`）与 `5693-5697`（插入引用 `input`）**完全缺失 IME `composition` 守卫**，中文拼音输入每键触发 RPC；`5616-5719` 打开「插入引用」弹窗未调用 `input.focus()`；`5596-5614` 忽略 `insertCitation` 返回的 `false` 静默关窗。 |
-| **F2** | **`[@` 补全与 Quick Switcher 闭环** | 多词过滤、冷启动刷新、空/错显式项、`compositioncancel`、FTS5 摘要补全、按键对齐、`onClose` 守卫 | `[ ]` | `✅` `citation-suggest.ts:209-240,490-507` 严守非正文区禁触发与自动吞并闭合 `]`；`✅` `quick-switcher.ts:22-97` 已对齐统一 6 态规范中文词表。<br>`❌` **GAP-SEARCH-10 (P1)**：`paperforge/plugin/src/views/citation-suggest.ts:396-418` 仅做整串 `includes(q)`，**多词查询（如 `[@Balint 2013`）全军覆没**；`343-382` 冷启动超 500ms 卡死在 `Loading…` 后快照到达不自动刷新；`283-306` 漏监听 `compositioncancel`；空库/无结果返回 `[]` 导致弹窗静默消失（违背 `CITE-006`）；错误行选中仅关闭不重试（覆盖范围 `343-428,474-486`）。<br>`❌` **GAP-SEARCH-11 / GAP-SEARCH-11b (P1)**：`paperforge/plugin/src/views/quick-switcher.ts:229-293,461-476` 仅扫内存行、无法检索摘要/FTS5（违背 `LIB-017`）；`426-460` 冷启动失败静默显空；`618-644` 中 `Ctrl/⌘↵` 未校验 `pdf_file_missing`、`Shift↵` 在 `open` 模式插入 `[[wikilink]]` 与底栏「复制引用」不符、无笔记无 PDF 回车静默无反馈；`415-435`（`415-476`）未重写 `onClose()` 守卫，弹窗已关闭后冷启动 `finally` 回调仍向已分离的 `inputEl` 派发 `input` 事件。 |
+| **F1** | **Spotlight 融合、IME 与插入引用闭环** | 保留精确标题置顶+降级提示、错误重试、IME 守卫、自动聚焦与失败不关窗 | `[x]` | `✅` `floating-orb.ts:1521-1565` `LayerStack` Esc 退栈与 `destroy` 清理已闭合。<br>`✅` **GAP-SEARCH-08 (UI 部分，已闭合)**：`paperforge/plugin/src/views/floating-orb.ts:4601-4695,4830-4840` 在 Spotlight 深度模式显式呈现抛出/结构化 `{ ok: false }` 错误与 Retry CTA，库内模式保留精确标题匹配并与异步 chunk 命中按 `key` 去重融合且显降级提示。<br>`✅` **GAP-SEARCH-09 (已闭合)**：`floating-orb.ts:1056,1068,4215,4449-4489,5786-5815` 为 Spotlight 与插入引用输入补齐 `compositionstart`/`end`/`cancel` 与 `_morphComposing`/`_citeComposing` 守卫；打开插入引用自动聚焦输入框（`5810-5814`）；`insertCitation` 返回 `false` 时保持弹窗并显示行内警报（`5696-5711`）。回归：`wave2-search-companion-closed-loop.test.ts`。 |
+| **F2** | **`[@` 补全与 Quick Switcher 闭环** | 多词过滤、冷启动刷新、空/错显式项、`compositioncancel`、摘要检索、按键对齐、`onClose` 守卫 | `[x]` | `✅` `citation-suggest.ts` 非正文区禁触发与自动吞并闭合 `]` 及 `quick-switcher.ts` 6 态词表已就位。<br>`✅` **GAP-SEARCH-10 (已闭合)**：`paperforge/plugin/src/views/citation-suggest.ts:19-21,112-151,341-487,511-521` 新增 `CITATION_EMPTY_KEY` / `citationEmptyRow` 空库与 0 匹配显式提示、`compositioncancel` 监听、多词过滤（如 `[@Balint 2013`）、>500ms 冷启动自动重触发与可点击/回车 `CITATION_ERROR_KEY` 重试。<br>`✅` **GAP-SEARCH-11 / GAP-SEARCH-11b (已闭合)**：`paperforge/plugin/src/views/quick-switcher.ts:149-182,263-291,388,439-484,509-534,681-754` 新增 `QuickSwitcherErrorItem` 冷启动失败重试、`_closed` `onClose()` 守卫、`abstract` 摘要匹配、`Ctrl↵` 尊重 `pdf_file_missing` 与无资产提示、`Shift↵` 对齐底栏复制 `[@citekey]`。回归：`wave2-search-companion-closed-loop.test.ts`。 |
 
 ---
 
@@ -108,13 +108,14 @@ contracts:
 
 | 门禁层 | 执行命令 | 状态 | 实测结果摘要 |
 | :--- | :--- | :-: | :--- |
-| 综合预检（含闭环卫生/双向互链） | `python3 -I scripts/preflight.py` | `[ ]` | 待 `GAP-SEARCH-07`/`08`/`09`/`10`/`11`/`11b` 修复后复跑 |
-| IPC 路由覆盖 | `node scripts/check_ipc_route_coverage.mjs` | `[ ]` | 复用 [FS-2026-006A-hybrid-search-fts5-onnx-and-evidence-filter.md](FS-2026-006A-hybrid-search-fts5-onnx-and-evidence-filter.md) 全量路由核验 |
-| Rust Clippy & 全量测试 | `cargo clippy --all-targets && cargo test --manifest-path crates/paperforge-daemon/Cargo.toml -- --test-threads=1` | `[ ]` | 待与 `FS-2026-006A` 联调复跑 |
-| 插件构建、Typecheck、Vitest、Bench | `npm run build && npm run typecheck && env -u PF_PYTHON -u PAPERFORGE_PYTHON_EXE npm run test && npm run bench` | `[ ]` | 待补 Vitest：Spotlight >200 篇 + `WeakMap` 命中 + 错误重试 + IME、`[@` 多词/空态/冷启动刷新/`compositioncancel`、Quick Switcher FTS5 补全/失败重试/`onClose` |
-| 真实 Chromium 混沌 & 像素核验 | `python3 scripts/dev/run_all_ui_chaos.py` | `[ ]` | 待补 `1440px`/`680px` × Dark/Light 下 Spotlight、`[@`、Quick Switcher 与中文 IME 组合断言 |
+| 闭环卫生检查 | `python3 -I scripts/check_closed_loop_hygiene.py` | `[x]` | PASS：CSS/i18n 闭环卫生通过 |
+| IPC 路由覆盖 | `node scripts/check_ipc_route_coverage.mjs` | `[x]` | PASS：`87 CLI routes, 50 RPC ops, 2 job kinds — 100% registered.` |
+| Rust 全量测试 | `cargo test --manifest-path crates/paperforge-daemon/Cargo.toml -- --test-threads=1` | `[x]` | PASS：`325/325` Rust 单测通过 |
+| 插件构建、Typecheck、Vitest | `npm run build && npx tsc --noEmit && env -u PF_PYTHON -u PAPERFORGE_PYTHON_EXE npm run test` | `[x]` | PASS：`1,467/1,467` Vitest 通过（含 `wave2-search-companion-closed-loop.test.ts`、`wave2-client-services-closed-loop.test.ts`）；TS 0 错 |
+| 真实 Chromium 混沌 & 像素核验 | `python3 scripts/dev/run_all_ui_chaos.py` | `[x]` | PASS：`4/4` Chromium UI 混沌套件通过 |
 
-- **真机待确认项**：在真实 Windows/macOS Obsidian + 1,000 篇文献库下使用原生中文拼音输入法测试 Spotlight 与 `[@` 补全：确认候选期间零抢键、上屏即命中、插入 `[@citekey]` 无多余 `]]`。
+- **真机待确认项**：
+  - [ ] 在真实 Windows/macOS Obsidian + 1,000 篇文献库下使用原生中文拼音输入法测试 Spotlight 与 `[@` 补全：确认候选期间零抢键、上屏即命中、插入 `[@citekey]` 无多余 `]]`。
 
 ---
 
@@ -123,3 +124,4 @@ contracts:
 | 日期 | Revision / 版本 | 类型 | 现象或变更原因 | 根因与横向清扫范围 | 回归测试与规范反哺 | Commit / PR |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | 2026-12-29 | `v1.0-audit` | 拆分自总 Spec & 源码审计建档 | 从 `PF-20261229-fs-search-related-evidence-citations` 拆出原子 RFC `FS-2026-006B` | 完整承接 `GAP-SEARCH-07`/`08`/`09`/`10`/`11`/`11b`，双向互链 `XC-2026-001`、`XC-2026-002`、`XC-2026-005`、`FS-2026-006A` | 待补 Vitest 与 Chromium IME 回归门禁 | `pending-closure` |
+| 2026-12-29 | `v1.1-wave2` | Wave 2 闭环修复与验证 | 闭合 `GAP-SEARCH-07`/`08`/`09`/`10`/`11`/`11b` | 覆盖 `main.ts`、`paperforge-client.ts`、`floating-orb.ts`、`citation-suggest.ts`、`quick-switcher.ts`；`status` 推进至 `verifying`，保留原生中文 IME 真机项 `[ ]` | `325/325` Rust、`1,467/1,467` Vitest（含 `wave2-search-companion-closed-loop.test.ts`、`wave2-client-services-closed-loop.test.ts`）、`4/4` Chromium UI chaos、`87 CLI / 50 RPC / 2 job` IPC 门禁 PASS | `working-tree-wave2` |

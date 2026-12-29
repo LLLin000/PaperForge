@@ -3,7 +3,7 @@ rfc_id: XC-2026-003-storage-locks-atomic-io-recovery
 title: "SQLite / Sidecar 并发写锁、原子 IO、坏文件保护与 exclusive_barrier 契约"
 type: xc
 tier: T3
-status: in_progress
+status: verifying
 owner: "PaperForge Architecture"
 created: 2026-12-29
 updated: 2026-12-29
@@ -107,11 +107,11 @@ contracts:
 | :-: | :--- | :--- | :-: | :--- |
 | **X1** | **基础原子写盘与配置锁** | `paperforge.json.lock` + `.bak` + `atomic_write_bytes` + `org.tree` 只读开库不抢写锁 | `✅` | `crates/paperforge-daemon/src/config_ops.rs:1369-1457, 1668-1748`、`org_ops.rs:570-615, 755-775`、`mcp.rs:107-146`、`platform.rs` |
 | **X2** | **MCP 写工具屏障检查** | 写类 MCP 工具读取内存与 `.daemon-state.json` `exclusive_barrier` | `✅` | `crates/paperforge-daemon/src/mcp.rs:2822, 2897-2910, 3819, 3935, 4058, 4098, 4296, 4544` |
-| **X3** | **Sidecar 损毁容错、单篇锁与压缩收口** | 清除 `unwrap_or_default()` 覆写清空风险；`memory-card.json` 加锁；`agent-apply` 锁内去重；`add` 触发压缩；`append_jsonl_atomic` 检查尾换行 | `[ ]` | **待收口**：`GAP-ANNO-01`（`annotations_ops.rs:490, 601`、`annotations_batch_ops.rs:381, 489`、`query_ops.rs:3934`、`memory_log_ops.rs:189-199, 615-649, 809-887`）、`GAP-ANNO-02`（`memory_log_ops.rs:809-961`、`annotations_batch_ops.rs:625, 1139`、`annotations_ops.rs:1255`） |
-| **X4** | **Sidecar → SQLite 同步与 DB 重建回灌** | 批注 DB 同步不再吞错；原生日志写入 SQLite 并去重；`build_memory_db` 回灌全部 Sidecar | `[ ]` | **待收口**：`GAP-ANNO-04`（`annotations_ops.rs:636-715`、`annotations_batch_ops.rs:502-582`、`memory_log_ops.rs:1407-1679`、`board_ops.rs:2768-2785`、`index_ops.rs:1974-2200`） |
-| **X5** | **版本锁与 `note set-flag` 写锁/边界安全** | `versions_ops.rs` 加版本锁；`ops_misc.rs` 写 DB 加 `.write.lock` + `busy_timeout` + symlink/边界校验 | `[ ]` | **待收口**：`GAP-ANNO-06`（`versions_ops.rs:615-688`）、`GAP-ANNO-07`（`ops_misc.rs:2238-2258, 2313`） |
-| **X6** | **全链路 `exclusive_barrier` 与损坏配置 Fail-Closed** | `upgrade --apply`/`--rollback`/`finalize_on_parent_exit` 全接 RAII Drop Guard 屏障并取消 StorageOp；损坏 `paperforge.json` 阻断升级；前端自动建向量守卫升级屏障 | `[ ]` | **待收口**：`GAP-UPG-01`（`query_ops.rs:2514, 2682-2698, 3419-3539`）、`GAP-UPG-03`（`main.rs:632-644`、`supervisor.rs:1089-1110`、`main.ts:1180-1182, 3598-3608`） |
-| **X7** | **`db_compact_native`、`TrashBatch` 统一与保护白名单** | `vault_world` 调用 `db_compact_native`；CLI `read_trash_records` 支持 `TrashBatch`；补全 `trash_move` 白名单与 `restore_entries` 防越界；取消误 `take(mv)` 与线程 panic 释放 `finish_activity` | `[ ]` | **待收口**：`GAP-UPG-05`（`storage_ops.rs:562-590`、`vault_world.rs:245-311`）、`GAP-UPG-06`（`vault_world.rs:1521-1566`）、`GAP-UPG-07`（`vault_world.rs:281, 1258-1345`、`trash_engine.rs:927-931`）、`GAP-UPG-09`（`vault_world.rs:941, 1158-1590`、`trash_engine.rs:116-137, 563`） |
+| **X3** | **Sidecar 损毁容错、单篇锁与压缩收口** | 清除 `unwrap_or_default()` 覆写清空风险；`memory-card.json` 加锁；`agent-apply` 锁内去重；`add` 触发压缩；`append_jsonl_atomic` 检查尾换行 | `✅` | **GAP-ANNO-01/02 已清零**：`annotations_ops.rs` & `annotations_batch_ops.rs`（字节流 `from_utf8_lossy`、`has_corrupt = true`、非 `NotFound` I/O fail-closed；`handle_add` 触发压缩；批处理先取 `annotations.jsonl.lock` 再去重消 TOCTOU）、`query_ops.rs`（`replay_active_annotations` 字节容错）、`memory_log_ops.rs`（`append_jsonl_atomic` 尾换行守卫、`read_card_*_checked` fail-closed、`memory-card.json.lock` RMW）；测：Rust 325/325 |
+| **X4** | **Sidecar → SQLite 同步与 DB 重建回灌** | 批注 DB 同步不再吞错；原生日志写入 SQLite 并去重；`build_memory_db` 回灌全部 Sidecar | `✅` | **GAP-ANNO-04 已清零**：`annotations_ops.rs` & `annotations_batch_ops.rs`（`sync_sqlite_annotation` 返回 `Result` 带重试并透出 `sqlite_sync_warning`）、`memory_log_ops.rs`（`READ-005` 去重 + SQLite `reading_log`/`project_log` 镜像）、`index_ops.rs`（`reingest_sidecars_into_db` 在 `build_memory_db` 回灌 4 类 Sidecar）；测：Rust 325/325 |
+| **X5** | **版本锁与 `note set-flag` 写锁/边界安全** | `versions_ops.rs` 加版本锁；`ops_misc.rs` 写 DB 加 `.write.lock` + `busy_timeout` + symlink/边界校验 | `✅` | **GAP-ANNO-06/07 已清零**：`versions_ops.rs`（per-paper `versions.lock` + `bump_vault_state_seq`）、`ops_misc.rs`（`note set-flag` 加 `paperforge.db.write.lock` + `busy_timeout` + symlink/Vault 边界校验）；测：Rust 325/325 |
+| **X6** | **全链路 `exclusive_barrier` 与损坏配置 Fail-Closed** | `upgrade --apply`/`--rollback`/`finalize_on_parent_exit` 全接 RAII Drop Guard 屏障并取消 StorageOp；损坏 `paperforge.json` 阻断升级；前端自动建向量守卫升级屏障 | `✅` | **GAP-UPG-01/03 已清零**：`query_ops.rs`（`config.corrupt_json` fail-closed、备份写错阻断、自定义 `system_dir` 防穿越）、`supervisor.rs:637-646, 1107-1152`（RAII `ExclusiveBarrierGuard` 取消活跃 `vault_world` storage op + 并行 job cancel）、`main.rs:761-773` 与 `kernel_router.rs:1024-1039`（`finalize_heavy_cutover` / `upgrade --apply` / `--rollback` 持屏障）、`main.ts:3758-3775`（`_startConvergenceTimer` 跳过自动建向量）；注：`upgrade.finalize_on_parent_exit`（`main.rs:1746-1796`）运行于父进程退出后且未挂 `ExclusiveBarrierGuard`，留待实机升级验证跟进；测：`exclusive_barrier_guard_releases_on_drop_and_panic` + `wave2-settings-upgrade-closed-loop.test.ts` |
+| **X7** | **`db_compact_native`、`TrashBatch` 统一与保护白名单** | `vault_world` 调用 `db_compact_native`；CLI `read_trash_records` 支持 `TrashBatch`；补全 `trash_move` 白名单与 `restore_entries` 防越界；取消误 `take(mv)` 与线程 panic 释放 `finish_activity` | `✅` | **GAP-UPG-05/06/06b/07/09 已清零**：`vault_world.rs`（`engine: "rust_native"`、`db_compact` 走 `storage_ops::db_compact_native`、核心白名单保护、`!p.exists()` 替换 `take(mv)`）、`storage_ops.rs`（`read_trash_records` 兼容 `TrashBatch`）、`trash_engine.rs`（仅 `EXDEV` 允许 copy+remove 校验尺寸、`load_checkpoint` 还原 `batch_dir`、`restore_entries` 边界与 `symlink_metadata` 校验）、`storage-explorer.ts:280, 327, 371, 594-691, 811, 1071-1145, 2191`（`opBusy` `finally` 重置、`db_compact` 隐藏取消按钮、`.pf-is-hidden`、阈值 `>= 8 MiB && >= 3%`）、`styles.css:16749-16755, 25922-25925`；测：Rust 325/325 + `wave2-settings-upgrade-closed-loop.test.ts` |
 
 ---
 
@@ -119,9 +119,9 @@ contracts:
 
 | 门禁 / 回归测试 | 执行命令 | 状态 | 实测结果摘要 |
 | :--- | :--- | :-: | :--- |
-| 闭环卫生与双向互链校验 | `python3 -I scripts/check_closed_loop_hygiene.py` | `[ ]` | 待全量 RFC 建齐后统一复跑校验双向互链对称性 |
-| Rust 并发锁、损毁容错、屏障与回收站回归 | `cargo test --manifest-path crates/paperforge-daemon/Cargo.toml -- --test-threads=1` | `[ ]` | 待补：`annotations.jsonl` 非 UTF-8 不清空、`memory-card.json` 并发锁、`build_memory_db` 回灌 Sidecar、损坏 `paperforge.json` Fail-Closed、`exclusive_barrier` RAII、`db_compact_native` 影子校验、`trash_move` 保护活库、`TrashBatch` CLI 互通 |
-| 真实前后端 E2E 与崩溃恢复演练 | `python3 scripts/ci_real_e2e.py` | `[ ]` | 待 `X3`～`X7` 收口后在临时合成库执行升级/回滚/孤儿回收/压缩全链路验证 |
+| 闭环卫生与双向互链校验 | `python3 -I scripts/check_closed_loop_hygiene.py` | `[ ]` | 待本批 31/31 RFC 状态同步后统一复跑校验双向互链对称性 |
+| Rust 并发锁、损毁容错、屏障与回收站回归 | `cargo test --manifest-path crates/paperforge-daemon/Cargo.toml -- --test-threads=1` | `✅` | Wave 2 已验证：`325/325` Rust 测试通过（含 `exclusive_barrier_guard_releases_on_drop_and_panic`、`supervisor::tests` 49/49）；插件侧 `1,467/1,467` Vitest PASS |
+| 真实前后端 E2E 与崩溃恢复演练 | `python3 scripts/ci_real_e2e.py` | `[ ]` | 待真机 Windows/Obsidian 实库环境完成升级/回滚/孤儿回收/断电恢复实测演练 |
 
 ---
 
@@ -130,3 +130,4 @@ contracts:
 | 日期 | Revision | 类型 | 变更或裁决原因 | 受影响 RFC 范围 | Commit / PR |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | 2026-12-29 | `v1.0` | 初建契约 | 从批注/记忆/版本/升级/存储审计报告抽离全仓 SQLite 与 Sidecar 并发锁、原子 IO、损毁保护及 `exclusive_barrier` 唯一权威契约 | `FS-2026-004B`, `BE-2026-004C`, `FS-2026-007A`, `FS-2026-007B`, `FS-2026-007C`, `FS-2026-008A`, `FS-2026-008B`, `XC-2026-007` | `pending-closure` |
+| 2026-12-29 | `v1.1-wave2` | Wave 2 收口转 `verifying` | 闭环 `X3`～`X7`（`GAP-ANNO-01/02/04/06/07`、`GAP-UPG-01/03/05/06/06b/07/09`），诚实标注 `finalize_on_parent_exit` 屏障与真机 E2E 待验；回填 `325/325` Rust、`1,467/1,467` Vitest、`4/4` Chromium UI chaos、`87 CLI / 50 RPC / 2 job` IPC 门禁 | `FS-2026-007A`, `FS-2026-007B`, `FS-2026-007C`, `FS-2026-008A`, `FS-2026-008B`, `XC-2026-007` | `pending-closure` |

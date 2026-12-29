@@ -3,7 +3,7 @@ rfc_id: FS-2026-005C-credentials-keyring-and-companion-updater
 title: "OS 密钥链凭据、非阻塞代理探针与守护进程/伴随二进制安全升级"
 type: fullstack
 tier: T3
-status: in_progress
+status: verifying
 owner: "PaperForge Core"
 created: 2026-12-29
 updated: 2026-12-29
@@ -95,20 +95,20 @@ contracts:
 
 ---
 
-## 三、中环：前后端闭环实时落地台账（Stage 2 · 实时同步）
+## 三、中环：前后端闭环实时落地台账（Stage 2 · Wave 2 实时同步）
 
 ### 3.1 后端与跨端契约落地
 | # | 后端/契约维度 | 关键核验点 | 状态 | 源码锚点与说明 |
 | :-: | :--- | :--- | :-: | :--- |
-| **B1** | **非阻塞并发调度、代理穿透与 `secret-tool` 超时** | 探针/拉模型走 `Deferred`、`ureq` 启用 `proxy-from-env`、Linux `secret-tool` ≤5s 超时 | `[ ]` | ❌ **GAP-SET-01 (P0)**：`crates/paperforge-daemon/src/main.rs:1126-1133`（`native.provider.models` / `native.provider.test`）与 `main.rs:1345-1356`（`ocr/embed test-connection`）均走 `DispatchOutcome::Immediate` 同步执行 8–15s 网络请求，卡死全 Daemon 并发；且 `crates/paperforge-daemon/Cargo.toml:28` 编译 `ureq` 未启用 `proxy-from-env`，`tool_bridges.rs:4369,4695,4826` 与 `probe_ops.rs:1050,1232,1670,1792,1875` 均未配置代理，导致所有后端连通性测试无视用户代理。<br>❌ **GAP-SET-07 (P1)**：`crates/paperforge-daemon/src/auth_ops.rs:643-728` Linux `secret-tool` 通过 `Command::output()` / `wait_with_output()` 同步运行于 `main.rs:1316` 主线程且**无超时**，D-Bus/钥匙环锁定时将永久卡死守护进程。 |
-| **B2** | **诚实状态探针（零假绿）** | `native_pdf` / `local_onnx` / MinerU / PaddleOCR / EasyScholar / `embed.status` / `probe_installation` 均实测真实依赖 | `[ ]` | ❌ **GAP-SET-02 (P0)**：① `tool_bridges.rs:4559-4571`（`embed` 本地模式）与 `4769-4778`（`ocr` `native_pdf`）及 `probe_ops.rs:977-988` 未检查 `paperforge-embed` / ONNX 模型 / `paperforge-ocr-rs` 文件存在性即返回 `reachable: true` / `passed: true`；② `tool_bridges.rs:4779-4856` 测试 MinerU 时误回退 `paddleocr_job_url` 并发送 PaddleOCR 载荷，对 HTTP 400 无条件放行且未解析 HTTP 200 响应体错误码；`probe_ops.rs:1110-1119,1290-1298` 同样把 HTTP 400/422 当通过且 PaddleOCR `1269-1279` 漏判 403；③ `tool_bridges.rs:4625-4662` 对 `trans`/`embed` 仅测 `GET /models`（免鉴权/欠费中转站假绿），EasyScholar `4716` 把 `api_code.is_none()` 判绿；④ `embed_bridge.rs:1217-1252` 仅查二进制存在即报 `available: true`（不查 `~/.paperforge/models/` 权重）；⑤ `probe_ops.rs:1947-1976` `probe_installation_native` 无条件报 `ready`。 |
-| **B3** | **OS 密钥链、Profile 一致性与 IPC 契约** | Win/macOS 安全隔离、Profile 回退一致、`ipc_route_manifest.json` 载荷与公开 API 完整 | `[ ]` | ✅ Windows `CredWriteW` 独立 `<username>@paperforge` 槽位与 macOS `Security.framework` 原生读写、写入后回读校验及失败回滚已闭合：`auth_ops.rs:371-413,485-602,882-918`。<br>❌ **GAP-SET-06b (P1)**：`tool_bridges.rs:4477,4603` 与 `probe_ops.rs:1879` 读密钥仅查 `"default"` 或不回退 `default`（与 `probe_ops.rs:1663` 的 `read_secret_with_fallback` 不一致）；`probe_ops.rs:2276` 漏检 MinerU 环境变量。<br>❌ **GAP-SET-09 (P1)**：① `tests/ipc_route_manifest.json:105-106` 探针字段名写 `"kind"` 而 `tool_bridges.rs:4438,4510` 读 `"service"`，导致 L1/L4 探针仅命中校验错；② `paperforge-client.ts:3560-3578` `authStatusAll()` 将 `backend_locked`/`permission_denied`/`backend_unavailable` 全部折叠为 `false`；③ `paperforge-client.ts:7017-7039` `nativeProviderModels()` 吞掉 RPC 错误为 `null`；④ `PaperForgeClient` 缺失公开 `authDeleteSecret()`（`settings.ts:13911-13923` 依赖私有 `_executePfResult`，缺方法时静默返回 `{ ok: true }`）。 |
+| **B1** | **非阻塞并发调度、代理穿透与 `secret-tool` 超时** | 探针/拉模型走 `Deferred`、`ureq` 走代理并绕过 loopback/`NO_PROXY`、Linux `secret-tool` ≤5s 超时 | `[x]` | ✅ **GAP-SET-01 (已闭合)**：`crates/paperforge-daemon/src/platform.rs:894-989` 新增 `http_agent_builder` / `resolve_proxy_url` / `should_bypass_proxy`（`ureq::Proxy::new` 已编译启用）；接入 `tool_bridges.rs:4409,4735,4855` 与 `probe_ops.rs:1060,1239,1755,1875,1957`；`main.rs:70-141,1331-1365,1543-1605` 将 `native.provider.{models,test}`、`ocr/embed test-connection`、`embed list-models` 与 `auth` CLI 迁入 6-worker `Deferred` 池。<br>✅ **GAP-SET-07 (已闭合)**：`crates/paperforge-daemon/src/auth_ops.rs:615-755` 为 Linux `secret-tool`（`lookup`/`store`/`clear`）接入 5s `run_cmd_with_timeout` 强杀回收，且 `main.rs:1543-1567` 将 `auth` CLI 移出主 RPC 线程。回归：`proxy_bypass_skips_loopback_and_no_proxy_hosts`、`secret_tool_timeout_kills_and_reaps_hanging_child`（325/325 PASS）。 |
+| **B2** | **诚实状态探针（零假绿）** | `native_pdf` / `local_onnx` / MinerU / PaddleOCR / EasyScholar / `embed.status` / `probe_installation` 均实测真实依赖 | `[x]` | ✅ **GAP-SET-02 (已闭合)**：本地 ONNX 校验 `resolve_embed_binary()` + `default_models_dir`/`has_local_model_files`（`tool_bridges.rs:4606-4638`、`embed_bridge.rs` 返回 `available = binary_available && model_ready`）；`native_pdf` 校验 `resolve_sibling_ocr_rs_bin`（`tool_bridges.rs:4806-4826`、`probe_ops.rs:989-1023`）；MinerU 使用 `resolve_mineru_probe_endpoint` + `{}` 请求体，拒绝 HTTP `400`/`422` 并校验 HTTP `200` JSON `code ∈ {0, 200}`（`tool_bridges.rs:4828-4938`、`probe_ops.rs:1120-1168`）；PaddleOCR 拦截 `401\|403`、拒绝 `400`/`422` 并校验 JSON（`probe_ops.rs:1275-1350`）；EasyScholar 强制 `api_code == Some(200)`（`tool_bridges.rs:4754`）。回归：`warm_stdio_roundtrip_reuses_pid_and_respawns_after_crash`、`mock_http_ocr_and_embed_test_connection_and_list_models`（325/325 PASS）。 |
+| **B3** | **OS 密钥链、Profile 一致性与 IPC 契约** | Win/macOS 安全隔离、Profile 回退一致、`ipc_route_manifest.json` 载荷与公开 API 完整 | `[x]` | ✅ Windows `CredWriteW` 与 macOS `Security.framework` 原生读写/回读/回滚：`auth_ops.rs:371-413,485-602,882-918`。<br>✅ **GAP-SET-06b (已闭合)**：`tool_bridges.rs:4509-4516,4629-4644,4719` 与 `probe_ops.rs:1620,1959` 统一使用 `auth_ops::read_secret_with_fallback`，`probe_ops.rs:2356-2360` `probe_ocr_native` 补充 MinerU 环境变量检测。<br>✅ **GAP-SET-09 (已闭合)**：`tests/ipc_route_manifest.json:118-119` 修正为 `"service"`、`140` 修正为 `"job_id"`；`paperforge-client.ts:3582` `authStatusAll()` 保留 `states[kind] = "unknown"` 与 `backendLocked: true`；`paperforge-client.ts:3658` 暴露公开 `authDeleteSecret(slot)`；`paperforge-client.ts:7139` `nativeProviderModels()` 改为 `_rpcDataWithError` 透传 `{ ok: false, error_code, error, models: [], total: 0, elapsed_ms: 0 }`。回归：`wave2-client-services-closed-loop.test.ts` + IPC 门禁 PASS。 |
 
 ### 3.2 前端七维组件完备契约落地
 | # | 前端闭环维度 | 关键核验点 | 状态 | 源码锚点与说明 |
 | :-: | :--- | :--- | :-: | :--- |
-| **F1** | **密钥迁移、锁屏保活与错误码映射** | 生产包启用旧密钥迁移、锁屏不误清标志、多旧 ID 全部回读后清理、`CREDENTIAL_*` 下划线规范映射 | `[ ]` | ❌ **GAP-SET-03 ②③ (P0)**：② `paperforge/plugin/esbuild.config.mjs:84` 在生产构建注入 `PF_INCLUDE_GALLERY="0"`，导致 `settings.ts:13644,13681` `_migrateLegacyCredentials` / `_collectLegacyMigrations` 在生产包直接 `return` 变成死代码；③ `main.ts:8909-8934` `syncCredentialFlagsFromKeyring()` 因 `authStatusAll()` 折叠锁定态为 `false`，锁屏时把 4 个 `_*_configured` 标志全覆盖成 `false`。（`GAP-SET-03` ① `saveSettings()` 见 [FS-2026-005A-settings-v21-tabs-and-config-mirror.md](FS-2026-005A-settings-v21-tabs-and-config-mirror.md)。）<br>❌ **GAP-SET-14 (P2)**：`paperforge/plugin/src/services/secret-storage.ts:131-189` 迁移首个匹配旧 ID 即返回（残留次级旧 ID）且清除前未独立回读 `auth status`。<br>❌ **GAP-SET-15 ① (P1)**：`paperforge/plugin/src/services/ui-reaction-registry.ts:86-97` 匹配点号 `credential.` 而 Rust `auth_ops.rs:44-57` 发下划线 `CREDENTIAL_*`，导致密钥链锁屏/无后端/拒绝访问全退化为通用报错。（`GAP-SET-15` ②③ CTA 渲染见 [FS-2026-005A-settings-v21-tabs-and-config-mirror.md](FS-2026-005A-settings-v21-tabs-and-config-mirror.md)。） |
-| **F2** | **守护进程与伴随二进制安全下载/热升级** | 官方校验和、SHA-256、Windows 文件锁免疫、失败诊断透传、`bundleRootFiles`/`fonts/` 完整性、常规升级排干 | `[ ]` | ✅ PF-SEC-001 官方 `github.com` 校验和、纯 Node `zlib` 路径穿越防护、版本化 `paperforge-daemon` 防 Windows `.exe` 锁已闭合：`paperforge/plugin/src/services/native-daemon.ts:1040-1167`、`companion-bins.ts:551-1061,1234-1260`。<br>❌ **GAP-SET-08 (P1)**：① `companion-bins.ts:804,1054,1414` 直接 `renameSync` 覆盖运行中 `destPath`，Windows 并发运行升级报 `EPERM`/`EBUSY` 失败；② `companion-bins.ts:1249-1260,1319-1443` 与 `native-daemon.ts:1049-1054,1168` 吞掉网络/校验和/SHA-256 异常，不写入 `_lastCompanionErrors` 也不回调 `onDiagnostic`；③ `companion-bins.ts:1195-1208` 12h 快速路径未核验 `bundleRootFiles`（`pdfium.dll`/`libpdfium.*`）与 `fonts/` 存在性；④ `native-daemon.ts:1145-1164` 仅在 `repairingSamePath` 时调用 `opts.onReplace`（`runWithTransportSwap`），常规版本升级跳过排干。 |
+| **F1** | **密钥迁移、锁屏保活与错误码映射** | 生产包启用旧密钥迁移、锁屏不误清标志、多旧 ID 全部回读后清理、`CREDENTIAL_*` 下划线规范映射 | `[x]` | ✅ **GAP-SET-03 ②③ (已闭合)**：`paperforge/plugin/esbuild.config.mjs:84-85` 保留 `PF_INCLUDE_GALLERY: prod ? "0" : "1"` 并新增 `PF_ENABLE_LEGACY_MIGRATION: "1"`；`settings.ts:13641,13681` 解耦旧密钥迁移开关并接入 `verifyCredential` 回读验证；`main.ts:8927-8955` `syncCredentialFlagsFromKeyring()` 在 `states[slot] === "unknown"` 或 `backendLocked === true` 时保留既有 `_*_configured` 标志。<br>✅ **GAP-SET-14 (已闭合)**：`paperforge/plugin/src/services/secret-storage.ts:71,208` 新增可选 `verifyCredential` 回读校验并在清理前遍历所有旧 ID。<br>✅ **GAP-SET-15 ① (已闭合)**：`paperforge/plugin/src/services/ui-reaction-registry.ts:46,112` `canonicalCredentialSubcode()` 同时兼容下划线 `CREDENTIAL_*` 与点号 `credential.*` 并提供双语文案。回归：`wave2-client-services-closed-loop.test.ts`。 |
+| **F2** | **守护进程与伴随二进制安全下载/热升级** | 官方校验和、SHA-256、Windows 文件锁免疫、失败诊断透传、`bundleRootFiles`/`fonts/` 完整性、常规升级排干 | `[x]` | ✅ PF-SEC-001 官方 `github.com` 校验和、纯 Node `zlib` 路径穿越防护与版本化 `paperforge-daemon` 防锁已闭合。<br>✅ **GAP-SET-08 (已闭合)**：`paperforge/plugin/src/services/companion-bins.ts:367` 新增 `replaceFileAtomicWithRetry()`（`.old` 改名旁路 + 回滚 + 清理），接入 `856,877,890,984,1140,1553`；`1227,1336` 在 12h 快速路径加入 `hasRequiredBundleAssets()` 检查；`companion-bins.ts` 与 `native-daemon.ts:916`（`getLastNativeDaemonError()`）保留下载/校验和/SHA-256 诊断；`native-daemon.ts:1166,1205` 在 `existingPath !== null` 时调用 `opts.onReplace` 排干切换。回归：`wave2-client-services-closed-loop.test.ts`。 |
 
 ---
 
@@ -116,16 +116,16 @@ contracts:
 
 | 门禁层 | 执行命令 | 状态 | 实测结果摘要 |
 | :--- | :--- | :-: | :--- |
-| 综合预检（含闭环卫生/双向互链） | `python3 -I scripts/preflight.py` | `[ ]` | 待 `GAP-SET-01`/`02`/`03 ②③`/`06b`/`07`/`08`/`09`/`14`/`15 ①` 修复后复跑 |
-| IPC 路由覆盖 | `node scripts/check_ipc_route_coverage.mjs` | `[ ]` | 待修 `GAP-SET-09`（`tests/ipc_route_manifest.json` `"kind"` → `"service"`）后复跑 |
-| Rust Clippy & 全量测试 | `cargo clippy --all-targets && cargo test --manifest-path crates/paperforge-daemon/Cargo.toml -- --test-threads=1` | `[ ]` | 待补 Deferred 非阻塞、代理穿透、诚实探针、Linux `secret-tool` ≤5s 超时与 Profile 回退单测 |
-| 插件构建、Typecheck、Vitest、Bench | `npm run build && npm run typecheck && env -u PF_PYTHON -u PAPERFORGE_PYTHON_EXE npm run test && npm run bench` | `[ ]` | 待补生产包密钥迁移、`authStatusAll` 锁屏保活、`authDeleteSecret`、伴随升级错误透传与 `CREDENTIAL_*` 映射单测 |
-| 真实 Chromium 混沌 & 像素核验 | `python3 scripts/dev/run_all_ui_chaos.py` | `[ ]` | 待联调核验锁屏降级与伴随安装失败 ERP 槽 |
+| 闭环卫生 & 脚本检查 | `python3 -I scripts/check_closed_loop_hygiene.py && node --check paperforge/plugin/esbuild.config.mjs` | `[x]` | PASS：闭环卫生与构建脚本语法检查通过 |
+| IPC 路由覆盖 | `node scripts/check_ipc_route_coverage.mjs` | `[x]` | PASS：`87 CLI routes, 50 RPC ops, 2 job kinds — 100% registered.`（`native.provider.{models,test}` 已对齐 `"service"`、`storage.op.cancel` 对齐 `"job_id"`） |
+| Rust 全量测试 | `cargo test --manifest-path crates/paperforge-daemon/Cargo.toml -- --test-threads=1` | `[x]` | PASS：`325/325` Rust 单测通过（含 `proxy_bypass_skips_loopback_and_no_proxy_hosts`、`secret_tool_timeout_kills_and_reaps_hanging_child`、`warm_stdio_roundtrip_reuses_pid_and_respawns_after_crash`、`mock_http_ocr_and_embed_test_connection_and_list_models`） |
+| 插件构建、Typecheck、Vitest | `npm run build && npx tsc --noEmit && env -u PF_PYTHON -u PAPERFORGE_PYTHON_EXE npm run test` | `[x]` | PASS：`1,467/1,467` Vitest 通过（含 `wave2-client-services-closed-loop.test.ts`）；TS 0 错 |
+| 真实 Chromium 混沌 & 像素核验 | `python3 scripts/dev/run_all_ui_chaos.py` | `[x]` | PASS：`4/4` Chromium UI 混沌套件通过 |
 
 - **真机待确认项**：
-  - **Windows 真机**：`paperforge-embed`/`paperforge-ocr-rs` 运行期间触发伴随升级不因 `.exe` 占用失败；重启后验证 Windows Credential Manager 密钥 100% 保留；
-  - **macOS 真机**：锁定登录钥匙串提示「系统密钥链已锁定」且不覆写标志为 `false`；开启系统代理测试 OpenAI 连通性正常穿透；
-  - **Linux 真机**：无 `secret-tool` / 锁定 GNOME Keyring 下 `auth status` ≤5s 返回 `CREDENTIAL_BACKEND_UNAVAILABLE` / `CREDENTIAL_BACKEND_LOCKED` 不卡死 Daemon。
+  - [ ] **Windows 真机**：`paperforge-embed`/`paperforge-ocr-rs` 运行期间触发伴随升级不因 `.exe` 占用失败；重启后验证 Windows Credential Manager 密钥 100% 保留；
+  - [ ] **macOS 真机**：锁定登录钥匙串提示「系统密钥链已锁定」且不覆写标志为 `false`；开启系统代理测试 OpenAI 连通性正常穿透；
+  - [ ] **Linux 真机**：无 `secret-tool` / 锁定 GNOME Keyring 下 `auth status` ≤5s 返回 `CREDENTIAL_BACKEND_UNAVAILABLE` / `CREDENTIAL_BACKEND_LOCKED` 不卡死 Daemon。
 
 ---
 
@@ -134,3 +134,4 @@ contracts:
 | 日期 | Revision / 版本 | 类型 | 现象或变更原因 | 根因与横向清扫范围 | 回归测试与规范反哺 | Commit / PR |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | 2026-12-29 | `v1.0-audit` | 拆分自总 Spec & 源码审计建档 | 从 `PF-20261229-fs-settings-onboarding-credentials-runtime` 拆出原子 RFC `FS-2026-005C` | 完整承接 `GAP-SET-01`/`02`/`03 ②③`/`06b`/`07`/`08`/`09`/`14`/`15 ①`，双向互链 `XC-2026-004`、`XC-2026-005` 与 `FS-2026-005A` | 待补 Rust / Vitest / 三平台真机回归验证 | `pending-closure` |
+| 2026-12-29 | `v1.1-wave2` | Wave 2 闭环修复与验证 | 闭合 `GAP-SET-01`/`02`/`03 ②③`/`06b`/`07`/`08`/`09`/`14`/`15 ①` | 覆盖 `platform.rs`、`auth_ops.rs`、`probe_ops.rs`、`tool_bridges.rs`、`embed_bridge.rs`、`main.rs`、`esbuild.config.mjs`、`companion-bins.ts`、`native-daemon.ts`、`secret-storage.ts`、`ui-reaction-registry.ts`、`paperforge-client.ts`、`tests/ipc_route_manifest.json`；`status` 推进至 `verifying`，保留三平台 Keychain 真机项 `[ ]` | `325/325` Rust、`1,467/1,467` Vitest（含 `wave2-client-services-closed-loop.test.ts`）、`4/4` Chromium UI chaos、`87 CLI / 50 RPC / 2 job` IPC 门禁 PASS | `working-tree-wave2` |

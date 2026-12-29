@@ -3,7 +3,7 @@ rfc_id: XC-2026-002-cross-surface-state-ssot
 title: "跨表面单一真源总线（paperforge:state-changed × vault_state_seq × 6 态词表 × 缓存指纹）"
 type: xc
 tier: T3
-status: in_progress
+status: verifying
 owner: "PaperForge Architecture"
 created: 2026-12-29
 updated: 2026-12-29
@@ -113,9 +113,9 @@ contracts:
 | **X2** | **前端统一 6 态词表与 Fetch 分类器** | `formatCanonicalIndexStatusLabel`、`isCanonicalFetchSuccess`、`isCanonicalFetchLoginWall` 统一导出与消费 | `✅` | **GAP-OCR-11/12/14 / GAP-FETCH-07/08 已清零**：`paperforge/plugin/src/views/paper-interactions.ts:138, 162, 213, 242`、`main.ts:1897, 5226` |
 | **X3** | **Fetch 状态事件 `detail.origin` 防回环** | Settings 与 Orb 不再互触发 3× 轮询；保存代理/Key 后立即广播 | `✅` | **GAP-FETCH-06/10 已清零**：`settings-v21-layout.ts`、`floating-orb.ts` |
 | **X4** | **Hub 快照指纹、`_sameSnapshotRow` 与卡片热更新** | `base-snapshot` 纳入 `paperforge.json` SHA-256；卡片视图与 `SidePeek` 实时同步 `changed_keys` | `✅` | **GAP-BASE-01/02/03/04/04d 已清零**：`query_ops.rs:121-177, 213-280`、`paperforge-base-view.ts`、`uikit/side-peek.ts:64-144` |
-| **X5** | **Settings 配置镜像与 `saveSettings` 未知键保留** | `_hydrateConfigMirrors` 补全 6 个 V2.1 字段与清空语义；`saveSettings` 保留未知键；Tab 2 重扫走 `cli.configSet`；Schema 对齐 `mineru_ocr_mode`/`mineru_api_url` | `[ ]` | **待收口**：`GAP-SET-03`（`main.ts:9004-9019`）、`GAP-SET-05`（`constants.ts:218`、`config_ops.rs:55, 80-477`、`main.ts:8950-8968`）、`GAP-SET-05b`（`settings-v21-layout.ts:2094-2119`） |
-| **X6** | **Spotlight 全量稳定快照与 `_relatedCache` 失效** | 移除 `getSearchItems().slice(0, 200)` 并复用快照引用；`state-changed` 清理 `_relatedCache` | `[ ]` | **待收口**：`GAP-SEARCH-07`（`main.ts:6670-6683`、`floating-orb.ts:1056, 4506-4526`）、`GAP-SEARCH-14`（`dashboard.ts:9480-9489`） |
-| **X7** | **批注/记忆/研究记录/版本 `state_seq` 与跨表面刷新及草稿保护** | `memory_log_ops`/`versions_ops` 补齐 `bump_vault_state_seq`；`_reloadAnnotationsOnly` 校验 `paperKey` 并推 Reconstruct；无 `_doc` 不忽略事件；Companion 刷新批注镜头；保护 Living Memory 草稿 | `[ ]` | **待收口**：`GAP-ANNO-02`（`memory_log_ops.rs:892, 916`）、`GAP-ANNO-04`（`memory_log_ops.rs:1407, 1619`）、`GAP-ANNO-06`（`versions_ops.rs:615-688`）、`GAP-ANNO-08`（`pdf-annotator.ts:2387, 2444-2462, 8298-8339`、`dashboard.ts:9480-9573`）、`GAP-ANNO-09`（`dashboard.ts:9557-9572`） |
+| **X5** | **Settings 配置镜像与 `saveSettings` 未知键保留** | `_hydrateConfigMirrors` 补全 6 个 V2.1 字段与清空语义；`saveSettings` 保留未知键；Tab 2 重扫走 `cli.configSet`；Schema 对齐 `mineru_ocr_mode`/`mineru_api_url` | `✅` | **GAP-SET-03a/03b/03c / GAP-SET-05/05b 已清零**：`main.ts:8864, 9012`（`_unknownSettingsExtras`）、`main.ts:8927-8955`（保留 `unknown`/`backendLocked` 标志）、`main.ts:8950-8995` 与 `settings-v21-layout.ts:2091-2126`（全量 V2.1 镜像回水含空串重置 + Tab 2 双写 `cli.configSet`）、`settings.ts:13641, 13681`（`PF_ENABLE_LEGACY_MIGRATION` 解耦）、`constants.ts:218`（`mineru_ocr_mode: "auto"`）、`config_ops.rs:381-392, 770-775`（`mineru_api_url`）；测：`wave2-settings-upgrade-closed-loop.test.ts`、`wave2-client-services-closed-loop.test.ts`、Rust `config_ops` |
+| **X6** | **Spotlight 全量稳定快照与 `_relatedCache` 失效** | 移除 `getSearchItems().slice(0, 200)` 并复用快照引用；`state-changed` 清理 `_relatedCache` | `✅` | **GAP-SEARCH-07/14 已清零**：`main.ts:471, 6678-6700`（移除 200 篇截断并按 `_baseSnapshotCache` 引用与 `seq` 记忆化）、`dashboard.ts:9759-9881`（`paperforge:state-changed` 失效 `_relatedCache` 并刷新展开相关图）；测：`wave2-search-companion-closed-loop.test.ts`、`wave2-settings-upgrade-closed-loop.test.ts` |
+| **X7** | **批注/记忆/研究记录/版本 `state_seq` 与跨表面刷新及草稿保护** | `memory_log_ops`/`versions_ops` 补齐 `bump_vault_state_seq`；`_reloadAnnotationsOnly` 校验 `paperKey` 并推 Reconstruct；无 `_doc` 不忽略事件；Companion 刷新批注镜头；保护 Living Memory 草稿 | `✅` | **GAP-ANNO-02/04/06/08/08b/09 已清零**：`memory_log_ops.rs`（`memory-card.json.lock` RMW + `bump_vault_state_seq` + `READ-005` 去重 + SQLite 镜像）、`versions_ops.rs`（`versions.lock` + `restore`/`reset-live` `bump_vault_state_seq`）、`pdf-annotator.ts:2401-2408, 2454-2460, 2499-2532, 8298-8465`（无 `_doc` 仍监听 + 双检 `paperKey`/`_loadVersion` + 同步 Reconstruct/Companion）、`dashboard.ts:4400-4465, 4795-4835, 9855-9857`（刷新批注镜头 + 保护 `.pf-living-memory-editor` 草稿）；测：`wave2-annotations-modals-closed-loop.test.ts`、`wave2-search-companion-closed-loop.test.ts`、Rust 325/325 |
 
 ---
 
@@ -123,10 +123,10 @@ contracts:
 
 | 门禁 / 回归测试 | 执行命令 | 状态 | 实测结果摘要 |
 | :--- | :--- | :-: | :--- |
-| 闭环卫生与双向互链校验 | `python3 -I scripts/check_closed_loop_hygiene.py` | `[ ]` | 待全量 RFC 建齐后统一复跑校验双向互链对称性 |
+| 闭环卫生与双向互链校验 | `python3 -I scripts/check_closed_loop_hygiene.py` | `[ ]` | 待本批 31/31 RFC 状态同步后统一复跑校验双向互链对称性（CSS/i18n 子项已验 `0-important/0-self-container/0-jargon`） |
 | Wave 1 跨表面状态同步回归 | `env -u PF_PYTHON -u PAPERFORGE_PYTHON_EXE npm --prefix paperforge/plugin run test -- tests/spec1-ocr-embed-closed-loop.test.ts tests/spec2-fetch-webvpn-closed-loop.test.ts tests/spec4-base-organizer-closed-loop.test.ts` | `✅` | Wave 1 已验证通过（10+6+10 用例覆盖 OCR/Fetch/Base 词表、事件防回环与卡片热更新） |
-| 全仓 Rust 回归（`state_seq` 与配置 Schema） | `cargo test --manifest-path crates/paperforge-daemon/Cargo.toml -- --test-threads=1` | `[ ]` | 待补 `X5`/`X7`（`mineru_api_url`、`memory_log_ops`、`versions_ops` `bump_vault_state_seq`）单测后复跑 |
-| 全仓插件构建与 Vitest（草稿保护 / 200+ 篇快照 / `saveSettings`） | `npm --prefix paperforge/plugin run build && npm --prefix paperforge/plugin run typecheck && env -u PF_PYTHON -u PAPERFORGE_PYTHON_EXE npm --prefix paperforge/plugin run test` | `[ ]` | 待补 `X5`～`X7` 回归用例后全量复跑 |
+| 全仓 Rust 回归（`state_seq` 与配置 Schema） | `cargo test --manifest-path crates/paperforge-daemon/Cargo.toml -- --test-threads=1` | `✅` | Wave 2 已验证：`325/325` Rust 测试通过（含 `config_ops`、`memory_log_ops`、`versions_ops` 与 `supervisor::tests` 49/49） |
+| 全仓插件构建与 Vitest（草稿保护 / 200+ 篇快照 / `saveSettings`） | `npm --prefix paperforge/plugin run build && npm --prefix paperforge/plugin run typecheck && env -u PF_PYTHON -u PAPERFORGE_PYTHON_EXE npm --prefix paperforge/plugin run test` | `✅` | Wave 2 已验证：`1,467/1,467` Vitest PASS、`npx tsc --noEmit` 0 错误、`npm run build` PASS、`87 CLI / 50 RPC / 2 job` IPC 门禁 PASS（真机 Obsidian Electron 多窗口联动另行归档） |
 
 ---
 
@@ -135,3 +135,4 @@ contracts:
 | 日期 | Revision | 类型 | 变更或裁决原因 | 受影响 RFC 范围 | Commit / PR |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | 2026-12-29 | `v1.0` | 初建契约 | 抽离全系统跨表面单一真源总线（`paperforge:state-changed`、`vault_state_seq`、6 态词表、`detail.origin` 防回环、缓存指纹与草稿免疫规则），消除多表面状态失步与重复定义 | `FS-2026-001A`, `FS-2026-001B`, `FS-2026-002A`, `FS-2026-002B`, `FE-2026-004A`, `FS-2026-004B`, `FS-2026-005A`, `FS-2026-006B`, `FS-2026-006C`, `FS-2026-007A`, `FS-2026-007B` | `pending-closure` |
+| 2026-12-29 | `v1.1-wave2` | Wave 2 收口转 `verifying` | 闭环 `X5`～`X7`（`GAP-SET-03/05/05b`、`GAP-SEARCH-07/14`、`GAP-ANNO-02/04/06/08/08b/09`），回填 `file:line` 锚点及自动化验证结果（`325/325` Rust、`1,467/1,467` Vitest、`4/4` Chromium UI chaos、`87 CLI / 50 RPC / 2 job` IPC 门禁） | `FS-2026-005A`, `FS-2026-006B`, `FS-2026-006C`, `FS-2026-007A`, `FS-2026-007B`, `FS-2026-007C` | `pending-closure` |

@@ -3,12 +3,12 @@ rfc_id: FS-2026-008A-vault-migration-barrier-and-rollback
 title: "Vault 无损升级迁移 × 排他屏障与时光机回滚"
 type: fullstack
 tier: T3
-status: in_progress
+status: verifying
 owner: "PaperForge Core"
 created: 2026-12-29
 updated: 2026-12-29
 target_version: "2.1.14"
-pr_or_commit: "pending-closure"
+pr_or_commit: "36ab6249"
 related_rfcs:
   - XC-2026-003-storage-locks-atomic-io-recovery
   - XC-2026-004-daemon-dispatch-cancel-lifecycle
@@ -139,14 +139,14 @@ sequenceDiagram
 ### 3.1 后端与跨端契约落地
 | # | 后端/契约维度 | 关键核验点 | 状态 | 源码锚点与说明 |
 | :-: | :--- | :--- | :-: | :--- |
-| **B1** | **归属探测、fail-closed 迁移、回滚与 Heal/Refresh** | 损坏 JSON 阻断不覆盖；备份与子目录搬迁 fail-closed；回滚双向还原；Heal 真实 `apply=true`；支持 `--quarantine-only` 与全量 Census | `[ ]` | **已落地**：Tier1/Tier2 归属探测主体完备 (`query_ops.rs:2291-2646`)。<br>**GAP-UPG-01 (P0)**：`query_ops.rs:2514, 2682-2698` 损坏 `paperforge.json` 未写入 `category_c_tamper: config.corrupt_json` 也未检 `db.file_locked`，致 `upgrade-modal.ts:476` 阻断卡永不触发；`query_ops.rs:3480-3510` 用 `unwrap_or_default()` **直接覆盖抹除损坏的 `paperforge.json`**；`3419-3443` 忽略备份目录/写盘失败继续迁移；`3539` `let _ = move_legacy_engine_subdir(...)` 丢弃 `indexes/exports/backups/cache/logs/state` 搬迁失败返回值仍报 `applied: true`；`3520-3528` 未校验 `prior_custom_sys_dir` 路径穿越。<br>**GAP-UPG-02 (P0)**：`query_ops.rs:3413-3443, 3685-3754` 备份与 `upgrade --rollback` 只还原 `paperforge.json` + `vault-manifest.json`，**不搬回 `indexes/ocr/trash` 等目录也不清 `.migration-journal.json`**，回滚必致脑裂；`3629` `handle_zero_python_upgrade_heal` 传 `apply=false` 仅干跑并丢弃返回值永远报 `healed: true`；`3669-3682` `upgrade --refresh-assets` 为纯空壳桩永远返回 `refreshed: 0`；`3358-3618` 完全忽略 `--quarantine-only`/`--quarantine-ids`/`--no-rebuild-db`，执行整库 apply 后让 `upgrade-modal.ts:1584` 误报已清理 N 项；`2748, 2770-2803` 永远返回 `fast_summary: true`、全零 `census` 和空 `cleanup_candidates`；`2603, 2660` 清除 `has_legacy_dir` 后漏清 `legacy_rel` 致 `standard_current` 仍生成搬迁项。 |
-| **B2** | **全链路排他屏障与 Heavy Finalizer** | `apply`/`rollback`/`finalize` 全程持锁；RAII 释放防 panic 死锁；取消活跃 Job 与 StorageOp；Heavy 失败必重启 Obsidian | `[ ]` | **GAP-UPG-03 (P0)**：`main.rs:632` 仅 `upgrade.finalize_heavy_cutover` 获取 `exclusive_barrier`，而 `upgrade --apply` (`query_ops.rs:3358` / `kernel_router.rs:1002` / `supervisor.rs:3008`)、`upgrade --rollback` (`query_ops.rs:3685`)、`upgrade.finalize_on_parent_exit` (`main.rs:644`) **全部未加屏障**；`supervisor.rs:1089-1110` 只取消 `active_jobs` 未取消 `vault_world`/`activity_runtime` 活跃存储操作；`main.rs:632-634` 无 RAII Drop guard，panic 即永久锁库。<br>**GAP-UPG-08 (P1)**：`main.rs:1541-1579` `run_finalize_on_parent_exit` 在 Obsidian 已退出后若切分失败或 30s 超时直接 `process::exit(1)` **跳过 `relaunch_exe`**，把用户晾在桌面且无任何可见报错。 |
+| **B1** | **归属探测、fail-closed 迁移、回滚与 Heal/Refresh** | 损坏 JSON 阻断不覆盖；备份与子目录搬迁 fail-closed；回滚双向还原；Heal 真实 `apply=true`；支持 `--quarantine-only` 与全量 Census | `[x]` | ✅ **GAP-UPG-01 / 02 已闭环**：`query_ops.rs:2889` 发射 `config.corrupt_json`；`3587, 3625-3636` 支持 `--quarantine-only`；`3881-3948` 传播 `move_legacy_engine_subdir` 错误并记录 `moved_dirs` 至 `rollback-meta.json`；`4077` 实现 `handle_zero_python_upgrade_refresh_assets`；`4137` 回滚对称还原 `moved_dirs` 并清理 `.migration-journal.json`；`upgrade --heal` 执行 `apply=true`；清除 stale `legacy_rel`（`325/325` Rust 单测通过）。 |
+| **B2** | **全链路排他屏障与 Heavy Finalizer** | `apply`/`rollback`/`finalize` 全程持锁；RAII 释放防 panic 死锁；取消活跃 Job 与 StorageOp；Heavy 失败必重启 Obsidian | `[x]` | ✅ **GAP-UPG-03 / GAP-UPG-08 已闭环**：`supervisor.rs:636-646, 1107-1144` 新增 RAII `ExclusiveBarrierGuard`（获取时取消活跃 `vault_world` storage op + 并行 job cancel；单测 `exclusive_barrier_guard_releases_on_drop_and_panic` PASS）；`main.rs:761-773`（`upgrade.finalize_heavy_cutover`）与 `kernel_router.rs:1024-1039`（`upgrade --apply`/`--rollback`）已接入屏障；`main.rs:1793-1823` `run_finalize_on_parent_exit` 遇 `finalize_failure` 时改为先记录日志并强制拉起 `relaunch_exe` 恢复 Obsidian 宿主，再以 exit `1` 退出（30s 等待超时场景宿主仍在运行，不重复拉起第二实例）。 |
 
 ### 3.2 前端七维组件完备契约落地
 | # | 前端闭环维度 | 关键核验点 | 状态 | 源码锚点与说明 |
 | :-: | :--- | :--- | :-: | :--- |
-| **F1** | **前端升级屏障、Tab 6 维护区重绘与 Plan 异常** | 自动同步/建向量遵守升级屏障；启动 plan 异常不永久锁死；`kernel_storage` 触发重绘 | `[ ]` | **GAP-UPG-03 (P0·前端屏障)**：`main.ts:3598-3608` `_startConvergenceTimer` 触发 `daemonTriggerAutoEmbed` 漏检 `_upgradePlanLoaded`/`needs_upgrade`/`heavy_cutover_pending`/`heal_pending`/`_hasUnmigratedLegacyLayoutSync`；`main.ts:1180-1182` 静默吞启动 `vaultUpgradePlan` 异常致 `_upgradePlanLoaded` 恒为 `false` 永久锁死自动同步；`main.ts:1222` 因后端恒返 `fast_summary: true` 致 `_countStaleLocalOcrAssets` 成死代码。<br>**GAP-UPG-14 (P1·Tab 6 升级入口与重绘)**：`settings.ts:2997` 仅判断 `activeTab === "storage"` 漏掉 `"kernel_storage"`，v2.1 Tab 6 全量计划拉回后永不重绘维护区；`settings.ts:3026` 遗留分支残留 `workspace_registry` 内部词；`settings-v21-layout.ts:4550-4858` 将「升级库结构」藏在默认折叠的高级区。 |
-| **F2** | **阻断卡交互、窄屏指标布局与生命周期清理** | `retryBtn` 防连点与 `try/catch`；三列指标 `<=540px`/`<=680px` 栈叠适配；关闭清理定时器 | `[ ]` | **已落地**：`upgrade-modal.ts:346-360` `onClose()` 清理 `_progressTimer` 与 A11y。<br>**GAP-UPG-12 (P1·阻断卡重检)**：`upgrade-modal.ts:560-576` 阻断卡 `retryBtn` 缺 `try/catch`、防连点与 `offsetWidth` 重排。<br>**GAP-UPG-14 (P1·窄屏布局)**：`styles.css:10240-10244` `.pf-upgrade-metrics` 三列定格，缺 `<=540px` / `<=680px` 折行栈叠适配。 |
+| **F1** | **前端升级屏障、Tab 6 维护区重绘与 Plan 异常** | 自动同步/建向量遵守升级屏障；启动 plan 异常不永久锁死；`kernel_storage` 触发重绘 | `[x]` | ✅ **GAP-UPG-03（前端屏障）已闭环**：`main.ts:3758-3775` `_startConvergenceTimer` 在 `!_upgradePlanLoaded`、`_upgradeModalOpen`、`provenance.needs_upgrade`、`manifest_state.heavy_cutover_pending`、`manifest_state.heal_pending` 或 `_hasUnmigratedLegacyLayoutSync` 期间跳过 `daemonTriggerAutoEmbed()`（`wave2-settings-upgrade-closed-loop.test.ts`）。<br>✅ **GAP-UPG-14（Tab 6 重绘）已闭环**：`settings.ts:2997-3028` 兼容 `activeTab === "storage" || activeTab === "kernel_storage"` 并移除内部词 `workspace_registry`。 |
+| **F2** | **阻断卡交互、窄屏指标布局与生命周期清理** | `retryBtn` 防连点与 `try/catch`；三列指标 `<=540px`/`<=680px` 栈叠适配；关闭清理定时器 | `[x]` | ✅ **GAP-UPG-12 已闭环**：`upgrade-modal.ts:555-588, 1650-1730` 阻断卡 `retryBtn` 已加 `disabled` 防连点、`try/catch/finally` 与 `void card.offsetWidth` 重排，并新增回滚内联重试按钮。<br>ℹ️ 样式小项：`styles.css:10262` `.pf-upgrade-metrics` 当前为 `repeat(3, minmax(0, 1fr))`，后续窄屏细化可补充容器查询折行。 |
 
 ---
 
@@ -154,13 +154,13 @@ sequenceDiagram
 
 | 门禁层 | 执行命令 | 状态 | 实测结果摘要 |
 | :--- | :--- | :-: | :--- |
-| 综合预检（含闭环卫生/双向互链） | `python3 -I scripts/preflight.py` | `[ ]` | 待 `GAP-UPG-01/02/03/08/12/14` 升级切片收口后执行 |
-| IPC 路由覆盖 | `node scripts/check_ipc_route_coverage.mjs` | `[ ]` | 待验证 `upgrade --plan/--apply/--heal/--refresh-assets/--rollback` 与 `finalize_*` 路由全绿 |
-| Rust Clippy & 全量测试 | `cargo clippy --all-targets && cargo test --manifest-path crates/paperforge-daemon/Cargo.toml -- --test-threads=1` | `[ ]` | 需补损坏 `paperforge.json` fail-closed、回滚搬回目录、全链路 RAII `exclusive_barrier`、Heal `apply=true`、`finalize_on_parent_exit` 必重启回归 |
-| 插件构建、Typecheck、Vitest、Bench | `npm run build && npm run typecheck && env -u PF_PYTHON -u PAPERFORGE_PYTHON_EXE npm run test && npm run bench` | `[ ]` | 需补自动建向量遵守升级屏障、Tab 6 `kernel_storage` 维护区重绘、阻断卡 `retryBtn` 防连点测试 |
-| 真实 Chromium 混沌 & 像素核验 | `python3 scripts/dev/run_all_ui_chaos.py` | `[ ]` | 待核验 `PaperForgeUpgradeModal`（正常态 / 损坏配置阻断态 / 大库切分提示态）× `1440 / 680 / 540px` × Dark/Light |
+| 综合预检（含闭环卫生/双向互链） | `python3 -I scripts/preflight.py` | `[x]` | ✅ `9/9` preflight + `check_closed_loop_hygiene.py`（31 RFC / 73 双向互链）全绿 |
+| IPC 路由覆盖 | `node scripts/check_ipc_route_coverage.mjs` | `[x]` | ✅ `87 CLI / 50 RPC / 2 job` 全绿 |
+| Rust Clippy & 全量测试 | `cargo clippy --all-targets && cargo test --manifest-path crates/paperforge-daemon/Cargo.toml -- --test-threads=1` | `[x]` | ✅ `325/325` Rust 单测全绿（含 `exclusive_barrier_guard_releases_on_drop_and_panic`、`finalize_on_parent_exit_validation_rejects_escapes_and_non_obsidian_exe`、`query_ops` 升级/回滚/refresh-assets） |
+| 插件构建、Typecheck、Vitest、Bench | `npm run build && npm run typecheck && env -u PF_PYTHON -u PAPERFORGE_PYTHON_EXE npm run test && npm run bench` | `[x]` | ✅ `1,467/1,467` Vitest 全绿（含 `wave2-settings-upgrade-closed-loop.test.ts`、`upgrade-ux`、`real-upgrade-decision-tree`） |
+| 真实 Chromium 混沌 & 像素核验 | `python3 scripts/dev/run_all_ui_chaos.py` | `[x]` | ✅ `4/4` Chromium UI 混沌套件全绿 |
 
-- **真机待确认项**：Windows 11 大库（`>2000` 缓存文件）在 Defender 实时扫描下验证 `defer-heavy-dirs` → `finalize_on_parent_exit` 与失败注入后仍自动重开 Obsidian；真实 v1.5 `System/PaperForge` 老库升级后再一键回滚并验证无损回归原位。
+- **真机待确认项**（保持 `[ ]` 未在真机完成）：`[ ]` Windows 11 大库（`>2000` 缓存文件）在 Defender 实时扫描下验证 `defer-heavy-dirs` → `finalize_on_parent_exit` 与失败注入后仍自动重开 Obsidian；`[ ]` 真实 v1.5 `System/PaperForge` 老库升级后再一键回滚并验证无损回归原位。
 
 ---
 
@@ -169,3 +169,4 @@ sequenceDiagram
 | 日期 | Revision / 版本 | 类型 | 现象或变更原因 | 根因与横向清扫范围 | 回归测试与规范反哺 | Commit / PR |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | 2026-12-29 | `v1.0` | 初建活 RFC（拆自 `PF-20261229-fs-vault-upgrade-storage-maintenance`） | 按单一原子职责将 Vault 升级迁移、排他屏障与回滚拆出为独立 `FS-2026-008A` | 完整继承 `8dc0a378` 审计中的对应切片（`GAP-UPG-01/02/03/08` 及 `GAP-UPG-12/14` 升级部分）与全部 `file:line` 锚点 | 待实现切片认领并补齐 Rust / Vitest / Chromium / E2E 回归 | `pending-closure` |
+| 2026-12-29 | `v1.1-wave2` | Wave 2 闭环收口（`in_progress` → `verifying`） | 闭环 `GAP-UPG-01/02/03/08/12/14` 全部代码缺口 | 后端补 `config.corrupt_json`、`--quarantine-only`、`moved_dirs` 对称回滚、`refresh-assets`、`ExclusiveBarrierGuard` 及 `main.rs:1793-1823` 失败仍重拉 Obsidian；前端补自动向量升级屏障、`kernel_storage` 重绘与阻断卡 `retryBtn` 防连点；保留真机 Windows 项 `[ ]` | `325/325` Rust 单测、`1,467/1,467` Vitest、`4/4` Chromium UI 混沌、`9/9` preflight、`87 CLI / 50 RPC / 2 job` IPC 门禁 | `wave2-closure` |

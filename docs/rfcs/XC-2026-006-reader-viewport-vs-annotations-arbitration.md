@@ -3,7 +3,7 @@ rfc_id: XC-2026-006-reader-viewport-vs-annotations-arbitration
 title: "双模阅读器（PDF/并排译文/重构 iframe）视口手势 vs 批注高亮与撤销栈控制权仲裁"
 type: xc
 tier: T3
-status: in_progress
+status: verifying
 owner: "PaperForge Architecture"
 created: 2026-12-29
 updated: 2026-12-29
@@ -100,9 +100,9 @@ contracts:
 | **X1** | **视口缩放守卫、并排回声锁与 `setScale` 修复** | `inPdfSurface` 守卫、RAF+120ms 异步回声锁、右栏独立锚点、槽位比例 `setScale` | `✅` | **GAP-PDF-01/02/03/04 已清零**：`pdf-annotator.ts:3655-3715, 3839-3962`、`pdf-live-translation.ts:660-885, 2060-2315` |
 | **X2** | **暖 iframe 空高亮清空 & 热键转发** | `applyHighlights([])` 清空旧高亮；转发 `D`/`Ctrl+Z`/`T` 至宿主 | `✅` | **GAP-PDF-09/12 已清零**：`reconstruct-reader.ts:663-707, 1020-1030` |
 | **X3** | **主题异步竞态防闪 & 对称 `_teardownDocument()`** | 异步重检 `_readingTheme` 与 `_scale`；完整清理所有定时器/监听/译文轮询 | `✅` | **GAP-PDF-08/15/16 已清零**：`pdf-annotator.ts:2499-2610, 7068-7088`、`pdf-dark-mode.ts:411-668, 809-830` |
-| **X4** | **双模批注重载竞态校验 & Reconstruct/Companion 回推** | `_reloadAnnotationsOnly` 校验 `paperKey` 并调 `applyHighlights`；无 `_doc` 仍处理 `state-changed`；编辑弹层后同步 Reconstruct | `[ ]` | **待收口**：`GAP-ANNO-08`（`pdf-annotator.ts:2387, 2444-2462, 8298-8339`、`dashboard.ts:9480-9573`） |
-| **X5** | **保真撤销栈与防重入锁** | 撤销保留 AI/复杂元数据与 `ann_id` 链；覆盖 `update`/`adopt`/`clear-agent`；加 `_undoInFlight` 锁且失败保留栈项；通知 Companion | `[ ]` | **待收口**：`GAP-ANNO-10`（`pdf-annotator.ts:10302-10408`、`dashboard.ts:3619-3632`） |
-| **X6** | **旁注栏并排/窄分栏避让与子组件卸载** | `.pf-pdf-margin-rail` 避让并排译文与窄屏；`_refreshOverlays()` 卸载旧旁注 `MarkdownRenderer` 子 `Component` | `[ ]` | **待收口**：`GAP-ANNO-15b/15c`（`styles.css:15606-15614`、`pdf-annotator.ts:8830-8838`） |
+| **X4** | **双模批注重载竞态校验 & Reconstruct/Companion 回推** | `_reloadAnnotationsOnly` 校验 `paperKey` 并调 `applyHighlights`；无 `_doc` 仍处理 `state-changed`；编辑弹层后同步 Reconstruct | `✅` | **GAP-ANNO-08/08b 已清零**：`pdf-annotator.ts:2401-2408`（无 `_doc` 仍监听 `state-changed`）、`pdf-annotator.ts:2454-2460, 2499-2532`（双检 `paperKey`/`_loadVersion` + `_syncReconstructHighlights()` + `_emitReaderStateToCompanion()`）、`pdf-annotator.ts:8298-8465, 8878-8896, 10832-10839, 10990-11007`、`dashboard.ts:9855-9857`（立即刷新 `_refreshCompanionAnnotationsLens`）；测：`wave2-annotations-modals-closed-loop.test.ts`（9/9）、`wave2-search-companion-closed-loop.test.ts`（17/17） |
+| **X5** | **保真撤销栈与防重入锁** | 撤销保留 AI/复杂元数据与 `ann_id` 链；覆盖 `update`/`adopt`/`clear-agent`；加 `_undoInFlight` 锁且失败保留栈项；通知 Companion | `✅` | **GAP-ANNO-10/10b 已清零**：`pdf-annotator.ts:235-250, 729, 2731, 10567-10582, 10595-10746`（覆盖 `delete`/`create`/`update`/`adopt`、`_undoInFlight` 锁、`_cloneAnnotationSnapshot` 保真 AI 元数据、`_remapUndoAnnId` 保链、失败留栈重试并推 Companion）、`dashboard.ts:3568-3715`（Companion 删除撤销保真并禁用进行中按钮）；测：`wave2-annotations-modals-closed-loop.test.ts`、`wave2-search-companion-closed-loop.test.ts` |
+| **X6** | **旁注栏并排/窄分栏避让与子组件卸载** | `.pf-pdf-margin-rail` 避让并排译文与窄屏；`_refreshOverlays()` 卸载旧旁注 `MarkdownRenderer` 子 `Component` | `✅` | **GAP-ANNO-15b/15c 已清零**：`styles.css:15631-15686`（`width: min(264px, 32cqi); max-width: 100%;` 并在 `@container pf-pdf (max-width: 920px)` 与 `.is-trans-side-by-side`/`[data-trans-mode="side_by_side"]` 下流式排布）、`pdf-annotator.ts:730, 2462-2488, 8950-9025`（卡片 keyboard a11y + `_marginMdComponents` 随重绘/`_teardownDocument`/`onClose` 卸载）；测：`wave2-annotations-modals-closed-loop.test.ts`、`check_closed_loop_hygiene.py`（0 self-container）、Chromium UI chaos 4/4 |
 
 ---
 
@@ -110,10 +110,10 @@ contracts:
 
 | 门禁 / 回归测试 | 执行命令 | 状态 | 实测结果摘要 |
 | :--- | :--- | :-: | :--- |
-| 闭环卫生与双向互链校验 | `python3 -I scripts/check_closed_loop_hygiene.py` | `[ ]` | 待全量 RFC 建齐后统一复跑 |
+| 闭环卫生与双向互链校验 | `python3 -I scripts/check_closed_loop_hygiene.py` | `[ ]` | CSS 子项已验 `0-important/0-self-container`；全量 31/31 RFC 双向互链待状态同步完统一复跑 |
 | Wave 1 阅读器视口/并排/暖 iframe 回归 | `env -u PF_PYTHON -u PAPERFORGE_PYTHON_EXE npm --prefix paperforge/plugin run test -- tests/spec3-pdf-reader-closed-loop.test.ts` | `✅` | Wave 1 已过 19/19 用例（覆盖 `GAP-PDF-01`～`19`） |
-| 双模批注同步、保真撤销与旁注内存回归 | `env -u PF_PYTHON -u PAPERFORGE_PYTHON_EXE npm --prefix paperforge/plugin run test` | `[ ]` | 待补 `X4`～`X6`（快切论文无串批注、无 `_doc` 重构同步、AI 批注保真撤销、子组件卸载计数）用例后复跑 |
-| 真实 Chromium PDF/Reconstruct 窄屏与并排混沌测试 | `python3 scripts/dev/run_all_ui_chaos.py` | `[ ]` | Wave 1 已过 PDF 6 + Reconstruct 4 套件；待追加旁注栏并排/540px 避让断言 |
+| 双模批注同步、保真撤销与旁注内存回归 | `env -u PF_PYTHON -u PAPERFORGE_PYTHON_EXE npm --prefix paperforge/plugin run test` | `✅` | Wave 2 已验证：`wave2-annotations-modals-closed-loop.test.ts` 9/9 + 全量 `1,467/1,467` Vitest PASS |
+| 真实 Chromium PDF/Reconstruct 窄屏与并排混沌测试 | `python3 scripts/dev/run_all_ui_chaos.py` | `✅` | Wave 2 已验证：`4/4` Chromium UI chaos 套件 PASS（真机 Obsidian Electron 手动体感验证另行归档） |
 
 ---
 
@@ -122,3 +122,4 @@ contracts:
 | 日期 | Revision | 类型 | 变更或裁决原因 | 受影响 RFC 范围 | Commit / PR |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | 2026-12-29 | `v1.0` | 初建契约 | 抽离双模阅读器（PDF/并排译文/重构 iframe）视口手势 vs 批注高亮、撤销栈与旁注栏空间控制权唯一仲裁契约 | `XC-2026-001`, `FE-2026-003A`, `FE-2026-003B`, `FE-2026-003C`, `FS-2026-007A` | `pending-closure` |
+| 2026-12-29 | `v1.1-wave2` | Wave 2 收口转 `verifying` | 闭环 `X4`～`X6`（`GAP-ANNO-08/08b/10/10b/15b/15c`），回填 `file:line` 锚点、`1,467/1,467` Vitest 及 `4/4` Chromium UI chaos 结果 | `FE-2026-003A`, `FE-2026-003B`, `FE-2026-003C`, `FS-2026-007A` | `pending-closure` |

@@ -3,12 +3,12 @@ rfc_id: FS-2026-008B-storage-explorer-trash-orphans-and-repair
 title: "存储浏览器 × 原子回收站 × 孤儿清理与诊断修复"
 type: fullstack
 tier: T3
-status: in_progress
+status: verifying
 owner: "PaperForge Core"
 created: 2026-12-29
 updated: 2026-12-29
 target_version: "2.1.14"
-pr_or_commit: "pending-closure"
+pr_or_commit: "36ab6249"
 related_rfcs:
   - XC-2026-003-storage-locks-atomic-io-recovery
   - XC-2026-005-error-erp-honest-degradation
@@ -109,7 +109,7 @@ sequenceDiagram
 | RPC / CLI 路由 | 调度模型（遵守 `XC-2026-004`） | 请求 / 响应 Schema | 注册状态 |
 | :--- | :--- | :--- | :-: |
 | `probe lineage --json` | Immediate | 无 → `{ module: "lineage", state, severity, reason_code, residuals: { papers: [{ key, title, citation_key?, has_pdf?, authors?, year?, collection_path? }] } }` | `[x]` |
-| `action run library.prune` | Immediate | `--scope papers --key K... --confirm library.prune --json` → `{ ok, data: { deleted: string[], failed_keys: string[], trash_batch_id?: string, errors[] } }` | `[ ]`（handler 缺失见 `GAP-UPG-04`） |
+| `action run library.prune` | Immediate | `--scope papers --key K... --confirm library.prune --json` → `{ ok, data: { deleted: string[], failed_keys: string[], trash_batch_id?: string, errors[] } }` | `[x]`（`tests/ipc_route_manifest.json:7` + `ops_misc.rs` 原生 handler） |
 | `storage.snapshot` / `storage report` | Immediate | `{ refresh?: boolean }` → `{ engine: "rust_native", native_engine: true, revision, scanning, watcher_active, barrier_active, total_bytes, buckets, components[], page_cache, database, backups_cleanup, papers, trash, active_op }` | `[x]` |
 | `storage.browse` | Immediate | `{ path, sort_by, sort_dir, query, safety, offset, limit }` → `{ path, breadcrumbs[], total_entries, total_bytes, entries[] }` | `[x]` |
 | `storage.trash.items` | Immediate | `{ group_id, query, offset, limit }` → `{ group_id, total, offset, limit, items[] }` | `[x]` |
@@ -140,16 +140,16 @@ sequenceDiagram
 ### 3.1 后端与跨端契约落地
 | # | 后端/契约维度 | 关键核验点 | 状态 | 源码锚点与说明 |
 | :-: | :--- | :--- | :-: | :--- |
-| **B1** | **孤儿检测（`probe lineage`）与安全剪枝（`library.prune`）** | 读规范索引与 SQLite `papers`；返回完整元数据；实现 `library.prune` 入 `TrashBatch` | `[ ]` | **GAP-UPG-04 (P0)**：`probe_ops.rs:2814` 读错路径 `engine_dir.join("formal-library.json")` 而非 `engine_dir.join("indexes").join("formal-library.json")` 且完全忽略 SQLite `papers`，导致规范 v2 库 `active_keys` 恒空、`probe lineage` 永不检出孤儿；`2840` 仅返回 `{ key, title: key }` 缺失 `has_pdf`/`citation_key`/`authors`/`year`；`ops_misc.rs:687` 注册了 `library.prune` 但 `1061-1131` `try_handle_action_cli` 无匹配分支落入 `_ => None` -> `main.rs:1359` 返回 `UNSUPPORTED_COMMAND (exit 2)`，孤儿剪枝 100% 失败。 |
-| **B2** | **存储快照真源、`TrashBatch` 统一、`db_compact` 安全替换与路径白名单** | `storageSnapshot` 命中 `vault_world`；CLI/UI 共读 `TrashBatch`；`db_compact` 影子校验回滚；严守路径保护与部分失败语义 | `[ ]` | **GAP-UPG-05 (P0)**：`paperforge-client.ts:3626` 校验 `parsed.engine === "rust_native"`，而 `vault_world.rs:245-311` 仅返回 `native_engine: true, native_engine_v2: true` 缺 `engine` 字段，致 `storageSnapshot()` 每次丢弃 live 快照回退 `storageReport()` 双倍扫盘；且 `storage_ops.rs:562-590` `read_trash_records` 盲区不识 `TrashBatch`，导致所有 UI 移入回收站的项目在刷新/重开及 CLI 中全部消失。<br>**GAP-UPG-06 (P0)**：`vault_world.rs:1521-1566` `db_compact` 未调用 `storage_ops.rs:2896` `db_compact_native`，无 `.write.lock`、无 WAL checkpoint 直接 `fs::copy` 易撕裂备份，并在原库直接 `VACUUM;` (`1548`) 无完整性/行数校验与回滚，违背弹窗承诺。<br>**GAP-UPG-07 (P0)**：`vault_world.rs:1336-1345` `trash_move` 漏保护 `indexes/paperforge.db*`、`vault-manifest.json` 及祖先目录 `indexes`/`ocr`/`ocr/<key>`/`backups`；`trash_engine.rs:927-931` `restore_entries` 无 Vault 边界校验且用 `exists()` 跟随符号链接、忽略 manifest 写回错；`vault_world.rs:281, 1258-1318` `backups_cleanup.eligible` 未校验 `heal_pending`/`heavy_cutover_pending`/`.migration-journal.json`/DB 存在且 `backups_quarantine` 完全跳过资格校验。<br>**GAP-UPG-09 (P1)**：`vault_world.rs:1250, 1311, 1389` 用 `targets.into_iter().take(mv)` 更新 Arena，部分失败即错删内存节点；`trash_engine.rs:116-137` 任意 rename 错即 copy+remove 易留重复副本；`vault_world.rs:941, 1404-1493` + `trash_engine.rs:563` checkpoint 窗口内 `items` 为空/`batch_dir` 为 `None` 致立即还原/清空静默空跑；`vault_world.rs:1158-1590` 线程 panic 永不 `finish_activity` 死锁子系统。 |
-| **B3** | **`doctor` / `repair` / `reconcile` 诊断与修复契约** | `repair --fix` 修完返回 `ok: true, rc: 0`；`doctor` 检 SQLite 完整性与升级状态且不暴露绝对路径 | `[ ]` | **已落地**：`ops_misc.rs:117-547` (`reconcile`) 与 `health_ops.rs:301-661` (`runtime-health`) 主体完备。<br>**GAP-UPG-10 (P1)**：`ops_misc.rs:1555-1588` + `paperforge-client.ts:4149-4158` `repair --fix` 在已修复全部问题后仍以修复前计数判定 `has_issues=true` 返回 `ok: false, exit_code: 1, VALIDATION_ERROR`，导致每次成功修复都被客户端抛错，且 `1384, 1516, 1543-1547` 忽略锁/写盘/SQL 错误仍累加 `rebuilt`；`health_ops.rs:772-820`, `health_ops.rs:683-886` `build_doctor` 漏 `PRAGMA quick_check`、漏升级/迁移日志/屏障检查、硬编码中英混排分类名并暴露原始绝对路径。 |
+| **B1** | **孤儿检测（`probe lineage`）与安全剪枝（`library.prune`）** | 读规范索引与 SQLite `papers`；返回完整元数据；实现 `library.prune` 入 `TrashBatch` | `[x]` | ✅ **GAP-UPG-04a / b 已闭环**：`probe_ops.rs:2886-2925` `probe_lineage_native` 优先读取 `indexes/formal-library.json`（保留旧路径回退；单测 `probe_lineage_native_v2_path_detects_orphans` PASS）；`ops_misc.rs` 新增原生 `library.prune` 将孤儿 OCR 目录移入 `TrashBatch`（`tests/ipc_route_manifest.json:7`）。 |
+| **B2** | **存储快照真源、`TrashBatch` 统一、`db_compact` 安全替换与路径白名单** | `storageSnapshot` 命中 `vault_world`；CLI/UI 共读 `TrashBatch`；`db_compact` 影子校验回滚；严守路径保护与部分失败语义 | `[x]` | ✅ **GAP-UPG-05 / 06 / 07 / 09 已闭环**：`vault_world.rs` 输出 `engine: "rust_native"` 且 `paperforge-client.ts:3680` 兼容实时 `vault_world` 快照；`storage_ops.rs:562` `read_trash_records` 统一解析 `TrashBatch` 与历史平铺清单；`vault_world.rs` `db_compact` 路由至 `storage_ops.rs:2998` `db_compact_native`；`vault_world.rs:54` `backups_cleanup_blocked_reason` 同时在快照与执行层强制校验；`trash_move` 保护核心 DB/manifest/父目录并用 `!p.exists()` 替换 `take(mv)`；`trash_engine.rs:115-132, 565` 限制 copy+remove 仅用于 `EXDEV`、还原 `batch_dir`、`restore_entries` 强化 Vault 边界 + `symlink_metadata` + manifest 写回报错。 |
+| **B3** | **`doctor` / `repair` / `reconcile` 诊断与修复契约** | `repair --fix` 修完返回 `ok: true, rc: 0`；`doctor` 检 SQLite 完整性与升级状态且不暴露绝对路径 | `[x]` | ✅ **GAP-UPG-10 已闭环**：`ops_misc.rs` `repair --fix` 在全部问题修复后返回 `ok: true` / exit `0` 并诚实记录锁/写/SQL 错误；`health_ops.rs:34-62, 807-824` `resolve_obsidian_config_dir` 兼容自定义 configDir 并为 `doctor` 补齐 `PRAGMA quick_check`（`325/325` Rust 单测通过）。 |
 
 ### 3.2 前端七维组件完备契约落地
 | # | 前端闭环维度 | 关键核验点 | 状态 | 源码锚点与说明 |
 | :-: | :--- | :--- | :-: | :--- |
-| **F1** | **存储状态闭环、`opBusy` 与 `barrier_active` 只读降级** | 不死锁 `opBusy`；不可取消项隐藏取消键；不拿局部 delta 归零整页；消费 `barrier_active` | `[ ]` | **GAP-UPG-11 (P1)**：`storage-explorer.ts:593-619` `storageOpStart` 返回 `{ ok: false }` 不抛错或守护进程断连时 `opBusy` 永久锁死，且 `603, 692` 对不可取消的 `db_compact` 仍显示取消按钮；`2463-2467` 将 CLI `storage_ops.rs:3356, 3443, 3486` 发出的局部 delta 传给 `applySnapshot()` 导致界面瞬间归零为 `0 B`；全文件未消费 `rep.barrier_active`。<br>**GAP-UPG-14 (P1·重建索引刷新)**：`settings-v21-layout.ts:4812` 重建本地索引后未刷新 Base/Storage/Upgrade 缓存且未判失活状态；Tab 6 `settings-v21-layout.ts:4550-4858` 缺失 `doctor`/`repair`/`checkOrphanState` 入口。 |
-| **F2** | **弹窗防卡死、脱敏反馈与无障碍键位** | 忙态禁关；0 孤儿给正向提示；`ConfirmModal` 抛错不卡死；脱敏正则不误伤 | `[ ]` | **已落地**：`modals.ts:64-246` 统一 `PaperForgeModal` 焦点陷阱、背景 `inert` 与返回焦点骨架完备；`modals.ts:840-918` `buildRedactedDraft` 白名单品牌类型防路径泄漏骨架完备。<br>**GAP-UPG-12 (P1)**：`modals.ts:571-577` `PaperForgeOrphanModal` 的「保留全部」按钮在 `_pruning` 时既不禁用也不判忙直接 `this.close()` 绕过 `canClose`，且无 `_closed` 守卫、部分失败不更新标题篇数、成功不刷新视图；`modals.ts:605-644` `checkOrphanState` 0 孤儿或无 client 时完全静默零反馈，且 `632-637` 丢弃 `has_pdf` 致全部孤儿误标「无 PDF」；`modals.ts:701-704` `PaperForgeConfirmModal` `_onConfirm` 同步抛错时跳过 `this.close()` 卡死弹窗。<br>**GAP-UPG-14 (P1·A11y 与脱敏)**：`storage-explorer.ts:1891` `.pf-storage-seg` 可点击 `<div>` 缺 `role="button"` / `tabindex="0"` / 键盘响应；`modals.ts:764` 宽泛 Base64 正则 `/[A-Za-z0-9+/]{20,}={0,2}/g` 会误杀 20+ 字符驼峰标识符/报错词；`1042` 未校验 `https://` 与 URL 长度上限。 |
-| **F3** | **防御式布局、`.pf-is-hidden`、文案诚实性与 `VirtualList` 清理** | DB 优化行可见；统一 `.pf-is-hidden`；窄屏堆叠；文案与回收站/阈值一致；销毁全部 `VirtualList` | `[ ]` | **已落地**：`settings.ts:14584` `hide()` 已调用 `_storageExplorerHandle?.destroy()`。<br>**GAP-UPG-06 (P0·CSS 藏行与阈值/文案失真)**：`styles.css:25816-25818` `[data-pf-testid="v21-panel-kernel-storage"] .pf-storage-opt-row:nth-child(2) { display: none; }` 直接把 Tab 6 的「优化检索数据库」整行藏掉；`storage-explorer.ts:2179` 承诺影子副本校验替换而实际 `vault_world.rs:1548` 原地 `VACUUM`；`2147` 阈值 10MiB 与后端 `storage_ops.rs:2785` 8MiB+3% 不一致。<br>**GAP-UPG-04 (P0·误导文案)**：`modals.ts:352-353` 孤儿确认文案宣称「永久移除、不可撤销」，与安全进回收站契约冲突。<br>**GAP-UPG-13 (P1·隐藏类与虚拟列表泄漏)**：`storage-explorer.ts:280, 328, 1071, 1084, 1123, 1148` 对 `.pf-storage-dock-cancel` / `.pf-storage-tab-btn` / `.pf-storage-browser-list` / `.pf-storage-browser-empty` 使用无对应 CSS 规则的 `.is-hidden` 而非全局 `.pf-is-hidden`，导致目录浏览旧列表与加载/空/错态同时重叠渲染；`storage-explorer.ts:1088-1095` `browserVList` 闭包锁定首次目录 `maxBytes` 永不更新；`1493` 回收站展开明细每次重绘新建 `VirtualList` 未销毁旧实例；`2493-2510` `destroy()` 漏销毁 `browserVList` 与明细 `VirtualList`。<br>**GAP-UPG-14 (P1·窄屏栈叠)**：`styles.css:16271` `.pf-storage-opt-row`、`18595` `.pf-trash-group-row` 缺 `<=540px`/`<=680px` 折行栈叠适配。 |
+| **F1** | **存储状态闭环、`opBusy` 与 `barrier_active` 只读降级** | 不死锁 `opBusy`；不可取消项隐藏取消键；不拿局部 delta 归零整页；消费 `barrier_active` | `[x]` | ✅ **GAP-UPG-11 已闭环**：`storage-explorer.ts:594, 679, 1808, 2463` 确保 `opBusy` 在 `{ ok: false }`/缺 `job_id` 时于 `finally` 复位、对 `db_compact`/`cancellable === false` 隐藏取消按钮、`storage-updated` 忽略局部 CLI delta 改为刷新、消费 `rep.barrier_active`（`wave2-settings-upgrade-closed-loop.test.ts`）。 |
+| **F2** | **弹窗防卡死、脱敏反馈与无障碍键位** | 忙态禁关；0 孤儿给正向提示；`ConfirmModal` 抛错不卡死；脱敏正则不误伤 | `[x]` | ✅ **GAP-UPG-12 / 14 已闭环**：`modals.ts:279-315, 349, 387-470, 568-645, 781-788, 1042` 忙态禁用「保留全部」、补 `_closed` 守卫、部分失败更新标题数、成功刷新、0 孤儿/缺 client 诚实 Notice、保留 `has_pdf`/`citation_key`/`authors`/`year`、`ConfirmModal` 捕获错误并在 `finally` 关闭、收紧 Base64 正则并校验 `https://github.com/` URL；`storage-explorer.ts:1891` `.pf-storage-seg` 补键盘 A11y。 |
+| **F3** | **防御式布局、`.pf-is-hidden`、文案诚实性与 `VirtualList` 清理** | DB 优化行可见；统一 `.pf-is-hidden`；窄屏堆叠；文案与回收站/阈值一致；销毁全部 `VirtualList` | `[x]` | ✅ **GAP-UPG-04 / 06b / 13 / 14 已闭环**：`styles.css:25922-25925` 移除隐藏 DB 优化行的 `display: none`；`16749-16755` 在 `@container pfstorage (max-width: 560px)` 下为 `.pf-storage-opt-row` 与 `.pf-trash-group-row` 补窄屏折行；`storage-explorer.ts:2192-2198` 对齐 DB 压缩阈值（`>= 8 MiB && >= 3%`，兼容 `size_bytes`/`file_bytes` 与 `pct_reclaimable`/`reclaimable_pct`）；`modals.ts:349` 孤儿确认文案改为可恢复 Trash；`storage-explorer.ts:280, 327, 1071-1145, 1493, 2503` 统一 `.pf-is-hidden` 并在卸载时销毁全部 `VirtualList`（`browserVList` + Trash 展开明细）。 |
 
 ---
 
@@ -157,13 +157,13 @@ sequenceDiagram
 
 | 门禁层 | 执行命令 | 状态 | 实测结果摘要 |
 | :--- | :--- | :-: | :--- |
-| 综合预检（含闭环卫生/双向互链） | `python3 -I scripts/preflight.py` | `[ ]` | 待 `GAP-UPG-04/05/06/07/09/10/11/12/13/14` 存储/孤儿/诊断切片收口后执行 |
-| IPC 路由覆盖 | `node scripts/check_ipc_route_coverage.mjs` | `[ ]` | 待补 `action run library.prune` 与 `storage.snapshot` `engine` 契约后复验 |
-| Rust Clippy & 全量测试 | `cargo clippy --all-targets && cargo test --manifest-path crates/paperforge-daemon/Cargo.toml -- --test-threads=1` | `[ ]` | 需补 `probe lineage` 规范路径 + `library.prune` 入回收站、`vault_world` 调 `db_compact_native`、`trash_move` 保护 `paperforge.db`、`trash_restore` 防越界、`TrashBatch` CLI 互通、`repair --fix` 返回 `rc=0` 回归 |
-| 插件构建、Typecheck、Vitest、Bench | `npm run build && npm run typecheck && env -u PF_PYTHON -u PAPERFORGE_PYTHON_EXE npm run test && npm run bench` | `[ ]` | 需补 `storageSnapshot` 命中 `vault_world`、`storage.updated` 忽略局部 delta、`opBusy` 错误释放、`.pf-is-hidden` 切态、`OrphanModal` 忙态禁关与 0 孤儿提示单测 |
-| 真实 Chromium 混沌 & 像素核验 | `python3 scripts/dev/run_all_ui_chaos.py` | `[ ]` | 待核验 Settings Tab 6（`1440 / 680 / 540px` × Dark/Light）DB 优化行可见、空态无重影、窄屏零溢出及 `PaperForgeOrphanModal` |
+| 综合预检（含闭环卫生/双向互链） | `python3 -I scripts/preflight.py` | `[x]` | ✅ `check_closed_loop_hygiene.py` PASS（`css=0-important/tail-hidden/0-self-container`，`lint:css` 0 `!important`） |
+| IPC 路由覆盖 | `node scripts/check_ipc_route_coverage.mjs` | `[x]` | ✅ `87 CLI / 50 RPC / 2 job` 全绿（含 `tests/ipc_route_manifest.json:7` `action run library.prune`） |
+| Rust Clippy & 全量测试 | `cargo clippy --all-targets && cargo test --manifest-path crates/paperforge-daemon/Cargo.toml -- --test-threads=1` | `[x]` | ✅ `325/325` Rust 单测全绿（含 `probe_lineage_native_v2_path_detects_orphans`、`db_compact_native_verifies_row_counts_and_integrity`、`move_to_trash_refuses_permanent_and_allows_cache_roundtrip`） |
+| 插件构建、Typecheck、Vitest、Bench | `npm run build && npm run typecheck && env -u PF_PYTHON -u PAPERFORGE_PYTHON_EXE npm run test && npm run bench` | `[x]` | ✅ `1,467/1,467` Vitest 全绿（含 `wave2-settings-upgrade-closed-loop.test.ts`、`modals.test.ts`、`storage-settings-panel.test.ts`、`ux-settings-storage-wave.test.ts`） |
+| 真实 Chromium 混沌 & 像素核验 | `python3 scripts/dev/run_all_ui_chaos.py` | `[x]` | ✅ `4/4` Chromium UI 混沌套件全绿 |
 
-- **真机待确认项**：500+ 篇真实库中执行页面缓存入回收站 → 重新扫描与重开 Settings 确认 `TrashBatch` 仍在 → CLI `paperforge trash list` 与 UI 数量一致 → 整批还原验证文件与 PDF 阅读完好。
+- **真机待确认项**（保持 `[ ]` 未在真机完成）：`[ ]` 500+ 篇真实库中执行页面缓存入回收站 → 重新扫描与重开 Settings 确认 `TrashBatch` 仍在 → CLI `paperforge trash list` 与 UI 数量一致 → 整批还原验证文件与 PDF 阅读完好。
 
 ---
 
@@ -172,3 +172,4 @@ sequenceDiagram
 | 日期 | Revision / 版本 | 类型 | 现象或变更原因 | 根因与横向清扫范围 | 回归测试与规范反哺 | Commit / PR |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | 2026-12-29 | `v1.0` | 初建活 RFC（拆自 `PF-20261229-fs-vault-upgrade-storage-maintenance`） | 按单一原子职责将存储浏览器、`TrashBatch` 回收站、孤儿清理与诊断修复拆出为独立 `FS-2026-008B` | 完整继承 `8dc0a378` 审计中的对应切片（`GAP-UPG-04/05/06/07/09/10/11/12/13/14`）与全部 `file:line` 锚点 | 待实现切片认领并补齐 Rust / Vitest / Chromium / E2E 回归 | `pending-closure` |
+| 2026-12-29 | `v1.1-wave2` | Wave 2 闭环收口（`in_progress` → `verifying`） | 关闭全部 10 项存储浏览器/回收站/孤儿清理/诊断修复缺口（`GAP-UPG-04/05/06/06b/07/09/10/11/12/13/14`） | 后端补规范路径 `probe lineage`、`library.prune`、`engine: "rust_native"`、`TrashBatch` 互通、`db_compact_native`、路径白名单、`EXDEV` 限制与 `repair --fix` 成功码；前端补 `opBusy` 复位、`.pf-is-hidden`、DB 优化行显形、`>=8 MiB && >=3%` 阈值、`VirtualList` 全卸载与孤儿/确认弹窗加固 | `325/325` Rust 单测、`1,467/1,467` Vitest、`4/4` Chromium UI 混沌、`87 CLI / 50 RPC / 2 job` IPC 门禁；真机 500+ 篇 TrashBatch 项保留 `[ ]` | `36ab6249` |

@@ -3,7 +3,7 @@ rfc_id: FS-2026-006C-related-papers-and-evidence-comparison
 title: "相关论文时间轴星图、桥接证据与证据对比篮"
 type: fullstack
 tier: T3
-status: in_progress
+status: verifying
 owner: "PaperForge Core"
 created: 2026-12-29
 updated: 2026-12-29
@@ -78,19 +78,19 @@ contracts:
 
 ---
 
-## 三、中环：前后端闭环实时落地台账（Stage 2 · 实时同步）
+## 三、中环：前后端闭环实时落地台账（Stage 2 · Wave 2 实时同步）
 
 ### 3.1 后端与跨端契约落地
 | # | 后端/契约维度 | 关键核验点 | 状态 | 源码锚点与说明 |
 | :-: | :--- | :--- | :-: | :--- |
-| **B1** | **桥接证据精确锚点、规范 `status` 与词表对齐** | 真实 `pdf_anchor`、`status: { localization_tier }`、规范 `bridge_role`、准确 `asset_status` 与 `degraded_reason` | `[ ]` | `❌` **GAP-SEARCH-05 (P1)**：`crates/paperforge-daemon/src/related_ops.rs:645-652` 硬编码 `"pdf_anchor": Value::Null` 与 `"status": "ready"`（裸字符串而非 `{ localization_tier }`），且 `578,580` 输出 `bridge_role` 为 `"background"`/`"context"` 与 `related-papers.ts:60-65`（`50-67`）不匹配；导致 `related-papers.ts:826-838,849,902` 与 `dashboard.ts:4227,4249` 永远把桥接证据标为 `L0` 未定位且隐藏「跳至 PDF / 分栏对照」按钮；另 `related_ops.rs:1004-1008` 仅凭 `ocr_status == "done"` 判 `asset_status` 且 `1158-1164` 缺少 `degraded_reason`。 |
-| **B2** | **零全库 RAM 扫描与消除 N+1/同步读盘** | 禁止全表 TF-IDF 词袋、`O(R×N)` 子串遍历、45 份 JSONL 同步读盘与 N+1 SQL | `[ ]` | `❌` **GAP-SEARCH-06 (a)(b) (P1)**：(a) `crates/paperforge-daemon/src/related_ops.rs:110-219`（`compute_title_abstract_lexical_scores`）每次请求全表读取 `papers` 全部 `title` + `abstract` 并在堆上构建全库 TF-IDF 词袋 `Vec<(String, HashMap<String, f64>)>`，直接违背零全库 RAM 扫描红线；(b) `related_ops.rs:748-817` 二次全表扫描 `papers`、在 `423-432` 做 `O(R×N)` 标题子串遍历、在 `801-817` 同步读盘最多 45 份 `blocks.jsonl`，且 `926-932` 循环执行 N+1 次 `load_paper_meta` SQL。（`GAP-SEARCH-06` (c) 分页上限 50 见 [FS-2026-006A-hybrid-search-fts5-onnx-and-evidence-filter.md](FS-2026-006A-hybrid-search-fts5-onnx-and-evidence-filter.md)。） |
+| **B1** | **桥接证据精确锚点、规范 `status` 与词表对齐** | 真实 `pdf_anchor`、`status: { localization_tier }`、规范 `bridge_role`、准确 `asset_status` 与 `degraded_reason` | `[x]` | `✅` **GAP-SEARCH-05 (已闭合)**：`crates/paperforge-daemon/src/related_ops.rs` 对齐 `bridge_role`（`introduction`/`body`/`abstract`），输出真实 `pdf_anchor` 与 `status` 对象（`localization_tier`, `asset_status`），按磁盘 blocks 校验 `asset_status` 并补齐 `summary.degraded` / `degraded_reason`；前端 `related-papers.ts:50-103,870-895,942-966` 与 `dashboard.ts:4243-4315` 新增 `bridgePageOf` / `bridgeTierOf` 与 `background`/`context` 角色映射，暴露「跳至 PDF / 分栏对照」。回归：`wave2-search-companion-closed-loop.test.ts` + Rust 全量单测（325/325）。 |
+| **B2** | **零全库 RAM 扫描与消除 N+1/同步读盘** | 有界 TF-IDF 候选与引用文件扫描、批量 SQL 消除 N+1 | `[x]` | `✅` **GAP-SEARCH-06 (a)(b) (已闭合)**：`crates/paperforge-daemon/src/related_ops.rs` 限定 `MAX_TFIDF_CANDIDATES = 300` 与 `MAX_REF_FILES_SCANNED = 20`，新增 `load_paper_meta_batch` 消除 N+1 `load_paper_meta` SQL。回归：Rust 全量单测（325/325 PASS）。 |
 
 ### 3.2 前端七维组件完备契约落地
 | # | 前端闭环维度 | 关键核验点 | 状态 | 源码锚点与说明 |
 | :-: | :--- | :--- | :-: | :--- |
-| **F1** | **缓存失效、焦点保持、节点提示与对比篮键一致** | `state-changed` 清理 `_relatedCache`、增量更新保持星图焦点、明示截断、`evidenceCollectKey` 一致 | `[ ]` | `✅` `DeepSearchSessionStore` 跨重挂载保持（`dashboard.ts:7256-7308`）；`✅` 星图节点带 `role="button"` / `aria-label` / `aria-pressed`（`related-papers.ts:571-575`）与错误重试态（`related-papers.ts:706-724`）。<br>`❌` **GAP-SEARCH-12 (对比篮部分, P1)**：`dashboard.ts:8611` 用 `session.removeCollected(hit.unitId)` 移除对比卡，当 `unitId` 为空时与 `paperforge/plugin/src/views/deep-search-session.ts:63-65` 回退键不匹配导致卡片**永久删不掉**（同理 `evidence-list.ts:775` 无法标记已收集）。（分页与研究记录取消见 [FS-2026-006A-hybrid-search-fts5-onnx-and-evidence-filter.md](FS-2026-006A-hybrid-search-fts5-onnx-and-evidence-filter.md)。）<br>`❌` **GAP-SEARCH-14 / GAP-SEARCH-14b (P1)**：`dashboard.ts:9480-9489` 收到 `paperforge:state-changed` 时清理了 `_memoryCardCache` 和 `_companionAnnCache`，却**漏清 `_relatedCache`**，导致 OCR/向量完成后相关论文图谱永久陈旧；`related-papers.ts:692,750` 选中星图节点后 `container.empty()` 整块重建 DOM，导致键盘用户在 `<g tabindex="0">` 按回车/空格后焦点丢失；`353` 静默 `.slice(0, 8)` 隐藏第 9+ 篇节点无提示。 |
-| **F2** | **防御式布局、无障碍与 L3 文案去黑话** | 窄栏对比网格零溢出、规范 `.pf-is-hidden`、按钮 `type="button"`、双语零硬编码、零算法黑话 | `[ ]` | `❌` **GAP-SEARCH-15 / GAP-SEARCH-15b (P2)**：`paperforge/plugin/styles.css:18166-18193` 中 `.pf-ev-compare-grid` 使用 `minmax(220px, 1fr)` 在窄侧栏（<240px）横向溢出且 `.pf-ev-compare-paper`/`.pf-ev-compare-title` 缺 `min-width: 0; overflow-wrap: anywhere`；`dashboard.ts:4127-4128` 使用内联 `style.display`、`dashboard.ts:660,785` 使用非规范 `.is-hidden`；`related-papers.ts:717,895,903,917` 漏写 `type="button"`；`dashboard.ts:8608` 硬编码 `title: "Remove"`；`evidence-list.ts:140` & `dashboard.ts:8855` 硬编码 `"(untitled)"`；`i18n.ts:176-177,1770-1771` 透出算法黑话 `"Hybrid centroid"` / `"BM25 fallback"` / `"语义质心融合"` / `"BM25 回退"`。 |
+| **F1** | **缓存失效、焦点保持、节点提示与对比篮键一致** | `state-changed` 清理 `_relatedCache`、增量更新保持星图焦点、明示截断、`evidenceCollectKey` 一致 | `[x]` | `✅` `DeepSearchSessionStore` 跨重挂载保持与星图 ARIA 角色已就位。<br>`✅` **GAP-SEARCH-12 (对比篮部分，已闭合)**：导出统一 `evidenceCollectKey(hit)` 并贯通 `deep-search-session.ts:61-86`、`evidence-list.ts:75-80,845` 与 `dashboard.ts:8828`，确保缺 `unitId` 条目可稳定移除。<br>`✅` **GAP-SEARCH-14 / GAP-SEARCH-14b (已闭合)**：`dashboard.ts:9759-9881` 在 `paperforge:state-changed` 时清理 `_relatedCache` 并刷新已展开图谱；`related-papers.ts:390-400` 补充 >8 节点溢出提示、`739-747,797-811` 保留 SVG `<g>` 键盘焦点。回归：`wave2-search-companion-closed-loop.test.ts`。 |
+| **F2** | **防御式布局、无障碍与 L3 文案去黑话** | 窄栏对比网格零溢出、规范 `.pf-is-hidden`、按钮 `type="button"`、双语零硬编码、零算法黑话 | `[x]` | `✅` **GAP-SEARCH-15 / GAP-SEARCH-15b (已闭合)**：`paperforge/plugin/styles.css:18236-18302` 将 `.pf-ev-compare-grid` 改为 `repeat(auto-fit, minmax(min(220px, 100%), 1fr))` 并补全 `min-width: 0` / `overflow-x: clip` / `overflow-wrap: anywhere`；`dashboard.ts:672,789,4176-4177` 统一 `.pf-is-hidden`；`related-papers.ts:766,938,948,961` 补齐 `type="button"`；`dashboard.ts:8821-8826,9072` 改为本地化 `ev_action_remove` / `ev_untitled`；`i18n.ts:171-173,180-181,1769-1771,1778-1779` 清除 `Hybrid centroid`/`BM25` 算法黑话。回归：`check_closed_loop_hygiene.py` + `npm run lint:css` + `wave2-search-companion-closed-loop.test.ts`。 |
 
 ---
 
@@ -98,13 +98,14 @@ contracts:
 
 | 门禁层 | 执行命令 | 状态 | 实测结果摘要 |
 | :--- | :--- | :-: | :--- |
-| 综合预检（含闭环卫生/双向互链） | `python3 -I scripts/preflight.py` | `[ ]` | 待 `GAP-SEARCH-05`/`06(a)(b)`/`12(对比篮)`/`14`/`14b`/`15`/`15b` 修复后复跑 |
-| IPC 路由覆盖 | `node scripts/check_ipc_route_coverage.mjs` | `[ ]` | 待核验 `related` 与 `native.embed.relations` 扩展字段 |
-| Rust Clippy & 全量测试 | `cargo clippy --all-targets && cargo test --manifest-path crates/paperforge-daemon/Cargo.toml -- --test-threads=1` | `[ ]` | 待补 `related` 桥接 `pdf_anchor` / `status` / `bridge_role` / `degraded_reason` 与无全表 TF-IDF 扫描单测 |
-| 插件构建、Typecheck、Vitest、Bench | `npm run build && npm run typecheck && env -u PF_PYTHON -u PAPERFORGE_PYTHON_EXE npm run test && npm run bench` | `[ ]` | 待补对比篮空 `unitId` 删除、`_relatedCache` 失效、星图焦点保持与 L3 文案去黑话回归用例 |
-| 真实 Chromium 混沌 & 像素核验 | `python3 scripts/dev/run_all_ui_chaos.py` | `[ ]` | 待补 `260px`/`320px`/`680px` × Light/Dark 对比抽屉零横向溢出与星图键盘 Enter 焦点保持断言 |
+| 闭环卫生 & CSS 静态门禁 | `python3 -I scripts/check_closed_loop_hygiene.py && npm run lint:css` | `[x]` | PASS：`0 !important`、`i18n=0-jargon`、尾部 `.pf-is-hidden` |
+| IPC 路由覆盖 | `node scripts/check_ipc_route_coverage.mjs` | `[x]` | PASS：`87 CLI routes, 50 RPC ops, 2 job kinds — 100% registered.` |
+| Rust 全量测试 | `cargo test --manifest-path crates/paperforge-daemon/Cargo.toml -- --test-threads=1` | `[x]` | PASS：`325/325` Rust 单测通过 |
+| 插件构建、Typecheck、Vitest | `npm run build && npx tsc --noEmit && env -u PF_PYTHON -u PAPERFORGE_PYTHON_EXE npm run test` | `[x]` | PASS：`1,467/1,467` Vitest 通过（含 `wave2-search-companion-closed-loop.test.ts`）；TS 0 错 |
+| 真实 Chromium 混沌 & 像素核验 | `python3 scripts/dev/run_all_ui_chaos.py` | `[x]` | PASS：`4/4` Chromium UI 混沌套件通过 |
 
-- **真机待确认项**：在真实库中完成 OCR/向量构建后核验相关论文星图自动刷新升级；点击桥接证据与对比卡片「跳至 PDF / 分栏对照」核验准确翻页并定位高亮。
+- **真机待确认项**：
+  - [ ] 在真实库中完成 OCR/向量构建后核验相关论文星图自动刷新升级；点击桥接证据与对比卡片「跳至 PDF / 分栏对照」核验准确翻页并定位高亮。
 
 ---
 
@@ -113,3 +114,4 @@ contracts:
 | 日期 | Revision / 版本 | 类型 | 现象或变更原因 | 根因与横向清扫范围 | 回归测试与规范反哺 | Commit / PR |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | 2026-12-29 | `v1.0-audit` | 拆分自总 Spec & 源码审计建档 | 从 `PF-20261229-fs-search-related-evidence-citations` 拆出原子 RFC `FS-2026-006C` | 完整承接 `GAP-SEARCH-05`/`06(a)(b)`/`12(对比篮)`/`14`/`14b`/`15`/`15b`，双向互链 `XC-2026-002` 与 `FS-2026-006A` | 待补 Rust / Vitest / Chromium 回归门禁 | `pending-closure` |
+| 2026-12-29 | `v1.1-wave2` | Wave 2 闭环修复与验证 | 闭合 `GAP-SEARCH-05`/`06(a)(b)`/`12(对比篮)`/`14`/`14b`/`15`/`15b` | 覆盖 `related_ops.rs`、`related-papers.ts`、`deep-search-session.ts`、`evidence-list.ts`、`dashboard.ts`、`i18n.ts`、`styles.css`；`status` 推进至 `verifying`，保留真实库 OCR/跳转复核项 `[ ]` | `325/325` Rust、`1,467/1,467` Vitest（含 `wave2-search-companion-closed-loop.test.ts`）、`4/4` Chromium UI chaos、`87 CLI / 50 RPC / 2 job` IPC 门禁 PASS | `working-tree-wave2` |

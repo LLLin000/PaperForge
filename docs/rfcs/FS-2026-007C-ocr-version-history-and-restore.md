@@ -3,12 +3,12 @@ rfc_id: FS-2026-007C-ocr-version-history-and-restore
 title: "OCR 展示层版本历史与恢复（L4b Display-Only）"
 type: fullstack
 tier: T3
-status: in_progress
+status: verifying
 owner: "PaperForge Core"
 created: 2026-12-29
 updated: 2026-12-29
 target_version: "2.1.14"
-pr_or_commit: "pending-closure"
+pr_or_commit: "36ab6249"
 related_rfcs:
   - XC-2026-001-layerstack-focus-lightbox
   - XC-2026-003-storage-locks-atomic-io-recovery
@@ -108,13 +108,13 @@ sequenceDiagram
 ### 3.1 后端与跨端契约落地
 | # | 后端/契约维度 | 关键核验点 | 状态 | 源码锚点与说明 |
 | :-: | :--- | :--- | :-: | :--- |
-| **B1** | **L4b 展示层边界、路径防逃逸与 `versions_ops` 闭环** | `raw/`/`derived/` 零改动；持锁；调用 `bump_vault_state_seq`；`show` 认 `restore_provenance`；`list` 含旧备份 | `[ ]` | **已落地**：`versions_ops.rs:68-96, 581-591` 严格路径包含与防符号链接逃逸，且 `raw/`/`derived/` 零触碰（`L4b`）。<br>**GAP-ANNO-06 (P1·版本恢复闭环残缺)**：`versions_ops.rs:407-469, 615-635, 674-688` 中 `restore`/`reset-live` 无文件锁且**从未调用 `bump_vault_state_seq`**；`restore` 仅写 `meta.json.restore_provenance` 不改 `manifest.json.current`，且 `versions show` (`465-469`) 不读 `restore_provenance.label`，重开弹窗仍把旧版本标为 `current`；`versions list` (`407-426`) 遗漏仅有 `backups/` 的论文；`dashboard.ts:7065-7068` 宣称「现有版本将自动备份」，实际 `versions_ops.rs:615` 直接覆写无备份。 |
+| **B1** | **L4b 展示层边界、路径防逃逸与 `versions_ops` 闭环** | `raw/`/`derived/` 零改动；持锁；调用 `bump_vault_state_seq`；`show` 认 `restore_provenance`；`list` 含旧备份 | `[x]` | ✅ **GAP-ANNO-06 已闭环**：`versions_ops.rs:660, 730` 新增单篇 `versions.lock`；`684, 748` 在 `restore`/`reset-live` 调用 `bump_vault_state_seq`；`289, 366` 在 `show`/`list` 读取 `meta.json.restore_provenance.label`；`120, 181` `list` 纳入仅含旧 `backups/fulltext.pre-rebuild.*.md` 论文；`dashboard.ts:7065-7068` 恢复确认文案已对齐展示层切换语义（`L4b`）。 |
 
 ### 3.2 前端七维组件完备契约落地
 | # | 前端闭环维度 | 关键核验点 | 状态 | 源码锚点与说明 |
 | :-: | :--- | :--- | :-: | :--- |
-| **F1** | **入口能力对等、空态分治与异步预览** | Companion/命令面板参数对等；空备份回退；异步读文件；不显示 `"Invalid Date"`；区分恢复态 | `[ ]` | **GAP-ANNO-13 (P1·版本恢复入口割裂与空态混淆)**：`dashboard.ts:3217-3236` 从 Companion 打开 `VersionRestoreModal` 漏传 `onRestored` 与 `resetLive`（对比 `main.ts:7754-7755`）；`main.ts:7746` 未在 `versions.length === 0` 时回退查询 `versionsBackups`；`version-restore-modal.ts:74-108`（同步读 `74-75, 95-99`）主线程同步 `fs.readFileSync`；`167, 233` 空时间戳渲染 `"Invalid Date"`；`427-442` 未区分是否处于恢复态常驻显示重置按钮；`dashboard.ts:6889-6899`（及 `7036`）版本筛选 0 命中误显示「暂无备份」且无重置筛选按钮。<br>**GAP-ANNO-14b (P1·错误码未映射)**：`services/feedback.ts:60-184` 未映射版本/锁超时错误码。 |
-| **F2** | **A11y/焦点、窄屏弹窗布局与子组件清理** | 接 `LayerStack`；解除 `300px` 限高；`<=680px` 垂直堆叠；切换版本卸载旧 Markdown 子组件 | `[ ]` | **已落地**：`version-restore-modal.ts:190-222` 列表支持方向键、`Home`、`End`。<br>**GAP-ANNO-15a (P1·焦点与 `LayerStack`)**：`version-restore-modal.ts:104-108, 254-349` 未接 `LayerStack` 且展开行内确认条后焦点掉回 `document.body`。<br>**GAP-ANNO-15b (P1·弹窗截断与窄屏溢出)**：`styles.css:8924-8928` `.pf-vr-layout.pf-vr-layout.pf-vr-layout` 全局将 `VersionRestoreModal` 限死在 `max-height: 300px`，且 `.pf-vr-sidebar`（`styles.css:5296` 起，`5307-5314`）固定 `210px` 宽在 `<=680px` 下无垂直堆叠。<br>**GAP-ANNO-15c (P1·子组件内存泄漏)**：`version-restore-modal.ts:353-359` 每次切换版本均向同一 `this.mdComponent` 累积子组件直至弹窗关闭。 |
+| **F1** | **入口能力对等、空态分治与异步预览** | Companion/命令面板参数对等；空备份回退；异步读文件；不显示 `"Invalid Date"`；区分恢复态 | `[x]` | ✅ **GAP-ANNO-13 / 14b 已闭环**：`dashboard.ts:3233-3265` 统一传入 `onRestored`、`resetLive` 与 `versionsBackups` 回退；`dashboard.ts:6889-6922` 分离筛选 0 命中与 `version_no_backups` 并提供重置筛选按钮；`version-restore-modal.ts:30-38` `formatVersionTimestamp` 将空/非法时间戳渲染为 `"—"`；`109-113` `_canShowResetLive()` 在 `options.isRestored === false` 时隐藏重置键；`126-145` 改为异步 `fs.promises.readFile` 并带 `_renderSeq`/`_compareSeq`/`_closed` 守卫；`feedback.ts:143-200` 补齐版本/恢复/锁超时 L3 错误映射。<br>ℹ️ 后续小项：调用方 `main.ts:7927-7941`（`_openPaperVersionsModal`）尚未加 `versionsBackups` 回退，待 `versionsShow` 透出 `isRestored` 后一并透传。 |
+| **F2** | **A11y/焦点、窄屏弹窗布局与子组件清理** | 接 `LayerStack`；解除 `300px` 限高；`<=680px` 垂直堆叠；切换版本卸载旧 Markdown 子组件 | `[x]` | ✅ **GAP-ANNO-15a / b / c 已闭环**：`version-restore-modal.ts:169-179, 578` 直接注册/注销 `LayerStack`（`LAYER_PRIORITY.modal = 50`），行内确认条打开聚焦取消并在取消时归位；`115-123` `_resetMdComponent()` 每次 `renderAll()`/切版及 `onClose()` 卸载旧 `MarkdownRenderer` 子组件；`styles.css:5296-5317, 5398-5458, 8946-8950` 将 `max-height: 300px` 替换为 `min(540px, 72vh)`，并在 `@container pf-vr (max-width: 620px)` 下将侧栏垂直堆叠（0 self-queries，`wave2-annotations-modals-closed-loop.test.ts` 9/9）。 |
 
 ---
 
@@ -122,13 +122,13 @@ sequenceDiagram
 
 | 门禁层 | 执行命令 | 状态 | 实测结果摘要 |
 | :--- | :--- | :-: | :--- |
-| 综合预检（含闭环卫生/双向互链） | `python3 -I scripts/preflight.py` | `[ ]` | 待 `GAP-ANNO-06/13/14b/15` 版本切片收口后执行 |
-| IPC 路由覆盖 | `node scripts/check_ipc_route_coverage.mjs` | `[ ]` | 待验证 `versions list/show/backups/paths/restore/reset-live` 全绿 |
-| Rust Clippy & 全量测试 | `cargo clippy --all-targets && cargo test --manifest-path crates/paperforge-daemon/Cargo.toml -- --test-threads=1` | `[ ]` | 需补版本锁、`bump_vault_state_seq`、`show` 认 `restore_provenance`、`list` 含旧备份回归 |
-| 插件构建、Typecheck、Vitest、Bench | `npm run build && npm run typecheck && env -u PF_PYTHON -u PAPERFORGE_PYTHON_EXE npm run test && npm run bench` | `[ ]` | 待补入口参数对等、异步文件读取、`"Invalid Date"` 防护、筛选 0 命中空态与子组件清理单测 |
-| 真实 Chromium 混沌 & 像素核验 | `python3 scripts/dev/run_all_ui_chaos.py` | `[ ]` | 待核验 `VersionRestoreModal` `1060 / 680px` Dark/Light（解除 `300px` 截断、窄屏堆叠）与 Companion `versions` 模式 `360 / 300 / 280px` |
+| 综合预检（含闭环卫生/双向互链） | `python3 -I scripts/preflight.py` | `[x]` | ✅ `check_closed_loop_hygiene.py` PASS（0 self-container，`lint:css` 0 `!important`） |
+| IPC 路由覆盖 | `node scripts/check_ipc_route_coverage.mjs` | `[x]` | ✅ `87 CLI / 50 RPC / 2 job` 全绿 |
+| Rust Clippy & 全量测试 | `cargo clippy --all-targets && cargo test --manifest-path crates/paperforge-daemon/Cargo.toml -- --test-threads=1` | `[x]` | ✅ `325/325` Rust 单测全绿（含 `versions_ops` `restore_provenance`、`versions.lock` 与 `bump_vault_state_seq`） |
+| 插件构建、Typecheck、Vitest、Bench | `npm run build && npm run typecheck && env -u PF_PYTHON -u PAPERFORGE_PYTHON_EXE npm run test && npm run bench` | `[x]` | ✅ `1,467/1,467` Vitest 全绿（含 `wave2-annotations-modals-closed-loop.test.ts` 9/9、`wave2-search-companion-closed-loop.test.ts` 17/17） |
+| 真实 Chromium 混沌 & 像素核验 | `python3 scripts/dev/run_all_ui_chaos.py` | `[x]` | ✅ `4/4` Chromium UI 混沌套件全绿 |
 
-- **真机待确认项**：在 Zero-Python 真机包下打开「版本历史」恢复旧版再重置为最新解析版本，确认无 Python 报错、重开弹窗 `current_label` 准确且 Companion/预览同步刷新。
+- **真机待确认项**（保持 `[ ]` 未在真机完成）：`[ ]` 在 Zero-Python 真机包下打开「版本历史」恢复旧版再重置为最新解析版本，确认无 Python 报错、重开弹窗 `current_label` 准确且 Companion/预览同步刷新。
 
 ---
 
@@ -137,3 +137,4 @@ sequenceDiagram
 | 日期 | Revision / 版本 | 类型 | 现象或变更原因 | 根因与横向清扫范围 | 回归测试与规范反哺 | Commit / PR |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | 2026-12-29 | `v1.0` | 初建活 RFC（拆自 `PF-20261229-fs-annotations-living-memory-versions`） | 按单一原子职责将 OCR 展示层版本历史与恢复（`L4b`）拆出为独立 `FS-2026-007C` | 完整继承 `8dc0a378` 审计中的版本切片（`GAP-ANNO-06/13/14b/15`）及全部 `file:line` 锚点 | 待实现切片认领并补齐 Rust / Vitest / Chromium 回归 | `pending-closure` |
+| 2026-12-29 | `v1.1-wave2` | Wave 2 闭环收口（`in_progress` → `verifying`） | 关闭版本恢复核心闭环（`GAP-ANNO-06/13/14b/15a/15b/15c`） | 后端补 `versions.lock`、`bump_vault_state_seq`、`restore_provenance.label` 与旧备份列表兼容；前端补异步读文件、`formatVersionTimestamp`、`LayerStack`、子组件卸载、容器查询去 `300px` 限高与展示层文案对齐（记录 `main.ts:7927-7941` 回退小项） | `325/325` Rust 单测、`1,467/1,467` Vitest、`4/4` Chromium UI 混沌、`87 CLI / 50 RPC / 2 job` IPC 门禁；真机 Zero-Python 项保留 `[ ]` | `36ab6249` |

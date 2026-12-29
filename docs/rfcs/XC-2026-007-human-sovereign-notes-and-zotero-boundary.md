@@ -3,7 +3,7 @@ rfc_id: XC-2026-007-human-sovereign-notes-and-zotero-boundary
 title: "用户 .md 笔记主权（D-2/D-3）× Zotero 只读边界 × 升级/回收站写删保护仲裁"
 type: xc
 tier: T3
-status: in_progress
+status: verifying
 owner: "PaperForge Architecture"
 created: 2026-12-29
 updated: 2026-12-29
@@ -103,10 +103,10 @@ contracts:
 | :-: | :--- | :--- | :-: | :--- |
 | **X1** | **Zotero 只读同步、`PF-INBOX` 状态机与 `addZoteroCollectionToSyncScope`** | 仅顶层匹配、防误标 `user_override`、`zotero_key` 严格优先、单次只读 Zotero、项目删除不伤笔记 | `✅` | **GAP-BASE-05/10 已清零**：`org_ops.rs:97-102, 531-568, 777-801, 1143-1179`、`main.ts`（`addZoteroCollectionToSyncScope` 失败回滚） |
 | **X2** | **`deep-finalize` D-3 洁净笔记参考实现与 L4b 边界** | 保留 LF/CRLF 与正文逐字节不变、校验 symlink 与 `zotero_key`；`versions_ops.rs` 不碰 `raw/`/`derived/` | `✅` | `crates/paperforge-daemon/src/deep_read_ops.rs:98-162`、`versions_ops.rs:68-96, 581-591` |
-| **X3** | **`note set-flag` CRLF / 嵌套 YAML / 边界校验收口** | 支持 `\r\n` 与无尾换行闭围栏；仅匹配列 0 键；校验非 symlink 与 Vault 边界 | `[ ]` | **待收口**：`GAP-ANNO-07`（`ops_misc.rs:2313-2346`） |
-| **X4** | **升级搬迁错误上抛、防穿越与对称回滚** | 取消 `let _ = move_legacy_engine_subdir` 吞错；校验 `prior_custom_sys_dir`；`rollback` 对称还原目录并清 `.migration-journal.json`；`upgrade --heal` 真实 `apply=true`；修 `legacy_rel` 残留 | `[ ]` | **待收口**：`GAP-UPG-01/02`（`query_ops.rs:2603, 2660, 3413-3754`） |
-| **X5** | **孤儿检测规范路径、`library.prune` 与诚实回收站文案** | `probe lineage` 读 `indexes/formal-library.json` + SQLite `papers` 并返完整元数据；实现 `action run library.prune` 走 `TrashBatch`；弹窗修正为回收站可恢复语义并带 `has_pdf` | `[ ]` | **待收口**：`GAP-UPG-04/12`（`probe_ops.rs:2814, 2840`、`ops_misc.rs:687, 1061-1131`、`modals.ts:352-353, 632-637`） |
-| **X6** | **核心活库白名单、防越界还原与备份清理资格门禁** | `trash_move` 拒删 `paperforge.db*`/`vault-manifest.json`/顶层目录；`restore_entries` 校验 Vault 边界与防 symlink；`backups_quarantine` 校验升级完成状态 | `[ ]` | **待收口**：`GAP-UPG-07`（`vault_world.rs:281, 1258-1345`、`trash_engine.rs:927-931`） |
+| **X3** | **`note set-flag` CRLF / 嵌套 YAML / 边界校验收口** | 支持 `\r\n` 与无尾换行闭围栏；仅匹配列 0 键；校验非 symlink 与 Vault 边界 | `✅` | **GAP-ANNO-07 已清零**：`ops_misc.rs`（`note set-flag` 加 `paperforge.db.write.lock` + `busy_timeout`、symlink/Vault 边界校验、CRLF 保真、EOF `---` 支持、列 0 YAML 键精准匹配）；测：Rust 325/325 |
+| **X4** | **升级搬迁错误上抛、防穿越与对称回滚** | 取消 `let _ = move_legacy_engine_subdir` 吞错；校验 `prior_custom_sys_dir`；`rollback` 对称还原目录并清 `.migration-journal.json`；`upgrade --heal` 真实 `apply=true`；修 `legacy_rel` 残留 | `✅` | **GAP-UPG-01/02 已清零**：`query_ops.rs`（无旧目录清除残留 `legacy_rel`、`config.corrupt_json` 报入 `category_c_tamper`、损坏配置/备份失败/不安全 `system_dir` fail-closed、透传 `move_legacy_engine_subdir` 错误并记 `moved_dirs`、`upgrade --heal` 实执 `apply=true`、`upgrade --rollback` 对称还原目录并清 `.migration-journal.json`）；测：Rust 325/325 |
+| **X5** | **孤儿检测规范路径、`library.prune` 与诚实回收站文案** | `probe lineage` 读 `indexes/formal-library.json` + SQLite `papers` 并返完整元数据；实现 `action run library.prune` 走 `TrashBatch`；弹窗修正为回收站可恢复语义并带 `has_pdf` | `✅` | **GAP-UPG-04a/04b/12 已清零**：`probe_ops.rs:2896-2925`（优先读 `indexes/formal-library.json`）、`ops_misc.rs`（原生 `library.prune` 将孤儿 OCR 目录移入 `TrashBatch`）、`modals.ts:279-315, 349, 387-470, 568-645`（诚实可恢复回收站文案、保留 `has_pdf`/`citation_key`/`authors`/`year`、0 孤儿正向 Notice、`_pruning`/`_closed` 防护）；测：Rust 325/325 + `wave2-settings-upgrade-closed-loop.test.ts` + `modals.test.ts` |
+| **X6** | **核心活库白名单、防越界还原与备份清理资格门禁** | `trash_move` 拒删 `paperforge.db*`/`vault-manifest.json`/顶层目录；`restore_entries` 校验 Vault 边界与防 symlink；`backups_quarantine` 校验升级完成状态 | `✅` | **GAP-UPG-07 已清零**：`vault_world.rs`（`backups_cleanup_blocked_reason` 在 `snapshot_json` 与 `backups_quarantine` 双重强校验、`trash_move` 强保护核心 DB/manifest/顶层目录）、`trash_engine.rs`（`restore_entries` 强制 Vault 边界 + `symlink_metadata` + manifest 重写错误上抛）；测：Rust 325/325 |
 
 ---
 
@@ -114,9 +114,9 @@ contracts:
 
 | 门禁 / 回归测试 | 执行命令 | 状态 | 实测结果摘要 |
 | :--- | :--- | :-: | :--- |
-| 闭环卫生与双向互链校验 | `python3 -I scripts/check_closed_loop_hygiene.py` | `[ ]` | 待全量 RFC 建齐后统一复跑 |
-| Wave 1 Zotero 只读与 `PF-INBOX` 单测 | `cargo test --manifest-path crates/paperforge-daemon/Cargo.toml -- --test-threads=1` | `✅` | Wave 1 已过 `org_ops` 11、`sync_ops` 13；待补 `X3`～`X6`（CRLF `note set-flag`、升级对称回滚、`library.prune` 入回收站、`trash_move` 白名单、`backups_quarantine` 门禁） |
-| 真实合成老库升级/回滚/孤儿恢复 E2E | `python3 scripts/ci_real_e2e.py` | `[ ]` | 待 `X4`～`X6` 修复后验证 v1.5 老库 `plan -> apply -> heal -> rollback` 与孤儿 `probe -> prune -> trash restore` |
+| 闭环卫生与双向互链校验 | `python3 -I scripts/check_closed_loop_hygiene.py` | `[ ]` | 待本批 31/31 RFC 状态同步后统一复跑校验双向互链对称性 |
+| Wave 1+2 Zotero 只读与 `PF-INBOX` 单测 | `cargo test --manifest-path crates/paperforge-daemon/Cargo.toml -- --test-threads=1` | `✅` | Wave 2 已验证：`325/325` Rust 测试通过（含 `org_ops`、`sync_ops`、`note set-flag`、升级对称回滚、`library.prune`、`trash_move` 白名单、`backups_quarantine`）；插件侧 `1,467/1,467` Vitest PASS |
+| 真实合成老库升级/回滚/孤儿恢复 E2E | `python3 scripts/ci_real_e2e.py` | `[ ]` | 待真机 Windows/Obsidian 实库环境验证 v1.5 老库 `plan -> apply -> heal -> rollback` 与孤儿 `probe -> prune -> trash restore` |
 
 ---
 
@@ -125,3 +125,4 @@ contracts:
 | 日期 | Revision | 类型 | 变更或裁决原因 | 受影响 RFC 范围 | Commit / PR |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | 2026-12-29 | `v1.0` | 初建契约 | 抽离用户 `.md` 笔记主权（D-2/D-3）、Zotero 严格只读边界、升级对称回滚与回收站四重写删保护唯一仲裁契约 | `XC-2026-003`, `FS-2026-004B`, `BE-2026-004C`, `FS-2026-007B`, `FS-2026-008A`, `FS-2026-008B` | `pending-closure` |
+| 2026-12-29 | `v1.1-wave2` | Wave 2 收口转 `verifying` | 闭环 `X3`～`X6`（`GAP-ANNO-07`、`GAP-UPG-01/02/04a/04b/07/12`），保留真机 E2E `[ ]`；回填 `325/325` Rust、`1,467/1,467` Vitest、`87 CLI / 50 RPC / 2 job` IPC 门禁 | `XC-2026-003`, `FS-2026-007B`, `FS-2026-008A`, `FS-2026-008B` | `pending-closure` |

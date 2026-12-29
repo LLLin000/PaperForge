@@ -3,7 +3,7 @@ rfc_id: BE-2026-009C-zero-dependency-skills-hub-and-distribution
 title: "零依赖 Skills Hub 分发部署与 python3 -I 脚本契约"
 type: backend
 tier: T2
-status: in_progress
+status: verifying
 owner: "PaperForge Core"
 created: 2026-12-29
 updated: 2026-12-29
@@ -124,34 +124,31 @@ Entry: Release 资产 paperforge-skills-<tag>.tar.gz + SHA256SUMS / 本地开发
 
 | # | 后端闭环维度 | 关键核验点 | 状态 | 源码落地锚点与说明 |
 | :-: | :--- | :--- | :-: | :--- |
-| **1** | **核心流水线与不变量** | Release tarball 下载消费、版本升级自动刷新、全树摘要短路 | `[ ]` | **已达成**：`.github/workflows/publish.yml:312,363,408,484` 与 `scripts/fast_prerelease.py:174` 已打包发布 tarball 与 `SHA256SUMS`。<br>**未闭环**：`GAP-PROTO-01`（无下载解压端）、`GAP-PROTO-02`（已有 Hub 升级永不刷新、仅哈希 `SKILL.md`）。 |
-| **2** | **错误码与结构化协议** | `PFResult` 统一信封、错误分支非零退出码 | `[ ]` | **未闭环**：`GAP-PROTO-11`（`skill-sync-all` 硬编码 `rc=0`；`skill sync-hub` 裸 JSON 且吞写错与子错误）、`GAP-PROTO-12`（`pf_bootstrap.py:336,342,358` 错误分支 `sys.exit(0)`）。 |
-| **3** | **原子持久化与回滚安全** | `atomic_replace_dir`、`.skill-sync-sig.json` 与 `pf_deep.py` 原子写盘/回滚 | `[ ]` | **已达成**：`mcp.rs:833-868` `atomic_replace_dir` 两段切换回滚。<br>**未闭环**：`GAP-PROTO-02`（`main.ts:244` 非原子写签名且未建目录）、`GAP-PROTO-11`（`mcp.rs:1089` `.skill-meta.json` 吞写错）、`GAP-PROTO-12`（`pf_deep.py:1816,1849` 非原子写盘、`1872-1875` 回滚误删原文件）。 |
-| **4** | **隔离脚本零依赖契约** | `python3 -I` 独立运行、零 ADR-024 残留、`PAPERFORGE_HOME` 与 v2 `.paperforge` 默认布局 | `[ ]` | **已达成**：`pf_deep.py --help` 与 `pf_bootstrap.py --help` 隔离冒烟通过。<br>**未闭环**：`GAP-PROTO-12`（忽略 `PAPERFORGE_HOME`、默认 `System/PaperForge`、`parents[4]` 越界、残留旧 Python 包探测、`validate-note` 漏传 `figure_map`）。 |
-| **5** | **安全、外网与三轴预算** | SHA-256 强制校验、路径逃逸拦截、Hub `< 2 MB`、传播 `< 150 ms` | `[ ]` | **已达成**：`mcp.rs:777-812` `is_safe_registered_skill_dir` 拦截路径逃逸与外部软链。<br>**未闭环**：`GAP-PROTO-01`（缺下载与 SHA-256 校验消费端）、`GAP-PROTO-12`（`pf_deep.py:1782` 未拦截 `zotero_key` 路径遍历）。 |
-| **6** | **横向兄弟模块对齐** | `SKILL.md` 工具表与 `mcp.rs`、`skill-sync-all` 与 `KERNEL_ROUTES` | `[ ]` | **已达成**：`SKILL.md:33-42` 与 `mcp.rs:1872-2239` 16 工具清单对齐。<br>**未闭环**：联动 [BE-2026-009A](BE-2026-009A-daemon-ipc-transport-and-route-coverage.md) 修正 `kernel_router.rs:271` `requires_vault = false` 与 `paperforge-client.ts:7554` 登记。 |
+| **1** | **核心流水线与不变量** | Release tarball 下载消费、版本升级自动刷新、全树摘要短路 | `[x]` | `.github/workflows/publish.yml:312,363,408,484` 与 `scripts/fast_prerelease.py:174` 打包发布；`companion-bins.ts:1713,1970` 实现 `ensureSkillsBundleDownloaded` 下载/SHA-256 校验/安全解压至 `<daemon_dir>/skills/paperforge`；`main.ts:157-315,3276-3422` 升级自动刷新、全树摘要与同步后签名重算。 |
+| **2** | **错误码与结构化协议** | `PFResult` 统一信封、错误分支非零退出码 | `[x]` | `kernel_router.rs:730-761,853-859` 与 `main.rs:1850,1904` 使用 `skill_sync_exit_code` 确保错误返回 `rc != 0`；`mcp.rs:1105-1180` `sync_skill_hub_with_paths` 返回 `PFResult` 信封（兼容扁平键）并在出错时退出 `1`；`pf_bootstrap.py:248,258,280` 错误分支全部 `sys.exit(1)`。 |
+| **3** | **原子持久化与回滚安全** | `atomic_replace_dir`、`.skill-sync-sig.json` 与 `pf_deep.py` 原子写盘/回滚 | `[x]` | `mcp.rs:833-868` 两段切换回滚；`main.ts:157-315` `mkdir + tmp + rename` 原子写签名；`mcp.rs:1105-1180` 上抛 `.skill-meta.json` 写错；`pf_deep.py:77,99,1877-1879,1949` 全部改为同目录 `mkstemp + fsync + os.replace`（0 处裸 `.write_text(`）并按 `original_snapshots` 无损回滚。 |
+| **4** | **隔离脚本零依赖契约** | `python3 -I` 独立运行、零 ADR-024 残留、`PAPERFORGE_HOME` 与 v2 `.paperforge` 默认布局 | `[x]` | `pf_bootstrap.py:42,99,158,184` 与 `pf_deep.py:133,156,2134,2165` 统一遵循 `PAPERFORGE_HOME`、优先 v2 `.paperforge` 布局、彻底移除 `parents[4]`/`pointer.json`/旧 Python 包回退，并透传 `figure_map` 至 `validate-note`/`validate-selected`；隔离 `python3 -I` 行为套件 **8/8 PASS**。 |
+| **5** | **安全、外网与三轴预算** | SHA-256 强制校验、路径逃逸拦截、Hub `< 2 MB`、传播 `< 150 ms` | `[x]` | `mcp.rs:777-812` `is_safe_registered_skill_dir`；`companion-bins.ts:1705,1970,2018,2070,2208` 强制 official `github.com` `checksums.txt` SHA-256 校验与流式 `.tar.gz` 安全解压（防穿越/软链/`__pycache__`/`.pyc`）；`pf_deep.py:65` `_validate_zotero_key` 拦截路径穿越与 Windows 保留名。 |
+| **6** | **横向兄弟模块对齐** | `SKILL.md` 工具表与 `mcp.rs`、`skill-sync-all` 与 `KERNEL_ROUTES` | `[x]` | `SKILL.md:33-42` 与 `mcp.rs:1872-2239` 16 工具对齐；联动 [BE-2026-009A](BE-2026-009A-daemon-ipc-transport-and-route-coverage.md) 修正 `kernel_router.rs:271` `requires_vault = false` 与 `tests/ipc_route_manifest.json:71` `skill sync-hub` 登记。 |
 
 ### 3.2 开环缺陷清单（本 RFC 归属）
 
-- `[ ]` **`GAP-PROTO-01`（P0 · Skill Hub 发布资产无消费端，纯 Zero-Python 装机 `skill sync-hub` 必败）**
-  - **源码锚点**：`.github/workflows/publish.yml:312,363,408,484`、`scripts/fast_prerelease.py:174`、`crates/paperforge-daemon/src/mcp.rs:626-674`（`resolve_packaged_skill_source_dir` 仅找环境变量、daemon 旁或源码仓）、`paperforge/plugin/src/client/node-transport.ts:762`（daemon `cwd` 设为 `os.tmpdir()`）。
-  - **修复**：在 `native-daemon.ts` 下载/升级 daemon 时并行拉取 `paperforge-skills-<tag>.tar.gz`，强制校验 `SHA256SUMS` 解压至 `<PAPERFORGE_HOME>/bin/skills/paperforge`（或直写 Hub + `.skill-meta.json`）；缺失返回 `SKILL_BUNDLE_NOT_DOWNLOADED`。
+- `[x]` **`GAP-PROTO-01`（P0 · Skill Hub 发布资产无消费端，纯 Zero-Python 装机 `skill sync-hub` 必败）**
+  - **已闭环（Wave 2）**：`paperforge/plugin/src/services/companion-bins.ts:1705,1713,1970,2018,2070,2208` 新增 `skillsBundleDir()` 与 `ensureSkillsBundleDownloaded()`，拉取 `paperforge-skills-<tag>.tar.gz`、强制校验 `checksums.txt` SHA-256、安全流式解压并原子落盘 `<daemon_dir>/skills/paperforge`（附 `.skills-bundle-meta.json` 快速路径与 `SKILL_BUNDLE_NOT_DOWNLOADED` 错误码）；`native-daemon.ts:899,952` 支持可选 `proxyUrl`。**验证**：`wave2-client-services-closed-loop.test.ts:278` PASS。
 
-- `[ ]` **`GAP-PROTO-02`（P0 · 插件升级永不刷新既有 Skill Hub + 签名漏算脚本与子目录 + 写回同步前旧签名）**
-  - **源码锚点**：`paperforge/plugin/src/main.ts:3224-3231`（`!hubBytes` 条件冻结升级刷新，且 `agentBytes == null` 跳过同步）、`paperforge/plugin/src/main.ts:154-166`（`computeSkillSyncSignature` 仅哈希 `SKILL.md`）、`paperforge/plugin/src/main.ts:3207-3251`（写入同步前旧 `agentBytes` 签名）、`main.ts:244`（非原子 `fs.writeFileSync` 且未 `mkdirSync(pfHome, { recursive: true })`）。
-  - **修复**：`forceSync || !hubBytes || prevPluginVersion !== pluginVersion` 时先调 `skillSyncHub()`；签名改为 `pluginVersion + hub_digest + 同步后重读 agent-installs.json SHA-256`，以 tmp + rename 原子落盘 `.skill-sync-sig.json`。
+- `[x]` **`GAP-PROTO-02`（P0 · 插件升级永不刷新既有 Skill Hub + 签名漏算脚本与子目录 + 写回同步前旧签名）**
+  - **已闭环（Wave 2）**：`paperforge/plugin/src/main.ts:157-315,3276-3422` 新增 `computeSkillTreeDigest`（覆盖 `SKILL.md`、`scripts/`、`molecules/`、`atoms/`）、`mkdir+tmp+rename` 原子写签名；插件版本升级时即使 `hubBytes` 已存在仍刷新 Hub，源树缺失时回退调用 `ensureSkillsBundleDownloaded()`，并通过 `skillSyncAll()` 完成后重算签名落盘。**验证**：`wave2-settings-upgrade-closed-loop.test.ts:205` PASS。
 
-- `[ ]` **`GAP-PROTO-11`（P1 · Skills 同步子项：`skill-sync-all` / `skill sync-hub` 失败仍返 `rc=0` / `ok:true`）**
-  - **源码锚点**：`crates/paperforge-daemon/src/kernel_router.rs:740-743, 836-839` 与 `main.rs:1608-1612`（硬编码 `rc = 0`）；`crates/paperforge-daemon/src/mcp.rs:1089-1112`（`sync_skill_hub_with_paths` 裸 JSON、`mcp.rs:1089` `.skill-meta.json` `let _ =` 吞写错、子安装 `errors` 非空仍返 `(0, {"ok": true})`）。Daemon `cancel_job` 子项归属 [BE-2026-009A](BE-2026-009A-daemon-ipc-transport-and-route-coverage.md)。
-  - **修复**：`skill-sync-all` 在 `ok == false` 或 `!errors.is_empty()` 时返回非零退出码；`skill sync-hub` 统一返回 `PFResult` 信封并暴露写盘与子同步错误。
+- `[x]` **`GAP-PROTO-11`（P1 · Skills 同步子项：`skill-sync-all` / `skill sync-hub` 失败仍返 `rc=0` / `ok:true`）**
+  - **已闭环（Wave 2）**：`crates/paperforge-daemon/src/kernel_router.rs:730-761,853-859` 与 `main.rs:1850,1904` 通过 `skill_sync_exit_code` 确保错误返回 `rc != 0`；`mcp.rs:1105-1180` `sync_skill_hub_with_paths` 上抛 `.skill-meta.json` 写错、返回 `PFResult` 信封（保留扁平兼容键）并在出错时退出 `1`（Daemon `cancel_job` 子项见 [BE-2026-009A](BE-2026-009A-daemon-ipc-transport-and-route-coverage.md)）。**验证**：`kernel_router::tests::skill_sync_exit_code_and_route_metadata` + 全量 Rust `325/325` PASS。
 
-- `[ ]` **`GAP-PROTO-12`（P1 · 零依赖 Skills 脚本违反 `PAPERFORGE_HOME` / v2 `.paperforge` 默认布局 / 原子写盘 / ADR-024 契约）**
-  - **源码锚点**：
-    1. `paperforge/skills/paperforge/scripts/pf_bootstrap.py:124, 286`（忽略 `PAPERFORGE_HOME`）。
-    2. `pf_bootstrap.py:255-261`、`pf_deep.py:21-29, 116-136`（`pf_deep.py:134` 仅在无 `paperforge.json` 时检查 `.paperforge`），默认解析旧 `System/PaperForge`。
-    3. `pf_bootstrap.py:40-42`（`parents[4]` 浅路径 `IndexError`）、`pf_bootstrap.py:51-56,174-219,498-516`（ADR-024 残留旧 Python 包与 `pointer.json` 探测）、`pf_bootstrap.py:336, 342, 358`（错误分支 `sys.exit(0)`）。
-    4. `pf_deep.py:1782`（未拦截 `zotero_key` 路径分隔符 / `..`）、`pf_deep.py:1816, 1849`（非原子 `write_text` 写主笔记与 `figure-map.json`）、`:1872-1875`（回滚误 `unlink` 原有 `figure-map.json`）、`:2076`（`validate-note` 漏传 `figure_map` 导致表号退化 `"?"`）。
-  - **修复**：统一优先读 `PAPERFORGE_HOME` 与 v2 `.paperforge/` 布局；移除 `parents[4]` 与旧 Python 探测，错误分支改为 `sys.exit(1)`；`pf_deep.py` 补 `zotero_key` 校验、tmp + `os.replace` 原子写盘、原文件快照回滚与 `figure_map` 透传。
+- `[x]` **`GAP-PROTO-12`（P1 · 零依赖 Skills 脚本违反 `PAPERFORGE_HOME` / v2 `.paperforge` 默认布局 / 原子写盘 / ADR-024 契约）**
+  - **已闭环（Wave 2）**：
+    1. `pf_bootstrap.py:42,184` 与 `pf_deep.py:133` 统一遵循 `PAPERFORGE_HOME`（默认 `~/.paperforge`）。
+    2. `pf_bootstrap.py:99,158` 与 `pf_deep.py:133,156` 优先支持极简 v2 `.paperforge` vault（无需 `paperforge.json` 或旧 `System/`）。
+    3. `pf_bootstrap.py` 移除 `parents[4]`、`sys.path.insert` 与全部 ADR-024 残留 Python/`pointer.json` 回退；`L248,258,280` 改为 `sys.exit(1)`。
+    4. `pf_deep.py:65` 新增 `_validate_zotero_key` 与 `ocr_dir.relative_to` 越界防护；`L77,99` 原子写盘（0 处裸 `.write_text(`）；`L1877-1879,1949` 写前保留 `original_snapshots` 实现无损回滚；`L2134,2165` 透传 `figure_map` 至 `validate-selected`/`validate-note`；改用 `_safe_rglob_md`。
+  - **验证**：`python3 -I` `--help` 冒烟 + 8/8 隔离行为测试 PASS。
 
 ---
 
@@ -159,14 +156,15 @@ Entry: Release 资产 paperforge-skills-<tag>.tar.gz + SHA256SUMS / 本地开发
 
 | 门禁项 | 执行命令 | 状态 | 实测结果摘要 |
 | :--- | :--- | :-: | :--- |
-| Skills 隔离脚本冒烟 | `python3 -I paperforge/skills/paperforge/scripts/pf_deep.py --help && python3 -I paperforge/skills/paperforge/scripts/pf_bootstrap.py --help` | `✅` | 两者均在 `python3 -I` 隔离模式下零外部依赖成功退出 `rc=0`（基线 `8dc0a378`） |
-| 综合静态预检（含闭环卫生/双向互链） | `python3 -I scripts/preflight.py` | `[ ]` | 待完成 `GAP-PROTO-01/02/11/12` 修复后全量执行 |
-| Rust Clippy & Daemon 测试 | `cargo clippy --all-targets && cargo test --manifest-path crates/paperforge-daemon/Cargo.toml -- --test-threads=1` | `[ ]` | 待补齐 `skill-sync-all` 非零退出码、`skill sync-hub` `PFResult` 与 `.skill-meta.json` 写错上抛单测后签收 |
-| 插件单测与类型检查 | `npm run typecheck && env -u PF_PYTHON -u PAPERFORGE_PYTHON_EXE npm run test` | `[ ]` | 待补齐 `skillSync` 升级自动刷新、全树签名与原子写签名测试后签收 |
-| 真实 E2E 集成测试 | `python3 scripts/ci_real_e2e.py` | `[ ]` | 待在隔离临时库运行全链路校验 |
+| Skills 隔离脚本冒烟与行为测试 | `python3 -I paperforge/skills/paperforge/scripts/pf_deep.py --help && python3 -I paperforge/skills/paperforge/scripts/pf_bootstrap.py --help` + 8 项隔离行为回归 | `✅` | `--help` rc=0；隔离 `python3 -I` 行为套件 **8/8 PASS**（浅路径、`PAPERFORGE_HOME`、v2 vault、`sys.exit(1)`、无 ADR-024 回退、`zotero_key` 遍历拦截、非破坏性回滚、`figure_map` 表号、0 处裸 `.write_text(`） |
+| 综合静态预检（含闭环卫生/双向互链） | `python3 -I scripts/preflight.py` | `[ ]` | 待四组 RFC 同步收敛后执行全仓预检 |
+| Rust 全量 Daemon 测试 | `cargo test --manifest-path crates/paperforge-daemon/Cargo.toml -- --test-threads=1` | `✅` | Wave 2 收口实测 **325/325 PASS**（含 `kernel_router::tests::skill_sync_exit_code_and_route_metadata` 与 `mcp::tests`） |
+| 插件单测与类型检查 | `npm run typecheck && env -u PF_PYTHON -u PAPERFORGE_PYTHON_EXE npm run test` | `✅` | Wave 2 收口实测 **`tsc --noEmit` 0 errors**、**1,467/1,467 Vitest PASS**、**4/4 Chromium UI 混沌 PASS**（含 `wave2-client-services-closed-loop.test.ts:278` 与 `wave2-settings-upgrade-closed-loop.test.ts:205`） |
+| IPC 静态路由覆盖门禁 | `node scripts/check_ipc_route_coverage.mjs` | `✅` | `[PASS] Static TS AST IPC route coverage: 87 CLI routes, 50 RPC ops, 2 job kinds — 100% registered.` |
+| 真实 E2E 集成测试 | `python3 scripts/ci_real_e2e.py` | `[ ]` | 待隔离临时库 / 真机环境运行全链路校验 |
 
 - **零源码机演练与真机待确认项**：
-  - 全新零源码机端到端演练：无 git 仓、无 Python `paperforge` 包、自定义 `PAPERFORGE_HOME` 下验证 `paperforge-skills-<tag>.tar.gz` 下载、SHA-256 校验、`skill sync-hub`、版本升级自动刷新、`skill-sync-all` 定制保留与 `python3 -I` 实库运行（含 `validate-note --tables`）。
+  - `[ ]` 全新零源码机端到端演练：无 git 仓、无 Python `paperforge` 包、自定义 `PAPERFORGE_HOME` 下验证 `paperforge-skills-<tag>.tar.gz` 下载、SHA-256 校验、`skill sync-hub`、版本升级自动刷新、`skill-sync-all` 定制保留与 `python3 -I` 实库运行（含 `validate-note --tables`）。
 
 ---
 
@@ -175,3 +173,4 @@ Entry: Release 资产 paperforge-skills-<tag>.tar.gz + SHA256SUMS / 本地开发
 | 日期 | Revision / 版本 | 类型 | 现象或变更原因 | 根因与横向清扫范围 | 回归测试与规范反哺 | Commit / PR |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | 2026-12-29 | `v1.0` | 拆分立项（原子化活 RFC） | 从原全量规范 `PF-20261229-be-mcp-skills-cli-protocol` 拆出独立零依赖 Skills Hub 与分发部署 RFC | 归属 `GAP-PROTO-01`、`GAP-PROTO-02`、`GAP-PROTO-11`（Skills 同步子项）、`GAP-PROTO-12`，保留全部源码与发布脚本行号锚点 | 已登记 `python3 -I` 冒烟基线与零源码机端到端验收清单 | `8dc0a378`（`pending-closure`） |
+| 2026-12-29 | `v1.1-wave2` | Wave 2 闭环同步（转 `verifying`） | 关闭全部 4 项归属缺陷（`GAP-PROTO-01/02/11/12`）并升级状态至 `verifying` | 补齐 Release tarball 下载校验消费者（`companion-bins.ts`）、全树摘要 + 升级自动刷新 + 原子签名、`skill_sync_exit_code` 非零退出码 + `PFResult`、`pf_bootstrap.py`/`pf_deep.py` `PAPERFORGE_HOME`/v2 vault/原子写盘/无损回滚与 ADR-024 清理 | `python3 -I` **8/8**、Rust **325/325**、Vitest **1,467/1,467**、IPC **87 CLI / 50 RPC / 2 job** PASS；全新零源码机实网演练保持待签收 | `wave2-verifying` |
