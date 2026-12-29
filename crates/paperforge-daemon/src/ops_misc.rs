@@ -788,17 +788,26 @@ fn parse_action_scope_flags(argv: &[String], start: usize) -> Option<(String, Ve
             s if s.starts_with("--scope=") => {
                 scope_kind = s.strip_prefix("--scope=")?.trim().to_string();
             }
-            "--key" => {
-                let k = argv.get(i + 1)?.trim();
-                if !k.is_empty() {
-                    keys.push(k.to_string());
+            "--key" | "--keys" => {
+                let raw = argv.get(i + 1)?.trim();
+                for part in raw.split(',') {
+                    let k = part.trim();
+                    if !k.is_empty() {
+                        keys.push(k.to_string());
+                    }
                 }
                 i += 1;
             }
-            s if s.starts_with("--key=") => {
-                let k = s.strip_prefix("--key=")?.trim();
-                if !k.is_empty() {
-                    keys.push(k.to_string());
+            s if s.starts_with("--key=") || s.starts_with("--keys=") => {
+                let raw = s
+                    .strip_prefix("--keys=")
+                    .or_else(|| s.strip_prefix("--key="))?
+                    .trim();
+                for part in raw.split(',') {
+                    let k = part.trim();
+                    if !k.is_empty() {
+                        keys.push(k.to_string());
+                    }
                 }
             }
             "--confirm" => {

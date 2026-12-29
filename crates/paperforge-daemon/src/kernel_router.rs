@@ -744,11 +744,14 @@ pub fn skill_sync_exit_code(out: &Value) -> i32 {
     }
 }
 
-/// Dispatch native CLI commands that do NOT require a vault (`auth`, `skill sync-hub`, `skill-sync-all`).
+/// Dispatch native CLI commands that do NOT require a vault (`auth`, `runtime status`, `skill sync-hub`, `skill-sync-all`).
 pub fn try_dispatch_no_vault_native_cli(
     argv: &[String],
     stdin_text: Option<&str>,
 ) -> Option<(i32, String, String)> {
+    if let Some(res) = crate::health_ops::try_handle_runtime_status_cli(argv) {
+        return Some(res);
+    }
     if argv.first().map(|s| s.as_str()) == Some("skill")
         && argv.get(1).map(|s| s.as_str()) == Some("sync-hub")
     {

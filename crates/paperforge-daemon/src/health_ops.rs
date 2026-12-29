@@ -984,7 +984,96 @@ pub fn build_doctor(
     (if has_fail { 1 } else { 0 }, payload)
 }
 
-/// CLI fast-path dispatcher for `dashboard --json`, `runtime-health --json`, and `doctor --json`.
+fn parse_semver_tuple(v: &str) -> Option<(u64, u64, u64)> {
+    let core = v.trim().trim_start_matches('v').split('-').next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    Some((major, minor, patch))
+}
+
+/// Native vault-independent CLI handler for `runtime status [--expected-version V] [--min-engine-version V] --json`.
+pub fn try_handle_runtime_status_cli(argv: &[String]) -> Option<(i32, String, String)> {
+    if argv.first().map(String::as_str) != Some("runtime")
+        || argv.get(1).map(String::as_str) != Some("status")
+    {
+        return None;
+    }
+    let mut expected_version: Option<String> = None;
+    let mut min_engine_version: Option<String> = None;
+    let mut has_json = false;
+    let mut i = 2;
+    while i < argv.len() {
+        match argv[i].as_str() {
+            "--json" => has_json = true,
+            "--expected-version" => {
+                expected_version = argv.get(i + 1).map(|s| s.trim().to_string());
+                i += 1;
+            }
+            s if s.starts_with("--expected-version=") => {
+                expected_version = s.strip_prefix("--expected-version=").map(|v| v.trim().to_string());
+            }
+            "--min-engine-version" => {
+                min_engine_version = argv.get(i + 1).map(|s| s.trim().to_string());
+                i += 1;
+            }
+            s if s.starts_with("--min-engine-version=") => {
+                min_engine_version = s.strip_prefix("--min-engine-version=").map(|v| v.trim().to_string());
+            }
+            _ => return None,
+        }
+        i += 1;
+    }
+    if !has_json {
+        return None;
+    }
+    let daemon_version = env!("CARGO_PKG_VERSION");
+    let expected_clean = expected_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let version_matches_expected = match expected_clean {
+        Some(exp) => exp == daemon_version,
+        None => true,
+    };
+    let min_clean = min_engine_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let compatible = match (min_clean.and_then(parse_semver_tuple), parse_semver_tuple(daemon_version)) {
+        (Some(min_t), Some(cur_t)) => cur_t >= min_t,
+        _ => true,
+    };
+    let exe_path = std::env::current_exe()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let vector_ready = crate::embed_bridge::resolve_embed_binary().is_some();
+    let runtime_state = if compatible && version_matches_expected {
+        "ready"
+    } else {
+        "attention"
+    };
+    let payload = json!({
+        "runtime_ready": compatible,
+        "runtime_state": runtime_state,
+        "pointer_path": exe_path,
+        "pointer_version": daemon_version,
+        "python_path": Value::Null,
+        "python_exists": false,
+        "paperforge_version": daemon_version,
+        "version_matches_expected": version_matches_expected,
+        "compatible": compatible,
+        "min_engine_version": min_clean,
+        "deps_lock_matches": true,
+        "uv_path": Value::Null,
+        "vector_ready": vector_ready,
+        "installer": "native_rust_daemon",
+    });
+    Some((0, format!("{payload}\n"), String::new()))
+}
+
+/// CLI fast-path dispatcher for `dashboard --json`, `runtime-health --json`, `runtime status --json`, and `doctor --json`.
 /// Returns `None` on unhandled flags (e.g., `--reconcile`, which is handled by `ops_misc`).
 pub fn try_handle_health_cli(
     daemon: &NativeControlDaemon,
@@ -992,6 +1081,9 @@ pub fn try_handle_health_cli(
     argv: &[String],
     _python_available: bool,
 ) -> Option<(i32, String, String)> {
+    if let Some(res) = try_handle_runtime_status_cli(argv) {
+        return Some(res);
+    }
     let cmd = argv.first().map(String::as_str)?;
     let has_json = argv.iter().any(|a| a == "--json");
     if !has_json {
