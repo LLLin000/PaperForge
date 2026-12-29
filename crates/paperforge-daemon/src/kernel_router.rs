@@ -691,6 +691,8 @@ pub fn build_vault_runtime_state(daemon: &NativeControlDaemon, vault: Option<&Pa
             },
             "embed": {
                 "available": embed_available,
+                "binary_available": embed_data.get("binary_available").and_then(Value::as_bool).unwrap_or(embed_available),
+                "model_ready": embed_data.get("model_ready").and_then(Value::as_bool).unwrap_or(embed_available),
                 "running": embed_data.get("running").and_then(Value::as_bool).unwrap_or(false),
                 "program": embed_data.get("program").cloned().unwrap_or(Value::Null),
                 "model_dir": embed_data.get("model_dir").cloned().unwrap_or(Value::Null),

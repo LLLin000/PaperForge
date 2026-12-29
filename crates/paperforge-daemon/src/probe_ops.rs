@@ -1350,13 +1350,17 @@ fn handle_ocr_test_connection(vault: &Path) -> (i32, String, String) {
             let parsed = serde_json::from_str::<Value>(&body_text).ok();
             let api_code = parsed
                 .as_ref()
-                .and_then(|v| v.get("code"))
+                .and_then(|v| v.get("code").or_else(|| v.get("errorCode")))
                 .and_then(Value::as_i64);
             let error_field = parsed
                 .as_ref()
                 .and_then(|v| v.get("error").or_else(|| v.get("errorMsg")))
                 .and_then(Value::as_str)
                 .unwrap_or("");
+            let is_ok_msg = matches!(
+                error_field.trim().to_ascii_lowercase().as_str(),
+                "" | "ok" | "success"
+            );
             if parsed.is_none() {
                 (
                     false,
@@ -1368,7 +1372,9 @@ fn handle_ocr_test_connection(vault: &Path) -> (i32, String, String) {
                         "fix": "Check PaddleOCR Job URL in PaperForge Settings.",
                     }),
                 )
-            } else if api_code.is_some_and(|c| c != 0 && c != 200) || !error_field.trim().is_empty() {
+            } else if api_code.is_some_and(|c| c != 0 && c != 200)
+                || (api_code.is_none() && !is_ok_msg)
+            {
                 (
                     false,
                     json!({

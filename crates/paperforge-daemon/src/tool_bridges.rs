@@ -4988,7 +4988,7 @@ impl ProviderBridge {
                         let parsed = serde_json::from_str::<Value>(&body_text).ok();
                         let api_code = parsed
                             .as_ref()
-                            .and_then(|v| v.get("code"))
+                            .and_then(|v| v.get("code").or_else(|| v.get("errorCode")))
                             .and_then(Value::as_i64);
                         let api_msg = parsed
                             .as_ref()
@@ -5000,6 +5000,10 @@ impl ProviderBridge {
                             })
                             .and_then(Value::as_str)
                             .unwrap_or("");
+                        let is_ok_msg = matches!(
+                            api_msg.trim().to_ascii_lowercase().as_str(),
+                            "" | "ok" | "success"
+                        );
                         if parsed.is_none() {
                             pf_ok(
                                 "native.provider.test",
@@ -5012,7 +5016,7 @@ impl ProviderBridge {
                         } else if (is_mineru && !matches!(api_code, Some(0) | Some(200)))
                             || (!is_mineru
                                 && (api_code.is_some_and(|c| c != 0 && c != 200)
-                                    || !api_msg.trim().is_empty()))
+                                    || (api_code.is_none() && !is_ok_msg)))
                         {
                             pf_ok(
                                 "native.provider.test",

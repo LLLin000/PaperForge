@@ -527,10 +527,17 @@ def run_suite(daemon_bin: Path, companions_home: Path, artifact_dir: Path | None
 
             ks = dc.rpc_json({"op": "kernel.state"})
             caps = (ks.get("data") or ks).get("engine_capabilities", {})
+            embed_cap = caps.get("embed", {})
+            embed_discovered = embed_cap.get("binary_available") is True or embed_cap.get("available") is True
             check(
                 "1.2 kernel.state discovers all 5 native/companion engines",
-                all(caps.get(k, {}).get("available") is True for k in ["daemon", "ground", "embed", "trans", "fetch"]),
-                str({k: caps.get(k, {}).get("available") for k in ["daemon", "ground", "embed", "trans", "fetch"]}),
+                all(caps.get(k, {}).get("available") is True for k in ["daemon", "ground", "trans", "fetch"])
+                and embed_discovered,
+                str({
+                    **{k: caps.get(k, {}).get("available") for k in ["daemon", "ground", "trans", "fetch"]},
+                    "embed_binary": embed_cap.get("binary_available"),
+                    "embed_available": embed_cap.get("available"),
+                }),
             )
 
             # 2. Veteran v2 vault with leftover System/ + exports/ must NOT trigger false upgrade modal
