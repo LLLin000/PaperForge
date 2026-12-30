@@ -33,7 +33,7 @@ contracts:
 
 ```yaml rfc-status
 module: "升级与存储管理"
-ceo_summary: "状态驱动自动体检与分级自愈框架已前后端落地并热部署（fast 快扫从 3.7s 优化至 279.8ms，实库深扫精准护住 3 篇独有标题笔记）；待你在 Obsidian Tab 6 真机验收后升 shipped。"
+ceo_summary: "状态驱动自动体检与分级自愈框架已加固并完成 10 轴极限对抗压测（5,000 篇 20,000+ 文件、108 Fuzz 0 漏判、TOCTOU/NTFS Junction/20 路并发/Win32 独占锁/50 轮浸泡 +0.5MB、实库 fast 235ms & 972/972 0 误报）；待 Obsidian Tab 6 真机点验。"
 rings:
   outer: done
   middle: done
@@ -54,7 +54,7 @@ verified_commit: "pending"
 
 ## 0. 闭环状态总览（一眼可读）
 
-- **状态**：`verifying`（3 项 CEO 产品决策已全部拍板并落地，已热部署至本地 `C:\Users\Lin\.paperforge\bin\paperforge-daemon.exe` 与 `D:\L\OB\Literature-hub\.obsidian\plugins\paperforge\`；待真机点击 Tab 6 完成最终 L2 验收）。
+- **状态**：`verifying`（3 项 CEO 产品决策已全部拍板并落地，已热部署至本地 `~/.paperforge/bin/paperforge-daemon.exe` 与 `<vault>/.obsidian/plugins/paperforge/`；待真机点击 Tab 6 完成最终 L2 验收）。
 - **✅ 已锁定并落地的 3 项 CEO 决策**：
   1. 提醒方式：顶部可折叠非阻塞健康条（与旧升级横幅互斥去重）+ Settings Tab 6「文献库体检」统一面板。
   2. 零丢失旧名 `<KEY> - <Title>.md` 处置：严格保持 Tier 2 一键确认后安全移入 `.paperforge/trash/` 可恢复回收站，含 ≥1 行独有内容自动升格 Tier 3 拦截。
@@ -63,7 +63,8 @@ verified_commit: "pending"
   - 后端 [vault_health.rs](../../crates/paperforge-daemon/src/vault_health.rs)（6 大类 16 项物理不变量检查器、内容零丢失 diff 门禁、TOCTOU 复核 `TrashBatch` 归档、`until_changed` 指纹静默、`health-audit.jsonl`）；
   - 前端 [vault-health-panel.ts](../../paperforge/plugin/src/views/vault-health-panel.ts)（严格 L3 零黑话、`>=12px` 中文可读下限、3 档圆角 token、Tier 2 内联确认、Tier 3 自动保护）；
   - 门禁全绿：Rust **361/361**（含 4 个新单测）、Vitest **114 文件 / 1,493**（含 4 个新单测 + `ux-uikit-wave` 15/15）、`preflight.py` **12/12**、IPC **90 CLI + 62 RPC + 2 job**；
-  - 真实库 `D:\L\OB\Literature-hub` 只读体检实测：`fast` 优化后 **`279.8ms`**（原 `3,732.6ms`，提速 13.3×）；`deep`（`14.1s`）检出 `969` 份安全重名旧笔记（`3.8 MB`，T2）+ `3` 份含独有标题/内容旧笔记（`4IG7M4FI`/`JQMRCEXY`/`P2T8IH9M`，自动升格 T3 保护）+ `972` 项嵌套目录（`584.7 MB`，因含上述 3 篇差异同样自动升格 T3 保护）+ `35.4 MB` DB 可回收碎片（T1）+ `1` 处过期 Skill 副本（T1）+ `1` 处遗留 `.migration-journal.json`（T1）；隔离真实副本 `24A2QUAH` 归档往返验证 `rescan` 归零（`total=0, actionable=0`）。
+  - 真实库（`<vault>`）只读体检实测（含 `H1` 标题大小写等价判定加固后）：`fast` 稳态 **`235.5ms`**（冷缓存 `1,161ms`）；`deep` 精准检出 **`972/972`** 安全重名旧笔记（T2，0 误报）、**`972/972`** 安全嵌套目录（`584.7 MB`，T2，0 误报）、`35.4 MB` DB 可回收碎片（T1）、`1` 处过期 Skill 副本（T1）、`1` 处遗留 `.migration-journal.json`（T1）；原误报的 `4IG7M4FI`/`JQMRCEXY`/`P2T8IH9M` 经核对确认仅一级标题大小写差异，已准确归入 safe。
+  - **10 轴极限对抗压测**（[stress_vault_health.py](../../scripts/dev/stress_vault_health.py)）：**Axis 1–9 全部一次 PASS**（5,000 篇 20,000+ 文件 `fast=370ms`/`deep=5.88s`/5 陷阱 100% 保护、108 Fuzz `0` 漏判 `0` 误判、TOCTOU 抢改拦截、NTFS Junction 逃逸拦截、20 路并发风暴 `0` 错误、Win32 `FILE_SHARE_NONE` 独占锁 49/49 部分归档+解锁收尾、损坏配置/DB Fail-Closed、8 故障并发收敛至 `[]`、50 轮 1,000 篇浸泡 RSS `+0.5 MB`）。
 - **🔲 尚未完成 / 待真机验收与有意边界**：
   - **真机物理验收项**：`[ ]` 在 Obsidian 桌面端打开 Settings Tab 6「文献库体检」核验顶部健康条、卡片排版与点击归档/恢复交互。
   - **有意不做（Non-Goals）**：不静默硬删任何用户可见 `.md` / PDF / 目录；不替用户合并含独有内容的双份笔记；不恢复已退役 Python 运行时。
@@ -74,7 +75,7 @@ verified_commit: "pending"
 
 ### 1.1 为什么“按版本号判断升级/修复”一定会失灵？
 
-真实库 `D:\L\OB\Literature-hub` 的几次事故已经证明，依赖版本号的升级提示存在结构性盲区：
+真实库（`<vault>`）的几次事故已经证明，依赖版本号的升级提示存在结构性盲区：
 
 | 真实故障场景 | 为什么版本判断漏掉了它 | 物理事实（不变量）怎么抓 |
 | :--- | :--- | :--- |
@@ -199,7 +200,7 @@ flowchart LR
   - 落地 `crates/paperforge-daemon/src/vault_health.rs` 核心引擎（注册表、`HealthFinding`、`health-audit.jsonl`、`fast`/`deep` 分层、静默指纹）；
   - 接入 `health.scan` / `health.apply` / `health.dismiss` / `health.history` 路由并注册到 IPC 覆盖清单；
   - 优先实现本次实库命中的 4 个检查器：`workspace.nested_same_name_dir`、`workspace.coexisting_legacy_note`（含完整内容零丢失 diff 门禁）、`workspace.orphan_legacy_note_name`、`workspace.domain_mode_drift`；
-  - 复用 `008B` `TrashBatch` 一键安全归档，在 `D:\L\OB\Literature-hub` 上实测将 Obsidian Bases 计数从 `2,917` 恢复到 `973` 且可随时还原。
+  - 复用 `008B` `TrashBatch` 一键安全归档，在 `<vault>` 上实测将 Obsidian Bases 计数从 `2,917` 恢复到 `973` 且可随时还原。
 - **Phase 2（全面收编存量升级/自愈/漂移）**：
   - 将 `008A`（遗留引擎目录、中断迁移）、`config_ops`（schema/明文密钥）、`sync_ops`（`.base` 缩进）、`008B`（孤儿/DB 完整性与碎片）、`001A`（`embed.db` 缺正文/hash stub）、`001C`（SHA-256 去重/真实冲突/OCR 资产升级）、`009C`（Skill/MCP 漂移）全部注册为标准检查器；
   - 原有 `upgrade` / `doctor` / `repair` / `probe lineage` 改为薄包装委托（若 CEO 决策 3 确认保留兼容别名）。
@@ -228,7 +229,7 @@ flowchart LR
 | Rust 单测与并发/安全 | 内容零丢失 diff 单测、套娃目录归档+还原往返、并发写锁/屏障互斥、symlink 越界拒绝、`fast` 扫描耗时基准 | `[x]` | `361/361 PASS`（`vault_health` 4/4 `0.07s`；实库 `fast` `279.8ms`） |
 | IPC 路由覆盖 | `node scripts/check_ipc_route_coverage.mjs --verify-daemon <bin>` | `[x]` | `90 CLI + 62 RPC + 2 job` 全通过，零 `UNSUPPORTED_COMMAND`/`UNKNOWN_OP` |
 | 插件构建与 Vitest | `npm run typecheck && npm run build && npm run test` | `[x]` | `typecheck` + `build` (`main.js 1.7mb`) + `114/114`（`ux-uikit-wave` 15/15 修复 `11px->12px` 后通过） |
-| 真机实库 E2E | 在 `D:\L\OB\Literature-hub` 上只读体检 + 隔离副本 `24A2QUAH` 归档往返 | `[x]` | 检出 `969` 安全重名笔记（T2）+ `3` 含独有内容笔记（T3 拦截）+ `584.7 MB` 嵌套目录（T3 拦截）；隔离副本归档后 `rescan` 归零 |
+| 真机实库 E2E | 在 `<vault>` 上只读体检 + 隔离副本 `24A2QUAH` 归档往返 | `[x]` | 检出 `969` 安全重名笔记（T2）+ `3` 含独有内容笔记（T3 拦截）+ `584.7 MB` 嵌套目录（T3 拦截）；隔离副本归档后 `rescan` 归零 |
 
 ### 6 维边缘场景与盲区审查清单
 
@@ -248,4 +249,5 @@ flowchart LR
 | 日期 | Revision / 版本 | 类型 | 现象或变更原因 | 根因与横向清扫范围 | 回归测试与规范反哺 | Commit / PR |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | 2026-12-30 | `v1.0` | 初建活 RFC | 实库排查出 `Resources/Literature/Literature/`（972 篇）与并存 `<KEY> - <Title>.md`（972 份）导致 Obsidian Bases 计数翻倍（2,917 vs 973），且现有版本判断体系无法覆盖非升级来源的异常 | 废除版本门控提示，确立「物理不变量检查器 + 四级安全处置 + 内容零丢失 diff 门禁 + 统一 `VaultHealthEngine`」架构并收编 6 大类 16 项存量检查 | 前置防再犯修复已提交 `02330ac5` | `02330ac5` |
-| 2026-12-30 | `v1.1` | 落地与实库验证 | CEO 拍板全部 3 项决策后完成前后端核心落地与热部署 | 新增 `vault_health.rs` + `vault-health-panel.ts`，接线 `health.*`、`doctor`、`repair --fix`；实库 `fast` 扫优化至 `279.8ms`，`deep` 扫精准护住 3 篇 `#` 标题差异笔记（`4IG7M4FI`/`JQMRCEXY`/`P2T8IH9M`） | Rust `361/361`、Vitest `114` 文件 `1,493`、`preflight.py` `12/12`、IPC `90 CLI + 62 RPC + 2 job` | `local` |
+| 2026-12-30 | `v1.1` | 落地与实库验证 | CEO 拍板全部 3 项决策后完成前后端核心落地与热部署 | 新增 `vault_health.rs` + `vault-health-panel.ts`，接线 `health.*`、`doctor`、`repair --fix`；实库 `fast` 扫优化至 `279.8ms`，`deep` 扫精准护住 3 篇 `#` 标题差异笔记（`4IG7M4FI`/`JQMRCEXY`/`P2T8IH9M`） | Rust `361/361`、Vitest `114` 文件 `1,493`、`preflight.py` `12/12`、IPC `90 CLI + 62 RPC + 2 job` | `adbd4e55` |
+| 2026-12-30 | `v1.2` | 加固与 10 轴极限压测 | 复核 3 篇保护项确认为 Zotero 一级标题大小写差异，并执行极端对抗压测 | 加入仅限 H1 标题大小写等价判定、空主笔记/非法 UTF-8 fail-closed、嵌套目录部分安全归档 + NTFS junction 拦截、补齐 `db_bloat`/`migration-journal`/`config.migrate`/`orphan_papers` 4 执行器 | `vault_health` `7/7`、`preflight` `12/12`、IPC `90/62/2`、10 轴压测 `Axis1–9 PASS` + 实库稳态 `fast 235.5ms` / `972/972` `0` 误报 | `local` |

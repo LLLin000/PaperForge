@@ -211,16 +211,60 @@ fn is_machine_template_line(trimmed: &str) -> bool {
     TEMPLATE_PREFIXES.iter().any(|p| label.starts_with(p))
 }
 
+fn normalize_h1_title(line: &str) -> Option<String> {
+    let body = line.strip_prefix("# ")?;
+    if body.starts_with('#') {
+        return None;
+    }
+    let norm = body
+        .trim()
+        .trim_end_matches([':', '.'])
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    if norm.is_empty() {
+        None
+    } else {
+        Some(norm)
+    }
+}
+
 /// Zero-loss content diff gate: checks whether `legacy_md` contains ANY
 /// non-empty normalized content line absent from `canonical_md`.
+///
+/// Safety rules:
+/// - Fail-closed when `canonical_md` has zero comparable body lines while
+///   `legacy_md` is non-empty (prevents archiving against a blank/corrupt note).
+/// - Allows case-insensitive equivalence ONLY for H1 `# <Title>` lines
+///   (Zotero Title-Case vs Sentence-Case). Edited H1 words, `##` headings,
+///   bullets, callouts, code, math, CJK, or emoji differences MUST escalate.
 pub fn check_legacy_note_unique_content(legacy_md: &str, canonical_md: &str) -> NoteDiffResult {
-    let canon_set: HashSet<String> = extract_comparable_body_lines(canonical_md)
-        .into_iter()
+    let legacy_lines = extract_comparable_body_lines(legacy_md);
+    let canon_lines = extract_comparable_body_lines(canonical_md);
+    if canon_lines.is_empty() && !legacy_lines.is_empty() {
+        return NoteDiffResult {
+            has_unique_content: true,
+            unique_lines: vec!["canonical note body is empty".to_string()],
+        };
+    }
+    let canon_set: HashSet<String> = canon_lines.iter().cloned().collect();
+    let canon_h1_set: HashSet<String> = canon_lines
+        .iter()
+        .filter_map(|l| normalize_h1_title(l))
         .collect();
     let mut unique_lines = Vec::new();
     let mut seen = HashSet::new();
-    for line in extract_comparable_body_lines(legacy_md) {
-        if !canon_set.contains(&line) && seen.insert(line.clone()) {
+    for line in legacy_lines {
+        if canon_set.contains(&line) {
+            continue;
+        }
+        if let Some(h1_norm) = normalize_h1_title(&line) {
+            if canon_h1_set.contains(&h1_norm) {
+                continue;
+            }
+        }
+        if seen.insert(line.clone()) {
             unique_lines.push(line);
         }
     }
@@ -397,11 +441,14 @@ fn collect_active_canonical_notes(lit_dir: &Path) -> HashMap<String, PathBuf> {
 #[derive(Debug, Default)]
 struct NestedDirInspection {
     nested_dirs: Vec<PathBuf>,
+    safe_child_dirs: Vec<(PathBuf, String, u64)>,
     child_count: usize,
     reclaimable_bytes: u64,
+    safe_reclaimable_bytes: u64,
     missing_keys: Vec<String>,
     unique_content_keys: Vec<String>,
     unique_samples: Vec<String>,
+    skipped_reparse_count: usize,
 }
 
 fn inspect_nested_same_name_dirs(
@@ -415,7 +462,10 @@ fn inspect_nested_same_name_dirs(
     };
     for ent in rd.flatten() {
         let p = ent.path();
-        if !p.is_dir() {
+        let Ok(pmd) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if is_reparse_or_symlink(&p, &pmd) || !pmd.is_dir() {
             continue;
         }
         let name = ent.file_name().to_string_lossy().into_owned();
@@ -428,8 +478,25 @@ fn inspect_nested_same_name_dirs(
         let mut child_dirs = Vec::new();
         for ch in children.flatten() {
             res.child_count += 1;
-            if ch.path().is_dir() {
-                child_dirs.push(ch.path());
+            let cp = ch.path();
+            let Ok(cmd) = fs::symlink_metadata(&cp) else {
+                continue;
+            };
+            if is_reparse_or_symlink(&cp, &cmd) {
+                res.skipped_reparse_count += 1;
+                res.unique_content_keys.push(
+                    ch.file_name().to_string_lossy().into_owned(),
+                );
+                if res.unique_samples.len() < 5 {
+                    res.unique_samples.push(format!(
+                        "symlink/junction skipped: {}",
+                        ch.file_name().to_string_lossy()
+                    ));
+                }
+                continue;
+            }
+            if cmd.is_dir() {
+                child_dirs.push(cp);
             }
         }
         res.nested_dirs.push(p.clone());
@@ -459,20 +526,38 @@ fn inspect_nested_same_name_dirs(
             };
             let legacy_md_path = child.join(format!("{key}.md"));
             if !legacy_md_path.is_file() {
+                let sz = dir_disk_bytes(&child);
+                res.safe_reclaimable_bytes = res.safe_reclaimable_bytes.saturating_add(sz);
+                res.safe_child_dirs.push((child, key, sz));
                 continue;
             }
-            if let (Ok(legacy_txt), Ok(canon_txt)) = (
+            match (
                 fs::read_to_string(&legacy_md_path),
                 fs::read_to_string(active_md),
             ) {
-                let diff = check_legacy_note_unique_content(&legacy_txt, &canon_txt);
-                if diff.has_unique_content {
+                (Ok(legacy_txt), Ok(canon_txt)) => {
+                    let diff = check_legacy_note_unique_content(&legacy_txt, &canon_txt);
+                    if diff.has_unique_content {
+                        res.unique_content_keys.push(key.clone());
+                        if res.unique_samples.len() < 5 {
+                            if let Some(first) = diff.unique_lines.first() {
+                                res.unique_samples.push(format!(
+                                    "{key}: {}",
+                                    first.chars().take(60).collect::<String>()
+                                ));
+                            }
+                        }
+                    } else {
+                        let sz = dir_disk_bytes(&child);
+                        res.safe_reclaimable_bytes = res.safe_reclaimable_bytes.saturating_add(sz);
+                        res.safe_child_dirs.push((child, key, sz));
+                    }
+                }
+                _ => {
+                    // Fail-closed on unreadable or invalid UTF-8 bytes.
                     res.unique_content_keys.push(key.clone());
                     if res.unique_samples.len() < 5 {
-                        if let Some(first) = diff.unique_lines.first() {
-                            res.unique_samples
-                                .push(format!("{key}: {}", first.chars().take(60).collect::<String>()));
-                        }
+                        res.unique_samples.push(format!("{key}: unreadable or invalid UTF-8"));
                     }
                 }
             }
@@ -569,8 +654,18 @@ fn inspect_workspace_legacy_notes(lit_dir: &Path, deep: bool) -> CoexistingLegac
             }
             continue;
         }
-        let Ok(canon_txt) = fs::read_to_string(&canon_path) else {
-            continue;
+        let canon_txt = match fs::read_to_string(&canon_path) {
+            Ok(t) => t,
+            Err(_) => {
+                for leg in legacy_mds {
+                    res.unique_files.push((
+                        leg,
+                        key.clone(),
+                        format!("{key}: canonical unreadable or invalid UTF-8"),
+                    ));
+                }
+                continue;
+            }
         };
         for leg in legacy_mds {
             let sz = fs::metadata(&leg).map(|m| m.len()).unwrap_or(0);
@@ -1397,69 +1492,52 @@ pub fn scan_vault_health(
                 .map(|p| format!("{}#{}", p.to_string_lossy(), nested.child_count))
                 .collect();
             let has_blocker = deep
-                && (!nested.missing_keys.is_empty() || !nested.unique_content_keys.is_empty());
-            let fid = make_finding_id("workspace.nested_same_name_dir", &parts);
-            let mb = (nested.reclaimable_bytes as f64) / (1024.0 * 1024.0);
-            findings.push(HealthFinding {
-                finding_id: fid,
-                check_id: "workspace.nested_same_name_dir".to_string(),
-                category: "workspace".to_string(),
-                tier: if has_blocker { 3 } else { 2 },
-                title_zh: "发现历史嵌套重复目录".to_string(),
-                title_en: "Nested duplicate literature folder detected".to_string(),
-                summary_zh: if !deep {
-                    format!(
-                        "发现同名嵌套目录（含 {} 项），建议运行全面体检核对内容后安全归档到回收站。",
-                        nested.child_count
-                    )
-                } else if has_blocker {
-                    format!(
-                        "嵌套目录含 {} 篇缺失或 {} 篇存在独有手写内容，已禁止自动归档，请先人工核对。",
-                        nested.missing_keys.len(),
-                        nested.unique_content_keys.len()
-                    )
-                } else {
-                    format!(
-                        "已核对 {} 项历史嵌套内容：0 篇缺失、0 篇独有正文，可释放约 {mb:.1} MB 并恢复准确计数。",
-                        nested.child_count
-                    )
-                },
-                summary_en: if !deep {
-                    format!(
-                        "Found a nested duplicate folder with {} entries. Run a full check to verify zero content loss before archiving.",
-                        nested.child_count
-                    )
-                } else if has_blocker {
-                    format!(
-                        "Nested folder contains {} missing and {} unique-content note(s); automatic archiving is blocked.",
-                        nested.missing_keys.len(),
-                        nested.unique_content_keys.len()
-                    )
-                } else {
-                    format!(
-                        "Verified {} nested entries with 0 missing papers and 0 unique notes. Safe to archive ({mb:.1} MB).",
-                        nested.child_count
-                    )
-                },
-                affected_count: nested.child_count.max(nested.nested_dirs.len()),
-                reclaimable_bytes: nested.reclaimable_bytes,
-                safety_evidence: json!({
-                    "verified_deep": deep,
-                    "nested_dir_count": nested.nested_dirs.len(),
-                    "child_count": nested.child_count,
-                    "missing_canonical_count": nested.missing_keys.len(),
-                    "unique_content_count": nested.unique_content_keys.len()
-                }),
-                samples: if has_blocker {
-                    nested
-                        .missing_keys
-                        .iter()
-                        .take(3)
-                        .cloned()
-                        .chain(nested.unique_samples.iter().take(3).cloned())
-                        .collect()
-                } else {
-                    nested
+                && (!nested.missing_keys.is_empty()
+                    || !nested.unique_content_keys.is_empty()
+                    || nested.skipped_reparse_count > 0);
+            if !deep || !has_blocker {
+                let fid = make_finding_id("workspace.nested_same_name_dir", &parts);
+                let mb = (nested.reclaimable_bytes as f64) / (1024.0 * 1024.0);
+                findings.push(HealthFinding {
+                    finding_id: fid,
+                    check_id: "workspace.nested_same_name_dir".to_string(),
+                    category: "workspace".to_string(),
+                    tier: 2,
+                    title_zh: "发现历史嵌套重复目录".to_string(),
+                    title_en: "Nested duplicate literature folder detected".to_string(),
+                    summary_zh: if !deep {
+                        format!(
+                            "发现同名嵌套目录（含 {} 项），建议运行全面体检核对内容后安全归档到回收站。",
+                            nested.child_count
+                        )
+                    } else {
+                        format!(
+                            "已核对 {} 项历史嵌套内容：0 篇缺失、0 篇独有正文，可释放约 {mb:.1} MB 并恢复准确计数。",
+                            nested.child_count
+                        )
+                    },
+                    summary_en: if !deep {
+                        format!(
+                            "Found a nested duplicate folder with {} entries. Run a full check to verify zero content loss before archiving.",
+                            nested.child_count
+                        )
+                    } else {
+                        format!(
+                            "Verified {} nested entries with 0 missing papers and 0 unique notes. Safe to archive ({mb:.1} MB).",
+                            nested.child_count
+                        )
+                    },
+                    affected_count: nested.child_count.max(nested.nested_dirs.len()),
+                    reclaimable_bytes: nested.reclaimable_bytes,
+                    safety_evidence: json!({
+                        "verified_deep": deep,
+                        "nested_dir_count": nested.nested_dirs.len(),
+                        "child_count": nested.child_count,
+                        "missing_canonical_count": nested.missing_keys.len(),
+                        "unique_content_count": nested.unique_content_keys.len(),
+                        "skipped_reparse_count": nested.skipped_reparse_count
+                    }),
+                    samples: nested
                         .nested_dirs
                         .iter()
                         .map(|p| {
@@ -1468,22 +1546,103 @@ pub fn scan_vault_health(
                                 .to_string_lossy()
                                 .replace('\\', "/")
                         })
-                        .collect()
-                },
-                action_kind: if has_blocker {
-                    "manual_only".to_string()
-                } else {
-                    "archive_to_trash".to_string()
-                },
-                reversible: true,
-                barrier_required: false,
-                dismissed: false,
-                blocker: if has_blocker {
-                    Some("nested_has_unique_or_missing".to_string())
-                } else {
-                    None
-                },
-            });
+                        .collect(),
+                    action_kind: "archive_to_trash".to_string(),
+                    reversible: true,
+                    barrier_required: false,
+                    dismissed: false,
+                    blocker: None,
+                });
+            } else {
+                // Partial-safe split: offer Tier 2 archive for verified-safe children only,
+                // while keeping missing/unique/reparse items strictly protected in Tier 3.
+                if !nested.safe_child_dirs.is_empty() {
+                    let safe_fp: Vec<String> = nested
+                        .safe_child_dirs
+                        .iter()
+                        .map(|(p, _, _)| p.to_string_lossy().into_owned())
+                        .collect();
+                    let fid_safe = make_finding_id("workspace.nested_same_name_dir", &safe_fp);
+                    let mb = (nested.safe_reclaimable_bytes as f64) / (1024.0 * 1024.0);
+                    findings.push(HealthFinding {
+                        finding_id: fid_safe,
+                        check_id: "workspace.nested_same_name_dir".to_string(),
+                        category: "workspace".to_string(),
+                        tier: 2,
+                        title_zh: "可安全归档的嵌套重复子目录".to_string(),
+                        title_en: "Safe nested duplicate subfolders ready to archive".to_string(),
+                        summary_zh: format!(
+                            "嵌套目录中有 {} 项已核对无独有内容，可单独移入回收站（约 {mb:.1} MB）；其余异常项保持原位保护。",
+                            nested.safe_child_dirs.len()
+                        ),
+                        summary_en: format!(
+                            "{} nested subfolder(s) verified safe to archive ({mb:.1} MB); remaining flagged items stay protected.",
+                            nested.safe_child_dirs.len()
+                        ),
+                        affected_count: nested.safe_child_dirs.len(),
+                        reclaimable_bytes: nested.safe_reclaimable_bytes,
+                        safety_evidence: json!({
+                            "verified_deep": true,
+                            "partial_safe": true,
+                            "safe_child_count": nested.safe_child_dirs.len(),
+                            "missing_canonical_count": nested.missing_keys.len(),
+                            "unique_content_count": nested.unique_content_keys.len(),
+                            "skipped_reparse_count": nested.skipped_reparse_count
+                        }),
+                        samples: nested
+                            .safe_child_dirs
+                            .iter()
+                            .take(5)
+                            .map(|(_, k, _)| k.clone())
+                            .collect(),
+                        action_kind: "archive_to_trash".to_string(),
+                        reversible: true,
+                        barrier_required: false,
+                        dismissed: false,
+                        blocker: None,
+                    });
+                }
+                let blocked_count = nested.missing_keys.len() + nested.unique_content_keys.len();
+                let fid_blk = make_finding_id("workspace.nested_same_name_dir_protected", &parts);
+                findings.push(HealthFinding {
+                    finding_id: fid_blk,
+                    check_id: "workspace.nested_same_name_dir".to_string(),
+                    category: "workspace".to_string(),
+                    tier: 3,
+                    title_zh: "嵌套目录中含受保护项".to_string(),
+                    title_en: "Protected items found in nested duplicate folder".to_string(),
+                    summary_zh: format!(
+                        "嵌套目录含 {} 篇缺失或 {} 篇存在独有内容/符号链接，已禁止自动归档，请先人工核对。",
+                        nested.missing_keys.len(),
+                        nested.unique_content_keys.len()
+                    ),
+                    summary_en: format!(
+                        "Nested folder contains {} missing and {} unique-content/linked item(s); automatic archiving is blocked.",
+                        nested.missing_keys.len(),
+                        nested.unique_content_keys.len()
+                    ),
+                    affected_count: blocked_count.max(1),
+                    reclaimable_bytes: 0,
+                    safety_evidence: json!({
+                        "verified_deep": true,
+                        "missing_canonical_count": nested.missing_keys.len(),
+                        "unique_content_count": nested.unique_content_keys.len(),
+                        "skipped_reparse_count": nested.skipped_reparse_count
+                    }),
+                    samples: nested
+                        .missing_keys
+                        .iter()
+                        .take(3)
+                        .cloned()
+                        .chain(nested.unique_samples.iter().take(3).cloned())
+                        .collect(),
+                    action_kind: "manual_only".to_string(),
+                    reversible: false,
+                    barrier_required: false,
+                    dismissed: false,
+                    blocker: Some("nested_has_unique_or_missing".to_string()),
+                });
+            }
         }
 
         let leg = inspect_workspace_legacy_notes(&lit_dir, deep);
@@ -1881,14 +2040,11 @@ pub fn apply_vault_health(
                 // Re-verify live content safety right before quarantine (TOCTOU safe).
                 let active = collect_active_canonical_notes(&lit_dir);
                 let nested = inspect_nested_same_name_dirs(&lit_dir, true, Some(&active));
-                if !nested.missing_keys.is_empty() || !nested.unique_content_keys.is_empty() {
-                    Err(format!(
-                        "Refusing archive: {} missing, {} unique-content note(s)",
-                        nested.missing_keys.len(),
-                        nested.unique_content_keys.len()
-                    ))
-                } else {
-                    let targets: Vec<(PathBuf, String, u64)> = nested
+                let all_safe = nested.missing_keys.is_empty()
+                    && nested.unique_content_keys.is_empty()
+                    && nested.skipped_reparse_count == 0;
+                let targets: Vec<(PathBuf, String, u64)> = if all_safe {
+                    nested
                         .nested_dirs
                         .into_iter()
                         .filter(|p| is_canonical_workspace_child(p, vault))
@@ -1896,25 +2052,47 @@ pub fn apply_vault_health(
                             let sz = dir_disk_bytes(&p);
                             (p, String::new(), sz)
                         })
-                        .collect();
-                    if targets.is_empty() {
-                        Ok((0, "No safe nested dirs to archive".to_string()))
+                        .collect()
+                } else {
+                    nested
+                        .safe_child_dirs
+                        .into_iter()
+                        .filter(|(p, _, _)| is_canonical_workspace_child(p, vault))
+                        .collect()
+                };
+                if targets.is_empty() {
+                    if !all_safe {
+                        Err(format!(
+                            "Refusing archive: {} missing, {} unique-content/linked item(s)",
+                            nested.missing_keys.len(),
+                            nested.unique_content_keys.len()
+                        ))
                     } else {
-                        let (moved, fail_cnt, errs, bid) = quarantine_into_batch(
-                            &engine_root,
-                            targets,
-                            "health_archive_nested_dir",
-                            "workspace_dedup",
-                            "Nested duplicate literature folder",
-                            &cancel,
-                            |_, _, _, _, _, _, _| {},
-                        );
-                        batch_id_out = bid;
-                        if fail_cnt > 0 && moved == 0 {
-                            Err(errs.join("; "))
-                        } else {
-                            Ok((moved as usize, format!("Archived {moved} nested dir(s) to Trash")))
-                        }
+                        Ok((0, "No safe nested dirs to archive".to_string()))
+                    }
+                } else {
+                    let (moved, fail_cnt, errs, bid) = quarantine_into_batch(
+                        &engine_root,
+                        targets,
+                        "health_archive_nested_dir",
+                        "workspace_dedup",
+                        "Nested duplicate literature folder",
+                        &cancel,
+                        |_, _, _, _, _, _, _| {},
+                    );
+                    batch_id_out = bid;
+                    if fail_cnt > 0 && moved == 0 {
+                        Err(errs.join("; "))
+                    } else if fail_cnt > 0 {
+                        Ok((
+                            moved as usize,
+                            format!(
+                                "Archived {moved} nested item(s) to Trash ({fail_cnt} locked/failed: {})",
+                                errs.join("; ")
+                            ),
+                        ))
+                    } else {
+                        Ok((moved as usize, format!("Archived {moved} nested item(s) to Trash")))
                     }
                 }
             }
@@ -1927,7 +2105,14 @@ pub fn apply_vault_health(
                     .filter(|(p, _, _)| is_canonical_workspace_child(p, vault))
                     .collect();
                 if targets.is_empty() {
-                    Ok((0, "No safe legacy duplicate notes to archive".to_string()))
+                    if !leg.unique_files.is_empty() {
+                        Err(format!(
+                            "Protected {} legacy note(s) containing unique content",
+                            leg.unique_files.len()
+                        ))
+                    } else {
+                        Ok((0, "No safe legacy duplicate notes to archive".to_string()))
+                    }
                 } else {
                     let (moved, fail_cnt, errs, bid) = quarantine_into_batch(
                         &engine_root,
@@ -1941,6 +2126,14 @@ pub fn apply_vault_health(
                     batch_id_out = bid;
                     if fail_cnt > 0 && moved == 0 {
                         Err(errs.join("; "))
+                    } else if fail_cnt > 0 {
+                        Ok((
+                            moved as usize,
+                            format!(
+                                "Archived {moved} legacy duplicate note(s) to Trash ({fail_cnt} locked/failed: {})",
+                                errs.join("; ")
+                            ),
+                        ))
                     } else {
                         Ok((
                             moved as usize,
@@ -1964,6 +2157,99 @@ pub fn apply_vault_health(
                     }
                 }
                 Ok((renamed, format!("Normalized {renamed} legacy note filename(s)")))
+            }
+            "layout.interrupted_migration" => {
+                let journal = engine_root.join(".migration-journal.json");
+                if !journal.is_file() {
+                    Ok((0, "No leftover migration journal".to_string()))
+                } else {
+                    let sz = fs::metadata(&journal).map(|m| m.len()).unwrap_or(0);
+                    let (moved, fail_cnt, errs, bid) = quarantine_into_batch(
+                        &engine_root,
+                        vec![(journal, String::new(), sz)],
+                        "health_archive_migration_journal",
+                        "layout_cleanup",
+                        "Leftover migration journal",
+                        &cancel,
+                        |_, _, _, _, _, _, _| {},
+                    );
+                    batch_id_out = bid;
+                    if fail_cnt > 0 && moved == 0 {
+                        Err(errs.join("; "))
+                    } else {
+                        Ok((moved as usize, "Archived leftover migration journal to Trash".to_string()))
+                    }
+                }
+            }
+            "config.schema_or_secrets" => {
+                match crate::config_ops::try_handle_config_cli(
+                    vault,
+                    &["config".into(), "migrate".into(), "--json".into()],
+                ) {
+                    Some((0, _, _)) => Ok((1, "Migrated settings and moved plaintext secrets".to_string())),
+                    Some((_, out, err)) => Err(format!("{err} {out}").trim().to_string()),
+                    None => Err("config migrate unavailable".to_string()),
+                }
+            }
+            "index.db_bloat" => {
+                let r = crate::storage_ops::db_compact_native(vault, true, false);
+                let ok = r.get("ok").and_then(Value::as_bool).unwrap_or(false);
+                if ok {
+                    Ok((1, "Compacted search database safely".to_string()))
+                } else {
+                    Err(r.to_string())
+                }
+            }
+            "storage.orphan_papers" => {
+                let db_path = engine_root.join("indexes").join("paperforge.db");
+                let active_keys: HashSet<String> = read_formal_library_envelope(vault)
+                    .map(|(items, _, _)| {
+                        items
+                            .iter()
+                            .filter_map(|it| it.get("zotero_key").and_then(Value::as_str).map(ToOwned::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut orphan_keys = Vec::new();
+                if let Some(conn) = open_readonly_db(&db_path) {
+                    if table_exists(&conn, "papers") {
+                        if let Ok(mut stmt) = conn.prepare("SELECT zotero_key FROM papers") {
+                            if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                                for k in rows.flatten() {
+                                    if !k.is_empty() && !active_keys.contains(&k) {
+                                        orphan_keys.push(k);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if orphan_keys.is_empty() {
+                    Ok((0, "No orphan paper records remaining".to_string()))
+                } else {
+                    let joined = orphan_keys.join(",");
+                    let cnt = orphan_keys.len();
+                    match crate::ops_misc::try_handle_action_cli(
+                        daemon,
+                        vault,
+                        &[
+                            "action".into(),
+                            "run".into(),
+                            "library.prune".into(),
+                            "--scope".into(),
+                            "papers".into(),
+                            "--keys".into(),
+                            joined,
+                            "--confirm".into(),
+                            "library.prune".into(),
+                            "--json".into(),
+                        ],
+                    ) {
+                        Some((0, _, _)) => Ok((cnt, format!("Pruned {cnt} orphan paper record(s) to Trash"))),
+                        Some((_, out, err)) => Err(format!("{err} {out}").trim().to_string()),
+                        None => Err("library.prune action unavailable".to_string()),
+                    }
+                }
             }
             "index.db_integrity_or_drift" => {
                 let db_path = engine_root.join("indexes").join("paperforge.db");
@@ -2340,6 +2626,125 @@ mod tests {
             .unwrap();
         assert_eq!(f3["dismissed"], false);
         assert_ne!(f3["finding_id"].as_str().unwrap(), fid1);
+
+        let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn h1_title_case_allowed_but_edited_h1_and_h2_and_empty_canonical_escalate() {
+        let canon = "---\nzotero_key: ABC12345\n---\n# Emerging Trends of Nanofibrous Piezoelectric Applications\n\nBody text.\n";
+        let leg_case = "---\nzotero_key: ABC12345\n---\n# Emerging trends of nanofibrous piezoelectric applications.\n\nBody text.\n";
+        assert!(
+            !check_legacy_note_unique_content(leg_case, canon).has_unique_content,
+            "Zotero H1 title-case/sentence-case diff must be treated as equivalent"
+        );
+
+        let leg_edited_h1 = "---\nzotero_key: ABC12345\n---\n# My Custom Annotated Title\n\nBody text.\n";
+        assert!(
+            check_legacy_note_unique_content(leg_edited_h1, canon).has_unique_content,
+            "edited H1 words MUST escalate to Tier 3"
+        );
+
+        let canon_h2 = "---\n---\n## Methods Section\n\nBody text.\n";
+        let leg_h2 = "---\n---\n## methods section\n\nBody text.\n";
+        assert!(
+            check_legacy_note_unique_content(leg_h2, canon_h2).has_unique_content,
+            "H2 case change MUST NOT be ignored"
+        );
+
+        let empty_canon = "---\nzotero_key: ABC12345\n---\n";
+        assert!(
+            check_legacy_note_unique_content(leg_case, empty_canon).has_unique_content,
+            "blank canonical note MUST fail closed"
+        );
+    }
+
+    #[test]
+    fn invalid_utf8_and_partial_safe_nested_dir_protect_unsafe_items() {
+        let vault = mk_vault("partial-safe-utf8");
+        let lit = vault.join("Resources").join("Literature");
+        let safe_act = lit.join("骨科").join("SAF11111 - Safe");
+        let bad_act = lit.join("骨科").join("BAD22222 - Bad");
+        let safe_nest = lit.join("Literature").join("SAF11111 - Safe");
+        let bad_nest = lit.join("Literature").join("BAD22222 - Bad");
+        let miss_nest = lit.join("Literature").join("MIS33333 - Missing");
+        for d in [&safe_act, &bad_act, &safe_nest, &bad_nest, &miss_nest] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(safe_act.join("SAF11111.md"), "# Title\n\nSame body.\n").unwrap();
+        fs::write(safe_nest.join("SAF11111.md"), "# title\n\nSame body.\n").unwrap();
+        fs::write(bad_act.join("BAD22222.md"), "# Title\n\nBody.\n").unwrap();
+        fs::write(bad_nest.join("BAD22222.md"), [0xffu8, 0xfe, 0x80, 0x61]).unwrap();
+        fs::write(miss_nest.join("MIS33333.md"), "# Missing\n\nOnly here.\n").unwrap();
+
+        let daemon = NativeControlDaemon::new(None, None);
+        let deep = scan_vault_health(&vault, "deep", None);
+        let fs_arr = deep["data"]["findings"].as_array().unwrap();
+        assert!(fs_arr.iter().any(|f| f["check_id"] == "workspace.nested_same_name_dir" && f["tier"] == 2 && f["affected_count"] == 1));
+        assert!(fs_arr.iter().any(|f| f["check_id"] == "workspace.nested_same_name_dir" && f["tier"] == 3));
+
+        let app = apply_vault_health(
+            &daemon,
+            &vault,
+            &json!({ "check_ids": ["workspace.nested_same_name_dir"], "confirm_tier2": true }),
+        );
+        assert_eq!(app["ok"], true);
+        assert!(!safe_nest.exists(), "safe nested child must be archived");
+        assert!(bad_nest.exists(), "invalid UTF-8 nested child MUST stay protected");
+        assert!(miss_nest.exists(), "missing-canonical nested child MUST stay protected");
+
+        let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn toctou_live_edit_blocks_archive_and_journal_executor_archives() {
+        let vault = mk_vault("toctou-journal");
+        let lit = vault.join("Resources").join("Literature").join("骨科").join("TOC11111 - Test");
+        fs::create_dir_all(&lit).unwrap();
+        fs::write(lit.join("TOC11111.md"), "# Title\n\nBase.\n").unwrap();
+        fs::write(lit.join("TOC11111 - Test.md"), "# Title\n\nBase.\n").unwrap();
+        let journal = resolve_engine_dir(&vault).join(".migration-journal.json");
+        fs::write(&journal, r#"{"step":"done"}"#).unwrap();
+
+        let deep = scan_vault_health(&vault, "deep", None);
+        let fid_leg = deep["data"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["check_id"] == "workspace.coexisting_legacy_note" && f["tier"] == 2)
+            .unwrap()["finding_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Simulate user editing the legacy note right after scan (TOCTOU attack!)
+        fs::write(
+            lit.join("TOC11111 - Test.md"),
+            "# Title\n\nBase.\n\nJust typed a critical note!\n",
+        )
+        .unwrap();
+
+        let daemon = NativeControlDaemon::new(None, None);
+        let app_toctou = apply_vault_health(
+            &daemon,
+            &vault,
+            &json!({ "finding_ids": [fid_leg], "confirm_tier2": true }),
+        );
+        assert_eq!(app_toctou["ok"], true);
+        assert!(
+            lit.join("TOC11111 - Test.md").is_file(),
+            "TOCTOU-edited legacy note MUST NOT be archived"
+        );
+        let app_journal = apply_vault_health(
+            &daemon,
+            &vault,
+            &json!({ "check_ids": ["layout.interrupted_migration"], "confirm_tier2": true }),
+        );
+        assert_eq!(app_journal["ok"], true);
+        assert!(
+            !journal.exists(),
+            "leftover migration journal should be archived to Trash"
+        );
 
         let _ = fs::remove_dir_all(&vault);
     }

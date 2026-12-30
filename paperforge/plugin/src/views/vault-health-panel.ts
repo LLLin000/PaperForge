@@ -302,7 +302,11 @@ export function renderVaultHealthPanel(
             })
             .then(async (res) => {
               confirmingId = null;
-              if (res?.ok) {
+              if (
+                res?.ok &&
+                res.applied.length > 0 &&
+                res.failed.length === 0
+              ) {
                 host.notify?.(
                   isZh
                     ? "已安全移入可恢复回收站"
@@ -311,7 +315,9 @@ export function renderVaultHealthPanel(
                 host.onAfterApply?.();
               } else {
                 host.notify?.(
-                  isZh ? "归档未完成，请稍后重试" : "Archive did not complete"
+                  isZh
+                    ? "部分或全部项目未归档，原文件保持安全"
+                    : "Some or all items were not archived; originals are safe"
                 );
               }
               currentReport = await host.scanHealth("deep");
@@ -354,9 +360,15 @@ export function renderVaultHealthPanel(
         void host
           .applyHealth({ findingIds: [f.finding_id], checkIds: [f.check_id] })
           .then(async (res) => {
-            if (res?.ok) {
+            if (res?.ok && res.applied.length > 0 && res.failed.length === 0) {
               host.notify?.(isZh ? "修复完成" : "Fix completed");
               host.onAfterApply?.();
+            } else {
+              host.notify?.(
+                isZh
+                  ? "未完成修复，请查看当前项说明"
+                  : "Fix did not complete; check item details"
+              );
             }
             currentReport = await host.scanHealth("deep");
             historyLoaded = false;
