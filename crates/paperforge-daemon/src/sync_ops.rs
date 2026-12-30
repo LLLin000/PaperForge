@@ -874,10 +874,49 @@ fn read_domain_map(engine: &Path) -> HashMap<String, String> {
     map
 }
 
+fn is_same_dir_name(lit_dir: &Path, name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    lit_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|base| base.eq_ignore_ascii_case(trimmed))
+}
+
+fn is_under_stale_nested_dir(lit_dir: &Path, candidate: &Path) -> bool {
+    let Ok(rel) = candidate.strip_prefix(lit_dir) else {
+        return false;
+    };
+    let mut comps = rel.components();
+    let Some(std::path::Component::Normal(first)) = comps.next() else {
+        return false;
+    };
+    first
+        .to_str()
+        .is_some_and(|name| is_same_dir_name(lit_dir, name))
+}
+
+fn workspace_parent_dir(lit_dir: &Path, domain: &str, domain_mode: &str) -> PathBuf {
+    if domain_mode.eq_ignore_ascii_case("unified")
+        || domain.trim().is_empty()
+        || is_same_dir_name(lit_dir, domain)
+    {
+        lit_dir.to_path_buf()
+    } else {
+        lit_dir.join(domain)
+    }
+}
+
 fn resolve_domain(
     item: &ZoteroItem,
     existing: Option<&Value>,
     domain_map: &HashMap<String, String>,
+    lit_dir: &Path,
+    _domain_mode: &str,
 ) -> String {
     if let Some(prev) = existing
         .and_then(|e| e.get("domain"))
@@ -885,7 +924,11 @@ fn resolve_domain(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        return prev.to_string();
+        // Ignore legacy self-nested domain tags (e.g. `"Literature"` under `Resources/Literature`)
+        // so upgraded vaults re-resolve to the active collection domain.
+        if !is_same_dir_name(lit_dir, prev) {
+            return prev.to_string();
+        }
     }
     for col in &item.collections {
         let lower = col.to_ascii_lowercase();
@@ -932,14 +975,17 @@ fn find_existing_workspace(
     vault: &Path,
     lit_dir: &Path,
     domain: &str,
+    domain_mode: &str,
     key: &str,
     existing: Option<&Value>,
 ) -> Option<PathBuf> {
-    // 1. Exact domain directory match first.
-    if let Some(p) = find_workspace_in_dir(&lit_dir.join(domain), key) {
+    // 1. Preferred parent directory (flat `lit_dir` in unified mode, `lit_dir/<domain>` otherwise).
+    let preferred_parent = workspace_parent_dir(lit_dir, domain, domain_mode);
+    if let Some(p) = find_workspace_in_dir(&preferred_parent, key) {
         return Some(p);
     }
-    // 2. Existing index entry's paper_root / main_note_path parent if still present on disk.
+    // 2. Existing index entry's paper_root / main_note_path parent if still present on disk,
+    //    skipping stale self-nested dirs (e.g. `Resources/Literature/Literature/...`).
     if let Some(prev) = existing {
         if let Some(pr) = prev
             .get("paper_root")
@@ -948,7 +994,7 @@ fn find_existing_workspace(
             .filter(|s| !s.is_empty())
         {
             let cand = vault.join(pr.trim_end_matches('/'));
-            if cand.is_dir() {
+            if cand.is_dir() && cand != lit_dir && !is_under_stale_nested_dir(lit_dir, &cand) {
                 return Some(cand);
             }
         }
@@ -961,21 +1007,33 @@ fn find_existing_workspace(
         {
             let note_abs = vault.join(np);
             if let Some(parent) = note_abs.parent().filter(|p| p.is_dir()) {
-                if parent != lit_dir {
+                if parent != lit_dir && !is_under_stale_nested_dir(lit_dir, parent) {
                     return Some(parent.to_path_buf());
                 }
             }
         }
     }
-    // 3. Fallback across sibling domain directories so changing domain/collection formatting
-    //    never creates duplicate workspaces for the same Zotero key.
+    // 3. Fallback across `lit_dir` (in unified mode) and sibling domain directories so changing
+    //    domain/collection formatting never creates duplicate workspaces, while always skipping
+    //    stale self-nested directories such as `Resources/Literature/Literature/`.
+    if !domain_mode.eq_ignore_ascii_case("unified") {
+        if let Some(found) = find_workspace_in_dir(lit_dir, key) {
+            return Some(found);
+        }
+    }
     if let Ok(rd) = fs::read_dir(lit_dir) {
         for ent in rd.flatten() {
             let p = ent.path();
-            if p.is_dir() {
-                if let Some(found) = find_workspace_in_dir(&p, key) {
-                    return Some(found);
+            if !p.is_dir() {
+                continue;
+            }
+            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                if is_same_dir_name(lit_dir, name) {
+                    continue;
                 }
+            }
+            if let Some(found) = find_workspace_in_dir(&p, key) {
+                return Some(found);
             }
         }
     }
@@ -1088,10 +1146,11 @@ fn build_synced_entry(
     item: &ZoteroItem,
     existing: Option<&Value>,
     domain_map: &HashMap<String, String>,
+    domain_mode: &str,
     journal_metrics_mode: &str,
     allow_journal_network: bool,
 ) -> (Value, PathBuf, PathBuf) {
-    let domain = resolve_domain(item, existing, domain_map);
+    let domain = resolve_domain(item, existing, domain_map, lit_dir, domain_mode);
     let authors = item.authors();
     let first_author = authors.first().cloned().unwrap_or_default();
     let col_meta = collection_fields(&item.collections);
@@ -1140,10 +1199,11 @@ fn build_synced_entry(
         }
     }
 
-    let ws_dir = find_existing_workspace(vault, lit_dir, &domain, &item.key, existing)
+    let ws_dir = find_existing_workspace(vault, lit_dir, &domain, domain_mode, &item.key, existing)
         .unwrap_or_else(|| {
             let slug = slugify_filename(&item.title);
-            lit_dir.join(&domain).join(format!("{} - {slug}", item.key))
+            workspace_parent_dir(lit_dir, &domain, domain_mode)
+                .join(format!("{} - {slug}", item.key))
         });
     // Canonical formal note filename shared with Python sync: `<ws_dir>/<KEY>.md`
     let main_note_path = ws_dir.join(format!("{}.md", item.key));
@@ -1689,6 +1749,13 @@ pub fn try_handle_sync_cli_with_progress_and_cancel(
     };
 
     let cfg_val = Value::Object(cfg.doc.clone());
+    let domain_mode = cfg
+        .doc
+        .get("domain_mode")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| s.eq_ignore_ascii_case("unified"))
+        .unwrap_or("per_collection");
     let journal_metrics_mode = crate::journal_metrics::resolve_journal_metrics_mode(&cfg_val);
     let allow_journal_network = journal_metrics_mode == "easyscholar"
         && crate::auth_ops::read_secret("easyscholar", None).is_some();
@@ -1715,6 +1782,7 @@ pub fn try_handle_sync_cli_with_progress_and_cancel(
                 zitem,
                 prev,
                 &domain_map,
+                domain_mode,
                 &journal_metrics_mode,
                 allow_journal_network,
             );
@@ -1810,6 +1878,7 @@ pub fn try_handle_sync_cli_with_progress_and_cancel(
                                     live_zitem,
                                     prev,
                                     &domain_map,
+                                    domain_mode,
                                     &journal_metrics_mode,
                                     false,
                                 );
@@ -3694,6 +3763,147 @@ mod tests {
         assert_eq!(preprint["impact_factor"], "");
         assert_eq!(peer["publication_status"], "peer_reviewed");
         assert_eq!(peer["impact_factor"], "12.1");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unified_mode_places_workspaces_directly_under_lit_dir_without_double_nesting() {
+        let root = make_temp_dir("domain-mode-unified");
+        let vault = root.join("vault");
+        let zdir = root.join("zotero");
+        let lit_dir = vault.join("Resources").join("Literature");
+        let idx_dir = vault.join(".paperforge").join("indexes");
+        fs::create_dir_all(&idx_dir).unwrap();
+        seed_minimal_zotero(&zdir);
+
+        // Seed a stale legacy entry tagged with domain: "Literature"
+        fs::write(
+            idx_dir.join("formal-library.json"),
+            serde_json::to_string_pretty(&json!({
+                "items": [{
+                    "zotero_key": "ZOTKEY01",
+                    "domain": "Literature",
+                    "paper_root": "Resources/Literature/Literature/ZOTKEY01 - Old/"
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::create_dir_all(lit_dir.join("Literature").join("ZOTKEY01 - Old")).unwrap();
+
+        fs::write(
+            vault.join("paperforge.json"),
+            serde_json::to_string_pretty(&json!({
+                "schema_version": 2,
+                "vault_config": { "system_dir": ".paperforge", "resources_dir": "Resources", "literature_dir": "Literature" },
+                "zotero_source_mode": "sqlite",
+                "zotero_data_dir": zdir.to_string_lossy(),
+                "zotero_selected_collections": "Radiology",
+                "domain_mode": "unified",
+                "journal_metrics_mode": "local_only",
+                "vector_db_provider_type": "openai_sdk"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let (rc, out, err) =
+            try_handle_sync_cli(&vault, &["sync".into(), "--json".into()], false).unwrap();
+        assert_eq!(rc, 0, "stderr={err} stdout={out}");
+        let idx: Value =
+            serde_json::from_str(&fs::read_to_string(idx_dir.join("formal-library.json")).unwrap())
+                .unwrap();
+        let entry = idx["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["zotero_key"] == "ZOTKEY01")
+            .unwrap();
+        let paper_root = entry["paper_root"].as_str().unwrap();
+        assert!(
+            paper_root.starts_with("Resources/Literature/ZOTKEY01 - "),
+            "unified mode must place workspace directly under Resources/Literature/, got {paper_root}"
+        );
+        assert!(
+            !paper_root.contains("Resources/Literature/Literature/"),
+            "unified mode must never double-nest Literature/Literature/: {paper_root}"
+        );
+        assert_ne!(
+            entry["domain"].as_str().unwrap_or(""),
+            "Literature",
+            "legacy self-nested domain tag should re-resolve to active collection"
+        );
+        assert!(vault.join(paper_root).join("ZOTKEY01.md").is_file());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn per_collection_mode_never_double_nests_or_picks_stale_literature_dir() {
+        let root = make_temp_dir("domain-mode-per-col-anti-nest");
+        let vault = root.join("vault");
+        let zdir = root.join("zotero");
+        let lit_dir = vault.join("Resources").join("Literature");
+        let idx_dir = vault.join(".paperforge").join("indexes");
+        fs::create_dir_all(&idx_dir).unwrap();
+        seed_minimal_zotero(&zdir);
+
+        // Pre-create a decoy stale `Resources/Literature/Literature/ZOTKEY01 - Old/`
+        // AND an existing index entry pointing at it with `domain: "Literature"`.
+        fs::create_dir_all(lit_dir.join("Literature").join("ZOTKEY01 - Old")).unwrap();
+        fs::write(
+            idx_dir.join("formal-library.json"),
+            serde_json::to_string_pretty(&json!({
+                "items": [{
+                    "zotero_key": "ZOTKEY01",
+                    "domain": "Literature",
+                    "paper_root": "Resources/Literature/Literature/ZOTKEY01 - Old/"
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        fs::write(
+            vault.join("paperforge.json"),
+            serde_json::to_string_pretty(&json!({
+                "schema_version": 2,
+                "vault_config": { "system_dir": ".paperforge", "resources_dir": "Resources", "literature_dir": "Literature" },
+                "zotero_source_mode": "sqlite",
+                "zotero_data_dir": zdir.to_string_lossy(),
+                "zotero_selected_collections": "Radiology",
+                "domain_mode": "per_collection",
+                "journal_metrics_mode": "local_only",
+                "vector_db_provider_type": "openai_sdk"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let (rc, out, err) =
+            try_handle_sync_cli(&vault, &["sync".into(), "--json".into()], false).unwrap();
+        assert_eq!(rc, 0, "stderr={err} stdout={out}");
+        let idx: Value =
+            serde_json::from_str(&fs::read_to_string(idx_dir.join("formal-library.json")).unwrap())
+                .unwrap();
+        let entry = idx["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["zotero_key"] == "ZOTKEY01")
+            .unwrap();
+        let paper_root = entry["paper_root"].as_str().unwrap();
+        assert!(
+            paper_root.starts_with("Resources/Literature/Radiology/ZOTKEY01 - "),
+            "per_collection mode must re-resolve to active collection dir, got {paper_root}"
+        );
+        assert!(
+            !paper_root.contains("Resources/Literature/Literature/"),
+            "per_collection mode must never pick stale Literature/Literature/: {paper_root}"
+        );
+        assert_eq!(entry["domain"], "Radiology");
+        assert!(vault.join(paper_root).join("ZOTKEY01.md").is_file());
 
         let _ = fs::remove_dir_all(&root);
     }
