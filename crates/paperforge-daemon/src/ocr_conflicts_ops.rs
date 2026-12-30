@@ -137,9 +137,12 @@ fn stem_lower(name: &str) -> String {
 }
 
 fn as_pos_i64(val: Option<&Value>) -> i64 {
-    val.and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
-        .filter(|&n| n > 0)
-        .unwrap_or(0)
+    val.and_then(|v| {
+        v.as_i64()
+            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+    })
+    .filter(|&n| n > 0)
+    .unwrap_or(0)
 }
 
 /// Lightweight best-effort PDF page counter (scans for `/Type /Page` tokens excluding `/Pages`).
@@ -182,7 +185,9 @@ fn pdf_pages_fast(path: &Path) -> i64 {
 }
 
 fn catalog_conflict_keys(vault: &Path) -> (bool, Vec<String>) {
-    let db_path = resolve_engine_dir(vault).join("indexes").join("paperforge.db");
+    let db_path = resolve_engine_dir(vault)
+        .join("indexes")
+        .join("paperforge.db");
     if !db_path.is_file() {
         return (false, Vec::new());
     }
@@ -236,7 +241,9 @@ fn detect_source_issue(
     }
     if lock_str.is_empty() {
         if let Some(e) = entry {
-            if e.get("pdf_selection_conflict").and_then(Value::as_bool) == Some(true) {
+            if e.get("pdf_selection_conflict").and_then(Value::as_bool) == Some(true)
+                && has_distinct_pdf_candidates_for_paper(vault, key, e)
+            {
                 return "source_conflict";
             }
         }
@@ -293,7 +300,10 @@ fn detect_source_issue(
             }
         }
     }
-    if let Some(fp) = meta.get("submission_pdf_fingerprint").and_then(Value::as_str) {
+    if let Some(fp) = meta
+        .get("submission_pdf_fingerprint")
+        .and_then(Value::as_str)
+    {
         if fp.starts_with("sha256:") {
             recorded_fps.insert(fp.to_string());
         }
@@ -326,8 +336,12 @@ fn detect_source_issue(
     let pdf_pages = pdf_pages_fast(&pdf_path);
     if pdf_pages > 0 {
         let rec_src_pages = as_pos_i64(meta.get("source_page_count"));
-        let bundle_meta =
-            read_json_object(&paper_dir.join(".pfocr-bundle").join("raw").join("raw_meta.json"));
+        let bundle_meta = read_json_object(
+            &paper_dir
+                .join(".pfocr-bundle")
+                .join("raw")
+                .join("raw_meta.json"),
+        );
         let bundle_pages = as_pos_i64(bundle_meta.get("page_count"));
         if rec_src_pages > 0 && bundle_pages > 0 && rec_src_pages != bundle_pages {
             return "source_conflict";
@@ -359,7 +373,9 @@ fn detect_source_issue(
 }
 
 fn update_db_after_conflict_resolution(vault: &Path, key: &str, mark_pending: bool) {
-    let db_path = resolve_engine_dir(vault).join("indexes").join("paperforge.db");
+    let db_path = resolve_engine_dir(vault)
+        .join("indexes")
+        .join("paperforge.db");
     if !db_path.is_file() {
         return;
     }
@@ -438,7 +454,71 @@ fn normalize_candidate_locator(vault: &Path, path: &Path) -> String {
     p_s
 }
 
-fn collect_zotero_pdf_attachments(zotero_dir: &Path, key: &str) -> Vec<PathBuf> {
+/// Deduplicate candidate PDF paths by canonical path and, when two files share
+/// the same non-zero `size_bytes`, by SHA-256 content fingerprint.
+/// When `preferred` matches one of the byte-identical copies, that copy is kept.
+pub(crate) fn dedup_byte_identical_pdfs(
+    paths: Vec<PathBuf>,
+    preferred: Option<&Path>,
+) -> Vec<PathBuf> {
+    let pref_canon = preferred.and_then(|p| fs::canonicalize(p).ok());
+    let mut seen_canon: HashSet<PathBuf> = HashSet::new();
+    let mut unique_paths: Vec<(PathBuf, PathBuf, u64, bool)> = Vec::new();
+    let mut size_counts: HashMap<u64, usize> = HashMap::new();
+    for path in paths {
+        if !path.is_file() {
+            continue;
+        }
+        let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if !seen_canon.insert(canon.clone()) {
+            continue;
+        }
+        let size_bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let is_pref = pref_canon.as_ref().is_some_and(|pc| pc == &canon);
+        if size_bytes > 0 {
+            *size_counts.entry(size_bytes).or_insert(0) += 1;
+        }
+        unique_paths.push((path, canon, size_bytes, is_pref));
+    }
+
+    // Put preferred copy first so byte-identical dedup keeps the active pdf_path.
+    unique_paths.sort_by_key(|(_, _, _, is_pref)| if *is_pref { 0u8 } else { 1u8 });
+
+    let mut seen_hashes: HashSet<(u64, String)> = HashSet::new();
+    let mut out: Vec<PathBuf> = Vec::with_capacity(unique_paths.len());
+    for (path, _canon, size_bytes, _is_pref) in unique_paths {
+        if size_bytes > 0 && size_counts.get(&size_bytes).copied().unwrap_or(0) >= 2 {
+            if let Ok(fp) = sha256_file_fingerprint(&path) {
+                if !seen_hashes.insert((size_bytes, fp)) {
+                    continue;
+                }
+            }
+        }
+        out.push(path);
+    }
+    out
+}
+
+/// Return `Some(true)` if Zotero SQLite holds >= 2 distinct PDFs (by content) for `key`,
+/// `Some(false)` if all PDFs are byte-identical (or only 1 exists), or `None` if Zotero
+/// returned no resolvable PDF attachments (caller should fall back conservatively).
+pub(crate) fn has_distinct_zotero_pdf_attachments(zotero_dir: &Path, key: &str) -> Option<bool> {
+    let raw = collect_zotero_pdf_attachments(zotero_dir, key);
+    if raw.is_empty() {
+        return None;
+    }
+    Some(dedup_byte_identical_pdfs(raw, None).len() >= 2)
+}
+
+pub(crate) fn has_distinct_pdf_candidates_for_paper(
+    vault: &Path,
+    key: &str,
+    entry: &Value,
+) -> bool {
+    collect_pdf_candidates_for_paper(vault, key, entry).len() >= 2
+}
+
+pub(crate) fn collect_zotero_pdf_attachments(zotero_dir: &Path, key: &str) -> Vec<PathBuf> {
     let db_path = zotero_dir.join("zotero.sqlite");
     if !db_path.is_file() {
         return Vec::new();
@@ -496,9 +576,7 @@ fn collect_zotero_pdf_attachments(zotero_dir: &Path, key: &str) -> Vec<PathBuf> 
         }
         if let Some(rest) = trimmed.strip_prefix("storage:") {
             let clean_rest = rest.trim_start_matches(['/', '\\']);
-            let cand = if !att_key.is_empty()
-                && !clean_rest.starts_with(&format!("{att_key}/"))
-            {
+            let cand = if !att_key.is_empty() && !clean_rest.starts_with(&format!("{att_key}/")) {
                 zotero_dir.join("storage").join(&att_key).join(clean_rest)
             } else {
                 zotero_dir.join("storage").join(clean_rest)
@@ -616,8 +694,7 @@ fn collect_pdf_candidates_for_paper(vault: &Path, key: &str, entry: &Value) -> V
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        if let Some(resolved) = resolve_pdf_path_for_paper(vault, cur_loc, ws_dir.as_deref(), key)
-        {
+        if let Some(resolved) = resolve_pdf_path_for_paper(vault, cur_loc, ws_dir.as_deref(), key) {
             raw_paths.push(resolved);
         }
     }
@@ -646,20 +723,22 @@ fn collect_pdf_candidates_for_paper(vault: &Path, key: &str, entry: &Value) -> V
         raw_paths.push(fetched);
     }
 
-    // Deduplicate by canonical path and build structured candidate records
+    // Deduplicate by canonical path + SHA-256 content fingerprint (when size_bytes collides)
+    let cur_pref = entry
+        .get("pdf_path")
+        .or_else(|| entry.get("pdf_relpath"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|loc| resolve_pdf_path_for_paper(vault, loc, ws_dir.as_deref(), key));
+    let deduped_paths = dedup_byte_identical_pdfs(raw_paths, cur_pref.as_deref());
+
+    // Build structured candidate records
     let paper_title = entry.get("title").and_then(Value::as_str).unwrap_or("");
     let paper_doi = entry.get("doi").and_then(Value::as_str).unwrap_or("");
     let role_model = crate::pdf_role_model::PdfRoleModel::load_for_vault(vault);
-    let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut records: Vec<(u8, i64, u64, String, Value)> = Vec::new();
-    for path in raw_paths {
-        if !path.is_file() {
-            continue;
-        }
-        let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-        if !seen.insert(canon) {
-            continue;
-        }
+    for path in deduped_paths {
         let filename = path
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
@@ -687,7 +766,13 @@ fn collect_pdf_candidates_for_paper(vault: &Path, key: &str, entry: &Value) -> V
             "role_confidence": conf,
             "role_model_version": pred.model_version,
         });
-        records.push((role_rank, pages, size_bytes, filename.to_ascii_lowercase(), obj));
+        records.push((
+            role_rank,
+            pages,
+            size_bytes,
+            filename.to_ascii_lowercase(),
+            obj,
+        ));
     }
 
     // Sort: main_candidate (0) -> uncertain (1) -> supplementary (2), then pages desc, size desc, filename asc
@@ -751,7 +836,18 @@ pub fn list_ocr_conflicts(vault: &Path, keys: Option<&[String]>) -> Value {
         let lock = locks.get(k).map(String::as_str);
         let issue = detect_source_issue(vault, &ocr_root, k, entry, lock);
         if issue != "source_conflict" {
-            if cached_set.contains(k) {
+            let had_stale_flag = entry
+                .and_then(|e| e.get("pdf_selection_conflict"))
+                .and_then(Value::as_bool)
+                == Some(true)
+                && lock.unwrap_or("").trim().is_empty();
+            if had_stale_flag {
+                let _ = update_formal_library_entry(vault, k, |obj| {
+                    obj.insert("pdf_selection_conflict".into(), Value::Bool(false));
+                });
+                stale_reconciled.push(k.clone());
+                update_db_after_conflict_resolution(vault, k, false);
+            } else if cached_set.contains(k) {
                 stale_reconciled.push(k.clone());
                 let mark_pending = !ocr_root.join(k).join("meta.json").is_file();
                 update_db_after_conflict_resolution(vault, k, mark_pending);
@@ -780,8 +876,8 @@ pub fn list_ocr_conflicts(vault: &Path, keys: Option<&[String]>) -> Value {
         let meta = read_json_object(&ocr_root.join(k).join("meta.json"));
         let rec_loc = meta.get("source_pdf").and_then(Value::as_str).unwrap_or("");
         let rec_name = display_pdf_name(rec_loc);
-        let rec_pages = as_pos_i64(meta.get("page_count"))
-            .max(as_pos_i64(meta.get("source_page_count")));
+        let rec_pages =
+            as_pos_i64(meta.get("page_count")).max(as_pos_i64(meta.get("source_page_count")));
 
         let (kind, rec_action) =
             if e.get("pdf_selection_conflict").and_then(Value::as_bool) == Some(true) {
@@ -803,6 +899,14 @@ pub fn list_ocr_conflicts(vault: &Path, keys: Option<&[String]>) -> Value {
         } else {
             Vec::new()
         };
+        if kind == "pdf_selection_conflict" && candidates.len() <= 1 {
+            let _ = update_formal_library_entry(vault, k, |obj| {
+                obj.insert("pdf_selection_conflict".into(), Value::Bool(false));
+            });
+            update_db_after_conflict_resolution(vault, k, false);
+            stale_reconciled.push(k.clone());
+            continue;
+        }
 
         conflicts.push(json!({
             "zotero_key": k,
@@ -872,10 +976,7 @@ pub fn resolve_ocr_conflict(
 ) -> Result<Value, String> {
     let key = key.trim();
     let action = action.trim().to_ascii_lowercase();
-    if key.is_empty()
-        || key.contains(['/', '\\', ':'])
-        || matches!(key, "." | "..")
-    {
+    if key.is_empty() || key.contains(['/', '\\', ':']) || matches!(key, "." | "..") {
         return Err("Invalid or unsafe paper key".into());
     }
     if !matches!(action.as_str(), "accept_existing" | "lock_pdf" | "re_ocr") {
@@ -899,9 +1000,9 @@ pub fn resolve_ocr_conflict(
             update_db_after_conflict_resolution(vault, key, false);
             let _ = bump_vault_state_seq(vault, "ocr.resolve_conflict", &[key]);
             let entry = read_formal_library_envelope(vault).and_then(|(items, _, _)| {
-                items
-                    .into_iter()
-                    .find(|e| e.get("zotero_key").and_then(Value::as_str).map(str::trim) == Some(key))
+                items.into_iter().find(|e| {
+                    e.get("zotero_key").and_then(Value::as_str).map(str::trim) == Some(key)
+                })
             });
             let remaining = detect_source_issue(vault, &ocr_root, key, entry.as_ref(), Some(loc));
             Ok(json!({
@@ -913,9 +1014,9 @@ pub fn resolve_ocr_conflict(
         }
         "accept_existing" => {
             let entry = read_formal_library_envelope(vault).and_then(|(items, _, _)| {
-                items
-                    .into_iter()
-                    .find(|e| e.get("zotero_key").and_then(Value::as_str).map(str::trim) == Some(key))
+                items.into_iter().find(|e| {
+                    e.get("zotero_key").and_then(Value::as_str).map(str::trim) == Some(key)
+                })
             });
             let cur_loc = entry
                 .as_ref()
@@ -1027,9 +1128,9 @@ pub fn resolve_ocr_conflict(
             update_db_after_conflict_resolution(vault, key, true);
             let _ = bump_vault_state_seq(vault, "ocr.resolve_conflict", &[key]);
             let entry = read_formal_library_envelope(vault).and_then(|(items, _, _)| {
-                items
-                    .into_iter()
-                    .find(|e| e.get("zotero_key").and_then(Value::as_str).map(str::trim) == Some(key))
+                items.into_iter().find(|e| {
+                    e.get("zotero_key").and_then(Value::as_str).map(str::trim) == Some(key)
+                })
             });
             let locks = read_main_pdf_locks(vault);
             let remaining = detect_source_issue(
@@ -1161,7 +1262,13 @@ pub fn try_handle_ocr_conflicts_cli(
                     Some((0, stdout, String::new()))
                 }
                 Err(e) => {
-                    let env = pf_err("ocr resolve-conflict", "VALIDATION_ERROR", &e, Value::Null, &[]);
+                    let env = pf_err(
+                        "ocr resolve-conflict",
+                        "VALIDATION_ERROR",
+                        &e,
+                        Value::Null,
+                        &[],
+                    );
                     let stdout = if json_out {
                         format!("{env}\n")
                     } else {
@@ -1189,9 +1296,16 @@ mod tests {
         fs::create_dir_all(vault.join(".paperforge").join("indexes")).unwrap();
         fs::create_dir_all(vault.join(".paperforge").join("ocr").join("KEY00001")).unwrap();
         fs::create_dir_all(vault.join("pdfs")).unwrap();
-        fs::write(vault.join("pdfs").join("paper.pdf"), b"%PDF-1.4\n1 0 obj << /Type /Page >> endobj\n").unwrap();
         fs::write(
-            vault.join(".paperforge").join("indexes").join("formal-library.json"),
+            vault.join("pdfs").join("paper.pdf"),
+            b"%PDF-1.4\n1 0 obj << /Type /Page >> endobj\n",
+        )
+        .unwrap();
+        fs::write(
+            vault
+                .join(".paperforge")
+                .join("indexes")
+                .join("formal-library.json"),
             serde_json::to_string_pretty(&json!({
                 "items": [{
                     "zotero_key": "KEY00001",
@@ -1217,7 +1331,10 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        let db_path = vault.join(".paperforge").join("indexes").join("paperforge.db");
+        let db_path = vault
+            .join(".paperforge")
+            .join("indexes")
+            .join("paperforge.db");
         let conn = Connection::open(&db_path).unwrap();
         conn.execute_batch(
             "CREATE TABLE papers (zotero_key TEXT PRIMARY KEY, ocr_status TEXT);
@@ -1241,8 +1358,14 @@ mod tests {
         let parsed: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(parsed["ok"], true);
         assert_eq!(parsed["data"]["total"], 1);
-        assert_eq!(parsed["data"]["conflicts"][0]["conflict_kind"], "fingerprint_drift");
-        assert_eq!(parsed["data"]["conflicts"][0]["recommended_action"], "accept_existing");
+        assert_eq!(
+            parsed["data"]["conflicts"][0]["conflict_kind"],
+            "fingerprint_drift"
+        );
+        assert_eq!(
+            parsed["data"]["conflicts"][0]["recommended_action"],
+            "accept_existing"
+        );
 
         let (rc2, out2, _) = try_handle_ocr_conflicts_cli(
             &vault,
@@ -1282,8 +1405,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rc, 0, "out={out}");
-        assert!(!vault.join(".paperforge").join("ocr").join("KEY00001").exists());
-        let db_path = vault.join(".paperforge").join("indexes").join("paperforge.db");
+        assert!(!vault
+            .join(".paperforge")
+            .join("ocr")
+            .join("KEY00001")
+            .exists());
+        let db_path = vault
+            .join(".paperforge")
+            .join("indexes")
+            .join("paperforge.db");
         let conn = Connection::open(&db_path).unwrap();
         let status: String = conn
             .query_row(
@@ -1323,11 +1453,7 @@ mod tests {
             b"%PDF-1.4\n1 0 obj << /Type /Page >> endobj\n2 0 obj << /Type /Page >> endobj\n3 0 obj << /Type /Page >> endobj\n",
         )
         .unwrap();
-        fs::write(
-            &supp_pdf,
-            b"%PDF-1.4\n1 0 obj << /Type /Page >> endobj\n",
-        )
-        .unwrap();
+        fs::write(&supp_pdf, b"%PDF-1.4\n1 0 obj << /Type /Page >> endobj\n").unwrap();
 
         // Populate minimal Zotero SQLite with 2 PDF attachments for MULTI001
         let zdb = Connection::open(zotero_dir.join("zotero.sqlite")).unwrap();
@@ -1446,7 +1572,10 @@ mod tests {
         let root = std::env::temp_dir().join(format!("pf_conflicts_sch004_si_{nanos}"));
         let _ = fs::remove_dir_all(&root);
         let vault = root.join("vault");
-        let ws = vault.join("Literature").join("Ortho").join("SIKEY001 - Paper");
+        let ws = vault
+            .join("Literature")
+            .join("Ortho")
+            .join("SIKEY001 - Paper");
         fs::create_dir_all(vault.join(".paperforge").join("indexes")).unwrap();
         fs::create_dir_all(&ws).unwrap();
 
@@ -1523,6 +1652,112 @@ mod tests {
             assert_eq!(si["pdf_role"], "supplementary");
             assert_eq!(si["is_supplementary"], true);
         }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn byte_identical_duplicate_zotero_pdfs_collapse_and_auto_reconcile() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("pf_conflicts_dup_sha_{nanos}"));
+        let _ = fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        let zotero_dir = root.join("zotero");
+        fs::create_dir_all(vault.join(".paperforge").join("indexes")).unwrap();
+        fs::create_dir_all(zotero_dir.join("storage").join("ATTA0001")).unwrap();
+        fs::create_dir_all(zotero_dir.join("storage").join("ATTB0002")).unwrap();
+
+        let bytes = b"%PDF-1.4\n1 0 obj << /Type /Page >> endobj\n2 0 obj << /Type /Page >> endobj\n% identical copy\n";
+        let pdf_a = zotero_dir
+            .join("storage")
+            .join("ATTA0001")
+            .join("paper.pdf");
+        let pdf_b = zotero_dir
+            .join("storage")
+            .join("ATTB0002")
+            .join("paper.pdf");
+        fs::write(&pdf_a, bytes).unwrap();
+        fs::write(&pdf_b, bytes).unwrap();
+
+        let zdb = Connection::open(zotero_dir.join("zotero.sqlite")).unwrap();
+        zdb.execute_batch(
+            "CREATE TABLE items (itemID INTEGER PRIMARY KEY, key TEXT NOT NULL);
+             CREATE TABLE itemAttachments (itemID INTEGER PRIMARY KEY, parentItemID INTEGER, contentType TEXT, path TEXT);
+             CREATE TABLE deletedItems (itemID INTEGER PRIMARY KEY);
+             INSERT INTO items VALUES (1, 'DUPKEY01'), (2, 'ATTA0001'), (3, 'ATTB0002');
+             INSERT INTO itemAttachments VALUES
+               (2, 1, 'application/pdf', 'storage:paper.pdf'),
+               (3, 1, 'application/pdf', 'storage:paper.pdf');",
+        )
+        .unwrap();
+        drop(zdb);
+
+        fs::write(
+            vault.join("paperforge.json"),
+            serde_json::to_string_pretty(&json!({
+                "schema_version": 2,
+                "vault_config": { "system_dir": ".paperforge" },
+                "zotero_data_dir": zotero_dir.to_string_lossy()
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            vault
+                .join(".paperforge")
+                .join("indexes")
+                .join("formal-library.json"),
+            serde_json::to_string_pretty(&json!({
+                "items": [{
+                    "zotero_key": "DUPKEY01",
+                    "title": "Duplicate Identical PDF Paper",
+                    "pdf_path": pdf_b.to_string_lossy(),
+                    "ocr_status": "done",
+                    "pdf_selection_conflict": true
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let res = list_ocr_conflicts(&vault, Some(&["DUPKEY01".into()]));
+        assert_eq!(res["total"], 0, "identical copies must not conflict: {res}");
+        assert_eq!(
+            res["stale_reconciled"],
+            json!(["DUPKEY01"]),
+            "stale conflict flag must auto-reconcile"
+        );
+        assert_eq!(
+            has_distinct_zotero_pdf_attachments(&zotero_dir, "DUPKEY01"),
+            Some(false)
+        );
+        // Preferred active pdf_path (pdf_b) should be preserved
+        let entry = json!({
+            "zotero_key": "DUPKEY01",
+            "pdf_path": pdf_b.to_string_lossy(),
+            "pdf_selection_conflict": true
+        });
+        let cands = collect_pdf_candidates_for_paper(&vault, "DUPKEY01", &entry);
+        assert_eq!(cands.len(), 1);
+        assert!(
+            cands[0]["path"].as_str().unwrap_or("").contains("ATTB0002"),
+            "preferred active copy must win dedup: {cands:?}"
+        );
+
+        let lib_after: Value = serde_json::from_str(
+            &fs::read_to_string(
+                vault
+                    .join(".paperforge")
+                    .join("indexes")
+                    .join("formal-library.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(lib_after["items"][0]["pdf_selection_conflict"], false);
 
         let _ = fs::remove_dir_all(&root);
     }

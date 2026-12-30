@@ -626,7 +626,10 @@ export function parsePartitionParts(raw?: string): {
   isTop: boolean;
   display: string;
 } {
-  const s = String(raw ?? "").trim();
+  const s = String(raw ?? "")
+    .trim()
+    .replace(/[。.;；,，]+$/g, "")
+    .trim();
   if (!s) return { jcr: "", cas: "", isTop: false, display: "" };
   const jcrMatch = s.match(/\bQ([1-4])\b/i);
   const casMatch = s.match(/([1-4])\s*区/);
@@ -635,7 +638,13 @@ export function parsePartitionParts(raw?: string): {
   const isTop = jcr === "Q1" || cas === "1区" || /\btop\b/i.test(s);
   const parts = [jcr, cas].filter(Boolean);
   const display =
-    parts.length > 0 ? parts.join(" · ") : s.replace(/\s*\/\s*/g, " · ");
+    parts.length > 0
+      ? parts.join(" · ")
+      : s
+          .split(/\s*[/·]\s*/)
+          .map((p) => p.replace(/[。.;；,，]+$/g, "").trim())
+          .filter(Boolean)
+          .join(" · ");
   return { jcr, cas, isTop, display };
 }
 
@@ -4323,7 +4332,11 @@ export class PaperForgeBasesView extends RuntimeBasesView {
         "data-pf-testid": `org-smart-${id}`,
         "aria-pressed": String(active),
       };
-      if (tooltip) btnAttr.title = tooltip;
+      if (tooltip) {
+        btnAttr["aria-label"] = tooltip;
+        btnAttr["data-tooltip-position"] = "bottom";
+        btnAttr["data-tooltip-delay"] = "500";
+      }
       const btn = mkEl(viewsCard, "button", {
         cls: `pf-org-smart-row${active ? " is-active" : ""}`,
         attr: btnAttr,
@@ -8083,28 +8096,28 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     if (!sort) return items;
     const { key, dir } = sort;
     const mul = dir === "DESC" ? -1 : 1;
-    const readCellVal = (item: RenderItem): string | number => {
+    const readCellVal = (item: RenderItem): string | number | null => {
       const r = item.row;
       switch (key) {
         case "title":
         case "file.name":
-          return (r.title || r.zotero_key || "").toLowerCase();
+          return (r.title || r.zotero_key || "").trim().toLowerCase();
         case "first_author":
-          return (r.first_author || "").toLowerCase();
+          return (r.first_author || "").trim().toLowerCase();
         case "year": {
           const n = Number.parseFloat(String(r.year || ""));
-          return Number.isFinite(n) ? n : -Infinity;
+          return Number.isFinite(n) ? n : null;
         }
         case "journal":
-          return (r.journal || "").toLowerCase();
+          return (r.journal || "").trim().toLowerCase();
         case "impact_factor": {
           const n = Number.parseFloat(String(r.impact_factor || ""));
-          return Number.isFinite(n) ? n : -Infinity;
+          return Number.isFinite(n) ? n : null;
         }
         case "projects":
-          return this._folderNamesForPaper(r).join(", ").toLowerCase();
+          return this._folderNamesForPaper(r).join(", ").trim().toLowerCase();
         case "domain":
-          return (r.domain || "").toLowerCase();
+          return (r.domain || "").trim().toLowerCase();
         case "annotations":
           return (
             (r.user_ann_count || 0) +
@@ -8136,24 +8149,26 @@ export class PaperForgeBasesView extends RuntimeBasesView {
           return readValueString(
             item.entry?.getValue?.(key as obsidian.BasesPropertyId) ??
               item.entry?.getValue?.(`note.${key}` as obsidian.BasesPropertyId)
-          ).toLowerCase();
+          )
+            .trim()
+            .toLowerCase();
       }
     };
     return [...items].sort((a, b) => {
       const va = readCellVal(a);
       const vb = readCellVal(b);
+      if (va === null && vb === null) return 0;
+      if (va === null) return 1;
+      if (vb === null) return -1;
       if (typeof va === "number" && typeof vb === "number") {
         return (va - vb) * mul;
       }
-      if (key === "projects") {
-        const sa = String(va);
-        const sb = String(vb);
-        if (!sa && !sb) return 0;
-        if (!sa) return 1 * mul;
-        if (!sb) return -1 * mul;
-        return sa.localeCompare(sb) * mul;
-      }
-      return String(va).localeCompare(String(vb)) * mul;
+      const sa = String(va).trim();
+      const sb = String(vb).trim();
+      if (!sa && !sb) return 0;
+      if (!sa) return 1;
+      if (!sb) return -1;
+      return sa.localeCompare(sb) * mul;
     });
   }
 

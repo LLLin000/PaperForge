@@ -210,7 +210,11 @@ fn update_frontmatter_journal_metrics(content: &str, entry: &Value) -> Option<St
         return None;
     }
 
-    let eol = if content.contains("\r\n") { "\r\n" } else { "\n" };
+    let eol = if content.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
     let has_bom = content.starts_with('\u{feff}');
     let body_src = content.strip_prefix('\u{feff}').unwrap_or(content);
 
@@ -241,7 +245,10 @@ fn update_frontmatter_journal_metrics(content: &str, entry: &Value) -> Option<St
 
     let s = |k: &str| entry.get(k).and_then(Value::as_str).unwrap_or("");
     let if_line = yaml_impact_factor_line(entry);
-    let src_line = format!("impact_factor_source: {}", yaml_quote(s("impact_factor_source")));
+    let src_line = format!(
+        "impact_factor_source: {}",
+        yaml_quote(s("impact_factor_source"))
+    );
     let part_line = format!("journal_partition: {}", yaml_quote(s("journal_partition")));
 
     let mut new_fm_lines: Vec<String> = Vec::with_capacity(fm_lines.len() + 3);
@@ -333,11 +340,19 @@ fn render_formal_note_stub(entry: &Value, org_projects: &[String]) -> String {
     };
     let ocr_status = {
         let v = s("ocr_status");
-        if v.is_empty() { "pending" } else { v }
+        if v.is_empty() {
+            "pending"
+        } else {
+            v
+        }
     };
     let deep_status = {
         let v = s("deep_reading_status");
-        if v.is_empty() { "pending" } else { v }
+        if v.is_empty() {
+            "pending"
+        } else {
+            v
+        }
     };
     let raw_ft = s("fulltext_path");
     let ft_link = if ocr_status == "done" && !raw_ft.is_empty() && !raw_ft.starts_with('.') {
@@ -483,7 +498,11 @@ fn finish_post_upgrade_sync(
         Ok(_) => return Err("vault-manifest.json is not a JSON object".to_string()),
         Err(e) => return Err(format!("Failed to parse vault-manifest.json: {e}")),
     };
-    if doc.get("post_upgrade_sync_pending").and_then(Value::as_bool) != Some(true) {
+    if doc
+        .get("post_upgrade_sync_pending")
+        .and_then(Value::as_bool)
+        != Some(true)
+    {
         return Ok(false);
     }
 
@@ -723,8 +742,7 @@ pub(crate) fn ensure_literature_hub_base(vault: &Path, lit_dir_rel: &str) -> Res
             return Ok(false);
         }
     }
-    fs::create_dir_all(&base_dir)
-        .map_err(|e| format!("Failed to create bases directory: {e}"))?;
+    fs::create_dir_all(&base_dir).map_err(|e| format!("Failed to create bases directory: {e}"))?;
     let clean_filter = lit_dir_rel
         .replace(['\r', '\n'], "")
         .trim()
@@ -772,7 +790,8 @@ pub(crate) fn ensure_canonical_v2_manifest_if_fresh(vault: &Path) -> Result<bool
     if has_active_legacy_engine || (!has_canonical_v2_db && has_legacy_v15_vault_dirs(vault)) {
         return Ok(false);
     }
-    if let Err(crate::config_ops::ConfigIssue::MigrationRequired(_)) = load_canonical_config(vault) {
+    if let Err(crate::config_ops::ConfigIssue::MigrationRequired(_)) = load_canonical_config(vault)
+    {
         return Ok(false);
     }
     fs::create_dir_all(&dot_pf)
@@ -855,7 +874,11 @@ fn read_domain_map(engine: &Path) -> HashMap<String, String> {
     map
 }
 
-fn resolve_domain(item: &ZoteroItem, existing: Option<&Value>, domain_map: &HashMap<String, String>) -> String {
+fn resolve_domain(
+    item: &ZoteroItem,
+    existing: Option<&Value>,
+    domain_map: &HashMap<String, String>,
+) -> String {
     if let Some(prev) = existing
         .and_then(|e| e.get("domain"))
         .and_then(Value::as_str)
@@ -869,7 +892,12 @@ fn resolve_domain(item: &ZoteroItem, existing: Option<&Value>, domain_map: &Hash
         if let Some(d) = domain_map.get(&lower) {
             return d.clone();
         }
-        if let Some(seg) = col.split('/').next().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(seg) = col
+            .split('/')
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             if let Some(d) = domain_map.get(&seg.to_ascii_lowercase()) {
                 return d.clone();
             }
@@ -970,7 +998,10 @@ fn heal_legacy_workspace_note(ws_dir: &Path, key: &str, main_note_path: &Path) {
             continue;
         }
         if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-            if name.starts_with(&prefix) && name.ends_with(".md") && fs::rename(&p, main_note_path).is_ok() {
+            if name.starts_with(&prefix)
+                && name.ends_with(".md")
+                && fs::rename(&p, main_note_path).is_ok()
+            {
                 break;
             }
         }
@@ -1002,7 +1033,11 @@ fn normalize_rel(vault: &Path, path: &Path) -> String {
     p_s
 }
 
-pub(crate) fn classify_publication_status(item_type: &str, journal: &str, doi: &str) -> &'static str {
+pub(crate) fn classify_publication_status(
+    item_type: &str,
+    journal: &str,
+    doi: &str,
+) -> &'static str {
     if item_type.trim().eq_ignore_ascii_case("preprint") {
         return "preprint";
     }
@@ -1060,10 +1095,9 @@ fn build_synced_entry(
     let authors = item.authors();
     let first_author = authors.first().cloned().unwrap_or_default();
     let col_meta = collection_fields(&item.collections);
-    let mut has_pdf = item
-        .attachments
-        .iter()
-        .any(|a| a.content_type == "application/pdf" || a.path.to_ascii_lowercase().ends_with(".pdf"));
+    let mut has_pdf = item.attachments.iter().any(|a| {
+        a.content_type == "application/pdf" || a.path.to_ascii_lowercase().ends_with(".pdf")
+    });
     let mut pdf_path = item
         .main_pdf
         .as_deref()
@@ -1191,9 +1225,15 @@ fn build_synced_entry(
     obj.insert("collection_group".into(), json!(col_meta.collection_group));
     obj.insert("zotero_out_of_scope".into(), json!(false));
     obj.insert("has_pdf".into(), json!(has_pdf));
+    let effective_pdf_selection_conflict = if item.pdf_selection_conflict {
+        crate::ocr_conflicts_ops::has_distinct_zotero_pdf_attachments(zotero_dir, &item.key)
+            .unwrap_or(true)
+    } else {
+        false
+    };
     obj.insert(
         "pdf_selection_conflict".into(),
-        json!(item.pdf_selection_conflict),
+        json!(effective_pdf_selection_conflict),
     );
     obj.insert("pdf_path".into(), json!(pdf_path));
     obj.insert("ocr_status".into(), json!(disk_ocr_status));
@@ -1214,10 +1254,7 @@ fn build_synced_entry(
         "impact_factor_year".into(),
         json!(resolved_jm.impact_factor_year),
     );
-    obj.insert(
-        "publication_status".into(),
-        json!(publication_status),
-    );
+    obj.insert("publication_status".into(), json!(publication_status));
     obj.insert(
         "journal_partition".into(),
         json!(resolved_jm.journal_partition),
@@ -1379,8 +1416,7 @@ pub fn try_handle_sync_cli_with_progress_and_cancel(
 ) -> Option<(i32, String, String)> {
     let flags = parse_sync_argv(argv)?;
 
-    let is_cancelled =
-        || cancel_flag.is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed));
+    let is_cancelled = || cancel_flag.is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed));
     let cancelled_resp = || {
         let err = pf_err(
             "sync",
@@ -1873,13 +1909,8 @@ pub fn try_handle_sync_cli_with_progress_and_cancel(
             return cancelled_resp();
         }
         on_progress(3, 5, "build_index", "");
-        match finish_post_upgrade_sync(
-            vault,
-            &engine,
-            &synced_items,
-            prune_missing,
-            &generated_at,
-        ) {
+        match finish_post_upgrade_sync(vault, &engine, &synced_items, prune_missing, &generated_at)
+        {
             Ok(true) => {}
             Ok(false) => {
                 // Keep paperforge.db (`papers` + `paper_fts`) continuously synced on
@@ -2079,8 +2110,7 @@ mod tests {
             .join(".paperforge")
             .join("indexes")
             .join("formal-library.json");
-        let mut idx: Value =
-            serde_json::from_str(&fs::read_to_string(&idx_path).unwrap()).unwrap();
+        let mut idx: Value = serde_json::from_str(&fs::read_to_string(&idx_path).unwrap()).unwrap();
         let entry = &mut idx["items"][0];
         assert_eq!(entry["zotero_key"], "ZOTKEY01");
         assert_eq!(entry["has_pdf"], true);
@@ -2317,7 +2347,11 @@ mod tests {
         // Verify search immediately finds the newly synced paper via paper_fts.
         let (s_rc, s_out, s_err) = crate::query_ops::try_handle_search_cli(
             &vault,
-            &["search".into(), "Cartilage Hydrogel".into(), "--json".into()],
+            &[
+                "search".into(),
+                "Cartilage Hydrogel".into(),
+                "--json".into(),
+            ],
             false,
         )
         .unwrap();
@@ -2440,19 +2474,31 @@ mod tests {
             .join("ZOTKEY01 - Cardiac MRI Prognosis");
         fs::create_dir_all(&legacy_ws).unwrap();
         let legacy_note = legacy_ws.join("ZOTKEY01 - Cardiac MRI Prognosis.md");
-        fs::write(&legacy_note, "---\nzotero_key: \"ZOTKEY01\"\n---\nUser legacy edit\n").unwrap();
+        fs::write(
+            &legacy_note,
+            "---\nzotero_key: \"ZOTKEY01\"\n---\nUser legacy edit\n",
+        )
+        .unwrap();
 
         let (rc, out, err) =
             try_handle_sync_cli(&vault, &["sync".into(), "--json".into()], false).unwrap();
         assert_eq!(rc, 0, "stderr={err} stdout={out}");
         let resp: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(resp["ok"], true);
-        assert_eq!(resp["data"]["notes_created"], 0, "should heal legacy note, not create duplicate");
+        assert_eq!(
+            resp["data"]["notes_created"], 0,
+            "should heal legacy note, not create duplicate"
+        );
 
         let canonical_note = legacy_ws.join("ZOTKEY01.md");
         assert!(canonical_note.is_file(), "canonical <KEY>.md must exist");
-        assert!(!legacy_note.exists(), "legacy <KEY> - <Title>.md must be renamed, not duplicated");
-        assert!(fs::read_to_string(&canonical_note).unwrap().contains("User legacy edit"));
+        assert!(
+            !legacy_note.exists(),
+            "legacy <KEY> - <Title>.md must be renamed, not duplicated"
+        );
+        assert!(fs::read_to_string(&canonical_note)
+            .unwrap()
+            .contains("User legacy edit"));
 
         let idx: Value = serde_json::from_str(
             &fs::read_to_string(
@@ -2489,7 +2535,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(s_rc, 0);
-        assert!(s_out.contains("ZOTKEY01"), "immediate search must hit: {s_out}");
+        assert!(
+            s_out.contains("ZOTKEY01"),
+            "immediate search must hit: {s_out}"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -2548,10 +2597,9 @@ mod tests {
         assert_eq!(resp1["data"]["metadata_embed"]["skipped"], true);
         assert_eq!(resp1["data"]["metadata_embed"]["reason"], "not_onnx_local");
 
-        let idx1: Value = serde_json::from_str(
-            &fs::read_to_string(idx_dir.join("formal-library.json")).unwrap(),
-        )
-        .unwrap();
+        let idx1: Value =
+            serde_json::from_str(&fs::read_to_string(idx_dir.join("formal-library.json")).unwrap())
+                .unwrap();
         let entry1 = &idx1["items"][0];
         assert_eq!(entry1["impact_factor"], "3.2");
         assert_eq!(entry1["impact_factor_source"], "extra");
@@ -2620,10 +2668,9 @@ mod tests {
 
         // Fresh EasyScholar ("jcr", 12.1) MUST override stale Zotero extra ("extra", 3.2) in
         // formal-library.json, SQLite `papers`, AND existing note frontmatter without losing user edits!
-        let idx2: Value = serde_json::from_str(
-            &fs::read_to_string(idx_dir.join("formal-library.json")).unwrap(),
-        )
-        .unwrap();
+        let idx2: Value =
+            serde_json::from_str(&fs::read_to_string(idx_dir.join("formal-library.json")).unwrap())
+                .unwrap();
         assert_eq!(idx2["items"][0]["impact_factor"], "12.1");
         assert_eq!(idx2["items"][0]["impact_factor_source"], "jcr");
         assert_eq!(idx2["items"][0]["journal_partition"], "Q1 · 医学1区");
@@ -2643,7 +2690,10 @@ mod tests {
         }
 
         let note_txt2 = fs::read_to_string(&note_abs).unwrap();
-        assert!(note_txt2.contains("impact_factor: 12.1"), "note={note_txt2}");
+        assert!(
+            note_txt2.contains("impact_factor: 12.1"),
+            "note={note_txt2}"
+        );
         assert!(
             note_txt2.contains("impact_factor_source: \"jcr\""),
             "note={note_txt2}"
@@ -2669,7 +2719,10 @@ mod tests {
         );
         assert_eq!(yaml_quote("Hello\r\nWorld\tTab"), "\"Hello World Tab\"");
         assert_eq!(yaml_tag_line("Clinical Medicine"), "  - Clinical-Medicine");
-        assert_eq!(yaml_tag_line("  Clinical   Medicine\t2 "), "  - Clinical-Medicine-2");
+        assert_eq!(
+            yaml_tag_line("  Clinical   Medicine\t2 "),
+            "  - Clinical-Medicine-2"
+        );
 
         let root = make_temp_dir("hotfix-sync-suite");
         let vault = root.join("vault");
@@ -2908,12 +2961,19 @@ mod tests {
 
         // G-P0-1: Bases/PaperForge Hub.base created with canonical schema.
         let hub_path = vault.join("Bases").join("PaperForge Hub.base");
-        assert!(hub_path.is_file(), "PaperForge Hub.base must be created on sync");
+        assert!(
+            hub_path.is_file(),
+            "PaperForge Hub.base must be created on sync"
+        );
         let base_yaml = fs::read_to_string(&hub_path).unwrap();
         assert!(base_yaml.starts_with("# paperforge-base-schema: 2\n"));
         assert!(base_yaml.contains("file.inFolder(\"Resources/Literature\")"));
-        assert!(base_yaml.contains("\n  - type: paperforge-table\n    name: \"文献库\"\n    order:\n      - title\n"));
-        assert!(base_yaml.contains("\nproperties:\n  zotero_key:\n    displayName: \"Zotero Key\"\n"));
+        assert!(base_yaml.contains(
+            "\n  - type: paperforge-table\n    name: \"文献库\"\n    order:\n      - title\n"
+        ));
+        assert!(
+            base_yaml.contains("\nproperties:\n  zotero_key:\n    displayName: \"Zotero Key\"\n")
+        );
         for col in [
             "- title",
             "- first_author",
@@ -2924,12 +2984,18 @@ mod tests {
             "- domain",
             "- ocr_status",
         ] {
-            assert!(base_yaml.contains(col), "missing column {col} in {base_yaml}");
+            assert!(
+                base_yaml.contains(col),
+                "missing column {col} in {base_yaml}"
+            );
         }
 
         // G-P1-1: canonical .paperforge/vault-manifest.json written -> upgrade --plan reports standard_current, needs_upgrade=false.
         let manifest_path = vault.join(".paperforge").join("vault-manifest.json");
-        assert!(manifest_path.is_file(), "vault-manifest.json must be written on fresh v2 sync");
+        assert!(
+            manifest_path.is_file(),
+            "vault-manifest.json must be written on fresh v2 sync"
+        );
         let manifest: Value =
             serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
         assert_eq!(manifest["layout_version"], 2);
@@ -2953,7 +3019,13 @@ mod tests {
 
         // Legacy v1.5 vault must NOT get a synthetic v2 manifest from ensure_canonical_v2_manifest_if_fresh.
         let legacy_vault = root.join("legacy_vault");
-        fs::create_dir_all(legacy_vault.join("System").join("PaperForge").join("indexes")).unwrap();
+        fs::create_dir_all(
+            legacy_vault
+                .join("System")
+                .join("PaperForge")
+                .join("indexes"),
+        )
+        .unwrap();
         assert!(!ensure_canonical_v2_manifest_if_fresh(&legacy_vault).unwrap());
         assert!(!legacy_vault
             .join(".paperforge")
@@ -2964,7 +3036,8 @@ mod tests {
     }
 
     #[test]
-    fn sync_auto_includes_inbox_tracks_out_of_scope_prunes_deleted_uses_fetched_pdf_and_creates_inbox_base() {
+    fn sync_auto_includes_inbox_tracks_out_of_scope_prunes_deleted_uses_fetched_pdf_and_creates_inbox_base(
+    ) {
         let root = make_temp_dir("inbox-out-of-scope-fetched-pdf");
         let vault = root.join("vault");
         let zdir = root.join("zotero");
@@ -2973,7 +3046,10 @@ mod tests {
 
         // Offline local fetched PDF for MOVE01 (no Zotero attachment!).
         fs::write(
-            vault.join(".paperforge").join("fetched-pdfs").join("MOVE01.pdf"),
+            vault
+                .join(".paperforge")
+                .join("fetched-pdfs")
+                .join("MOVE01.pdf"),
             b"%PDF-1.4\n1 0 obj << >> endobj\n",
         )
         .unwrap();
@@ -3071,7 +3147,10 @@ mod tests {
         .unwrap();
         let items1 = idx1["items"].as_array().unwrap();
         assert_eq!(items1.len(), 3, "{idx1}");
-        let inbox1 = items1.iter().find(|i| i["zotero_key"] == "INBOX01").unwrap();
+        let inbox1 = items1
+            .iter()
+            .find(|i| i["zotero_key"] == "INBOX01")
+            .unwrap();
         assert_eq!(inbox1["zotero_out_of_scope"], false);
         assert_eq!(inbox1["collections"], json!(["pf-inbox/2026"]));
 
@@ -3082,7 +3161,10 @@ mod tests {
 
         // Unified single-Base design: PaperForge Hub.base serves all views including Inbox without redundant pf-inbox.base.
         let hub_base_path = vault.join("Bases").join("PaperForge Hub.base");
-        assert!(hub_base_path.is_file(), "Bases/PaperForge Hub.base must be created on sync");
+        assert!(
+            hub_base_path.is_file(),
+            "Bases/PaperForge Hub.base must be created on sync"
+        );
         let inbox_base_path = vault.join("Bases").join("pf-inbox.base");
         assert!(
             !inbox_base_path.exists(),
@@ -3112,7 +3194,11 @@ mod tests {
         )
         .unwrap();
         let items2 = idx2["items"].as_array().unwrap();
-        assert_eq!(items2.len(), 2, "DEL01 must be pruned, MOVE01 & INBOX01 kept: {idx2}");
+        assert_eq!(
+            items2.len(),
+            2,
+            "DEL01 must be pruned, MOVE01 & INBOX01 kept: {idx2}"
+        );
         assert!(items2.iter().all(|i| i["zotero_key"] != "DEL01"));
 
         let move2 = items2.iter().find(|i| i["zotero_key"] == "MOVE01").unwrap();
@@ -3125,7 +3211,11 @@ mod tests {
         {
             let conn = Connection::open(vault.join(".paperforge/indexes/paperforge.db")).unwrap();
             let del_cnt: i64 = conn
-                .query_row("SELECT COUNT(*) FROM papers WHERE zotero_key = 'DEL01'", [], |r| r.get(0))
+                .query_row(
+                    "SELECT COUNT(*) FROM papers WHERE zotero_key = 'DEL01'",
+                    [],
+                    |r| r.get(0),
+                )
                 .unwrap();
             assert_eq!(del_cnt, 0);
             let move_cols: String = conn
@@ -3205,7 +3295,10 @@ mod tests {
         assert_eq!(rc, 0, "stderr={err} stdout={out}");
 
         let db_path = vault.join(".paperforge/indexes/paperforge.db");
-        assert!(db_path.is_file(), "paperforge.db must be created/updated on --rebuild-index");
+        assert!(
+            db_path.is_file(),
+            "paperforge.db must be created/updated on --rebuild-index"
+        );
         let conn = Connection::open(&db_path).unwrap();
         let title: String = conn
             .query_row(
@@ -3302,7 +3395,13 @@ mod tests {
         assert_eq!(rc1, 0, "stderr={err1} stdout={out1}");
         assert_eq!(
             phases,
-            vec!["read_zotero", "sync_notes", "build_index", "reconcile", "done"]
+            vec![
+                "read_zotero",
+                "sync_notes",
+                "build_index",
+                "reconcile",
+                "done"
+            ]
         );
         let parsed1: Value = serde_json::from_str(out1.trim()).unwrap();
         assert_eq!(parsed1["data"]["total_papers"], 1);
@@ -3350,7 +3449,10 @@ mod tests {
             let started = std::time::Instant::now();
             let res = crate::native_engines::capture_zotero_backup_snapshot(&locked_dir);
             let elapsed = started.elapsed();
-            assert!(res.is_err(), "exclusive lock must fail cleanly with bounded timeout");
+            assert!(
+                res.is_err(),
+                "exclusive lock must fail cleanly with bounded timeout"
+            );
             assert!(
                 elapsed < std::time::Duration::from_secs(3),
                 "backup snapshot hung instead of timing out cleanly: elapsed={elapsed:?}"
@@ -3364,12 +3466,9 @@ mod tests {
         }
 
         // 3. After Zotero commits the new paper, sync picks it up immediately & projects into DB
-        let (rc2, out2, err2) = try_handle_sync_cli(
-            &vault,
-            &["sync".into(), "--json".into()],
-            false,
-        )
-        .expect("second sync handled");
+        let (rc2, out2, err2) =
+            try_handle_sync_cli(&vault, &["sync".into(), "--json".into()], false)
+                .expect("second sync handled");
         assert_eq!(rc2, 0, "stderr={err2} stdout={out2}");
         let parsed2: Value = serde_json::from_str(out2.trim()).unwrap();
         assert_eq!(parsed2["data"]["added"], 1);
@@ -3412,7 +3511,10 @@ mod tests {
         fs::write(&healthy_user, healthy_src).unwrap();
 
         let healed = heal_broken_paperforge_bases_in_vault(&root);
-        assert_eq!(healed, 1, "exactly one broken PaperForge .base should be healed");
+        assert_eq!(
+            healed, 1,
+            "exactly one broken PaperForge .base should be healed"
+        );
 
         let fixed = fs::read_to_string(&broken_inbox).unwrap();
         assert!(
@@ -3576,13 +3678,18 @@ mod tests {
         let (rc, out, err) =
             try_handle_sync_cli(&vault, &["sync".into(), "--json".into()], false).unwrap();
         assert_eq!(rc, 0, "stderr={err} stdout={out}");
-        let idx: Value = serde_json::from_str(
-            &fs::read_to_string(idx_dir.join("formal-library.json")).unwrap(),
-        )
-        .unwrap();
+        let idx: Value =
+            serde_json::from_str(&fs::read_to_string(idx_dir.join("formal-library.json")).unwrap())
+                .unwrap();
         let items = idx["items"].as_array().unwrap();
-        let preprint = items.iter().find(|i| i["zotero_key"] == "PREKEY01").unwrap();
-        let peer = items.iter().find(|i| i["zotero_key"] == "ZOTKEY01").unwrap();
+        let preprint = items
+            .iter()
+            .find(|i| i["zotero_key"] == "PREKEY01")
+            .unwrap();
+        let peer = items
+            .iter()
+            .find(|i| i["zotero_key"] == "ZOTKEY01")
+            .unwrap();
         assert_eq!(preprint["publication_status"], "preprint");
         assert_eq!(preprint["impact_factor"], "");
         assert_eq!(peer["publication_status"], "peer_reviewed");

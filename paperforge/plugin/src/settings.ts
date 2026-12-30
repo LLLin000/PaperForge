@@ -69,13 +69,31 @@ export interface ConflictCandidateLabelInput {
   filename: string;
   pages: number;
   pdf_role?: "main_candidate" | "uncertain" | "supplementary";
+  path?: string;
+  locator?: string;
+}
+
+export function extractCandidateParentTag(
+  c: Pick<ConflictCandidateLabelInput, "path" | "locator">
+): string {
+  const raw = String(c.path || c.locator || "")
+    .trim()
+    .replace(/\\/g, "/");
+  if (!raw) return "";
+  const parts = raw.split("/").filter(Boolean);
+  if (parts.length < 2) return "";
+  return parts[parts.length - 2] || "";
 }
 
 export function formatConflictCandidateOptionLabel(
   c: ConflictCandidateLabelInput,
-  isZh: boolean
+  isZh: boolean,
+  disambiguateTag?: string
 ): string {
-  const base = `${c.filename} (${c.pages}p)`;
+  const tag = disambiguateTag?.trim();
+  const base = tag
+    ? `${c.filename} (${c.pages}p) · [${tag}]`
+    : `${c.filename} (${c.pages}p)`;
   switch (c.pdf_role) {
     case "main_candidate":
       return isZh ? `[推荐主稿] ${base}` : `[Recommended main] ${base}`;
@@ -4595,9 +4613,18 @@ export class PaperForgeSettingTab extends PluginSettingTab {
               const sel = actions.createEl("select", {
                 cls: "pf-ocr-conflict-select",
               }) as HTMLSelectElement;
+              const fnCounts = new Map<string, number>();
               for (const c of item.candidates) {
+                const key = String(c.filename || "").toLowerCase();
+                fnCounts.set(key, (fnCounts.get(key) ?? 0) + 1);
+              }
+              for (const c of item.candidates) {
+                const needsTag =
+                  (fnCounts.get(String(c.filename || "").toLowerCase()) ?? 0) >=
+                  2;
+                const tag = needsTag ? extractCandidateParentTag(c) : undefined;
                 sel.createEl("option", {
-                  text: formatConflictCandidateOptionLabel(c, isZhOcr),
+                  text: formatConflictCandidateOptionLabel(c, isZhOcr, tag),
                   attr: { value: c.locator },
                 });
               }
@@ -9052,9 +9079,44 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     const prevMemDetails = prevMem?.details as
       | Record<string, unknown>
       | undefined;
+    const savedMem = (
+      this.plugin.settings?.capabilityState as
+        | Record<string, ProbeEnvelope | undefined>
+        | undefined
+    )?.memory;
+    const savedMemDetails = savedMem?.details as
+      | Record<string, unknown>
+      | undefined;
     const prevMemVec =
-      prevMemDetails?.["vector_count"] ?? prevMemDetails?.["indexed_count"];
-    const prevMemZero = typeof prevMemVec === "number" && prevMemVec === 0;
+      prevMemDetails?.["vector_count"] ??
+      prevMemDetails?.["indexed_count"] ??
+      savedMemDetails?.["vector_count"] ??
+      savedMemDetails?.["indexed_count"];
+    const prevMemZero =
+      (typeof prevMemVec === "number" && prevMemVec === 0) ||
+      prevMem?.reason?.code === "memory.not_built" ||
+      prevMem?.reason?.code === "memory.empty";
+    const snapRowsForMem = this.plugin.getBaseSnapshotCache?.()?.rows
+      ? (Object.values(this.plugin.getBaseSnapshotCache()!.rows) as Array<{
+          valid_vector_count?: number;
+        }>)
+      : null;
+    const snapHasVectors = Boolean(
+      snapRowsForMem?.some((r) => (r.valid_vector_count ?? 0) > 0)
+    );
+    const localEmbeddedCount = Number(
+      (
+        this.plugin as unknown as {
+          _lastLocalStatus?: { embedded_papers?: number };
+        }
+      )?._lastLocalStatus?.embedded_papers ?? 0
+    );
+    const cachedReadyNoZero = Boolean(
+      !prevMemZero &&
+      ((prevMem?.capability_state === "ready" &&
+        prevMem?.reason?.code !== "memory.native_ready") ||
+        savedMem?.capability_state === "ready")
+    );
     const prevMemRealNonReady = Boolean(
       prevMem &&
       prevMem.updated_at !== new Date(0).toISOString() &&
@@ -9071,7 +9133,11 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     const hasCloudEmbed = Boolean(this.plugin.settings._vector_db_configured);
     const memConfigured =
       (isLocalEmbed && Boolean(caps.embed?.available)) || hasCloudEmbed;
-    const memHasVectors = typeof prevMemVec === "number" && prevMemVec > 0;
+    const memHasVectors =
+      (typeof prevMemVec === "number" && prevMemVec > 0) ||
+      snapHasVectors ||
+      localEmbeddedCount > 0 ||
+      cachedReadyNoZero;
     const memReady = memConfigured && !prevMemRealNonReady && memHasVectors;
 
     const next: Partial<Record<CapabilityModule, ProbeEnvelope>> = {
@@ -10081,18 +10147,38 @@ export class PaperForgeSettingTab extends PluginSettingTab {
 
     const optList = cc.createDiv({ cls: "pf-cc-module-list" });
     const rustOcrReport = this.plugin?._ocrUpgradesReport ?? null;
+    const snapRowsArr = this.plugin?.getBaseSnapshotCache?.()?.rows
+      ? (Object.values(this.plugin.getBaseSnapshotCache()!.rows) as Array<{
+          has_pdf?: boolean;
+          ocr_status?: string;
+        }>)
+      : null;
+    let snapWithPdf = 0;
+    let snapNoPdf = 0;
+    let snapOcrDone = 0;
+    if (snapRowsArr && snapRowsArr.length > 0) {
+      for (const r of snapRowsArr) {
+        const hasPdf = Boolean(r.has_pdf);
+        const ocrDone = r.ocr_status === "done";
+        if (hasPdf || ocrDone) snapWithPdf += 1;
+        else snapNoPdf += 1;
+        if (ocrDone) snapOcrDone += 1;
+      }
+    }
     const ocrOnCur = Number(ocrEnv.pipeline_version_summary?.on_current ?? 0);
     const counts = ocrEnv.ocr_counts;
     const ocrTot =
       counts?.with_pdf ??
-      Math.max(
-        Number(
-          ocrEnv.asset_refresh?.total_papers ??
-            ocrEnv.pipeline_version_summary?.total ??
-            0
-        ),
-        Number(rustOcrReport?.ocr_atoms?.total ?? 0)
-      );
+      (snapRowsArr && snapRowsArr.length > 0
+        ? snapWithPdf
+        : Math.max(
+            Number(
+              ocrEnv.asset_refresh?.total_papers ??
+                ocrEnv.pipeline_version_summary?.total ??
+                0
+            ),
+            Number(rustOcrReport?.ocr_atoms?.total ?? 0)
+          ));
     const ocrLocalUp =
       counts?.local_rebuildable ??
       Math.max(
@@ -10112,14 +10198,24 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         }
       )?.historical_activity?.current ?? 0
     );
-    const ocrParsedTotal = counts
+    const hasOcrPipelineStats = Boolean(
+      ocrEnv.pipeline_version_summary &&
+      (Number(ocrEnv.pipeline_version_summary.on_current ?? 0) > 0 ||
+        Number(ocrEnv.pipeline_version_summary.total ?? 0) > 0)
+    );
+    const hasOcrHistStats = ocrHistDone > 0;
+    const ocrParsedTotal: number | null = counts
       ? counts.parsed
-      : ocrTot > 0
-        ? Math.min(
-            ocrTot,
-            Math.max(ocrOnCur + ocrLocalUp, ocrHistDone, ocrOnCur)
-          )
-        : Math.max(ocrOnCur + ocrLocalUp, ocrHistDone, ocrOnCur);
+      : snapRowsArr && snapRowsArr.length > 0
+        ? snapOcrDone
+        : hasOcrPipelineStats || hasOcrHistStats
+          ? ocrTot > 0
+            ? Math.min(
+                ocrTot,
+                Math.max(ocrOnCur + ocrLocalUp, ocrHistDone, ocrOnCur)
+              )
+            : Math.max(ocrOnCur + ocrLocalUp, ocrHistDone, ocrOnCur)
+          : null;
     const ocrConflictCount = Number(
       counts?.source_conflict ??
         (ocrEnv.reason?.code === "ocr.source_conflict"
@@ -10159,12 +10255,13 @@ export class PaperForgeSettingTab extends PluginSettingTab {
             ? `正在自动本地升级 OCR（${ocrProg.current}/${ocrProg.total} · 零 OCR 费用）…`
             : `Auto-upgrading local OCR (${ocrProg.current}/${ocrProg.total}, zero OCR cost)…`
           : ocrTot > 0 &&
+              ocrParsedTotal !== null &&
               ocrEnv.user_state === "action_required" &&
               ocrEnv.reason?.code === "ocr.incomplete"
             ? isZh
               ? `已完成 ${ocrParsedTotal}/${ocrTot} 篇 · ${Math.max(1, Number(ocrEnv.action?.primary?.scope_count ?? 1))} 篇结构产物待本地补全（零 OCR 费用）`
               : `${ocrParsedTotal}/${ocrTot} parsed · ${Math.max(1, Number(ocrEnv.action?.primary?.scope_count ?? 1))} need local repair`
-            : ocrTot > 0
+            : ocrTot > 0 && ocrParsedTotal !== null
               ? isZh
                 ? `已解析 ${ocrParsedTotal}/${ocrTot} 篇${ocrLocalUp > 0 ? ` · ${ocrLocalUp} 篇可零费用本地升级` : ""}${ocrActionReasonSuffix}`
                 : `${ocrParsedTotal}/${ocrTot} parsed${ocrLocalUp > 0 ? ` · ${ocrLocalUp} upgradable` : ""}${ocrActionReasonSuffix}`
@@ -10177,16 +10274,18 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           severity: "warning",
         }
       : ocrEnv;
+    const effNoPdfCount =
+      counts?.no_pdf ?? (snapRowsArr && snapRowsArr.length > 0 ? snapNoPdf : 0);
     this._renderOverviewNavRow(
       optList,
       "ocr",
       t("cc_module_ocr") ||
         (isZh ? "文献解析服务 (OCR)" : "Document Parsing (OCR)"),
       ocrDisplayEnv,
-      !heavyCutoverPending && counts?.no_pdf
+      !heavyCutoverPending && effNoPdfCount > 0
         ? [
             ocrSentence,
-            isZh ? `${counts.no_pdf} 篇无 PDF` : `${counts.no_pdf} without PDF`,
+            isZh ? `${effNoPdfCount} 篇无 PDF` : `${effNoPdfCount} without PDF`,
           ]
             .filter(Boolean)
             .join(" · ")

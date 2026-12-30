@@ -1120,7 +1120,11 @@ impl NativeControlDaemon {
         if storage_status.get("active").and_then(Value::as_bool) == Some(true) {
             if let Some(op_id) = storage_status
                 .get("op")
-                .and_then(|o| o.get("id").or_else(|| o.get("activity_id")).or_else(|| o.get("job_id")))
+                .and_then(|o| {
+                    o.get("id")
+                        .or_else(|| o.get("activity_id"))
+                        .or_else(|| o.get("job_id"))
+                })
                 .and_then(Value::as_str)
             {
                 let _ = self.vault_world.op_cancel(vault, op_id);
@@ -1147,7 +1151,11 @@ impl NativeControlDaemon {
         }
     }
 
-    pub fn acquire_exclusive_barrier_guard(&self, vault: &Path, reason: &str) -> ExclusiveBarrierGuard {
+    pub fn acquire_exclusive_barrier_guard(
+        &self,
+        vault: &Path,
+        reason: &str,
+    ) -> ExclusiveBarrierGuard {
         self.acquire_exclusive_barrier(vault, reason);
         ExclusiveBarrierGuard {
             daemon: self.clone(),
@@ -2496,7 +2504,8 @@ impl NativeControlDaemon {
             let mut need_deferred_embed = false;
             for active in g.active_jobs.values() {
                 let aj = active.lock_recover();
-                let is_active_unsettled = matches!(aj.status, JobStatus::Queued | JobStatus::Running);
+                let is_active_unsettled =
+                    matches!(aj.status, JobStatus::Queued | JobStatus::Running);
                 let same_bucket = stream_id.is_none()
                     && aj.vault == vkey
                     && aj.kind == eff_kind
@@ -2711,9 +2720,10 @@ impl NativeControlDaemon {
                         if !sync_argv.iter().any(|a| a == "--json") {
                             sync_argv.push("--json".to_string());
                         }
-                        let mut forward_progress = |cur: usize, tot: usize, phase: &str, item: &str| {
-                            update_progress(cur as i64, tot as i64, phase, item);
-                        };
+                        let mut forward_progress =
+                            |cur: usize, tot: usize, phase: &str, item: &str| {
+                                update_progress(cur as i64, tot as i64, phase, item);
+                            };
                         match crate::sync_ops::try_handle_sync_cli_with_progress_and_cancel(
                             &vault_owned,
                             &sync_argv,
@@ -2779,22 +2789,25 @@ impl NativeControlDaemon {
                                     .iter()
                                     .any(|a| a == "--prune" || a == "--prune-force");
                                 let argv_bbt = sync_argv.windows(2).any(|w| {
-                                    matches!(w[0].as_str(), "--source-mode" | "--zotero-source-mode")
-                                        && w[1].trim().eq_ignore_ascii_case("bbt")
+                                    matches!(
+                                        w[0].as_str(),
+                                        "--source-mode" | "--zotero-source-mode"
+                                    ) && w[1].trim().eq_ignore_ascii_case("bbt")
                                 }) || sync_argv.iter().any(|a| {
                                     a.strip_prefix("--source-mode=")
                                         .or_else(|| a.strip_prefix("--zotero-source-mode="))
                                         .is_some_and(|v| v.trim().eq_ignore_ascii_case("bbt"))
                                 });
-                                let cfg_bbt = crate::config_ops::load_canonical_config(&vault_owned)
-                                    .ok()
-                                    .and_then(|c| {
-                                        c.doc
-                                            .get("zotero_source_mode")
-                                            .and_then(Value::as_str)
-                                            .map(|s| s.trim().eq_ignore_ascii_case("bbt"))
-                                    })
-                                    .unwrap_or(false);
+                                let cfg_bbt =
+                                    crate::config_ops::load_canonical_config(&vault_owned)
+                                        .ok()
+                                        .and_then(|c| {
+                                            c.doc
+                                                .get("zotero_source_mode")
+                                                .and_then(Value::as_str)
+                                                .map(|s| s.trim().eq_ignore_ascii_case("bbt"))
+                                        })
+                                        .unwrap_or(false);
                                 let (err_code, msg) = if has_prune {
                                     (
                                         "SYNC_PRUNE_UNSUPPORTED",
@@ -2833,7 +2846,8 @@ impl NativeControlDaemon {
                         (130, true, String::new(), Vec::new())
                     } else {
                         let keys_filter = parse_argv_keys(&argv_owned);
-                        let force_rebuild = argv_owned.get(1).map(String::as_str) == Some("rebuild")
+                        let force_rebuild = argv_owned.get(1).map(String::as_str)
+                            == Some("rebuild")
                             || argv_owned
                                 .iter()
                                 .any(|a| a == "--force" || a == "--rebuild");
@@ -2997,8 +3011,11 @@ impl NativeControlDaemon {
                                 sup.invalidate_vault(Some(&vault_owned));
                                 let key_refs: Vec<&str> =
                                     keys_filter.iter().map(String::as_str).collect();
-                                let _ =
-                                    crate::mcp::bump_vault_state_seq(&vault_owned, "embed", &key_refs);
+                                let _ = crate::mcp::bump_vault_state_seq(
+                                    &vault_owned,
+                                    "embed",
+                                    &key_refs,
+                                );
                                 (0, false, String::new(), Vec::new())
                             }
                             Err(e) => {
@@ -3032,8 +3049,11 @@ impl NativeControlDaemon {
                     &emit_ndjson,
                 ),
                 NativeJobRoute::EmbedModelInstall => {
-                    let (c, can, e) =
-                        run_native_embed_model_install(&cancel_flag, &update_progress, &emit_ndjson);
+                    let (c, can, e) = run_native_embed_model_install(
+                        &cancel_flag,
+                        &update_progress,
+                        &emit_ndjson,
+                    );
                     (c, can, e, Vec::new())
                 }
                 NativeJobRoute::Setup => {
@@ -3299,8 +3319,8 @@ impl NativeControlDaemon {
                 }
             }
             let is_native_trans = j.source == "native_trans";
-            let is_native_ocr = j.kind == "ocr"
-                && matches!(j.source.as_str(), "stream_native" | "native_rust");
+            let is_native_ocr =
+                j.kind == "ocr" && matches!(j.source.as_str(), "stream_native" | "native_rust");
             let supports_graceful_child_cancel = is_native_trans || is_native_ocr;
             let is_cooperative_native = j.source == "runtime"
                 || is_native_trans
@@ -4130,7 +4150,19 @@ impl NativeControlDaemon {
         embed_snap: &crate::embed_bridge::EmbedDbSnapshot,
     ) -> i64 {
         if embed_snap.has_vectors() {
-            return embed_snap.paper_count();
+            let eligible_ids = Self::query_eligible_embed_paper_ids(conn);
+            if eligible_ids.is_empty() {
+                return if crate::query_ops::table_exists(conn, "papers") {
+                    embed_snap.ocr_doc_ids.len() as i64
+                } else {
+                    embed_snap.paper_count()
+                };
+            }
+            return crate::embed_bridge::count_covered_embed_papers(
+                conn,
+                embed_snap,
+                &eligible_ids,
+            );
         }
         conn.query_row(
             "SELECT COUNT(DISTINCT paper_id) FROM (
@@ -4151,7 +4183,7 @@ impl NativeControlDaemon {
         .unwrap_or(0)
     }
 
-    fn query_eligible_embed_paper_ids(
+    pub(crate) fn query_eligible_embed_paper_ids(
         conn: &rusqlite::Connection,
     ) -> std::collections::HashSet<String> {
         let exclude_conflict_sql = if crate::query_ops::table_columns(conn, "ocr_catalog")
@@ -4852,14 +4884,7 @@ impl NativeControlDaemon {
             return;
         }
         let embed_snap = crate::embed_bridge::read_embed_db_coverage(vault);
-        let embedded_papers = if embed_snap.has_vectors() {
-            eligible_ids
-                .iter()
-                .filter(|pid| embed_snap.ocr_doc_ids.contains(*pid))
-                .count() as i64
-        } else {
-            Self::query_embedded_papers(&conn, &embed_snap)
-        };
+        let embedded_papers = Self::query_embedded_papers(&conn, &embed_snap);
         let stale_papers = Self::query_vector_stale_papers(&conn, &embed_snap);
         let stored_ep: String = conn
             .query_row(
@@ -5025,14 +5050,7 @@ impl NativeControlDaemon {
         let eligible_ids = Self::query_eligible_embed_paper_ids(&conn);
         let ocr_done = eligible_ids.len() as i64;
         let embed_snap = crate::embed_bridge::read_embed_db_coverage(vault);
-        let embedded_papers = if embed_snap.has_vectors() {
-            eligible_ids
-                .iter()
-                .filter(|pid| embed_snap.ocr_doc_ids.contains(*pid))
-                .count() as i64
-        } else {
-            Self::query_embedded_papers(&conn, &embed_snap)
-        };
+        let embedded_papers = Self::query_embedded_papers(&conn, &embed_snap);
         let stale_papers = Self::query_vector_stale_papers(&conn, &embed_snap);
         let cloud_cfg = crate::embed_bridge::resolve_vault_embed_runtime_config(vault);
         let cloud_ready = cloud_cfg.is_cloud_openai
@@ -5755,13 +5773,7 @@ fn compute_ocr_progress_pct(idx: usize, total: i64, item_frac: f64) -> f64 {
 /// Persist a single paper's OCR failure durably across `meta.json`, SQLite `papers`/`ocr_catalog`,
 /// `formal-library.json`, and `vault_state_seq` so failures surface persistently as `needs_repair`
 /// instead of vanishing back to `pdf_only` on refresh (GAP-OCR-03).
-fn persist_ocr_item_failure(
-    vault: &Path,
-    ocr_root: &Path,
-    key: &str,
-    provider: &str,
-    err: &str,
-) {
+fn persist_ocr_item_failure(vault: &Path, ocr_root: &Path, key: &str, provider: &str, err: &str) {
     let concise_err: String = err.trim().chars().take(500).collect();
     let now_iso = crate::mcp::format_unix_iso_utc(
         std::time::SystemTime::now()
@@ -6267,8 +6279,7 @@ fn run_native_ocr_queue(
                             vault,
                             Some(std::slice::from_ref(&key)),
                         );
-                        if mem_rc != 0
-                            || mem_val.get("ok").and_then(Value::as_bool) == Some(false)
+                        if mem_rc != 0 || mem_val.get("ok").and_then(Value::as_bool) == Some(false)
                         {
                             let mem_err = mem_val
                                 .get("error")
@@ -6282,9 +6293,8 @@ fn run_native_ocr_queue(
                                 .unwrap_or_else(|| {
                                     format!("build_memory_db exited with code {mem_rc}")
                                 });
-                            let err = format!(
-                                "OCR succeeded but memory DB indexing failed: {mem_err}"
-                            );
+                            let err =
+                                format!("OCR succeeded but memory DB indexing failed: {mem_err}");
                             eprintln!(
                                 "[paperforge-daemon] build_memory_db failed after OCR for {key}: {mem_err}"
                             );
@@ -7580,6 +7590,74 @@ mod tests {
             assert!(!g.auto_embed_cooldowns.contains_key(&vkey));
             assert!(!g.auto_embed_settled.contains_key(&vkey));
         }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn query_embedded_papers_rejects_object_only_and_meta_abstract_placeholders() {
+        let base = std::env::temp_dir().join(format!(
+            "pf_test_embed_cov_{}_{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let vault = base.join("vault");
+        let idx_dir = vault.join(".paperforge").join("indexes");
+        fs::create_dir_all(&idx_dir).unwrap();
+        let pf_db = idx_dir.join("paperforge.db");
+        let conn = rusqlite::Connection::open(&pf_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE papers (zotero_key TEXT PRIMARY KEY, ocr_status TEXT);
+             CREATE TABLE body_units (unit_id TEXT PRIMARY KEY, paper_id TEXT, unit_text TEXT, indexable INTEGER);
+             CREATE TABLE object_units (unit_id TEXT PRIMARY KEY, paper_id TEXT, object_label TEXT, caption_text TEXT, nearby_body_text TEXT, indexable INTEGER);
+             CREATE TABLE build_state (key TEXT PRIMARY KEY, value TEXT, updated_at TEXT);
+             INSERT INTO papers VALUES ('P_OBJ_ONLY','done'),('P_META_ONLY','done'),('P_FULL','done');
+             INSERT INTO body_units VALUES
+               ('P_OBJ_ONLY:b0','P_OBJ_ONLY','body text 0',1),
+               ('P_OBJ_ONLY:b1','P_OBJ_ONLY','body text 1',1),
+               ('P_META_ONLY:b0','P_META_ONLY','real body',1),
+               ('P_FULL:b0','P_FULL','full body',1);
+             INSERT INTO object_units VALUES
+               ('P_OBJ_ONLY:o0','P_OBJ_ONLY','Fig 1','cap','',1),
+               ('P_FULL:o0','P_FULL','Fig 1','cap','',1);",
+        )
+        .unwrap();
+
+        let embed_db = idx_dir.join("embed.db");
+        let econn = rusqlite::Connection::open(&embed_db).unwrap();
+        econn
+            .execute_batch(
+                "CREATE TABLE index_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE units (unit_id TEXT PRIMARY KEY, doc_id TEXT NOT NULL, kind TEXT NOT NULL, vector BLOB, dim INTEGER NOT NULL DEFAULT 0);
+                 INSERT INTO index_meta VALUES ('provider','model2vec'),('model','potion'),('embed_identity','model2vec:potion'),('dimension','256');
+                 INSERT INTO units VALUES
+                   ('P_OBJ_ONLY:o0','P_OBJ_ONLY','object',X'01020304',256),
+                   ('P_META_ONLY:meta_abstract','P_META_ONLY','body',X'01020304',256),
+                   ('P_FULL:b0','P_FULL','body',X'01020304',256),
+                   ('P_FULL:o0','P_FULL','object',X'01020304',256);",
+            )
+            .unwrap();
+        drop(econn);
+
+        let snap = crate::embed_bridge::read_embed_db_coverage(&vault);
+        assert_eq!(snap.paper_count(), 3);
+        assert_eq!(NativeControlDaemon::query_eligible_embed_papers(&conn), 3);
+        // Only P_FULL has ALL expected body + object units embedded.
+        assert_eq!(NativeControlDaemon::query_embedded_papers(&conn, &snap), 1);
+        drop(conn);
+
+        // sync_paperforge_embed_state_after_run must mark status='partial', not 'completed'.
+        let _ = crate::embed_bridge::sync_paperforge_embed_state_after_run(&vault, &snap).unwrap();
+        let conn2 = rusqlite::Connection::open(&pf_db).unwrap();
+        let bs_status: String = conn2
+            .query_row(
+                "SELECT value FROM build_state WHERE key='status'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(bs_status, "partial");
+        drop(conn2);
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -9585,7 +9663,12 @@ for line in sys.stdin:
             None,
         );
         let (_, s_comma) = infer_kind_and_scope(
-            &["embed".into(), "build".into(), "--keys".into(), "A,B".into()],
+            &[
+                "embed".into(),
+                "build".into(),
+                "--keys".into(),
+                "A,B".into(),
+            ],
             Some("embed"),
             Some("A"),
         );
@@ -9779,12 +9862,18 @@ for line in sys.stdin:
         // GAP-OCR-02: partial failure still returns succeeded_keys = ["OK001"]
         assert_eq!(rc, 1);
         assert!(!cancelled);
-        assert!(err_msg.contains("corrupted PDF cross-reference table"), "{err_msg}");
+        assert!(
+            err_msg.contains("corrupted PDF cross-reference table"),
+            "{err_msg}"
+        );
         assert_eq!(succeeded_keys, vec!["OK001".to_string()]);
 
         // GAP-OCR-08: fulltext.md and meta.json overwritten on OK001 and old error cleared
         let ft = fs::read_to_string(ok_ocr_dir.join("fulltext.md")).unwrap();
-        assert!(ft.contains("Fresh OCR Output"), "fulltext not overwritten: {ft}");
+        assert!(
+            ft.contains("Fresh OCR Output"),
+            "fulltext not overwritten: {ft}"
+        );
         let ok_meta: Value =
             serde_json::from_str(&fs::read_to_string(ok_ocr_dir.join("meta.json")).unwrap())
                 .unwrap();
@@ -9810,7 +9899,10 @@ for line in sys.stdin:
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(db_st, "failed", "SQLite papers.ocr_status must persist 'failed'");
+        assert_eq!(
+            db_st, "failed",
+            "SQLite papers.ocr_status must persist 'failed'"
+        );
         let seq_after = crate::query_ops::read_state_seq(&vault).0;
         assert!(seq_after > seq_before, "state_seq must bump on OCR failure");
 
@@ -9947,7 +10039,12 @@ for line in sys.stdin:
         });
         let sub = sup.submit_stream_job(
             &vault,
-            vec!["ocr".into(), "--stream".into(), "--key".into(), "GRACE1".into()],
+            vec![
+                "ocr".into(),
+                "--stream".into(),
+                "--key".into(),
+                "GRACE1".into(),
+            ],
             "st_grace_06".into(),
             None,
             false,
@@ -9965,7 +10062,11 @@ for line in sys.stdin:
                 .active_jobs
                 .get(&jid)
                 .and_then(|a| a.lock().ok())
-                .and_then(|j| j.runtime_child_pid.as_ref().map(|p| p.load(Ordering::SeqCst)))
+                .and_then(|j| {
+                    j.runtime_child_pid
+                        .as_ref()
+                        .map(|p| p.load(Ordering::SeqCst))
+                })
                 .unwrap_or(0)
                 != 0;
             if has_pid {
@@ -10214,7 +10315,10 @@ for line in sys.stdin:
                 .iter()
                 .find(|r| r.get("job_id").and_then(Value::as_str) == Some(jid.as_str()))
                 .expect("job recorded in recent_jobs");
-            assert_eq!(rec["status"], "cancelled", "job must end in Cancelled, not Succeeded: {rec}");
+            assert_eq!(
+                rec["status"], "cancelled",
+                "job must end in Cancelled, not Succeeded: {rec}"
+            );
         }
         assert!(
             sup.is_auto_embed_paused(&vault),
@@ -10274,5 +10378,3 @@ for line in sys.stdin:
         assert!(!daemon.is_retrieve_current(&v2, s2));
     }
 }
-
-

@@ -111,7 +111,11 @@ vi.mock("obsidian", () => {
   };
 });
 
-import { PaperForgeSettingTab } from "../src/settings";
+import {
+  PaperForgeSettingTab,
+  extractCandidateParentTag,
+  formatConflictCandidateOptionLabel,
+} from "../src/settings";
 import { setLanguage } from "../src/i18n";
 
 function ensureDomHelpers(): void {
@@ -301,5 +305,82 @@ describe("OCR conflict resolver fast-path, retry, and stale heal", () => {
       host.querySelector('[data-pf-testid="ocr-conflict-resolver"]')
     ).toBeNull();
     expect(plugin._ocrUpgradesReport.paper_states).toEqual({});
+  });
+
+  it("disambiguates duplicate candidate filenames with parent folder tag", () => {
+    const tagA = extractCandidateParentTag({
+      path: "D:/Zotero/storage/ATTAAA11/paper.pdf",
+    });
+    const tagB = extractCandidateParentTag({
+      locator: "D:/Zotero/storage/ATTBBB22/paper.pdf",
+    });
+    expect(tagA).toBe("ATTAAA11");
+    expect(tagB).toBe("ATTBBB22");
+    expect(
+      formatConflictCandidateOptionLabel(
+        { filename: "paper.pdf", pages: 12, pdf_role: "main_candidate" },
+        true,
+        tagA
+      )
+    ).toBe("[推荐主稿] paper.pdf (12p) · [ATTAAA11]");
+    expect(
+      formatConflictCandidateOptionLabel(
+        { filename: "paper.pdf", pages: 12, pdf_role: "main_candidate" },
+        false,
+        tagB
+      )
+    ).toBe("[Recommended main] paper.pdf (12p) · [ATTBBB22]");
+  });
+
+  it("Settings Overview never flashes 0/943 parsed when ocr_counts is absent", () => {
+    const { tab, plugin } = createOcrConflictHarness(vi.fn());
+    plugin.settings._paddleocr_configured = true;
+    plugin.settings.ocr_provider = "paddleocr";
+    plugin._ocrUpgradesReport = {
+      ocr_atoms: { total: 943 },
+      paper_states: {},
+    };
+    plugin.getBaseSnapshotCache = () => null;
+    (
+      tab as unknown as {
+        _capabilityState: Record<string, unknown>;
+      }
+    )._capabilityState = {
+      installation: {
+        capability: "installation",
+        capability_state: "ready",
+        user_state: "ready",
+        reason: { code: "installation.native_rust_ready", text: "Ready" },
+        updated_at: new Date().toISOString(),
+      },
+      library: {
+        capability: "library",
+        capability_state: "ready",
+        user_state: "ready",
+        reason: { code: "library.ready", text: "Ready" },
+        updated_at: new Date().toISOString(),
+      },
+      ocr: {
+        capability: "ocr",
+        capability_state: "ready",
+        user_state: "ready",
+        reason: { code: "ocr.native_ready", text: "OCR 服务已就绪" },
+        updated_at: new Date().toISOString(),
+      },
+      memory: {
+        capability: "memory",
+        capability_state: "ready",
+        user_state: "ready",
+        reason: { code: "memory.native_ready", text: "语义检索已就绪" },
+        updated_at: new Date().toISOString(),
+      },
+    };
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    (
+      tab as unknown as { _renderControlCenter: (el: HTMLElement) => void }
+    )._renderControlCenter(host);
+    expect(host.textContent).not.toContain("0/943");
+    expect(host.textContent).not.toContain("0/943 parsed");
   });
 });
