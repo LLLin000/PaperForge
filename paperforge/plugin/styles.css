@@ -5293,6 +5293,26 @@ label.pf-kit-switch
   border-color: var(--interactive-accent);
 }
 
+.pf-vr-provenance-notice {
+  margin: 0 0 12px;
+  padding: 8px 12px;
+  border-radius: var(--pf-radius-control, 6px);
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-secondary);
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller, 12px);
+  line-height: 1.45;
+}
+.pf-vr-provenance-notice.is-drift {
+  color: var(--text-warning);
+  background: color-mix(
+    in srgb,
+    var(--text-warning) 10%,
+    var(--background-primary)
+  );
+  border-color: color-mix(in srgb, var(--text-warning) 40%, transparent);
+}
+
 .pf-vr-layout {
   display: flex;
   flex-wrap: wrap;

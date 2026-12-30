@@ -753,10 +753,11 @@ def main() -> int:
         env["HOME"] = str(iso_home)
         env["USERPROFILE"] = str(iso_home)
         env["PAPERFORGE_TEST_KEYRING_FILE"] = str(keyring_file)
-        env["PAPERFORGE_OCR_BIN"] = str(iso_home / ".paperforge" / "bin" / "paperforge-ocr-rs")
-        env["PAPERFORGE_FETCH_BIN"] = str(iso_home / ".paperforge" / "bin" / "paperforge-fetch")
-        env["PAPERFORGE_TRANS_BIN"] = str(iso_home / ".paperforge" / "bin" / "paperforge-trans")
-        env["PAPERFORGE_EMBED_BIN"] = str(iso_home / ".paperforge" / "bin" / "paperforge-embed")
+        exe_sfx = ".exe" if os.name == "nt" else ""
+        env["PAPERFORGE_OCR_BIN"] = str(iso_home / ".paperforge" / "bin" / f"paperforge-ocr-rs{exe_sfx}")
+        env["PAPERFORGE_FETCH_BIN"] = str(iso_home / ".paperforge" / "bin" / f"paperforge-fetch{exe_sfx}")
+        env["PAPERFORGE_TRANS_BIN"] = str(iso_home / ".paperforge" / "bin" / f"paperforge-trans{exe_sfx}")
+        env["PAPERFORGE_EMBED_BIN"] = str(iso_home / ".paperforge" / "bin" / f"paperforge-embed{exe_sfx}")
         env["PAPERFORGE_PDFIUM_PATH"] = str(iso_home / ".paperforge" / "bin")
         for k in ["PADDLEOCR_ACCESS_TOKEN", "PADDLEOCR_API_TOKEN", "MINERU_API_KEY"]:
             env.pop(k, None)

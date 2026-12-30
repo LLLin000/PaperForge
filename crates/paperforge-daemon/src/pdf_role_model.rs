@@ -919,7 +919,11 @@ mod tests {
     #[ignore]
     #[test]
     fn bench_real_zotero_corpus_rust_latency() {
-        let zotero_dir = Path::new(r"D:\L\Med\Research\99_System\Zotero");
+        let Ok(zotero_env) = std::env::var("PF_BENCH_ZOTERO_DIR") else {
+            println!("SKIP: set PF_BENCH_ZOTERO_DIR to run the Zotero corpus latency benchmark");
+            return;
+        };
+        let zotero_dir = Path::new(&zotero_env);
         let db_path = zotero_dir.join("zotero.sqlite");
         if !db_path.is_file() {
             println!("SKIP: Zotero DB not present at {}", db_path.display());
