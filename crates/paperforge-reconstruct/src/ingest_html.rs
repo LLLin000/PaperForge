@@ -2355,7 +2355,10 @@ mod tests {
         assert_eq!(sanitize_html_asset_url("javascript:alert(1)"), None);
         assert_eq!(sanitize_html_asset_url("  JaVa\tScRiPt:void(0)"), None);
         assert_eq!(sanitize_html_asset_url("vbscript:msgbox(1)"), None);
-        assert_eq!(sanitize_html_asset_url("data:text/html,<script>x</script>"), None);
+        assert_eq!(
+            sanitize_html_asset_url("data:text/html,<script>x</script>"),
+            None
+        );
         assert_eq!(sanitize_html_asset_url("data:image/svg+xml,<svg/>"), None);
         assert_eq!(
             sanitize_html_asset_url(r"figures\sub\roc_curve.png"),

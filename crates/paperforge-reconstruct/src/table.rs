@@ -60,7 +60,11 @@ pub fn is_numeric_stat_text(s: &str) -> bool {
     }
     if matches!(first, '.' | '<' | '>' | '≤' | '≥' | '+' | '-' | '−' | '±') {
         let rest = t[first.len_utf8()..].trim_start();
-        if rest.chars().next().is_some_and(|c| c.is_ascii_digit() || c == '.') {
+        if rest
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_digit() || c == '.')
+        {
             return true;
         }
     }
@@ -144,7 +148,11 @@ pub fn reconstruct_table(
                 cells: vec![TableCell {
                     text: BilingualText::new(
                         raw_txt,
-                        if is_num { None } else { lookup_translation(raw_txt) },
+                        if is_num {
+                            None
+                        } else {
+                            lookup_translation(raw_txt)
+                        },
                     ),
                     colspan: 1,
                     rowspan: 1,
@@ -948,7 +956,10 @@ mod sch001_tests {
             None,
             &|_| Some("被误译文本".into()),
         );
-        assert!(tbl.low_confidence, "empty-spans table must be marked low_confidence");
+        assert!(
+            tbl.low_confidence,
+            "empty-spans table must be marked low_confidence"
+        );
         assert!(tbl.rows[0].cells[0].is_numeric);
         assert!(
             tbl.rows[0].cells[0].text.translated.is_none(),

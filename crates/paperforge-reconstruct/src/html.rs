@@ -223,10 +223,7 @@ fn find_matching_brace(s: &str, open_idx: usize) -> Option<usize> {
 
 fn unwrap_latex_wrapper(s: &str, wrapper: &str) -> String {
     let mut out = s.to_string();
-    loop {
-        let Some(pos) = out.find(wrapper) else {
-            break;
-        };
+    while let Some(pos) = out.find(wrapper) {
         let open_idx = pos + wrapper.len() - 1;
         let Some(close_idx) = find_matching_brace(&out, open_idx) else {
             break;
@@ -240,16 +237,17 @@ fn unwrap_latex_wrapper(s: &str, wrapper: &str) -> String {
 fn unwrap_latex_frac(s: &str) -> String {
     let mut out = s.to_string();
     let pat = "\\frac{";
-    loop {
-        let Some(pos) = out.find(pat) else {
-            break;
-        };
+    while let Some(pos) = out.find(pat) {
         let num_open = pos + pat.len() - 1;
         let Some(num_close) = find_matching_brace(&out, num_open) else {
             break;
         };
         let mut den_open = num_close + 1;
-        while out.as_bytes().get(den_open).is_some_and(|b| b.is_ascii_whitespace()) {
+        while out
+            .as_bytes()
+            .get(den_open)
+            .is_some_and(|b| b.is_ascii_whitespace())
+        {
             den_open += 1;
         }
         let Some(den_close) = find_matching_brace(&out, den_open) else {
@@ -359,12 +357,7 @@ fn format_latex_math_body(inner: &str) -> String {
     ] {
         s = unwrap_latex_wrapper(&s, wrapper);
     }
-    for (pat, rep) in [
-        ("\\,", " "),
-        ("\\;", " "),
-        ("\\:", " "),
-        ("\\ ", " "),
-    ] {
+    for (pat, rep) in [("\\,", " "), ("\\;", " "), ("\\:", " "), ("\\ ", " ")] {
         if s.contains(pat) {
             s = s.replace(pat, rep);
         }
@@ -1865,7 +1858,10 @@ mod tests {
             !render_inline_text(r#"$\left( p < 0.001 \right)$"#).contains('≤'),
             "must never corrupt \\left into ≤ft"
         );
-        assert_eq!(render_inline_text(r#"$$10^{-6}\ \mathrm{\mu M}$$"#), "10⁻⁶ μ M");
+        assert_eq!(
+            render_inline_text(r#"$$10^{-6}\ \mathrm{\mu M}$$"#),
+            "10⁻⁶ μ M"
+        );
         assert_eq!(render_inline_text(r#"$10^-6$"#), "10⁻⁶");
         assert_eq!(
             render_inline_text(r#"$\text{IC_{50}} = 2.5 \pm 0.3\ \mu\mathrm{M}$"#),
