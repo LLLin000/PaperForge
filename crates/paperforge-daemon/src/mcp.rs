@@ -1757,6 +1757,79 @@ pub fn resolve_default_agent_platform(vault: &Path) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Fast skill-drift check used by `VaultHealthEngine` (`FS-2026-008C`).
+/// Computes only hub vs. installed skill directory digests without running
+/// `build_agent_brief` or MCP config inspection (reduces check from ~2.2s to ~5ms).
+pub fn check_skill_drift_fast(vault: &Path) -> Option<String> {
+    let hub_opt = resolve_skill_source_dir()?;
+    let hub_digest = skill_tree_digest(&hub_opt)?;
+    let norm_plat = normalize_platform("opencode");
+    let clean_vault = strip_verbatim_prefix(&fs::canonicalize(vault).unwrap_or_else(|_| vault.to_path_buf()));
+    let clean_vault_str = clean_vault.to_string_lossy().into_owned();
+    let existing_installs = agent_installs_registry_path()
+        .and_then(|p| read_agent_installs_file(&p).ok())
+        .unwrap_or_default();
+
+    let mut resolved_skill_dir: Option<PathBuf> = None;
+    for item in &existing_installs {
+        let v_match = item
+            .get("vault")
+            .and_then(Value::as_str)
+            .is_some_and(|v| vault_paths_equal(v, &clean_vault_str));
+        let p_match = item
+            .get("platform")
+            .and_then(Value::as_str)
+            .map(|p| normalize_platform(p) == norm_plat)
+            .unwrap_or(true);
+        if v_match && p_match {
+            if let Some(sd) = item.get("skill_dir").and_then(|v| v.as_str()) {
+                if let Some(norm) = normalize_installed_skill_dir(Path::new(sd)) {
+                    resolved_skill_dir = Some(norm);
+                    break;
+                }
+            }
+        }
+    }
+    if resolved_skill_dir.is_none() {
+        for item in &existing_installs {
+            let v_match = item
+                .get("vault")
+                .and_then(Value::as_str)
+                .is_some_and(|v| vault_paths_equal(v, &clean_vault_str));
+            if v_match {
+                if let Some(sd) = item.get("skill_dir").and_then(|v| v.as_str()) {
+                    if let Some(norm) = normalize_installed_skill_dir(Path::new(sd)) {
+                        resolved_skill_dir = Some(norm);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if resolved_skill_dir.is_none() {
+        for cand in [
+            clean_vault.join(platform_skill_relpath(&norm_plat)),
+            clean_vault.join(".agents").join("skills"),
+        ] {
+            if let Some(norm) = normalize_installed_skill_dir(&cand) {
+                resolved_skill_dir = Some(norm);
+                break;
+            }
+        }
+    }
+
+    let sd = resolved_skill_dir?;
+    if is_link_to_dir(&sd, &hub_opt) {
+        return None;
+    }
+    let installed_digest = skill_tree_digest(&sd)?;
+    if installed_digest == hub_digest {
+        None
+    } else {
+        Some(installed_digest)
+    }
+}
+
 pub fn handle_mcp_check_with_options(
     vault: &Path,
     platform: &str,

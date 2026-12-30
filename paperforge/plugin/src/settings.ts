@@ -1174,6 +1174,9 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           getVaultHealth?: () =>
             | import("./client/paperforge-client").VaultHealthScanDto
             | null;
+          setVaultHealthCache?: (
+            r: import("./client/paperforge-client").VaultHealthScanDto | null
+          ) => void;
           getVaultHealthError?: () => {
             code?: string;
             message: string;
@@ -1188,6 +1191,9 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         const panel = renderVaultHealthPanel(el, {
           isZh: v21Host.isZh,
           getCachedHealth: () => pluginAny.getVaultHealth?.() ?? null,
+          updateCachedHealth: (next) => {
+            pluginAny.setVaultHealthCache?.(next);
+          },
           getLastError: () =>
             pluginAny.getVaultHealthError?.() ??
             pluginAny.getClient?.()?.getLastVaultHealthError?.() ??
@@ -1239,7 +1245,10 @@ export class PaperForgeSettingTab extends PluginSettingTab {
             }
           },
           onAfterApply: () => {
-            this.display();
+            // Avoid full `this.display()` teardown; StorageExplorer updates live via `storage.updated` push.
+            pluginAny
+              .getClient?.()
+              ?.invalidateTags?.(["storage", "library", "ocr"]);
           },
           onOpenConflicts: () => {
             this.activeTab = "ocr_embed";

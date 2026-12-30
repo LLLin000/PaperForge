@@ -1229,6 +1229,16 @@ export default class PaperForgePlugin extends Plugin {
     return this._vaultHealthCache;
   }
 
+  setVaultHealthCache(
+    report: import("./client/paperforge-client").VaultHealthScanDto | null
+  ): void {
+    this._vaultHealthCache = report;
+    if (report) {
+      this._vaultHealthError = null;
+    }
+    this._emitStateChanged();
+  }
+
   getVaultHealthError(): { code?: string; message: string } | null {
     return this._vaultHealthError;
   }

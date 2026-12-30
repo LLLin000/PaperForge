@@ -28,7 +28,7 @@ use crate::embed_bridge::read_embed_db_coverage;
 use crate::fs_arena::is_reparse_or_symlink;
 use crate::index_ops::{build_memory_db, read_formal_library_envelope};
 use crate::mcp::{
-    bump_vault_state_seq, format_unix_iso_utc, handle_mcp_check_with_options, handle_skill_sync_all,
+    bump_vault_state_seq, check_skill_drift_fast, format_unix_iso_utc, handle_skill_sync_all,
 };
 use crate::ocr_conflicts_ops::list_ocr_conflicts;
 use crate::ocr_upgrade_eval::handle_ocr_upgrades_native;
@@ -555,6 +555,9 @@ fn inspect_nested_same_name_dirs(
             } else {
                 // Fail-closed: any standalone file inside the nested directory
                 // blocks whole-folder archival so user notes/files are never lost.
+                if deep {
+                    res.reclaimable_bytes = res.reclaimable_bytes.saturating_add(cmd.len());
+                }
                 res.unique_content_keys.push(ch_name.clone());
                 if res.unique_samples.len() < 5 {
                     res.unique_samples
@@ -566,7 +569,6 @@ fn inspect_nested_same_name_dirs(
         if !deep {
             continue;
         }
-        res.reclaimable_bytes = res.reclaimable_bytes.saturating_add(dir_disk_bytes(&p));
         let owned_map;
         let canon_map = match active_notes {
             Some(m) => m,
@@ -582,6 +584,7 @@ fn inspect_nested_same_name_dirs(
                 .unwrap_or_default();
             let Some(key) = extract_zotero_key_from_dir(&cname) else {
                 // Fail-closed: custom non-Zotero folders inside nested dir MUST be protected.
+                res.reclaimable_bytes = res.reclaimable_bytes.saturating_add(dir_disk_bytes(&child));
                 res.unique_content_keys.push(cname.clone());
                 if res.unique_samples.len() < 5 {
                     res.unique_samples
@@ -590,10 +593,12 @@ fn inspect_nested_same_name_dirs(
                 continue;
             };
             let Some(active_md) = canon_map.get(&key) else {
+                res.reclaimable_bytes = res.reclaimable_bytes.saturating_add(dir_disk_bytes(&child));
                 res.missing_keys.push(key);
                 continue;
             };
             if let Some(extra) = has_unrecognized_user_files(&child, &key) {
+                res.reclaimable_bytes = res.reclaimable_bytes.saturating_add(dir_disk_bytes(&child));
                 res.unique_content_keys.push(key.clone());
                 if res.unique_samples.len() < 5 {
                     res.unique_samples
@@ -604,6 +609,7 @@ fn inspect_nested_same_name_dirs(
             let legacy_md_path = child.join(format!("{key}.md"));
             if !legacy_md_path.is_file() {
                 let sz = dir_disk_bytes(&child);
+                res.reclaimable_bytes = res.reclaimable_bytes.saturating_add(sz);
                 res.safe_reclaimable_bytes = res.safe_reclaimable_bytes.saturating_add(sz);
                 res.safe_child_dirs.push((child, key, sz));
                 continue;
@@ -615,6 +621,7 @@ fn inspect_nested_same_name_dirs(
                 (Ok(legacy_txt), Ok(canon_txt)) => {
                     let diff = check_legacy_note_unique_content(&legacy_txt, &canon_txt);
                     if diff.has_unique_content {
+                        res.reclaimable_bytes = res.reclaimable_bytes.saturating_add(dir_disk_bytes(&child));
                         res.unique_content_keys.push(key.clone());
                         if res.unique_samples.len() < 5 {
                             if let Some(first) = diff.unique_lines.first() {
@@ -626,12 +633,14 @@ fn inspect_nested_same_name_dirs(
                         }
                     } else {
                         let sz = dir_disk_bytes(&child);
+                        res.reclaimable_bytes = res.reclaimable_bytes.saturating_add(sz);
                         res.safe_reclaimable_bytes = res.safe_reclaimable_bytes.saturating_add(sz);
                         res.safe_child_dirs.push((child, key, sz));
                     }
                 }
                 _ => {
                     // Fail-closed on unreadable or invalid UTF-8 bytes.
+                    res.reclaimable_bytes = res.reclaimable_bytes.saturating_add(dir_disk_bytes(&child));
                     res.unique_content_keys.push(key.clone());
                     if res.unique_samples.len() < 5 {
                         res.unique_samples.push(format!("{key}: unreadable or invalid UTF-8"));
@@ -1487,21 +1496,7 @@ fn check_orphan_papers(vault: &Path) -> Option<HealthFinding> {
 }
 
 fn check_agent_skill_drift(vault: &Path) -> Option<HealthFinding> {
-    let val = handle_mcp_check_with_options(vault, "opencode", None, None, false, false, None);
-    let data = val.get("data")?;
-    let skill_status = data
-        .get("skill_status")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let skill_outdated = skill_status == "outdated";
-    if !skill_outdated {
-        return None;
-    }
-    let digest = data
-        .get("skill_digest")
-        .and_then(Value::as_str)
-        .unwrap_or("outdated")
-        .to_string();
+    let digest = check_skill_drift_fast(vault)?;
     let fid = make_finding_id("agent.skill_or_mcp_drift", &[digest]);
     Some(HealthFinding {
         finding_id: fid,
@@ -1514,7 +1509,7 @@ fn check_agent_skill_drift(vault: &Path) -> Option<HealthFinding> {
         summary_en: "The local AI assistant skill files are outdated and can be refreshed in one click.".to_string(),
         affected_count: 1,
         reclaimable_bytes: 0,
-        safety_evidence: json!({ "skill_status": skill_status }),
+        safety_evidence: json!({ "skill_status": "outdated" }),
         samples: vec![".agents/skills/paperforge".to_string()],
         action_kind: "one_click".to_string(),
         reversible: true,
@@ -1524,11 +1519,46 @@ fn check_agent_skill_drift(vault: &Path) -> Option<HealthFinding> {
     })
 }
 
+fn categories_for_check_ids(checks: &HashSet<String>) -> HashSet<String> {
+    let mut cats = HashSet::new();
+    for cid in checks {
+        if cid.starts_with("layout.") || cid.starts_with("bases.") {
+            cats.insert("layout".to_string());
+        } else if cid.starts_with("config.") {
+            cats.insert("config".to_string());
+        } else if cid.starts_with("workspace.") {
+            cats.insert("workspace".to_string());
+        } else if cid.starts_with("index.") || cid.starts_with("embed.") {
+            cats.insert("index".to_string());
+        } else if cid.starts_with("ocr.") {
+            cats.insert("ocr".to_string());
+        } else if cid.starts_with("storage.") {
+            cats.insert("storage".to_string());
+        } else if cid.starts_with("agent.") {
+            cats.insert("agent".to_string());
+        }
+    }
+    cats
+}
+
 pub fn scan_vault_health(
     vault: &Path,
     mode: &str,
     categories: Option<&HashSet<String>>,
 ) -> Value {
+    let (val, _, _) = scan_vault_health_inner(vault, mode, categories);
+    val
+}
+
+fn scan_vault_health_inner(
+    vault: &Path,
+    mode: &str,
+    categories: Option<&HashSet<String>>,
+) -> (
+    Value,
+    Option<NestedDirInspection>,
+    Option<CoexistingLegacyInspection>,
+) {
     let started = Instant::now();
     let deep = mode.eq_ignore_ascii_case("deep");
     let effective_mode = if deep { "deep" } else { "fast" };
@@ -1538,6 +1568,8 @@ pub fn scan_vault_health(
 
     let want_cat = |cat: &str| categories.is_none_or(|set| set.contains(cat));
     let mut findings: Vec<HealthFinding> = Vec::new();
+    let mut cached_nested: Option<NestedDirInspection> = None;
+    let mut cached_legacy: Option<CoexistingLegacyInspection> = None;
 
     if want_cat("layout") {
         if let Some(f) = check_legacy_engine_dir(vault) {
@@ -1721,6 +1753,9 @@ pub fn scan_vault_health(
                 });
             }
         }
+        if deep {
+            cached_nested = Some(nested);
+        }
 
         let leg = inspect_workspace_legacy_notes(&lit_dir, deep);
         if (!deep && leg.fast_candidate_dirs > 0)
@@ -1886,6 +1921,7 @@ pub fn scan_vault_health(
             if let Some(f) = check_domain_mode_drift(vault, &lit_dir) {
                 findings.push(f);
             }
+            cached_legacy = Some(leg);
         }
     }
 
@@ -1963,7 +1999,8 @@ pub fn scan_vault_health(
         "blocked_reason": Value::Null,
         "vault_state_seq": read_state_seq(&engine_root)
     });
-    pf_ok("health.scan", data)
+    let res_val = pf_ok("health.scan", data);
+    (res_val, cached_nested, cached_legacy)
 }
 
 pub fn dismiss_vault_health_finding(vault: &Path, req: &Value) -> Value {
@@ -2087,8 +2124,16 @@ pub fn apply_vault_health(
     let mut audit_event_ids: Vec<String> = Vec::new();
     let mut did_mutate = false;
 
-    // Fresh deep scan so selection is grounded in live disk truth.
-    let pre_scan = scan_vault_health(vault, "deep", None);
+    // Scope pre-scan to requested check categories when specified so single-item
+    // repairs avoid scanning unrelated subsystems, and reuse the fresh deep
+    // workspace inspections directly under `health.apply.lock` (zero double-walk,
+    // still 100% TOCTOU-safe).
+    let target_cats: Option<HashSet<String>> = requested_checks
+        .as_ref()
+        .map(categories_for_check_ids)
+        .filter(|s| !s.is_empty());
+    let (pre_scan, mut cached_nested, mut cached_legacy) =
+        scan_vault_health_inner(vault, "deep", target_cats.as_ref());
     let findings: Vec<HealthFinding> = pre_scan
         .get("data")
         .and_then(|d| d.get("findings"))
@@ -2131,19 +2176,31 @@ pub fn apply_vault_health(
                 Ok((n, format!("Repaired {n} managed .base file(s)")))
             }
             "workspace.nested_same_name_dir" => {
-                // Re-verify live content safety right before quarantine (TOCTOU safe).
-                let active = collect_active_canonical_notes(&lit_dir);
-                let nested = inspect_nested_same_name_dirs(&lit_dir, true, Some(&active));
+                // Reuse the fresh inspection collected above under `health.apply.lock`
+                // (avoids walking 972+ dirs twice while remaining TOCTOU-safe).
+                let nested = match cached_nested.take() {
+                    Some(n) => n,
+                    None => {
+                        let active = collect_active_canonical_notes(&lit_dir);
+                        inspect_nested_same_name_dirs(&lit_dir, true, Some(&active))
+                    }
+                };
                 let all_safe = nested.missing_keys.is_empty()
                     && nested.unique_content_keys.is_empty()
                     && nested.skipped_reparse_count == 0;
+                let total_bytes = nested.reclaimable_bytes.max(1);
+                let single_nested = nested.nested_dirs.len() == 1;
                 let targets: Vec<(PathBuf, String, u64)> = if all_safe {
                     nested
                         .nested_dirs
                         .into_iter()
                         .filter(|p| is_canonical_workspace_child(p, vault))
                         .map(|p| {
-                            let sz = dir_disk_bytes(&p);
+                            let sz = if single_nested {
+                                total_bytes
+                            } else {
+                                dir_disk_bytes(&p)
+                            };
                             (p, String::new(), sz)
                         })
                         .collect()
@@ -2191,8 +2248,11 @@ pub fn apply_vault_health(
                 }
             }
             "workspace.coexisting_legacy_note" => {
-                // Re-verify zero-loss diff gate right before quarantine (TOCTOU safe).
-                let leg = inspect_workspace_legacy_notes(&lit_dir, true);
+                // Reuse the fresh zero-loss diff inspection collected under `health.apply.lock`.
+                let leg = match cached_legacy.take() {
+                    Some(l) => l,
+                    None => inspect_workspace_legacy_notes(&lit_dir, true),
+                };
                 let targets: Vec<(PathBuf, String, u64)> = leg
                     .safe_files
                     .into_iter()
@@ -2240,7 +2300,10 @@ pub fn apply_vault_health(
                 }
             }
             "workspace.orphan_legacy_note_name" => {
-                let leg = inspect_workspace_legacy_notes(&lit_dir, true);
+                let leg = match cached_legacy.take() {
+                    Some(l) => l,
+                    None => inspect_workspace_legacy_notes(&lit_dir, true),
+                };
                 let mut renamed = 0usize;
                 for (src, dst, _) in leg.orphan_renames {
                     if !dst.exists()
@@ -2456,7 +2519,7 @@ pub fn apply_vault_health(
             daemon.vault_world().refresh_trash_and_emit(daemon, vault);
         }
     }
-    let rescan = scan_vault_health(vault, "fast", None);
+    let rescan = scan_vault_health(vault, "fast", target_cats.as_ref());
     let _ = ensure_safe_child_rel("config");
     pf_ok(
         "health.apply",

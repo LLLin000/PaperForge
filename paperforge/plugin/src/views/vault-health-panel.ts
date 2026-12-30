@@ -23,6 +23,7 @@ import { appendPfIcon, type PfIconName } from "./icons";
 export interface VaultHealthHost {
   isZh: boolean;
   getCachedHealth: () => VaultHealthScanDto | null;
+  updateCachedHealth?: (next: VaultHealthScanDto) => void;
   getLastError?: () => { code?: string; message: string } | null;
   scanHealth: (mode: "fast" | "deep") => Promise<VaultHealthScanDto | null>;
   applyHealth: (opts: {
@@ -274,11 +275,34 @@ export function renderVaultHealthPanel(
   let scanSeq = 0;
   let activeMode: "fast" | "deep" | null = null;
   let mutating = false;
+  let busyFindingId: string | null = null;
   let confirmingId: string | null = null;
   let restoringBatchId: string | null = null;
   let currentReport: VaultHealthScanDto | null = host.getCachedHealth();
   let lastError: { code?: string; message: string } | null = null;
   let historyLoaded = false;
+
+  const removeFindingOptimistically = (findingId: string) => {
+    if (!currentReport) return;
+    const nextFindings = currentReport.findings.filter(
+      (item) => item.finding_id !== findingId
+    );
+    currentReport = {
+      ...currentReport,
+      findings: nextFindings,
+      counts: {
+        tier0: nextFindings.filter((item) => item.tier === 0).length,
+        tier1: nextFindings.filter((item) => item.tier === 1).length,
+        tier2: nextFindings.filter((item) => item.tier === 2).length,
+        tier3: nextFindings.filter((item) => item.tier === 3).length,
+        total: nextFindings.length,
+        actionable: nextFindings.filter(
+          (item) => item.tier >= 1 && !item.dismissed
+        ).length,
+      },
+    };
+    host.updateCachedHealth?.(currentReport);
+  };
 
   const updateScanBtn = () => {
     const isBusy = activeMode === "deep" || mutating;
@@ -380,40 +404,54 @@ export function renderVaultHealthPanel(
         const confirmActions = mkEl(confirmStrip, "div", {
           cls: "pf-vh-confirm-actions",
         });
+        const isThisBusy = busyFindingId === f.finding_id;
         const cancelBtn = mkEl(confirmActions, "button", {
           cls: "pf-set-btn",
           text: isZh ? "取消" : "Cancel",
           attr: { type: "button" },
-        });
+        }) as HTMLButtonElement;
+        cancelBtn.disabled = isThisBusy;
         const okBtn = mkEl(confirmActions, "button", {
           cls: "pf-set-btn is-primary",
-          text: isZh ? "确认移入回收站" : "Confirm move to Trash",
+          text: isThisBusy
+            ? isZh
+              ? "归档中…"
+              : "Archiving…"
+            : isZh
+              ? "确认移入回收站"
+              : "Confirm move to Trash",
           attr: {
             type: "button",
             "data-pf-testid": `vault-health-confirm-ok-${f.check_id}`,
           },
-        });
+        }) as HTMLButtonElement;
+        okBtn.disabled = isThisBusy || mutating;
         cancelBtn.addEventListener("click", () => {
+          if (mutating) return;
           confirmingId = null;
           renderBody();
         });
         okBtn.addEventListener("click", () => {
           if (mutating) return;
           mutating = true;
+          busyFindingId = f.finding_id;
           updateScanBtn();
+          renderBody();
           void host
             .applyHealth({
               findingIds: [f.finding_id],
               checkIds: [f.check_id],
               confirmTier2: true,
             })
-            .then(async (res) => {
+            .then((res) => {
               confirmingId = null;
               if (
                 res?.ok &&
                 res.applied.length > 0 &&
                 res.failed.length === 0
               ) {
+                lastError = null;
+                removeFindingOptimistically(f.finding_id);
                 host.notify?.(
                   isZh
                     ? "已安全移入可恢复回收站"
@@ -430,11 +468,13 @@ export function renderVaultHealthPanel(
                 );
               }
               historyLoaded = false;
-              mutating = false;
-              await refresh("deep");
+              if (histWrap.open) {
+                loadHistory();
+              }
             })
-            .catch(() => {
+            .finally(() => {
               mutating = false;
+              busyFindingId = null;
               updateScanBtn();
               renderBody();
             });
@@ -460,22 +500,34 @@ export function renderVaultHealthPanel(
       (f.tier === 1 && f.action_kind === "one_click") ||
       (f.tier === 0 && f.action_kind === "auto_heal")
     ) {
+      const isThisBusy = busyFindingId === f.finding_id;
       const btn = mkEl(ctrl, "button", {
         cls: "pf-set-btn",
-        text: isZh ? "立即优化" : "Optimize",
+        text: isThisBusy
+          ? isZh
+            ? "优化中…"
+            : "Optimizing…"
+          : isZh
+            ? "立即优化"
+            : "Optimize",
         attr: {
           type: "button",
           "data-pf-testid": `vault-health-fix-${f.check_id}`,
         },
-      });
+      }) as HTMLButtonElement;
+      btn.disabled = isThisBusy || mutating;
       btn.addEventListener("click", () => {
         if (mutating) return;
         mutating = true;
+        busyFindingId = f.finding_id;
         updateScanBtn();
+        renderBody();
         void host
           .applyHealth({ findingIds: [f.finding_id], checkIds: [f.check_id] })
-          .then(async (res) => {
+          .then((res) => {
             if (res?.ok && res.applied.length > 0 && res.failed.length === 0) {
+              lastError = null;
+              removeFindingOptimistically(f.finding_id);
               host.notify?.(isZh ? "优化完成" : "Completed");
               host.onAfterApply?.();
             } else {
@@ -487,11 +539,13 @@ export function renderVaultHealthPanel(
               );
             }
             historyLoaded = false;
-            mutating = false;
-            await refresh("deep");
+            if (histWrap.open) {
+              loadHistory();
+            }
           })
-          .catch(() => {
+          .finally(() => {
             mutating = false;
+            busyFindingId = null;
             updateScanBtn();
             renderBody();
           });

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type {
+  VaultHealthApplyDto,
   VaultHealthFindingDto,
   VaultHealthScanDto,
 } from "../src/client/paperforge-client";
@@ -309,5 +310,60 @@ describe("vault-health-panel (FS-2026-008C)", () => {
     await new Promise((r) => setTimeout(r, 0));
 
     expect(restoreTrashBatch).toHaveBeenCalledWith("batch-xyz");
+  });
+
+  it("shows immediate busy feedback on clicked fix button and removes finding optimistically without deep rescan", async () => {
+    let resolveApply!: (v: VaultHealthApplyDto | null) => void;
+    const applyHealth = vi.fn().mockImplementation(
+      () =>
+        new Promise<VaultHealthApplyDto | null>((r) => {
+          resolveApply = r;
+        })
+    );
+    const scanHealth = vi.fn();
+    const updateCachedHealth = vi.fn();
+    const root = document.createElement("div");
+    const host = mkHost(
+      [
+        mkFinding({
+          finding_id: "hf_bloat",
+          check_id: "index.db_bloat",
+          tier: 1,
+          action_kind: "one_click",
+          title_zh: "检索数据库可整理释放空间",
+        }),
+      ],
+      { applyHealth, scanHealth, updateCachedHealth }
+    );
+    renderVaultHealthPanel(root, host);
+
+    const fixBtn = root.querySelector<HTMLButtonElement>(
+      '[data-pf-testid="vault-health-fix-index.db_bloat"]'
+    )!;
+    fixBtn.click();
+
+    const busyBtn = root.querySelector<HTMLButtonElement>(
+      '[data-pf-testid="vault-health-fix-index.db_bloat"]'
+    )!;
+    expect(busyBtn.disabled).toBe(true);
+    expect(busyBtn.textContent).toContain("优化中…");
+
+    resolveApply({
+      ok: true,
+      dry_run: false,
+      applied: [{ check_id: "index.db_bloat" }],
+      skipped: [],
+      failed: [],
+      trash_batch_ids: [],
+      audit_event_ids: ["hev-2"],
+      rescan_summary: { total: 0, actionable: 0 },
+    });
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(
+      root.querySelector('[data-pf-testid="vault-health-card-index.db_bloat"]')
+    ).toBeNull();
+    expect(updateCachedHealth).toHaveBeenCalled();
+    expect(scanHealth).not.toHaveBeenCalled();
   });
 });
