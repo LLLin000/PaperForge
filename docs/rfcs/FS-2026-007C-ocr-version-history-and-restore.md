@@ -26,6 +26,22 @@ contracts:
 
 # [FS] OCR 展示层版本历史与恢复（L4b Display-Only）活 RFC 与闭环设计文档
 
+```yaml rfc-status
+module: "批注与记忆卡"
+ceo_summary: "已通过 SCH-002 学术保真深审：版本查看/恢复/重置均透出 sidecar_impact（批注漂移与记忆卡计数），弹窗诚实提醒仅改展示层。"
+rings:
+  outer: done
+  middle: done
+  l1: done
+  l2: pending
+rigor:
+  six_dim: done
+  domain: done
+open_gaps: 0
+ceo_decisions: []
+verified_commit: "e970df98"
+```
+
 > **文档角色**：PaperForge 单篇 OCR 展示层全文版本时间轴、段落 Diff 对比、安全恢复（`L4b` `restore.display_only`）、重置为最新规范版本及旧 `backups/` 兼容可见性的唯一权威原子 RFC。
 > 流程规范见 [docs/DEVELOPMENT-WORKFLOW.md](../DEVELOPMENT-WORKFLOW.md)；源审计快照见 2026-12-29 Wave 1 审计归档快照（基线 `8dc0a378`）。
 
@@ -160,6 +176,39 @@ sequenceDiagram
 | **5. UX / CJK / IME / 键盘 / 诚实文案** | 🧪 待真机验 | `LayerStack` Esc 退栈、行内确认条焦点归位、`@container pf-vr (max-width: 620px)` 堆叠与 L4b 展示层诚实文案已闭环；Zero-Python 真机端到端恢复/重置待实测。 |
 | **6. 安全 / 边界 / 隐私隔离** | ✅ 已闭环 | `safe_segment` + `contained`（`versions_ops.rs:42-96,632-641`）+ 权威清单/合法备份正则双重约束，严防路径穿越与符号链接读取库外文件，`raw/`/`derived/` 零改动。 |
 
+### 学术保真 × UX 耦合契约
+
+#### 1. 引用公理清单
+| 公理 | 适用条款 | 本组件落位 |
+| :--- | :--- | :--- |
+| `SCH-002` | `3` 换版漂移显式告警与 `provenance_summary` 透出 | `versions_ops.rs` `sidecar_impact` 与 `VersionRestoreModal` 漂移/仅展示层提示条 |
+| `SCH-005` | `1` 原始资产零污染 | 严格 `L4b`（仅写 `render/fulltext.md`），不改 `raw/`/`derived/`、不重写批注或记忆卡 |
+
+#### 2. 证据 / 字段溯源矩阵
+| 输出字段 / 表面 | `scope` | `annotations` 汇总 | `memory_card_facets` | `drift_warning` |
+| :--- | :-: | :-: | :-: | :-: |
+| `versions show` / `restore` / `reset-live` | ✅ `"display_only"` | ✅ `total/human/ai/verified/changed/unknown` | ✅ 维度总数 | ✅ 存在漂移批注或已钉住历史版且存在批注/记忆卡时为 `true` |
+| `VersionRestoreModal` 提示条 | ✅ 双语说明「仅切换展示层预览」 | ✅ 漂移时高亮 `changed` 与 `total` | ✅ 展示现有维度数 | ✅ `changed > 0` 时 `role="alert"`，否则 `role="status"` |
+
+#### 3. 保真底线与不确定态诚实表达
+| 不确定 / 降级态 | 后端契约 | UI 表达 |
+| :--- | :--- | :--- |
+| 存在旧版 PDF SHA 失配批注 | `annotations.changed > 0`，`drift_warning = true` | 弹出平静告警条提示漂移批注数及「不会重写坐标/记忆卡」 |
+| 无漂移但存在批注或记忆卡 | `annotations.changed == 0`，`sidecar_impact` 仍完整返回 | 展示 `role="status"` 说明仅切换预览文本，既有记录保持不变 |
+| 旧版回包不含 `sidecar_impact` | — | 客户端 `versionsShow` 省略可选字段以保持向后兼容 |
+
+#### 4. 身份归一化与禁静默覆写表
+| 场景 | 允许自动操作 | 禁止行为 |
+| :--- | :--- | :--- |
+| `versions restore` | 原子覆写 `render/fulltext.md` 并记录 `meta.json.restore_provenance` | 禁止改动 `raw/`、`derived/`、`annotations.jsonl`、`memory-card.json` |
+| `versions reset-live` | 从 `exports/fulltext.md` 恢复预览并清除 `restore_provenance` | 禁止静默重置批注 `pdf_sha256` 掩盖漂移 |
+
+#### 5. 黄金论文样本手检演练 & L1 夹具锚点
+| 样本场景 | 预期检查值 | 对应 L1 黄金测试 |
+| :--- | :--- | :--- |
+| `meta.json` `pdf_sha256` 换新、1 条旧 SHA 批注 + 1 个记忆卡维度 | `versions show` / `restore` 返回 `scope=="display_only"`、`annotations.changed==1`、`memory_card_facets==1`、`drift_warning==true` | `versions_ops::tests::test_sch002_versions_show_and_restore_report_sidecar_impact_and_drift` |
+| 弹窗渲染漂移与无漂移两态 | `[data-pf-testid="version-sidecar-impact-notice"]` 准确渲染计数与 `role` | `tests/scholarly-fidelity-pilot.test.ts`（SCH-002 Batch 2） |
+
 ---
 
 ## 五、迭代与问题溯源日志（Stage 4 · Living Revision & PDCA Log）
@@ -170,3 +219,4 @@ sequenceDiagram
 | 2026-12-29 | `v1.1-wave2` | Wave 2 闭环收口（`in_progress` → `verifying`） | 关闭版本恢复核心闭环（`GAP-ANNO-06/13/14b/15a/15b/15c`） | 后端补 `versions.lock`、`bump_vault_state_seq`、`restore_provenance.label` 与旧备份列表兼容；前端补异步读文件、`formatVersionTimestamp`、`LayerStack`、子组件卸载、容器查询去 `300px` 限高与展示层文案对齐（记录 `paperforge/plugin/src/main.ts` 回退小项） | `325/325` Rust 单测、`1,467/1,467` Vitest、`4/4` Chromium UI 混沌、`87 CLI / 50 RPC / 2 job` IPC 门禁；真机 Zero-Python 项保留 `[ ]` | `36ab6249` |
 | 2026-12-30 | `v1.2-loop2` | Loop 2 源码深审与盲区建档 | 逐行核查 `versions_ops.rs`/`version-restore-modal.ts`/`version-diff.ts` | 新增 `## 0` 闭环总览与 6 维审查清单；定位 `version-diff.ts:62` CRLF 分段失效与 `version-restore-modal.ts:449-468` Diff 无上限渲染 | 已全部于 `v1.3-loop2-closed` 修复并单测覆盖 | `36ab6249` |
 | 2026-12-30 | `v1.3-loop2-closed` | Loop 2 盲区修复闭环 | 关闭 CRLF 分段失效与 Diff 无上限渲染 2 项 P1 盲区 | `version-diff.ts:62-66,86` + `version-restore-modal.ts:472-514` 落地修复并补单测 | Vitest **112 文件 / 1,471**（含 `tests/loop2-ts-closer.test.ts`）+ Rust Daemon **336/336** + Preflight **12/12** 全绿 | `working-tree` |
+| 2026-12-30 | `v1.4-sch002-batch2` | 学术保真 `SCH-002` 深审闭环 | `versions show`/`restore`/`reset-live` 透出 `sidecar_impact` 批注漂移与记忆卡计数，弹窗诚实提醒仅改展示层 | `versions_ops.rs` + `paperforge-client.ts` + `version-restore-modal.ts` + `main.ts` + `dashboard.ts`；回填 5 表耦合契约并升 `rigor.domain: done` | 新增 Rust + Vitest 黄金测试并全套门禁复核通过 | `working-tree` |

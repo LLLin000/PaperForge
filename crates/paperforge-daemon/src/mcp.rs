@@ -4306,7 +4306,13 @@ fn execute_mcp_tool_with_meta(
                 Ok(parsed) => parsed,
                 Err(e) => return (Ok(tool_err(&e)), Some(vault), reconciled_now),
             };
-            match crate::memory_log_ops::refine_memory_card_batch(&vault, key, &items) {
+            let author = args
+                .get("author")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("agent");
+            match crate::memory_log_ops::refine_memory_card_batch_with_author(&vault, key, &items, author) {
                 Ok(data) => {
                     daemon.invalidate_vault(Some(&vault));
                     Ok(tool_ok(pf_ok("memory-card", data)))
@@ -4364,6 +4370,13 @@ fn execute_mcp_tool_with_meta(
                     };
                     if let Some(obj) = payload.as_object_mut() {
                         obj.insert("paper_id".into(), json!(key));
+                        let has_agent = obj
+                            .get("agent")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.trim().is_empty());
+                        if !has_agent {
+                            obj.insert("agent".into(), json!("mcp-agent"));
+                        }
                     }
                     match crate::memory_log_ops::append_reading_note_native(&vault, &payload) {
                         Ok(data) => Ok(tool_ok(pf_ok("reading-log", data))),

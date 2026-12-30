@@ -25,6 +25,22 @@ contracts:
 
 # [BE] 文档重构引擎（`paperforge-reconstruct`）与 Daemon 翻译/重构桥接 活 RFC 与闭环设计文档
 
+```yaml rfc-status
+module: "阅读与翻译"
+ceo_summary: "翻译/重构后端桥接已完成 15s 超时、无黑窗、协议净化及 SCH-001 4 项修复（LaTeX 词边界、$$ 公式、数值单位保护、低置信表格回退标记）；待配合 trans v0.4.4 联调。"
+rings:
+  outer: done
+  middle: done
+  l1: done
+  l2: pending
+rigor:
+  six_dim: done
+  domain: done
+open_gaps: 0
+ceo_decisions: []
+verified_commit: "e970df98"
+```
+
 > **使用说明**：本 RFC 聚焦 `003 阅读器族` 的纯后端流水线——独立 Rust 引擎 `crates/paperforge-reconstruct`（JATS XML / 学术 HTML / OCR 产物三源路由与流式 HTML/JATS 生成）、Daemon 侧重构编排 `crates/paperforge-daemon/src/reconstruct_ops.rs`，以及 `paperforge-trans` 伴随翻译桥接 `crates/paperforge-daemon/src/tool_bridges.rs`（`native.trans.{status,layout,pdf,paper_status,start,render}` 与 `native.reconstruct.{status,render}`）（T2）。
 > 前端实时翻译并排对照与重构 iframe 交互分别归属 [FE-2026-003B-live-translation-overlay-and-side-by-side.md](FE-2026-003B-live-translation-overlay-and-side-by-side.md) 与 [FE-2026-003C-reconstruct-reflowable-reader.md](FE-2026-003C-reconstruct-reflowable-reader.md)；非阻塞 `Deferred` 调度与子进程回收遵循 [XC-2026-004-daemon-dispatch-cancel-lifecycle.md](XC-2026-004-daemon-dispatch-cancel-lifecycle.md)，原子缓存写盘遵循 [XC-2026-003-storage-locks-atomic-io-recovery.md](XC-2026-003-storage-locks-atomic-io-recovery.md)，诚实降级与结构化错误遵循 [XC-2026-005-error-erp-honest-degradation.md](XC-2026-005-error-erp-honest-degradation.md)。
 > 流程规范见 [docs/DEVELOPMENT-WORKFLOW.md](../DEVELOPMENT-WORKFLOW.md)，架构底线见 [AGENTS.md](../../AGENTS.md)。
@@ -156,6 +172,16 @@ contracts:
 | **4. 规模 / 内存 / 性能边界** | `✅ 已闭环` | 缓存指纹命中直接读取 `article.html` / `document.ir.json` 零重算；`paperforge-trans` 短命进程退出即释放内存；`tool_bridges.rs:2052-2060, 2108-2164` 双线程并发有界排空 stdout（16 MiB）/ stderr（512 KiB）防管道死锁与内存膨胀 |
 | **5. UX / CJK / IME / 窄屏 / 焦点 / A11y** | `N/A` | 纯后端 Rust 引擎与 Daemon 桥接；所产出 HTML 内置 `@container pf-reader`、`tabindex="0"` / `role="region"` 表格滚动容器及双语 `zh`/`bilingual`/`en` 切换（交互归属 `FE-2026-003B/C`） |
 | **6. 安全 / XSS / SVG 净化 / 笔记主权** | `✅ 已闭环（Loop 2 修复并单测覆盖）` | `reconstruct_ops.rs:94-108, 193-206` 严格 `is_safe_segment`/`is_safe_lang`/`safe_join_rel`；`html.rs` 全量 `esc_html` 且 `HTML_JS` 零 `innerHTML`；API Key 仅经环境变量注入短命进程；`ingest_html.rs:2025-2070` 与 `ingest_xml.rs:1642-1684` 已拦截 `javascript:`/`vbscript:`/`data:text/html` 并归一化 `\` → `/` |
+
+### 学术保真 × UX 耦合契约（对齐 `home/standards/SCHOLARLY-FIDELITY-CORE.md` `SCH-001`）
+
+| 签收项 | 结论 |
+| :--- | :--- |
+| **引用公理** | `SCH-001`（学术内容零篡改保真：数字/单位/公式/三线表/低置信诚实标注） |
+| **证据 / 字段溯源矩阵** | `TableNode.low_confidence`（`model.rs` `#[serde(default)]`）经 `reconstruct_ops.rs#build_tables_json` 透传至 `tables[].low_confidence`；每个表/段保留 `provenance.{page,block_ids,bbox}` |
+| **保真底线与不确定态表达** | `html.rs` 新增词边界命令替换（根除 `\left(` → `≤ft(`、`\neg` → `≠g`、`\simeq` → `~eq`）、平衡括号包装/分式、`$$...$$` 行间公式与有符号指数（`10^-6` → `10⁻⁶`）；`table.rs` 扩展保护有符号数字、空格不等式、数值+单位与统计赋值（`HR = 1.42` / `p < 0.001`）永不进翻译覆盖；空坐标回退表标 `low_confidence: true` 并输出 `data-fidelity="fallback"` 双语核对提示 |
+| **身份归一化与禁静默覆写** | `TableNode.low_confidence` 使用 `#[serde(default)]` 100% 向后兼容既有 `document.ir.json` 缓存；回退表保留原文本，禁止静默用译文覆盖数值 |
+| **黄金论文样本演练** | `html.rs::test_sch001_latex_word_boundary_and_display_math`、`table.rs::test_sch001_numeric_and_unit_cells_never_translated`、`table.rs::test_sch001_empty_spans_fallback_marks_low_confidence_and_protects_numbers` |
 
 ---
 

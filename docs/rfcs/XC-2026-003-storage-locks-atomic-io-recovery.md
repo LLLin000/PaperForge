@@ -65,6 +65,22 @@ contracts:
 
 # [XC] SQLite / Sidecar 并发写锁、原子 IO、坏文件保护与 `exclusive_barrier` 契约
 
+```yaml rfc-status
+module: "跨模块共享契约"
+ceo_summary: "SQLite/Sidecar 锁序与全仓原子写盘已闭环（Loop 2 清零非原子写入与坏 JSON 风险）；待真机断电/升级回滚演练。"
+rings:
+  outer: done
+  middle: done
+  l1: done
+  l2: pending
+rigor:
+  six_dim: done
+  domain: na
+open_gaps: 0
+ceo_decisions: []
+verified_commit: "e970df98"
+```
+
 > **文档类型**：跨切面共享机制 / 多域控制权仲裁契约（Cross-Cutting & Arbitration Contract）。
 > **触发条件**：跨 ≥2 个产品域/表面的共享机制，或两份及以上 RFC 对同一状态/手势/数据存在控制权冲突时，**严禁在各功能 RFC 中重复定义**，必须在此建立唯一权威裁决。
 > 流程规范见 [docs/DEVELOPMENT-WORKFLOW.md](../DEVELOPMENT-WORKFLOW.md)。

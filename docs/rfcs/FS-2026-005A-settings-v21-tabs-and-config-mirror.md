@@ -36,6 +36,22 @@ contracts:
 
 # [FS] Settings V2.1 六标签页控制中心与 Config/data.json 镜像同步 活 RFC 与闭环设计文档
 
+```yaml rfc-status
+module: "设置与安装向导"
+ceo_summary: "6 标签页设置中心、历史明文密钥剥离与串行保存已闭环；待桌面窄窗与自定义 configDir 真机复核。"
+rings:
+  outer: done
+  middle: done
+  l1: done
+  l2: pending
+rigor:
+  six_dim: done
+  domain: na
+open_gaps: 0
+ceo_decisions: []
+verified_commit: "e970df98"
+```
+
 > **使用说明**：本 RFC 聚焦 Settings V2.1 六标签页控制中心、`paperforge.json` Schema v2 与 `data.json` 双向镜像同步、决策树/目录预览对齐、窄容器 `@container` 布局及 WAI-ARIA 完整度（T3）。
 > 首次引导弹窗与 Express Setup 代理恢复已拆归 [FE-2026-005B-express-onboarding-and-welcome.md](FE-2026-005B-express-onboarding-and-welcome.md)；OS 密钥链读写/迁移、非阻塞代理探针与守护进程/伴随二进制升级已拆归 [FS-2026-005C-credentials-keyring-and-companion-updater.md](FS-2026-005C-credentials-keyring-and-companion-updater.md)；Vault 升级迁移弹窗（`paperforge/plugin/src/views/upgrade-modal.ts`）与 `upgrade --*` RPC 归属 [FS-2026-008A-vault-migration-barrier-and-rollback.md](FS-2026-008A-vault-migration-barrier-and-rollback.md)；OCR 资产升级卡片（`asset-upgrade-card.ts`）与 `ocr.upgrades` 归属 [FS-2026-001C-ocr-artifacts-conflicts-and-upgrades.md](FS-2026-001C-ocr-artifacts-conflicts-and-upgrades.md)；跨表面状态总线与统一 ERP 降级分别引用 [XC-2026-002-cross-surface-state-ssot.md](XC-2026-002-cross-surface-state-ssot.md) 与 [XC-2026-005-error-erp-honest-degradation.md](XC-2026-005-error-erp-honest-degradation.md)。
 > 流程规范见 [docs/DEVELOPMENT-WORKFLOW.md](../DEVELOPMENT-WORKFLOW.md)。

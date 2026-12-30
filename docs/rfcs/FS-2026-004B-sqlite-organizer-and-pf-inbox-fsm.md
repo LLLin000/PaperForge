@@ -27,6 +27,22 @@ contracts:
 
 # [FS] SQLite 统一整理真源（org_*）、0 向量投影与 PF-INBOX 状态机闭环 活 RFC 与闭环设计文档
 
+```yaml rfc-status
+module: "文献库与整理"
+ceo_summary: "SQLite 统一整理真源与 PF-INBOX 状态机已切全原子写盘；待 600+ 篇真实库并发编辑 .md 实机验。"
+rings:
+  outer: done
+  middle: done
+  l1: done
+  l2: pending
+rigor:
+  six_dim: done
+  domain: na
+open_gaps: 0
+ceo_decisions: []
+verified_commit: "e970df98"
+```
+
 > **使用说明**：本 RFC 聚焦 **SQLite `org_*` 整理真源、`base-snapshot` / `org.tree` 锁与缓存一致性、Frontmatter `projects:` 0 向量投影以及 `PF-INBOX` 统一防冲突状态机**（T3），派生自 2026-12-29 Wave 1 审计归档快照。
 > 跨表面真源总线、存储锁与原子 IO、以及用户 `.md` 笔记主权/Zotero 只读边界直接引用 [XC-2026-002-cross-surface-state-ssot.md](XC-2026-002-cross-surface-state-ssot.md)、[XC-2026-003-storage-locks-atomic-io-recovery.md](XC-2026-003-storage-locks-atomic-io-recovery.md) 与 [XC-2026-007-human-sovereign-notes-and-zotero-boundary.md](XC-2026-007-human-sovereign-notes-and-zotero-boundary.md)，本文不重复定义共享机制。
 > 流程规范见 [docs/DEVELOPMENT-WORKFLOW.md](../DEVELOPMENT-WORKFLOW.md)。

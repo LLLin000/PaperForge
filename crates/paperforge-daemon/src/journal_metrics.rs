@@ -96,12 +96,23 @@ const MDPI_ISSN_PREFIXES: &[&str] = &[
     "2075", "2076", "2079", "2227", "2306", "2223", "2073", "2071", "1424", "1660",
 ];
 
-/// Resolved journal impact factor, provenance source, and partition string.
+/// Resolved journal impact factor, provenance source, year, and partition string.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct JournalMetric {
     pub impact_factor: String,
     pub impact_factor_source: String,
+    pub impact_factor_year: String,
     pub journal_partition: String,
+}
+
+fn utc_year_from_unix_secs(secs: f64) -> String {
+    if secs > 0.0 && secs.is_finite() {
+        let iso = crate::mcp::format_unix_iso_utc(secs as u64);
+        if iso.len() >= 4 && iso.as_bytes()[..4].iter().all(u8::is_ascii_digit) {
+            return iso[..4].to_string();
+        }
+    }
+    String::new()
 }
 
 impl JournalMetric {
@@ -475,6 +486,7 @@ pub fn parse_extra_journal_metric(extra: &str) -> JournalMetric {
             "extra".to_string()
         },
         impact_factor: if_val,
+        impact_factor_year: String::new(),
         journal_partition: parts.join(" · "),
     }
 }
@@ -640,6 +652,7 @@ fn lookup_local_zoterostyle(
         return Some(JournalMetric {
             impact_factor: sciif,
             impact_factor_source: "zotero_plugin".to_string(),
+            impact_factor_year: String::new(),
             journal_partition: parts.join(" · "),
         });
     }
@@ -693,6 +706,11 @@ fn read_sqlite_cache_at(
     }
     Some((
         JournalMetric {
+            impact_factor_year: if !impact_factor.is_empty() && source != EASYSCHOLAR_MISS_SOURCE {
+                utc_year_from_unix_secs(fetched_at)
+            } else {
+                String::new()
+            },
             impact_factor,
             impact_factor_source: source,
             journal_partition: partition,
@@ -1137,10 +1155,23 @@ fn fetch_easyscholar_once_with(
                 .into_iter()
                 .filter(|s| !s.is_empty())
                 .collect();
+            let metric_year = {
+                let explicit = value_as_non_empty_str(
+                    rank.get("sciif_year")
+                        .or_else(|| rank.get("year"))
+                        .or_else(|| rank.get("data_year")),
+                );
+                if !explicit.is_empty() {
+                    explicit
+                } else {
+                    utc_year_from_unix_secs(hooks.now_wall_secs())
+                }
+            };
             (
                 Some(JournalMetric {
                     impact_factor: if_val,
                     impact_factor_source: "jcr".to_string(),
+                    impact_factor_year: metric_year,
                     journal_partition: parts.join(" · "),
                 }),
                 FetchStatus::Ok,
@@ -1288,6 +1319,7 @@ fn lookup_journal_metric_with(
                         &JournalMetric {
                             impact_factor: String::new(),
                             impact_factor_source: EASYSCHOLAR_MISS_SOURCE.to_string(),
+                            impact_factor_year: String::new(),
                             journal_partition: String::new(),
                         },
                         now_wall,
@@ -1372,6 +1404,7 @@ fn lookup_journal_metric_with(
                 &JournalMetric {
                     impact_factor: String::new(),
                     impact_factor_source: EASYSCHOLAR_MISS_SOURCE.to_string(),
+                    impact_factor_year: String::new(),
                     journal_partition: String::new(),
                 },
                 now_wall,
@@ -2272,5 +2305,61 @@ mod tests {
             "journal norm",
             t0 + MISS_CACHE_TTL_SECONDS + 1.0
         ));
+    }
+
+    #[test]
+    fn test_sch004_easyscholar_metric_carries_year_and_source() {
+        reset_all();
+        // 1. Explicit year in EasyScholar payload
+        let hooks_explicit = MockHooks::new(Some("sec-key"), 1_767_225_600.0, |_url, _| {
+            HttpOutcome::Response {
+                status: 200,
+                body: serde_json::json!({
+                    "code": 200,
+                    "data": {
+                        "officialRank": {
+                            "all": {
+                                "sciif": "12.5",
+                                "sci": "Q1",
+                                "sciUp": "医学1区",
+                                "year": 2025
+                            }
+                        }
+                    }
+                })
+                .to_string(),
+            }
+        });
+        let (m1, st1) = fetch_easyscholar_once_with("Nature Test", "sec-key", &hooks_explicit);
+        assert_eq!(st1, FetchStatus::Ok);
+        let m1 = m1.unwrap();
+        assert_eq!(m1.impact_factor, "12.5");
+        assert_eq!(m1.impact_factor_source, "jcr");
+        assert_eq!(m1.impact_factor_year, "2025");
+
+        // 2. Fallback to fetch timestamp UTC year when payload omits year
+        let hooks_fallback = MockHooks::new(Some("sec-key"), 1_767_225_600.0, |_url, _| {
+            HttpOutcome::Response {
+                status: 200,
+                body: serde_json::json!({
+                    "code": 200,
+                    "data": {
+                        "officialRank": {
+                            "all": {
+                                "sciif": "12.5",
+                                "sci": "Q1"
+                            }
+                        }
+                    }
+                })
+                .to_string(),
+            }
+        });
+        let (m2, st2) = fetch_easyscholar_once_with("Nature Test", "sec-key", &hooks_fallback);
+        assert_eq!(st2, FetchStatus::Ok);
+        let m2 = m2.unwrap();
+        assert_eq!(m2.impact_factor, "12.5");
+        assert_eq!(m2.impact_factor_source, "jcr");
+        assert_eq!(m2.impact_factor_year, "2026");
     }
 }

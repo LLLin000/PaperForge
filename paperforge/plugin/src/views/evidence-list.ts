@@ -484,6 +484,15 @@ export function formatCollectedComparisonMarkdown(
       (hit.evidenceType !== "body" && hit.objectLabel) || hit.sectionBreadcrumb,
       hit.page !== null ? `p.${hit.page}` : "",
     ].filter(Boolean);
+    if (hit.page === null) {
+      if (hit.localizationTier === "L1_section") {
+        locParts.push(
+          isZh ? "仅章节（待核页码）" : "section only (verify page)"
+        );
+      } else {
+        locParts.push(isZh ? "未定位（待核原文）" : "ungrounded (verify PDF)");
+      }
+    }
     const locCell = locParts.join(" · ") || "—";
     const rawExcerpt = hit.matchedSnippet || hit.excerpt;
     const excerptClean = rawExcerpt
@@ -492,7 +501,9 @@ export function formatCollectedComparisonMarkdown(
       .trim();
     const clipped =
       excerptClean.length > 260
-        ? `${excerptClean.slice(0, 257)}...`
+        ? `${excerptClean.slice(0, 257)}${
+            isZh ? "… [已截断，请回看原文]" : "… [clipped — verify source]"
+          }`
         : excerptClean;
     lines.push(`| ${paperCell} | ${locCell} | ${clipped || "—"} |`);
   }

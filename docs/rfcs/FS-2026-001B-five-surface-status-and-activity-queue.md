@@ -26,6 +26,22 @@ contracts:
 
 # [FS] 五表面索引状态单一真源、词表与活动队列进度收敛 活 RFC 与闭环设计文档
 
+```yaml rfc-status
+module: "OCR 与向量索引"
+ceo_summary: "五表面状态词表、统一派生与活动队列已闭环（Loop 2 消除冷缓存 SHA 阻塞）；待批量取消重启一致性真机抽检。"
+rings:
+  outer: done
+  middle: done
+  l1: done
+  l2: pending
+rigor:
+  six_dim: done
+  domain: na
+open_gaps: 0
+ceo_decisions: []
+verified_commit: "e970df98"
+```
+
 > **文档角色**：PaperForge 后端 `crates/paperforge-daemon/src/brief.rs` 权威状态派生对齐与前端 5 大表面（Base 表格/卡片/筛选、Companion、悬浮球与活动队列抽屉、Quick Switcher、OCR 诊断弹窗与 PDF 阅读器）共享单一词表与任务进度的原子活 RFC（拆分自 2026-12-29 Wave 1 审计归档快照）。
 > **分工边界**：OCR 执行、自动建向量去重与取消机制归属 [FS-2026-001A-ocr-execution-and-auto-embed.md](FS-2026-001A-ocr-execution-and-auto-embed.md)；全局 6 态总线与 ERP 降级标准引用 `XC-2026-002` 与 `XC-2026-005`。
 

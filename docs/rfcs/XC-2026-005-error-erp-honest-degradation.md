@@ -46,6 +46,22 @@ contracts:
 
 # [XC] 统一 `ErrorCode` → L3 ERP 恢复、禁假绿探针与 5 类空态分治契约
 
+```yaml rfc-status
+module: "跨模块共享契约"
+ceo_summary: "禁假绿探针、L3 恢复文案与空态分治已闭环（Loop 2 接通密钥恢复按钮与真实错误透传）；待真实 WebVPN 与钥匙链复核。"
+rings:
+  outer: done
+  middle: done
+  l1: done
+  l2: pending
+rigor:
+  six_dim: done
+  domain: na
+open_gaps: 0
+ceo_decisions: []
+verified_commit: "e970df98"
+```
+
 > **文档类型**：跨切面共享机制 / 多域控制权仲裁契约（Cross-Cutting & Arbitration Contract）。
 > **触发条件**：跨 ≥2 个产品域/表面的共享机制，或两份及以上 RFC 对同一状态/手势/数据存在控制权冲突时，**严禁在各功能 RFC 中重复定义**，必须在此建立唯一权威裁决。
 > 流程规范见 [docs/DEVELOPMENT-WORKFLOW.md](../DEVELOPMENT-WORKFLOW.md)。

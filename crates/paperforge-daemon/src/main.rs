@@ -31,6 +31,7 @@ mod ocr_upgrade_eval;
 mod ops_misc;
 mod org_ops;
 mod pdf_render_ops;
+mod pdf_role_model;
 mod platform;
 mod probe_ops;
 mod query_ops;

@@ -21,6 +21,22 @@ contracts:
 
 # [FE] PDF 实时翻译覆盖层、并排对照滚动同步与翻译重试闭环 活 RFC 与闭环设计文档
 
+```yaml rfc-status
+module: "阅读与翻译"
+ceo_summary: "并排滚动同步、译文缓存 LRU 与 SCH-001 学术保真（按住 Alt 秒看原 PDF、缺段/过期译文诚实提示、失败回滚原文）已闭环；待双栏真机验。"
+rings:
+  outer: done
+  middle: done
+  l1: done
+  l2: pending
+rigor:
+  six_dim: done
+  domain: done
+open_gaps: 0
+ceo_decisions: []
+verified_commit: "e970df98"
+```
+
 > **使用说明**：本 RFC 聚焦 PDF 阅读器三模族中的**实时翻译覆盖层、并排对照滚动同步、独立右栏缩放锚点与强制重译/重试胶囊**单一前端子系统（T2），派生自 2026-12-29 Wave 1 审计归档快照。
 > 跨表面错误降级（ERP）与双模阅读器视口手势/批注控制权仲裁直接引用 [XC-2026-005-error-erp-honest-degradation.md](XC-2026-005-error-erp-honest-degradation.md) 与 [XC-2026-006-reader-viewport-vs-annotations-arbitration.md](XC-2026-006-reader-viewport-vs-annotations-arbitration.md)，本文不重复定义共享机制。
 > 流程规范见 [docs/DEVELOPMENT-WORKFLOW.md](../DEVELOPMENT-WORKFLOW.md)，设计系统见 [docs/DESIGN-SYSTEM.md](../DESIGN-SYSTEM.md)。
@@ -144,6 +160,16 @@ contracts:
 | **4. 规模 / 内存 / 性能边界** | `✅ 已闭环（Loop 2 修复并单测覆盖）` | 切模式/主题失效清理离屏 canvas（`c.width = c.height = 0`）；`pdf-live-translation.ts:24, 1111, 1133, 1218, 1276, 1289, 1332-1371` 已落地 `MAX_CACHED_DOCS = 4` LRU 淘汰（含 `doc.destroy?.()` 与 `_trImgRects` 前缀清理） |
 | **5. UX / CJK / IME / 窄屏 / 焦点 / A11y** | `✅ 已闭环` | 错误胶囊设 `role="alert"`、关闭按钮配 `aria-label` 并注册 `LAYER_PRIORITY.inline (10)`（`pdf-live-translation.ts:1422-1435`）；目标语言全动态双语化，消除硬编码「中文译文」；`Alt` 透视在 `blur`/切篇时复位 |
 | **6. 安全 / XSS / 净化 / 笔记主权** | `✅ 已闭环` | 译文胶囊与并排页槽全部经 `createEl` + `textContent` 构建（`pdf-live-translation.ts:1711, :2377` 仅用 `innerHTML = ""` 清空节点）；仅只读渲染译文 PDF 缓存，绝不触碰用户 `.md` 主笔记 |
+
+### 学术保真 × UX 耦合契约（对齐 `home/standards/SCHOLARLY-FIDELITY-CORE.md` `SCH-001`）
+
+| 签收项 | 结论 |
+| :--- | :--- |
+| **引用公理** | `SCH-001`（翻译保真与原文即时核对） |
+| **证据 / 字段溯源矩阵** | `TransPaperStatusLike` 透传 `cache_incomplete` / `missing_units` / `tasks_hit` / `tasks_total` / `status="stale"`（`pdf-live-translation.ts:135-138, 317-365`） |
+| **保真底线与不确定态表达** | 译文覆盖模式下按住 `Alt` 零延迟透视原始英文 PDF 核对数字/公式/术语；缓存不完整明确展示「命中 X/Y，缺 Z 段」；原 PDF 更新即标 `stale` 提示「原 PDF 已更新，译文缓存已过期」；加载失败自动回滚至 `original` |
+| **身份归一化与禁静默覆写** | 强制重译须等 RPC 确认成功后才失效旧缓存；绝不以残缺缓存伪装为完整译文 |
+| **黄金论文样本演练** | `spec3-pdf-reader-closed-loop.test.ts` 与 `loop2-ts-closer.test.ts` 覆盖回滚、重试闭包与缓存 LRU；后端数值/单位防翻译覆盖见 `BE-2026-003D` `table.rs` 黄金单测 |
 
 ---
 

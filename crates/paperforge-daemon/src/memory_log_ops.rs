@@ -706,13 +706,27 @@ fn read_card_history_checked(card_path: &Path) -> Result<Vec<Value>, String> {
             .or_else(|| entry.get("updated_at"))
             .and_then(Value::as_str)
             .unwrap_or("");
-        out.push(json!({
-            "facet": slug,
-            "label": label,
-            "content": content,
-            "revision": rev,
-            "created_at": created_at,
-        }));
+        let mut obj = Map::new();
+        obj.insert("facet".to_string(), json!(slug));
+        obj.insert("label".to_string(), json!(label));
+        obj.insert("content".to_string(), json!(content));
+        obj.insert("revision".to_string(), json!(rev));
+        obj.insert("created_at".to_string(), json!(created_at));
+        if let Some(a) = entry
+            .get("author")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            obj.insert("author".to_string(), json!(a));
+        }
+        if let Some(ck) = entry
+            .get("content_kind")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            obj.insert("content_kind".to_string(), json!(ck));
+        }
+        out.push(Value::Object(obj));
     }
     Ok(out)
 }
@@ -758,13 +772,27 @@ fn sort_facets_list(raw_facets: &BTreeMap<String, Value>) -> Vec<Value> {
                 .unwrap_or_else(|| facet_label(&k));
             let rev = entry.get("revision").and_then(Value::as_i64).unwrap_or(1);
             let updated_at = entry.get("updated_at").and_then(Value::as_str).unwrap_or("");
-            out.push(json!({
-                "facet": k,
-                "label": label,
-                "content": content,
-                "revision": rev,
-                "updated_at": updated_at,
-            }));
+            let mut obj = Map::new();
+            obj.insert("facet".to_string(), json!(k));
+            obj.insert("label".to_string(), json!(label));
+            obj.insert("content".to_string(), json!(content));
+            obj.insert("revision".to_string(), json!(rev));
+            obj.insert("updated_at".to_string(), json!(updated_at));
+            if let Some(a) = entry
+                .get("author")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                obj.insert("author".to_string(), json!(a));
+            }
+            if let Some(ck) = entry
+                .get("content_kind")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                obj.insert("content_kind".to_string(), json!(ck));
+            }
+            out.push(Value::Object(obj));
         }
     }
     out
@@ -803,12 +831,33 @@ fn open_rw_db(db_path: &Path) -> Result<Connection, String> {
     Ok(conn)
 }
 
+#[allow(dead_code)]
 fn refine_memory_facet_native(
     vault: &Path,
     paper_key: &str,
     facet: &str,
     content: &str,
 ) -> Result<Value, String> {
+    refine_memory_facet_with_author(vault, paper_key, facet, content, "user")
+}
+
+pub(crate) fn refine_memory_facet_with_author(
+    vault: &Path,
+    paper_key: &str,
+    facet: &str,
+    content: &str,
+    author: &str,
+) -> Result<Value, String> {
+    let norm_author = if author.trim().is_empty() {
+        "user"
+    } else {
+        author.trim()
+    };
+    let content_kind = if norm_author.eq_ignore_ascii_case("user") {
+        "human_synthesis"
+    } else {
+        "ai_synthesis"
+    };
     let key = paper_key.trim();
     if key.is_empty() {
         return Err("paper_key is required".to_string());
@@ -871,6 +920,8 @@ fn refine_memory_facet_native(
             "content": cleaned,
             "revision": revision,
             "updated_at": now,
+            "author": norm_author,
+            "content_kind": content_kind,
         });
         current_map.insert(slug.clone(), record.clone());
         let sorted = sort_facets_list(&current_map);
@@ -880,6 +931,8 @@ fn refine_memory_facet_native(
             "content": cleaned,
             "revision": revision,
             "created_at": now,
+            "author": norm_author,
+            "content_kind": content_kind,
         }));
         if history.len() > MAX_HISTORY_ENTRIES {
             let skip = history.len() - MAX_HISTORY_ENTRIES;
@@ -940,6 +993,8 @@ fn refine_memory_facet_native(
             "content": cleaned,
             "revision": revision,
             "updated_at": now,
+            "author": norm_author,
+            "content_kind": content_kind,
         });
     }
 
@@ -1072,6 +1127,16 @@ pub fn refine_memory_card_batch(
     paper_key: &str,
     items: &[(String, String)],
 ) -> Result<Value, String> {
+    refine_memory_card_batch_with_author(vault, paper_key, items, "agent")
+}
+
+/// Batch refine multiple cognitive facets with explicit write attribution (`author`).
+pub fn refine_memory_card_batch_with_author(
+    vault: &Path,
+    paper_key: &str,
+    items: &[(String, String)],
+    author: &str,
+) -> Result<Value, String> {
     let key = paper_key.trim();
     if key.is_empty() {
         return Err("`paper_key` is required.".to_string());
@@ -1082,7 +1147,7 @@ pub fn refine_memory_card_batch(
     let mut updated_facets = Vec::with_capacity(items.len());
     let mut last_data = Value::Null;
     for (facet, content) in items {
-        match refine_memory_facet_native(vault, key, facet, content) {
+        match refine_memory_facet_with_author(vault, key, facet, content, author) {
             Ok(data) => {
                 let norm = data
                     .get("updated")
@@ -1130,6 +1195,7 @@ pub fn try_handle_memory_card_mutation_cli(
     let mut facet = String::new();
     let mut content = String::new();
     let mut input_arg = String::new();
+    let mut author = String::new();
     let mut pos: Vec<String> = Vec::new();
     let mut after_dd = false;
     let mut i = 2usize;
@@ -1172,6 +1238,16 @@ pub fn try_handle_memory_card_mutation_cli(
             }
             if let Some(v) = a.strip_prefix("--input=") {
                 input_arg = v.to_string();
+                i += 1;
+                continue;
+            }
+            if a == "--author" {
+                author = argv.get(i + 1).cloned().unwrap_or_default();
+                i += 2;
+                continue;
+            }
+            if let Some(v) = a.strip_prefix("--author=") {
+                author = v.to_string();
                 i += 1;
                 continue;
             }
@@ -1266,7 +1342,12 @@ pub fn try_handle_memory_card_mutation_cli(
         return Some((1, format!("{err}\n"), String::new()));
     }
 
-    match refine_memory_facet_native(vault, paper_key, &facet, &content) {
+    let effective_author = if author.trim().is_empty() {
+        "user"
+    } else {
+        author.trim()
+    };
+    match refine_memory_facet_with_author(vault, paper_key, &facet, &content, effective_author) {
         Ok(data) => Some((0, format!("{}\n", pf_ok("memory-card", data)), String::new())),
         Err(msg) => {
             let err = pf_err("memory-card", "VALIDATION_ERROR", &msg, json!({}), &[]);
@@ -3530,6 +3611,95 @@ mod tests {
         assert!(promoted["reading_log_id"].as_str().unwrap().starts_with("rln_"));
         assert_eq!(promoted["provenance"]["status"], "recorded");
         assert_eq!(promoted["provenance"]["basis"], "recorded");
+
+        let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn test_sch002_sch005_memory_card_attribution_and_synthesis_isolation() {
+        let vault = temp_vault("sch002_attr");
+        let db_path = resolve_db_path(&vault);
+        let key = "MEMATTR1";
+        let ws_rel = "Resources/Literature/Domain/MEMATTR1 - Attr";
+        let ws_dir = vault.join(ws_rel);
+        fs::create_dir_all(&ws_dir).unwrap();
+
+        let conn = Connection::open(&db_path).unwrap();
+        ensure_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO papers (zotero_key, citation_key, title, year, first_author, paper_root) \
+             VALUES (?1, 'chen2025attr', 'Attribution Study', '2025', 'Chen', ?2)",
+            params![key, ws_rel],
+        )
+        .unwrap();
+        drop(conn);
+
+        let idx_path = vault.join(".paperforge/indexes/formal-library.json");
+        let idx = json!({
+            "items": [{
+                "zotero_key": key,
+                "citation_key": "chen2025attr",
+                "title": "Attribution Study",
+                "paper_root": ws_rel,
+            }]
+        });
+        fs::write(&idx_path, serde_json::to_vec(&idx).unwrap()).unwrap();
+
+        // Human write via CLI default author ("user")
+        let (rc, out, _) = try_handle_memory_card_mutation_cli(
+            &vault,
+            &[
+                "memory-card".into(),
+                "refine".into(),
+                key.into(),
+                "--facet".into(),
+                "overview".into(),
+                "--content".into(),
+                "Human summary of primary cohort findings.".into(),
+                "--json".into(),
+            ],
+            None,
+        )
+        .unwrap();
+        assert_eq!(rc, 0, "out={out}");
+
+        // AI batch write (default author "agent")
+        refine_memory_card_batch(
+            &vault,
+            key,
+            &[(
+                "critique_limits".into(),
+                "AI critique: single-center retrospective cohort.".into(),
+            )],
+        )
+        .unwrap();
+
+        let conn_ro = open_readonly_db(&db_path);
+        let card = load_memory_card_native(Some(&ws_dir), conn_ro.as_ref(), key);
+        assert_eq!(card["content_kind"], "synthesis_card");
+        assert_eq!(
+            card["attribution_summary"],
+            json!({ "total": 2, "human": 1, "ai": 1, "unknown": 0 })
+        );
+        let facets = card["facets"].as_array().unwrap();
+        let overview = facets.iter().find(|f| f["facet"] == "overview").unwrap();
+        assert_eq!(overview["author"], "user");
+        assert_eq!(overview["content_kind"], "human_synthesis");
+        let critique = facets
+            .iter()
+            .find(|f| f["facet"] == "critique_limits")
+            .unwrap();
+        assert_eq!(critique["author"], "agent");
+        assert_eq!(critique["content_kind"], "ai_synthesis");
+
+        let history =
+            crate::board_ops::load_memory_history_native(Some(&ws_dir), conn_ro.as_ref(), key, "");
+        let entries = history["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().any(|e| e["facet"] == "overview" && e["author"] == "user"));
+        assert!(entries
+            .iter()
+            .any(|e| e["facet"] == "critique_limits" && e["author"] == "agent"));
 
         let _ = fs::remove_dir_all(&vault);
     }

@@ -2439,6 +2439,7 @@ pub fn try_handle_retrieve_cli(
         "engine": "paperforge-embed",
         "mode_effective": eff_mode,
         "hybrid": !embed_fallback,
+        "crosslingual_effective": !embed_fallback,
         "degraded": embed_fallback,
         "query_rewrite": deep,
     });
@@ -2447,6 +2448,10 @@ pub fn try_handle_retrieve_cli(
     } else if embed_fallback {
         route_expl["degraded_reason"] = json!("embed_fts_fallback");
     }
+
+    let embed_snap = crate::embed_bridge::read_embed_db_coverage(vault);
+    let coverage_opt = open_readonly_db(&pf_db)
+        .map(|conn| crate::board_ops::compute_retrieval_coverage(&conn, &embed_snap));
 
     let mut data = json!({
         "query": query,
@@ -2462,6 +2467,9 @@ pub fn try_handle_retrieve_cli(
             },
         },
     });
+    if let Some(cov) = coverage_opt {
+        data["coverage"] = cov;
+    }
     if deep {
         data["deep"] = json!(true);
     }
@@ -4564,6 +4572,44 @@ pub(crate) fn resolve_pdf_for_key(
     Ok(None)
 }
 
+pub(crate) fn compute_annotations_provenance_summary(annotations: &[Value]) -> Value {
+    let mut human = 0usize;
+    let mut ai = 0usize;
+    let mut verified = 0usize;
+    let mut changed = 0usize;
+    let mut unknown = 0usize;
+    for rec in annotations {
+        let author = rec
+            .get("author")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if author == "user" {
+            human += 1;
+        } else {
+            ai += 1;
+        }
+        match rec
+            .get("provenance_status")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+        {
+            "verified" => verified += 1,
+            "changed" => changed += 1,
+            _ => unknown += 1,
+        }
+    }
+    json!({
+        "total": annotations.len(),
+        "human": human,
+        "ai": ai,
+        "verified": verified,
+        "changed": changed,
+        "unknown": unknown,
+    })
+}
+
 pub(crate) fn replay_active_annotations(ws_dir: &Path, current_sha: &str) -> Vec<Value> {
     let jsonl_path = ws_dir.join("annotations.jsonl");
     let Ok(bytes) = fs::read(&jsonl_path) else {
@@ -4853,12 +4899,14 @@ pub fn try_handle_annotations_cli(vault: &Path, argv: &[String]) -> Option<(i32,
     };
 
     let annotations = replay_active_annotations(&ws_cand, &pdf_sha);
+    let provenance_summary = compute_annotations_provenance_summary(&annotations);
     if verb == "list" {
         let out = pf_ok(
             "annotations",
             json!({
                 "paper_id": paper_key,
                 "annotations": annotations,
+                "provenance_summary": provenance_summary,
             }),
         );
         return Some((0, format!("{out}\n"), String::new()));
@@ -4884,6 +4932,7 @@ pub fn try_handle_annotations_cli(vault: &Path, argv: &[String]) -> Option<(i32,
             "workspace_rel": ws_rel,
             "note_rel_path": note_rel_path,
             "annotations": annotations,
+            "provenance_summary": provenance_summary,
         }),
     );
     Some((0, format!("{out}\n"), String::new()))
@@ -5839,6 +5888,106 @@ mod table_columns_tests {
             }),
             "expected moved ocr entry in rollback-meta.json: {meta}"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_sch002_annotations_list_reports_provenance_summary_on_pdf_drift() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "pf_sch002_prov_{}_{nanos}",
+            std::process::id()
+        ));
+        let idx_dir = dir.join(".paperforge/indexes");
+        let ws_dir = dir.join("Papers/P1");
+        fs::create_dir_all(&idx_dir).unwrap();
+        fs::create_dir_all(&ws_dir).unwrap();
+        fs::write(
+            dir.join("paperforge.json"),
+            r#"{"schema_version":2,"vault_config":{"system_dir":".paperforge"}}"#,
+        )
+        .unwrap();
+        let pdf_path = dir.join("Papers/P1/paper.pdf");
+        fs::write(&pdf_path, b"%PDF-1.4\ncurrent-content\n%%EOF\n").unwrap();
+        let current_sha = sha256_file_hex(&pdf_path);
+
+        let conn = Connection::open(idx_dir.join("paperforge.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE papers (
+                zotero_key TEXT PRIMARY KEY,
+                citation_key TEXT,
+                title TEXT,
+                year TEXT,
+                doi TEXT,
+                journal TEXT,
+                first_author TEXT,
+                domain TEXT,
+                ocr_status TEXT,
+                has_pdf INTEGER,
+                main_note_path TEXT,
+                paper_root TEXT,
+                pdf_path TEXT
+            );
+            INSERT INTO papers VALUES (
+                'P1','p12024','Provenance Test','2024','','J','A','AI','done',1,'Papers/P1/P1.md','Papers/P1','Papers/P1/paper.pdf'
+            );",
+        )
+        .unwrap();
+        drop(conn);
+
+        let ev_human = json!({
+            "op": "add",
+            "ann_id": "ann-human-1",
+            "record": {
+                "ann_id": "ann-human-1",
+                "paper_id": "P1",
+                "page": 1,
+                "author": "user",
+                "grounding_tier": "manual",
+                "exact_text": "alpha = 0.05",
+                "pdf_sha256": current_sha,
+            }
+        });
+        let ev_ai = json!({
+            "op": "add",
+            "ann_id": "ann-ai-1",
+            "record": {
+                "ann_id": "ann-ai-1",
+                "paper_id": "P1",
+                "page": 2,
+                "author": "ai:critique",
+                "grounding_tier": "exact",
+                "exact_text": "p < 0.001",
+                "pdf_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+            }
+        });
+        fs::write(
+            ws_dir.join("annotations.jsonl"),
+            format!("{ev_human}\n{ev_ai}\n"),
+        )
+        .unwrap();
+
+        let argv = vec![
+            "annotations".into(),
+            "list".into(),
+            "P1".into(),
+            "--json".into(),
+        ];
+        let (rc, out, err) = try_handle_annotations_cli(&dir, &argv).expect("handled");
+        assert_eq!(rc, 0, "stderr={err} stdout={out}");
+        let parsed: Value = serde_json::from_str(out.trim()).unwrap();
+        assert_eq!(parsed["ok"], true);
+        let summary = &parsed["data"]["provenance_summary"];
+        assert_eq!(summary["total"], 2);
+        assert_eq!(summary["human"], 1);
+        assert_eq!(summary["ai"], 1);
+        assert_eq!(summary["verified"], 1);
+        assert_eq!(summary["changed"], 1);
+        assert_eq!(summary["unknown"], 0);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

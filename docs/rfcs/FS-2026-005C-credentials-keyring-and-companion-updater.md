@@ -43,6 +43,22 @@ contracts:
 
 # [FS] OS 密钥链凭据、非阻塞代理探针与守护进程/伴随二进制安全升级 活 RFC 与闭环设计文档
 
+```yaml rfc-status
+module: "设置与安装向导"
+ceo_summary: "跨平台密钥链、下载单飞锁与伴随安全升级已闭环；待三平台锁屏保活与 Windows 运行中热替换实机验。"
+rings:
+  outer: done
+  middle: done
+  l1: done
+  l2: pending
+rigor:
+  six_dim: done
+  domain: na
+open_gaps: 0
+ceo_decisions: []
+verified_commit: "e970df98"
+```
+
 > **使用说明**：本 RFC 聚焦跨平台 OS 密钥链凭据安全与老版本迁移、非阻塞且遵守代理的连通性/模型探针（零假绿）、以及 `paperforge-daemon` 与 4 个伴随二进制（`embed` / `ocr-rs` / `fetch` / `trans`）安全下载与热升级（T3）。
 > Daemon 非阻塞调度引用 [XC-2026-004-daemon-dispatch-cancel-lifecycle.md](XC-2026-004-daemon-dispatch-cancel-lifecycle.md)，禁假绿探针与统一错误码映射引用 [XC-2026-005-error-erp-honest-degradation.md](XC-2026-005-error-erp-honest-degradation.md)，上层 Settings V2.1 表单交互见 [FS-2026-005A-settings-v21-tabs-and-config-mirror.md](FS-2026-005A-settings-v21-tabs-and-config-mirror.md)。
 > 流程规范见 [docs/DEVELOPMENT-WORKFLOW.md](../DEVELOPMENT-WORKFLOW.md)。

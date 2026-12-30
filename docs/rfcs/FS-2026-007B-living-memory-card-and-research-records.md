@@ -36,6 +36,22 @@ contracts:
 
 # [FS] Living Memory Card（6 维记忆）× 永久研究记录与 D-3 洁净笔记标记 活 RFC 与闭环设计文档
 
+```yaml rfc-status
+module: "批注与记忆卡"
+ceo_summary: "已通过 SCH-002/005 学术保真深审：记忆卡与历史记录强制携带 author 与 human/ai_synthesis 归因隔离，MCP 日志默认标 mcp-agent。"
+rings:
+  outer: done
+  middle: done
+  l1: done
+  l2: pending
+rigor:
+  six_dim: done
+  domain: done
+open_gaps: 0
+ceo_decisions: []
+verified_commit: "e970df98"
+```
+
 > **文档角色**：PaperForge 6 维 Living Memory Card（`<ws>/ai/memory-card.json`）、永久研究记录（`<engine>/logs/{reading-log,project-log}.jsonl` 与 `methodology`）Zero-Python 原生读写与更正溯源，以及 D-3 人类主权洁净 `.md` 笔记约束下 `note set-flag` / `deep-finalize` 的唯一权威原子 RFC。
 > 流程规范见 [docs/DEVELOPMENT-WORKFLOW.md](../DEVELOPMENT-WORKFLOW.md)；源审计快照见 2026-12-29 Wave 1 审计归档快照（基线 `8dc0a378`）。
 
@@ -182,6 +198,40 @@ sequenceDiagram
 | **5. UX / CJK / IME / 键盘 / 诚实文案** | 🧪 待真机验 | Living Memory 内联编辑器已接入 `LayerStack`+IME 守卫、持久 `ToastQueue` 撤销、研究记录 `data-paper-id` 隐藏裸 ID；真实中文 IME 组合态需真机验收。 |
 | **6. 安全 / 边界 / 隐私隔离** | ✅ 已闭环 | `note set-flag` 强校验 `is_symlink_or_reparse` 与 `canonical_inside_root`（`ops_misc.rs:2593-2615`），列 0 匹配严守 D-3 正文逐字节零改动。 |
 
+### 学术保真 × UX 耦合契约
+
+#### 1. 引用公理清单
+| 公理 | 适用条款 | 本组件落位 |
+| :--- | :--- | :--- |
+| `SCH-002` | `1` 原文摘录与 AI 归纳强隔离 / `2` 溯源绑定 | `memory-card.json`（`content_kind: "synthesis_card"` + 维度级 `human_synthesis` / `ai_synthesis`）与 `reading-log.jsonl` `source_binding` |
+| `SCH-005` | `1` 人类主权笔记零污染 / `2` AI 写回可归因 | `note set-flag` 保留 BOM/CRLF 正文零改动；CLI/MCP 记忆卡与研究日志全链路携带 `author` / `agent` |
+
+#### 2. 证据 / 字段溯源矩阵
+| 输出字段 / 表面 | `paper_id` | `page` | `pdf_sha256` | `provenance_status` | `content_kind` | `author / agent` |
+| :--- | :-: | :-: | :-: | :-: | :-: | :-: |
+| `memory-card get`（CLI/RPC） | ✅ | —（卡片级归纳） | — | — | ✅ 顶层 `synthesis_card`；维度 `human_synthesis` / `ai_synthesis` / `synthesis` | ✅ 维度 `author` + `attribution_summary { total, human, ai, unknown }` |
+| `memory-card history` | ✅ | — | — | — | ✅ 写入时落盘 | ✅ 每条历史保留 `author`（旧记录诚实标 `unknown`） |
+| `reading-log`（MCP 写入） | ✅ | ✅ `source.physical_page` | ✅ `source.sha256` | ✅ `verified / changed / unknown` | 原文 `excerpt` + `context`/`note` 分离 | ✅ 缺省自动填 `agent: "mcp-agent"` |
+
+#### 3. 保真底线与不确定态诚实表达
+| 不确定 / 降级态 | 后端 / MCP 契约 | UI / 消费方表达 |
+| :--- | :--- | :--- |
+| 历史旧记忆卡或仅 SQLite 回退无 `author` | 如实返回 `author: "unknown"`、`content_kind: "synthesis"` 并计入 `attribution_summary.unknown` | 绝不伪造成 `"user"` 或 `"agent"` |
+| `memory-card.json` 损坏 | `read_card_facets_checked` Fail-Closed 拒写 | 提示错误，绝不清空其余维度 |
+| `reading-log` 原 PDF 换版 | `source_provenance` 检出 SHA-256 失配并返回 `status: "changed"` | 提示原文已变更待重核 |
+
+#### 4. 身份归一化与禁静默覆写表
+| 场景 | 允许自动操作 | 禁止行为 |
+| :--- | :--- | :--- |
+| CLI 默认 `memory-card refine` | `--author` 缺省 `"user"`，支持显式 `--author <id>` | 禁止把 AI 批量精炼标成 `"user"` |
+| MCP `paperforge_memory_refine` | 默认 `"agent"`（允许传入具体 Agent 标识） | 禁止遗漏 `author` 与 `content_kind` |
+| D-3 `note set-flag` | 仅更新 YAML Frontmatter 列 0 顶层布尔键 | 禁止往用户 `.md` 正文自动插入记忆卡或机器块 |
+
+#### 5. 黄金论文样本手检演练 & L1 夹具锚点
+| 样本场景 | 预期检查值 | 对应 L1 黄金测试 |
+| :--- | :--- | :--- |
+| 同篇先后由人写 `overview`、由 MCP 批写 `critique_limits` | `content_kind=="synthesis_card"`、`attribution_summary=={total:2,human:1,ai:1,unknown:0}`、维度与历史分别保留 `user`/`human_synthesis` 与 `agent`/`ai_synthesis` | `memory_log_ops::tests::test_sch002_sch005_memory_card_attribution_and_synthesis_isolation` |
+
 ---
 
 ## 五、迭代与问题溯源日志（Stage 4 · Living Revision & PDCA Log）
@@ -192,3 +242,4 @@ sequenceDiagram
 | 2026-12-29 | `v1.1-wave2` | Wave 2 闭环收口（`in_progress` → `verifying`） | 关闭全部 11 项记忆卡片/研究记录/`note set-flag` 缺口（`GAP-ANNO-01/02/03/04/07/09/09b/11/12/14b/15a`） | 后端补 `memory-card.json` 锁/fail-closed、原生 `reading-log --correct`/`--source-check`、SQLite 镜像与重建回灌、CRLF 安全 `note set-flag`；前端补草稿保护、IME/`LayerStack`、空页码防护、显式 Close/焦点管理、`data-paper-id` 属性与 `MemoryFacetHistoryModal` A11y | `325/325` Rust 单测、`1,467/1,467` Vitest、`4/4` Chromium UI 混沌、`87 CLI / 50 RPC / 2 job` IPC 门禁；真机 Windows/Zero-Python/IME 项保留 `[ ]` | `36ab6249` |
 | 2026-12-30 | `v1.2-loop2` | Loop 2 源码深审与盲区建档 | 逐行核查 `ops_misc.rs`/`memory_log_ops.rs`/`index_ops.rs`/`research-record.ts` 边缘闭环 | 新增 `## 0` 闭环总览与 6 维审查清单；定位 `ops_misc.rs:2613-2676` BOM 跳过与吞写盘错、`research-record.ts:185-256` 保存中可关窗与缺 `isConnected`、`index_ops.rs:2466-2476` 清空回灌残留 | 已全部于 `v1.3-loop2-closed` 修复并单测覆盖 | `36ab6249` |
 | 2026-12-30 | `v1.3-loop2-closed` | Loop 2 盲区修复闭环 | 关闭 `note set-flag` BOM/吞错、捕获弹窗关锁与清空回灌残留 3 项盲区（2 P1 / 1 P2） | `ops_misc.rs:2599-2720`、`research-record.ts:190-275`、`index_ops.rs:2410-2476` 落地修复并补单测 | Rust Daemon **336/336** + Reconstruct **18/18** + Vitest **112 文件 / 1,471** + Preflight **12/12** + IPC **87 CLI / 58 RPC / 2 job** 全绿 | `working-tree` |
+| 2026-12-30 | `v1.4-sch002-batch2` | 学术保真 `SCH-002`/`005` 深审闭环 | 记忆卡与历史补齐 `author`/`content_kind`/`attribution_summary`，MCP `reading_log` 默认归因 `mcp-agent` | `memory_log_ops.rs` + `board_ops.rs` + `mcp.rs`；回填 5 表耦合契约并升 `rigor.domain: done` | 新增 Rust 黄金测试并全套门禁复核通过 | `working-tree` |

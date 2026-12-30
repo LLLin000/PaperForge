@@ -106,6 +106,8 @@ const LANG: Record<string, Record<string, string>> = {
     retrieval_degraded_empty: "Deep search is degraded",
     retrieval_degraded_empty_desc:
       "No results were returned while the semantic bridge was unavailable ({reason}). Retry after it finishes building, or rebuild vectors.",
+    retrieval_coverage_partial:
+      "Searched {indexed} / {total} parsed papers ({unindexed} not yet indexed, excluded from results)",
     retrieval_memory_index_missing: "Local memory index not built",
     retrieval_memory_index_missing_desc:
       "Metadata search needs the local Memory index. Reading notes remain available; this step does not use embeddings or paid services.",
@@ -1710,6 +1712,8 @@ const LANG: Record<string, Record<string, string>> = {
     retrieval_degraded_empty: "深度检索当前处于降级模式",
     retrieval_degraded_empty_desc:
       "语义桥接暂不可用（{reason}），因此未返回结果。可等待构建完成后重试，或重建向量。",
+    retrieval_coverage_partial:
+      "本次仅检索了 {indexed} / {total} 篇已解析文献（尚有 {unindexed} 篇未解析，未计入结果）",
     retrieval_memory_index_missing: "本地记忆索引尚未构建",
     retrieval_memory_index_missing_desc:
       "元数据搜索需要本地 Memory 索引；阅读笔记仍可用；此步骤不调用 Embedding 或收费服务。",

@@ -8001,6 +8001,7 @@ export default class PaperForgePlugin extends Plugin {
       const modalOpts = {
         isRestored: info.restored_pinned,
         layerStack: this.layerStack,
+        sidecarImpact: info.sidecar_impact,
       };
       if (info.versions.length > 0) {
         new VersionRestoreModal(

@@ -3237,6 +3237,10 @@ export class PaperForgeStatusView extends ItemView {
             typeof client.versionsResetLive === "function"
               ? () => client.versionsResetLive(k)
               : undefined;
+          const modalOpts = {
+            isRestored: show.restored_pinned,
+            sidecarImpact: show.sidecar_impact,
+          };
           if (show.versions.length > 0) {
             new VersionRestoreModal(
               this.app,
@@ -3248,7 +3252,7 @@ export class PaperForgeStatusView extends ItemView {
               onRestored,
               resetLive,
               undefined,
-              { isRestored: show.restored_pinned }
+              modalOpts
             ).open();
             return;
           }
@@ -3264,7 +3268,7 @@ export class PaperForgeStatusView extends ItemView {
               onRestored,
               resetLive,
               undefined,
-              { isRestored: show.restored_pinned }
+              modalOpts
             ).open();
           } else {
             new Notice(
@@ -8139,6 +8143,9 @@ export class PaperForgeStatusView extends ItemView {
               : "retrieval_empty_tips"
           ),
         });
+        if (this._searchDeep) {
+          this._renderCoverageNotice(this._searchResultsEl);
+        }
         break;
       }
       case "runtime-unsupported": {
@@ -8820,6 +8827,25 @@ export class PaperForgeStatusView extends ItemView {
     return resolvedPath;
   }
 
+  _renderCoverageNotice(host: HTMLElement) {
+    if (this._searchScopePaperOnly) return;
+    const cov = this._searchRetrievalMeta?.coverage;
+    if (!cov || cov.complete || cov.unindexedPapers <= 0) return;
+    const notice = host.createDiv({
+      cls: "paperforge-search-state-card pf-ev-coverage-notice",
+      attr: {
+        role: "status",
+        "data-pf-testid": "dash-search-coverage-notice",
+      },
+    });
+    notice.createSpan({
+      text: t("retrieval_coverage_partial")
+        .replace("{indexed}", String(cov.ocrIndexedPapers))
+        .replace("{total}", String(cov.totalPapers))
+        .replace("{unindexed}", String(cov.unindexedPapers)),
+    });
+  }
+
   _renderSearchResultsList(results: unknown[], isDeep: boolean) {
     if (!this._searchResultsEl) return;
     if (this._searchResultsHeadingEl) {
@@ -8835,6 +8861,7 @@ export class PaperForgeStatusView extends ItemView {
         ""
       ).trim();
 
+      this._renderCoverageNotice(this._searchResultsEl);
       if (this._searchRetrievalMeta?.degraded && results.length > 0) {
         const isZh = this._zh();
         const notice = this._searchResultsEl.createDiv({

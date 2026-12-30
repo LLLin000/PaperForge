@@ -65,6 +65,29 @@ interface InlineRenderOpts {
 }
 
 /** Translate raw provider/HTTP errors into plain beginner-friendly guidance. */
+export interface ConflictCandidateLabelInput {
+  filename: string;
+  pages: number;
+  pdf_role?: "main_candidate" | "uncertain" | "supplementary";
+}
+
+export function formatConflictCandidateOptionLabel(
+  c: ConflictCandidateLabelInput,
+  isZh: boolean
+): string {
+  const base = `${c.filename} (${c.pages}p)`;
+  switch (c.pdf_role) {
+    case "main_candidate":
+      return isZh ? `[推荐主稿] ${base}` : `[Recommended main] ${base}`;
+    case "uncertain":
+      return isZh ? `[待确认] ${base}` : `[Needs check] ${base}`;
+    case "supplementary":
+      return isZh ? `[补充材料] ${base}` : `[Supplementary] ${base}`;
+    default:
+      return base;
+  }
+}
+
 export function formatProviderConnectionError(
   rawErr: string,
   kind: "ocr" | "embed",
@@ -4554,15 +4577,81 @@ export class PaperForgeSettingTab extends PluginSettingTab {
               item.conflict_kind === "pdf_selection_conflict" &&
               item.candidates.length > 0
             ) {
+              const hasUncertain = item.candidates.some(
+                (c) => c.pdf_role === "uncertain"
+              );
+              const nonSiCount = item.candidates.filter(
+                (c) => c.pdf_role !== "supplementary"
+              ).length;
+              if (hasUncertain || nonSiCount >= 2) {
+                info.createEl("div", {
+                  cls: "pf-ocr-conflict-uncertain-hint",
+                  text: isZhOcr
+                    ? "存在多个候选或待确认 PDF，建议先点「预览所选」核对首页后再设为主 PDF。"
+                    : "Multiple or uncertain PDF candidates detected — preview the selected file before setting it as the main PDF.",
+                  attr: { "data-pf-testid": "ocr-conflict-uncertain-hint" },
+                });
+              }
               const sel = actions.createEl("select", {
                 cls: "pf-ocr-conflict-select",
               }) as HTMLSelectElement;
               for (const c of item.candidates) {
                 sel.createEl("option", {
-                  text: `${c.filename} (${c.pages}p)`,
+                  text: formatConflictCandidateOptionLabel(c, isZhOcr),
                   attr: { value: c.locator },
                 });
               }
+              const previewBtn = actions.createEl("button", {
+                cls: "pf-btn pf-btn-ghost",
+                text: isZhOcr ? "预览所选" : "Preview",
+                attr: {
+                  type: "button",
+                  "data-pf-testid": "ocr-conflict-preview-candidate",
+                },
+              });
+              previewBtn.addEventListener("click", () => {
+                const chosen = item.candidates.find(
+                  (c) => c.locator === sel.value
+                );
+                const target = (chosen?.path || chosen?.locator || "").trim();
+                if (!target) {
+                  new Notice(
+                    isZhOcr
+                      ? "未找到该候选 PDF 的路径"
+                      : "Candidate PDF path is unavailable"
+                  );
+                  return;
+                }
+                const isAbsOs =
+                  path.isAbsolute(target) || /^[a-zA-Z]:[\\/]/.test(target);
+                if (!isAbsOs) {
+                  void this.app.workspace.openLinkText(target, "", true);
+                  return;
+                }
+                const electronShell = (
+                  window as unknown as {
+                    require?: (m: string) => {
+                      shell?: { openPath?: (p: string) => Promise<string> };
+                    };
+                  }
+                )?.require?.("electron")?.shell;
+                if (typeof electronShell?.openPath === "function") {
+                  void electronShell.openPath(target).then((err) => {
+                    if (err) new Notice(formatHumanError(err));
+                  });
+                  return;
+                }
+                const openPdf = (
+                  this.plugin as unknown as {
+                    openPaperPdf?: (key: string) => void;
+                  }
+                )?.openPaperPdf;
+                if (typeof openPdf === "function") {
+                  openPdf(item.zotero_key);
+                } else {
+                  new Notice(target);
+                }
+              });
               const lockBtn = actions.createEl("button", {
                 cls: "mod-cta",
                 text: isZhOcr ? "设为主 PDF" : "Set main PDF",

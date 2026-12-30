@@ -1002,6 +1002,46 @@ fn normalize_rel(vault: &Path, path: &Path) -> String {
     p_s
 }
 
+pub(crate) fn classify_publication_status(item_type: &str, journal: &str, doi: &str) -> &'static str {
+    if item_type.trim().eq_ignore_ascii_case("preprint") {
+        return "preprint";
+    }
+    let mut doi_norm = doi.trim().to_ascii_lowercase();
+    for pref in ["https://doi.org/", "http://doi.org/", "doi:"] {
+        if let Some(rest) = doi_norm.strip_prefix(pref) {
+            doi_norm = rest.trim().to_string();
+            break;
+        }
+    }
+    for prefix in [
+        "10.1101/",
+        "10.48550/arxiv.",
+        "10.21203/rs.",
+        "10.26434/chemrxiv",
+        "10.2139/ssrn.",
+    ] {
+        if doi_norm.starts_with(prefix) {
+            return "preprint";
+        }
+    }
+    let j_norm = journal.trim().to_ascii_lowercase();
+    for marker in [
+        "arxiv",
+        "biorxiv",
+        "medrxiv",
+        "chemrxiv",
+        "research square",
+        "ssrn",
+        "preprints.org",
+        "osf preprints",
+    ] {
+        if j_norm.contains(marker) {
+            return "preprint";
+        }
+    }
+    "peer_reviewed"
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_synced_entry(
     vault: &Path,
@@ -1097,16 +1137,26 @@ fn build_synced_entry(
         },
     );
 
-    // Resolve journal metrics (EasyScholar `.cc` 4-layer anti-ban, SQLite cache, Zotero extra/plugin).
-    let resolved_jm = crate::journal_metrics::lookup_journal_metric(
+    let publication_status = classify_publication_status(
+        &item.item_type,
         item.publication_title.as_deref().unwrap_or(""),
-        item.extra.as_deref().unwrap_or(""),
-        vault,
-        item.issn.as_deref().unwrap_or(""),
-        Some(zotero_dir),
-        journal_metrics_mode,
-        allow_journal_network,
+        item.doi.as_deref().unwrap_or(""),
     );
+    // Resolve journal metrics (EasyScholar `.cc` 4-layer anti-ban, SQLite cache, Zotero extra/plugin).
+    // Preprints are strictly isolated and never inherit spurious journal IF or burn EasyScholar quota.
+    let resolved_jm = if publication_status == "preprint" {
+        crate::journal_metrics::JournalMetric::default()
+    } else {
+        crate::journal_metrics::lookup_journal_metric(
+            item.publication_title.as_deref().unwrap_or(""),
+            item.extra.as_deref().unwrap_or(""),
+            vault,
+            item.issn.as_deref().unwrap_or(""),
+            Some(zotero_dir),
+            journal_metrics_mode,
+            allow_journal_network,
+        )
+    };
 
     let mut obj = Map::new();
     obj.insert("zotero_key".into(), json!(item.key));
@@ -1159,6 +1209,14 @@ fn build_synced_entry(
     obj.insert(
         "impact_factor_source".into(),
         json!(resolved_jm.impact_factor_source),
+    );
+    obj.insert(
+        "impact_factor_year".into(),
+        json!(resolved_jm.impact_factor_year),
+    );
+    obj.insert(
+        "publication_status".into(),
+        json!(publication_status),
     );
     obj.insert(
         "journal_partition".into(),
@@ -3450,6 +3508,85 @@ mod tests {
                 .exists(),
             "mid-sync cancel must not write formal-library.json"
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_sch004_preprint_isolated_from_peer_reviewed_and_never_assigned_if() {
+        assert_eq!(
+            classify_publication_status("preprint", "Some Venue", ""),
+            "preprint"
+        );
+        assert_eq!(
+            classify_publication_status("journalArticle", "bioRxiv", "10.1101/2025.01.01"),
+            "preprint"
+        );
+        assert_eq!(
+            classify_publication_status("journalArticle", "arXiv preprint", ""),
+            "preprint"
+        );
+        assert_eq!(
+            classify_publication_status("journalArticle", "Nature", "10.1038/s41586-025-0001-x"),
+            "peer_reviewed"
+        );
+
+        let root = make_temp_dir("sch004-preprint-iso");
+        let vault = root.join("vault");
+        let zdir = root.join("zotero");
+        let idx_dir = vault.join(".paperforge").join("indexes");
+        fs::create_dir_all(&idx_dir).unwrap();
+        seed_minimal_zotero(&zdir);
+        {
+            let zconn = Connection::open(zdir.join("zotero.sqlite")).unwrap();
+            zconn
+                .execute_batch(
+                    "INSERT INTO itemTypes VALUES (3, 'preprint');
+                     INSERT INTO fields VALUES (6, 'extra');
+                     INSERT INTO items VALUES (300, 3, 'PREKEY01', 1);
+                     INSERT INTO collectionItems VALUES (10, 300);
+                     INSERT INTO itemDataValues VALUES
+                       (10, 'Preprint Study on Piezo Cartilage'),
+                       (11, 'bioRxiv'),
+                       (12, '2025'),
+                       (13, '10.1101/2025.01.01.999999'),
+                       (14, '影响因子: 9.9'),
+                       (15, '影响因子: 12.1');
+                     INSERT INTO itemData VALUES
+                       (300, 1, 10), (300, 5, 11), (300, 2, 12), (300, 3, 13), (300, 6, 14),
+                       (100, 6, 15);",
+                )
+                .unwrap();
+        }
+        fs::write(
+            vault.join("paperforge.json"),
+            serde_json::to_string_pretty(&json!({
+                "schema_version": 2,
+                "vault_config": { "system_dir": ".paperforge", "resources_dir": "Resources", "literature_dir": "Literature" },
+                "zotero_source_mode": "sqlite",
+                "zotero_data_dir": zdir.to_string_lossy(),
+                "zotero_selected_collections": "Radiology",
+                "journal_metrics_mode": "local_only",
+                "vector_db_provider_type": "openai_sdk"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let (rc, out, err) =
+            try_handle_sync_cli(&vault, &["sync".into(), "--json".into()], false).unwrap();
+        assert_eq!(rc, 0, "stderr={err} stdout={out}");
+        let idx: Value = serde_json::from_str(
+            &fs::read_to_string(idx_dir.join("formal-library.json")).unwrap(),
+        )
+        .unwrap();
+        let items = idx["items"].as_array().unwrap();
+        let preprint = items.iter().find(|i| i["zotero_key"] == "PREKEY01").unwrap();
+        let peer = items.iter().find(|i| i["zotero_key"] == "ZOTKEY01").unwrap();
+        assert_eq!(preprint["publication_status"], "preprint");
+        assert_eq!(preprint["impact_factor"], "");
+        assert_eq!(peer["publication_status"], "peer_reviewed");
+        assert_eq!(peer["impact_factor"], "12.1");
 
         let _ = fs::remove_dir_all(&root);
     }

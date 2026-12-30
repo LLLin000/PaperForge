@@ -1,5 +1,8 @@
 # PaperForge — Agent Operating Guide
 
+> **Home Control Plane**: Linked to `LLLin000/home` (`standards_version: 1.0.3`, `family_id: paperforge`, manifest `.home-link.yaml`).
+> Follow `home/standards/{DESIGN-SYSTEM-CORE,WORKFLOW-CORE,SCHOLARLY-FIDELITY-CORE,TAG-TAXONOMY,RELEASE-POLICY,RFC-SCHEMA-v1}.md` and update each RFC's ` ```yaml rfc-status ` block in real time.
+
 > Principles and execution rules for this project. Detailed how-tos live in `docs/` and project skills.
 >
 > **Architecture (ADR-024)**: Zero-Python Rust Core (`crates/paperforge-daemon/`, `crates/paperforge-reconstruct/`) + Obsidian Plugin (`paperforge/plugin/`) + pinned Rust companion binaries (`paperforge-ocr-rs v0.2.2`, `paperforge-embed v0.2.0`, `paperforge-trans v0.4.4`, `paperforge-fetch v0.1.7`) + zero-dependency skills (`paperforge/skills/`).

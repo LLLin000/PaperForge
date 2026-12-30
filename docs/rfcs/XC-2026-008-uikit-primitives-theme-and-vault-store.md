@@ -51,6 +51,22 @@ contracts:
 
 # [XC] UIKit 基础原语、主题/外观系统、全局命令表与 `VaultStateStore` 契约
 
+```yaml rfc-status
+module: "跨模块共享契约"
+ceo_summary: "UIKit 原语、主题系统与 VaultStateStore 已闭环（Loop 2 修 Toast 淘汰、Esc 冒泡与焦点归还）；待多主题真机验。"
+rings:
+  outer: done
+  middle: done
+  l1: done
+  l2: pending
+rigor:
+  six_dim: done
+  domain: na
+open_gaps: 0
+ceo_decisions: []
+verified_commit: "e970df98"
+```
+
 > **文档类型**：跨切面共享机制 / 前端基础设施权威契约（Cross-Cutting Infrastructure Contract）。
 > **触发条件**：被全仓所有表面共同消费的基础 UIKit 原语（`ToastQueue`、`ContextMenu`、`CommandRegistry`、`ThemeEngine`、`ScrubNumber`、`Primitives`、`Elevation`、`Icons`）、前端状态商店（`VaultStateStore`）、全仓 `PaperForgeModal` A11y 底座（含 `ConfirmMigrationModal` 与 `ReleaseNotesModal`）、开发隔离画廊（`ui-gallery.ts`）以及全局 Obsidian `addCommand` 与外观设置字段，统一在此建立唯一规范与验收边界。
 > 视觉令牌与交互宪法见 [docs/DESIGN-SYSTEM.md](../DESIGN-SYSTEM.md)，流程规范见 [docs/DEVELOPMENT-WORKFLOW.md](../DEVELOPMENT-WORKFLOW.md)。

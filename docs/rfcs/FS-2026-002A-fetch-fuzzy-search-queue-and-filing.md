@@ -22,6 +22,22 @@ contracts:
 
 # [FS] 文献抓取模糊检索、队列重试、错误透传与项目归档闭环 活 RFC 与闭环设计文档
 
+```yaml rfc-status
+module: "文献抓取与入库"
+ceo_summary: "已通过 SCH-004/005 学术保真深审：DOI/PMID/arXiv 优先去重、拒绝模糊同名与冲突 DOI 误合并，HTML 假 PDF 显式拦截上报。"
+rings:
+  outer: done
+  middle: done
+  l1: done
+  l2: pending
+rigor:
+  six_dim: done
+  domain: done
+open_gaps: 0
+ceo_decisions: []
+verified_commit: "e970df98"
+```
+
 > **文档角色**：PaperForge 文献抓取（`native.fetch.search` 多源模糊校对、`native.fetch.run` 队列/重试/取消、统一成功与登录墙判定、RPC 错误透传、Zotero 离线兜底与项目归档）的原子活 RFC（拆分自 2026-12-29 Wave 1 审计归档快照）。
 > **分工边界**：校园网 WebVPN / Chrome 解锁异步调度、会话有效性探针与设置页状态同步拆归 [FS-2026-002B-webvpn-chrome-unlock-and-status-sync.md](FS-2026-002B-webvpn-chrome-unlock-and-status-sync.md)；共享机制引用 `XC-2026-002` / `XC-2026-004` / `XC-2026-005`。
 
@@ -154,6 +170,36 @@ contracts:
 | **5. UX / CJK / 窄视口 / 空态 / 诚实文案** | `✅ 已闭环` | 全输入监听守卫 `ev.isComposing \|\| ev.keyCode === 229`（`floating-orb.ts:1271, 2863, 4216, 5838`）；模糊候选配完整 `combobox`/`aria-expanded`/`aria-activedescendant`；窄宽抽屉 `flex-wrap: wrap`；空队列展示诚实空态。 |
 | **6. 安全 / 凭据 / 权限 / 主权边界** | `✅ 已闭环（Loop 2 修复并单测覆盖）` | `is_safe_fetch_key` 防路径穿越；`handle_run` 与 `handle_search`（`tool_bridges.rs:4030-4053`）均已使用 `--` 分隔查询参数，杜绝连字符开头查询被误解析为 CLI 选项。 |
 
+### 学术保真 × UX 耦合契约
+
+#### 1. 引用公理清单
+| 公理 | 适用条款 | 本组件落位 |
+| :--- | :--- | :--- |
+| `SCH-004` | `1` 权威标识符优先（DOI / PMID / arXiv）防模糊标题误合并 | `tool_bridges.rs` 去重匹配链与标题冲突拒合 |
+| `SCH-005` | `3` 非 `%PDF-` 落地页诚实拦截与限流退避 | `detect_rejected_non_pdf_candidate` + `is_verified_pdf_file` |
+
+#### 2. 证据 / 字段溯源矩阵
+| 字段 / 规则 | 判定逻辑 |
+| :--- | :--- |
+| `resolved_zotero_key` 匹配序 | `target_zotero_key` → 真实 Zotero key → DOI → PMID → arXiv ID → 唯一标题（且无冲突 DOI） |
+| `invalid_pdf_rejected` / `invalid_pdf_reason` | 候选 `.pdf` 魔数头非 `%PDF-` 时附加 `true` / `"non_pdf_magic_header"`（正常时省略保持兼容） |
+
+#### 3. 保真底线与不确定态诚实表达
+| 不确定 / 异常态 | 后端契约 | UI 表达 |
+| :--- | :--- | :--- |
+| HTML 登录页保存为 `.pdf` | `is_verified_pdf_file` 拒收且 `invalid_pdf_rejected: true` | 绝不作为合法 PDF 入库/暂存，诚实报错提示解锁 |
+| 库中存在 2+ 篇同名论文或 DOI 冲突 | `lookup_zotero_key_by_title` 返回 `None` | 宁可不自动合并，绝不串挂错文献 |
+
+#### 4. 身份归一化与禁静默覆写表
+| 场景 | 允许自动操作 | 禁止行为 |
+| :--- | :--- | :--- |
+| `arXiv:2401.12345v2` 匹配 `10.48550/arXiv.2401.12345` | 归一化剥离版本后缀精确命中 | 禁止仅靠模糊标题静默把不同 DOI 的论文挂到同一 key |
+
+#### 5. 黄金论文样本手检演练 & L1 夹具锚点
+| 样本场景 | 预期检查值 | 对应 L1 黄金测试 |
+| :--- | :--- | :--- |
+| arXiv v2 匹配、同名双篇、冲突 DOI、`<!DOCTYPE html>` 假 PDF | arXiv 命中；同名与冲突 DOI 均返 `None`；假 PDF 拒收且 `detect_rejected_non_pdf_candidate==true` | `tool_bridges::tests::test_sch004_sch005_fetch_dedup_rejects_ambiguous_title_and_conflicting_doi_and_non_pdf` |
+
 ---
 
 ## 五、迭代与问题溯源日志（Stage 4 · Living Revision & PDCA Log）
@@ -165,3 +211,4 @@ contracts:
 | 2026-12-29 | `v1.2-rfc-split` | 活 RFC 拆分升格 | 独立抓取队列/检索/归档与 WebVPN 解锁同步 | 拆为 `FS-2026-002A`，共享机制链接至 `XC-2026-002/004/005` | 完整保留 GAP ID 与源码锚点 | `229b67f9` |
 | 2026-12-30 | `v1.3-loop2` | Loop 2 六维源码深审 | 深审 `tool_bridges.rs`、`paperforge-client.ts`、`floating-orb.ts` 并发、参数安全与管道边界 | 定位 2 项 P1 + 1 项 P2 盲区（`tool_bridges.rs:4005` 漏 `--`、`floating-orb.ts:3698-3715,4010-4075` 计数泄漏与交叠批次覆写、`tool_bridges.rs:2120-2135` 无界管道读）并补齐 §0 与 6 维矩阵 | 已全部于 `v1.4-loop2-closed` 修复并单测覆盖 | `22bea4ea` |
 | 2026-12-30 | `v1.4-loop2-closed` | Loop 2 盲区修复闭环 | 关闭 3 项 Fetch 检索/队列/管道盲区（2 P1 / 1 P2） | `tool_bridges.rs:2052-2060,2108-2164,4030-4053` + `floating-orb.ts:3702-3717,4015-4099` 落地修复并补单测 | Rust Daemon **336/336** + Reconstruct **18/18** + Vitest **112 文件 / 1,471** + Preflight **12/12** + IPC **87 CLI / 58 RPC / 2 job** 全绿 | `working-tree` |
+| 2026-12-30 | `v1.5-sch004-sch005-batch3` | 学术保真 `SCH-004`/`005` 深审闭环 | 补齐 arXiv 归一化匹配、同名/冲突 DOI 标题拒合及非 `%PDF-` 显式拒收标记 | `tool_bridges.rs`；回填 5 表耦合契约并升 `rigor.domain: done` | 新增 Rust 黄金测试并全套门禁复核通过 | `working-tree` |

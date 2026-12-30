@@ -1,5 +1,7 @@
 # PaperForge 活 RFC 总台账与跨切面契约中心（Living RFCs Registry）
 
+> **`rfc-status` 结构化状态卡（`home` `standards v1.0.3`）**：本目录 **`34/34`** 份活 RFC 均已接入由 Agent 实时维护的 ```` ```yaml rfc-status ```` 状态卡——当前 **`34` 份全部已就绪（待 L2 真机验）**、**`0` 份待补 `SCH-001`–`SCH-005` 学术保真深审**（`0` 份缺卡、`0` 处代码漂移；已完成 Pilot `SCH-002`/`003` + Batch 1 `SCH-001` 4 份 + Batch 2 `SCH-002`/`005` 3 份 + Batch 3 `SCH-004`/`005` 5 份）。
+>
 > **Loop 2 源码级 6 维盲区深审与全量修复总览**：本目录 `34/34` 活 RFC（8 份 `XC-` 跨切面契约 + 26 份 `FE/BE/FS` 原子功能 RFC · `226/226` PBC 契约 100% 覆盖）均已完成 Loop 2 源码级 6 维盲区深审，发现的全部 **38 项（5 P0 / 31 P1 / 2 P2）真实代码/安全/Windows/门禁盲区已 100% 修复并单测闭环**（Rust Daemon **`336/336`** + Reconstruct **`18/18`** + Plugin Vitest **`112 文件 / 1,471`** + Preflight **`12/12`** + IPC 路由覆盖 **`87 CLI / 58 RPC / 2 job`** 全绿）；当前唯一剩余 `shipped` 门槛为各 RFC `## 0. 闭环状态总览` 中诚实列出的真机物理验收项。
 >
 > 本目录（`docs/rfcs/`）受 [docs/DEVELOPMENT-WORKFLOW.md](../DEVELOPMENT-WORKFLOW.md) 与 `scripts/check_closed_loop_hygiene.py` 自动化门禁约束（强制校验元数据、状态闸门、`## 0. 闭环状态总览`、`6 维边缘场景与盲区审查清单` 与 `related_rfcs` **严格双向互链**）。

@@ -1982,6 +1982,7 @@ fn parse_html_table(
         footnote,
         col_count: max_cols.max(1),
         rows,
+        low_confidence: false,
         provenance: Provenance {
             page: 1,
             block_ids: vec![id],

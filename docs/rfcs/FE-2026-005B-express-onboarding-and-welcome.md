@@ -23,6 +23,22 @@ contracts:
 
 # [FE] 首次启动 WelcomeModal、Express 引导代理恢复与 SetupWizardModal 活 RFC 与闭环设计文档
 
+```yaml rfc-status
+module: "设置与安装向导"
+ceo_summary: "欢迎授权、代理重试引导与老用户重进向导已闭环；待断直连填代理拉取守护进程与双主题真机验。"
+rings:
+  outer: done
+  middle: done
+  l1: done
+  l2: pending
+rigor:
+  six_dim: done
+  domain: na
+open_gaps: 0
+ceo_decisions: []
+verified_commit: "e970df98"
+```
+
 > **使用说明**：本 RFC 聚焦纯前端首次开箱引导链路——`PaperForgeWelcomeModal` 下载授权门禁、Express Setup 与代理重试恢复、密钥草稿防护及 `PaperForgeSetupWizardModal` 焦点/忙态守卫（T2）。
 > `LayerStack` Esc 退栈、快捷键与焦点归位统一引用 [XC-2026-001-layerstack-focus-lightbox.md](XC-2026-001-layerstack-focus-lightbox.md)；Settings V2.1 六标签页与 `persistConfigField` 配置落盘路径见 [FS-2026-005A-settings-v21-tabs-and-config-mirror.md](FS-2026-005A-settings-v21-tabs-and-config-mirror.md)。
 > 流程规范见 [docs/DEVELOPMENT-WORKFLOW.md](../DEVELOPMENT-WORKFLOW.md)，设计系统见 [docs/DESIGN-SYSTEM.md](../DESIGN-SYSTEM.md)。

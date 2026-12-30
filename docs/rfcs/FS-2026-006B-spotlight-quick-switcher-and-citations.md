@@ -37,6 +37,22 @@ contracts:
 
 # [FS] 悬浮球 Spotlight、Quick Switcher 与 `[@` 引用补全插入闭环 活 RFC 与闭环设计文档
 
+```yaml rfc-status
+module: "混合检索与引用"
+ceo_summary: "已通过 SCH-004 审查：支持变音折叠匹配、CJK 多词与同年 a/b 无损保真，并新增重复引用键冲突徽标与 #zotero_key 区分。"
+rings:
+  outer: done
+  middle: done
+  l1: done
+  l2: pending
+rigor:
+  six_dim: done
+  domain: done
+open_gaps: 0
+ceo_decisions: []
+verified_commit: "e970df98"
+```
+
 > **使用说明**：本 RFC 聚焦全库检索的三大高频轻量入口——悬浮球 Spotlight 与插入引用弹窗（`paperforge/plugin/src/views/floating-orb.ts`）、Quick Switcher 三模快速切换器（`paperforge/plugin/src/views/quick-switcher.ts`）、编辑器 `[@` 实时引用补全（`paperforge/plugin/src/views/citation-suggest.ts`）以及底层全库快照数据源 `getSearchItems` / `nativeEmbedSearch`（T3）。
 > 底层混合检索内核见 [FS-2026-006A-hybrid-search-fts5-onnx-and-evidence-filter.md](FS-2026-006A-hybrid-search-fts5-onnx-and-evidence-filter.md)；`LayerStack`/焦点/IME、跨表面快照真源与 ERP 降级分别引用 [XC-2026-001-layerstack-focus-lightbox.md](XC-2026-001-layerstack-focus-lightbox.md)、[XC-2026-002-cross-surface-state-ssot.md](XC-2026-002-cross-surface-state-ssot.md)、[XC-2026-005-error-erp-honest-degradation.md](XC-2026-005-error-erp-honest-degradation.md)。
 > 流程规范见 [docs/DEVELOPMENT-WORKFLOW.md](../DEVELOPMENT-WORKFLOW.md)。
@@ -151,6 +167,38 @@ contracts:
 | **5. UX / CJK / IME / 键盘 / 诚实文案** | 🧪 待真机验 | 代码层已完备覆盖 `compositionstart`/`end`/`cancel`、`keyCode === 229`、`LayerStack` Esc 退栈与 CJK 单字高亮；原生中文拼音 IME 行为需真机物理验收。 |
 | **6. 安全 / 边界 / 隐私隔离** | ✅ 已闭环 | 所有高亮片段均通过 `document.createTextNode` + `<mark>` DOM API 构造零 `innerHTML`（`quick-switcher.ts:189-216`、`citation-suggest.ts:24-60`）；`isInNonProseContext` 严禁在 frontmatter/代码块/数学公式内误插引用。 |
 
+### 学术保真 × UX 耦合契约
+
+#### 1. 引用公理清单
+| 公理 | 适用条款 | 本组件落位 |
+| :--- | :--- | :--- |
+| `SCH-004` | `4` 引用键可逆保真（CJK / 变音符号 / 同年 `2024a/b`） | `citation-suggest.ts` `foldDiacritics` 匹配与 `quick-switcher.ts` `citationKeyOf` |
+| `SCHOLARLY-FIDELITY-CORE §三` | 铁律 3：确定性身份与引用键禁用概率模型，冲突显式告警 | 重复 `citation_key` 渲染 `cite-key-duplicate-badge` 并附 `#zotero_key` 区分 |
+
+#### 2. 证据 / 字段溯源矩阵
+| 输出字段 / 表面 | 键保真规则 | 变音/CJK 检索 | 冲突/异常防御 |
+| :--- | :--- | :--- | :--- |
+| `citationKeyOf(row)` / `formatCitationToken(row)` | 原样保留 CJK、变音与 `2024a/b` 后缀 | 支持 NFD 去变音折叠匹配（`muller`→`Müller`）与 CJK 多词组合 | 剔除残留 `[`/`]`/`\r`/`\n` 防破坏 `[@key]` 语法 |
+| `PaperForgeCitationSuggest.renderSuggestion` | 快照记忆化统计重复引用键 | 忽略大小写与变音碰撞计数 | 撞键 ≥2 篇时显示「重复键 · 共 N 篇」并附 `#zotero_key` |
+
+#### 3. 保真底线与不确定态诚实表达
+| 不确定 / 边界态 | 行为 |
+| :--- | :--- |
+| 同年同作者多篇（`lin2024a`/`lin2024b`） | 精确键 `lin2024b` 获最高分 `100` 置顶，避免误插错篇 |
+| 不同论文撞同一 `citation_key` | 下拉列表显式展示 `role="status"` 警告徽标并在元信息附加 `#zotero_key` |
+| 无匹配或空库 | 显式渲染 `CITATION_EMPTY_KEY` 分治提示，不静默消失 |
+
+#### 4. 身份归一化与禁静默覆写表
+| 场景 | 允许自动操作 | 禁止行为 |
+| :--- | :--- | :--- |
+| ASCII 输入检索变音作者 | 仅在匹配评分时做 NFD 折叠，保留原始 `citation_key` 输出 | 禁止篡改或丢弃 `citation_key` 中的 CJK 或 `a/b` 后缀；禁止用概率模型猜引用键 |
+
+#### 5. 黄金论文样本手检演练 & L1 夹具锚点
+| 样本场景 | 预期检查值 | 对应 L1 黄金测试 |
+| :--- | :--- | :--- |
+| `Müller`/`García` + `lin2024a`/`lin2024b` + 含尾 `]` 的 `张2024a]` | `muller` 命中 `M1`、`garcia` 命中 `G1`、`lin2024b` 置顶 `L2`、`林 2024` 命中两篇、`formatCitationToken` 产出 `[@张2024a]` | `tests/scholarly-fidelity-pilot.test.ts`（SCH-004 Batch 3） |
+| 两篇不同文献同用 `lin2024` + 唯一键 `lin2024a` | 撞键条目渲染 `cite-key-duplicate-badge`（含 `2`）与 `#D1`；唯一条目无徽标 | `tests/scholarly-fidelity-pilot.test.ts`（duplicate citation key badge） |
+
 ---
 
 ## 五、迭代与问题溯源日志（Stage 4 · Living Revision & PDCA Log）
@@ -161,3 +209,5 @@ contracts:
 | 2026-12-29 | `v1.1-wave2` | Wave 2 闭环修复与验证 | 闭合 `GAP-SEARCH-07`/`08`/`09`/`10`/`11`/`11b` | 覆盖 `paperforge/plugin/src/main.ts`、`paperforge/plugin/src/client/paperforge-client.ts`、`paperforge/plugin/src/views/floating-orb.ts`、`paperforge/plugin/src/views/citation-suggest.ts`、`paperforge/plugin/src/views/quick-switcher.ts`；`status` 推进至 `verifying`，保留原生中文 IME 真机项 `[ ]` | `325/325` Rust、`1,467/1,467` Vitest（含 `wave2-search-companion-closed-loop.test.ts`、`wave2-client-services-closed-loop.test.ts`）、`4/4` Chromium UI chaos、`87 CLI / 50 RPC / 2 job` IPC 门禁 PASS | `22bea4ea` |
 | 2026-12-30 | `v1.2-loop2` | Loop 2 源码深审与盲区建档 | 逐行核查 `citation-suggest.ts`/`quick-switcher.ts`/`floating-orb.ts` 边界条件 | 新增 `## 0` 闭环总览与 6 维审查清单；定位 `citation-suggest.ts:402-409` 空库击键 IPC 风暴与 `quick-switcher.ts:471-475,681-686` 错误项回车关窗/空态未分治 | 已全部于 `v1.3-loop2-closed` 修复并单测覆盖 | `22bea4ea` |
 | 2026-12-30 | `v1.3-loop2-closed` | Loop 2 盲区修复闭环 | 关闭空库 `[@` IPC 风暴与 Quick Switcher 错误项回车关窗/空态分治 2 项 P1 盲区 | `citation-suggest.ts:314,455` + `quick-switcher.ts:154-198,540-550,600-620,726-750` 落地修复并补单测 | Vitest **112 文件 / 1,471**（含 `tests/loop2-ts-closer.test.ts`）+ Rust Daemon **336/336** + Preflight **12/12** 全绿 | `working-tree` |
+| 2026-12-30 | `v1.4-sch004-batch3` | 学术保真 `SCH-004` 深审闭环 | `citation-suggest.ts` 支持 NFD 变音折叠匹配，`citationKeyOf` 防括弧/换行污染并保真 CJK 与 `2024a/b` 后缀 | `citation-suggest.ts` + `quick-switcher.ts`；回填 5 表耦合契约并升 `rigor.domain: done` | 新增 Vitest 黄金测试并全套门禁复核通过 | `working-tree` |
+| 2026-12-30 | `v1.5-citekey-dup-guard` | 防误判规范落地 & 重复键冲突提示 | 在 `[@` 下拉补全中显式标记不同论文撞用的重复 `citation_key` 并附加 `#zotero_key` 区分 | `citation-suggest.ts` + `styles.css`；无 `!important` | 新增重复引用键冲突徽标 Vitest 单测 | `working-tree` |

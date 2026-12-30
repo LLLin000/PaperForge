@@ -22,6 +22,13 @@ export const CITATION_EMPTY_KEY = "__paperforge_empty__";
 
 const CJK_CHAR_RE = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/;
 
+function foldDiacritics(s: string): string {
+  return s
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase();
+}
+
 function appendHighlightedCitationText(
   el: HTMLElement,
   text: string,
@@ -286,6 +293,8 @@ export class PaperForgeCitationSuggest extends BaseEditorSuggest<BasePaperRowDto
   plugin: CitationSuggestHost;
   private _composing = false;
   private _lastQuery = "";
+  private _dupSnapRef: BaseTableSnapshotDto | null = null;
+  private _dupKeyCounts: Map<string, number> = new Map();
 
   constructor(app: obsidian.App, plugin: CitationSuggestHost) {
     super(app);
@@ -408,6 +417,29 @@ export class PaperForgeCitationSuggest extends BaseEditorSuggest<BasePaperRowDto
     return Object.values(this._snapshot()?.rows ?? {});
   }
 
+  private _duplicateKeyCounts(): Map<string, number> {
+    const snap = this._snapshot();
+    if (this._dupSnapRef === snap) return this._dupKeyCounts;
+    const seenByCiteKey = new Map<string, Set<string>>();
+    for (const row of Object.values(snap?.rows ?? {})) {
+      const ck = foldDiacritics(citationKeyOf(row));
+      if (!ck) continue;
+      let ids = seenByCiteKey.get(ck);
+      if (!ids) {
+        ids = new Set<string>();
+        seenByCiteKey.set(ck, ids);
+      }
+      ids.add(row.zotero_key || ck);
+    }
+    const counts = new Map<string, number>();
+    for (const [ck, ids] of seenByCiteKey.entries()) {
+      if (ids.size > 1) counts.set(ck, ids.size);
+    }
+    this._dupSnapRef = snap;
+    this._dupKeyCounts = counts;
+    return counts;
+  }
+
   /**
    * First-use path: await the snapshot refresh, but never hang the chooser
    * on a cold daemon. Returns `"loading"` while still initializing, `"error"`
@@ -458,7 +490,7 @@ export class PaperForgeCitationSuggest extends BaseEditorSuggest<BasePaperRowDto
       if (awaited === "error") return [citationErrorRow(this.app)];
       rows = awaited;
     }
-    const q = this._lastQuery.toLowerCase();
+    const q = foldDiacritics(this._lastQuery);
 
     if (!q) {
       if (rows.length === 0) {
@@ -482,7 +514,7 @@ export class PaperForgeCitationSuggest extends BaseEditorSuggest<BasePaperRowDto
     const scored: { row: BasePaperRowDto; score: number }[] = [];
     for (const row of rows) {
       const keys = [row.citation_key || "", row.zotero_key || ""].map((k) =>
-        k.toLowerCase()
+        foldDiacritics(k)
       );
       let score = 0;
       if (keys.some((k) => k === q)) {
@@ -505,7 +537,7 @@ export class PaperForgeCitationSuggest extends BaseEditorSuggest<BasePaperRowDto
         for (const tok of tokens) {
           let bestTok = 0;
           for (const [value, weight] of fields) {
-            if (value.toLowerCase().includes(tok)) {
+            if (foldDiacritics(value).includes(tok)) {
               bestTok = Math.max(bestTok, weight);
             }
           }
@@ -572,6 +604,19 @@ export class PaperForgeCitationSuggest extends BaseEditorSuggest<BasePaperRowDto
       this._lastQuery
     );
     top.appendChild(keyEl);
+    const dupCount =
+      this._duplicateKeyCounts().get(foldDiacritics(citationKeyOf(row))) ?? 0;
+    if (dupCount > 1) {
+      const isZh = getActiveLang(this.app) === "zh";
+      const dupBadge = document.createElement("span");
+      dupBadge.className = "pf-cite-suggest-dup-badge";
+      dupBadge.setAttribute("data-pf-testid", "cite-key-duplicate-badge");
+      dupBadge.setAttribute("role", "status");
+      dupBadge.textContent = isZh
+        ? `重复键 · 共 ${dupCount} 篇`
+        : `Duplicate key · ${dupCount} papers`;
+      top.appendChild(dupBadge);
+    }
     el.appendChild(top);
     const titleEl = document.createElement("div");
     titleEl.className = "pf-cite-suggest-title";
@@ -581,7 +626,12 @@ export class PaperForgeCitationSuggest extends BaseEditorSuggest<BasePaperRowDto
       this._lastQuery
     );
     el.appendChild(titleEl);
-    const meta = [row.first_author, row.year, row.journal]
+    const meta = [
+      row.first_author,
+      row.year,
+      row.journal,
+      dupCount > 1 && row.zotero_key ? `#${row.zotero_key}` : "",
+    ]
       .filter(Boolean)
       .join(" · ");
     if (meta) {

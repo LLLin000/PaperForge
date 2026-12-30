@@ -26,6 +26,22 @@ contracts:
 
 # [FS] 相关论文时间轴星图、桥接证据与证据对比篮 活 RFC 与闭环设计文档
 
+```yaml rfc-status
+module: "混合检索与引用"
+ceo_summary: "已通过 SCH-002 学术保真深审：桥接证据透出原文摘录类型/块 ID/溯源态与真实资产态，对比表导出诚实标注未定位与截断。"
+rings:
+  outer: done
+  middle: done
+  l1: done
+  l2: pending
+rigor:
+  six_dim: done
+  domain: done
+open_gaps: 0
+ceo_decisions: []
+verified_commit: "e970df98"
+```
+
 > **使用说明**：本 RFC 聚焦单篇相关论文发现（`related` CLI / `native.embed.relations` RPC、Hub-and-Spoke 时间轴 SVG 星图、桥接证据精确锚点）与证据对比篮/Markdown 对比表导出闭环（T3）。
 > 跨表面缓存失效遵循 [XC-2026-002-cross-surface-state-ssot.md](XC-2026-002-cross-surface-state-ssot.md)；检索主干与 `paperforge/plugin/src/views/evidence-list.ts` 归一化见 [FS-2026-006A-hybrid-search-fts5-onnx-and-evidence-filter.md](FS-2026-006A-hybrid-search-fts5-onnx-and-evidence-filter.md)。
 > 流程规范见 [docs/DEVELOPMENT-WORKFLOW.md](../DEVELOPMENT-WORKFLOW.md)。
@@ -136,6 +152,42 @@ contracts:
 | **5. UX / CJK / IME / 键盘 / 诚实文案** | ✅ 已闭环 | CJK 双字 bigram 分词（`related_ops.rs:64-82`）、SVG `<g>` 焦点保持（`related-papers.ts:739-811`）、>8 节点提示、窄栏对比网格防溢出与 L3 零算法黑话。 |
 | **6. 安全 / 边界 / 隐私隔离** | ✅ 已闭环 | SVG 节点全部经 `createElementNS` + `textContent` 构建无 `innerHTML` 注入；只读访问 `paperforge.db`/`embed.db`/`ocr` 目录。 |
 
+### 学术保真 × UX 耦合契约
+
+#### 1. 引用公理清单
+| 公理 | 适用条款 | 本组件落位 |
+| :--- | :--- | :--- |
+| `SCH-002` | 证据链可溯源与反幻觉（`1` 原文摘录标识 / `2` 溯源五要素） | `related_ops.rs` 桥接证据与 `evidence-list.ts` Markdown 对比表导出 |
+| `SCH-003` | 检索覆盖率与降级诚实表达 | `summary.degraded` / `degraded_reason` 退回关键词关联时诚实标示 |
+
+#### 2. 证据 / 字段溯源矩阵
+| 输出字段 / 表面 | `paper_id` | `page` | `block_id / rects` | `localization_tier` | `content_kind / provenance_status` | `author` |
+| :--- | :-: | :-: | :-: | :-: | :-: | :-: |
+| `related[].bridge_evidence[]`（CLI/RPC） | ✅ `paper_id` | ✅ `pdf_anchor.page` / `page_span` | ✅ `block_id` + `source_block_ids` | ✅ `status.localization_tier` | ✅ `verbatim_excerpt` / `indexed \| ungrounded` | 原文提取（无 AI 改写） |
+| 证据对比篮 Markdown 表（UI 导出） | ✅ `[[note\|Author Year]]` | ✅ `p.N` 或未定位提示 | 经点击原卡回跳 | ✅ 缺页码区分 `L1_section` / `L0` | ✅ >260 字明示 `[已截断，请回看原文]` | 原文摘录 |
+
+#### 3. 保真底线与不确定态诚实表达
+| 不确定 / 降级态 | CLI / RPC 契约 | UI / 导出表格表达 |
+| :--- | :--- | :--- |
+| 缺块级 bbox，仅有页码 | `pdf_anchor.status = "page_only"`，`localization_tier = "L2_page"` | 显示「页码定位 · p.N」，不伪造框选矩形 |
+| 缺页码但有章节路径 | `pdf_anchor = null`，`provenance_status = "ungrounded"`，`localization_tier = "L1_section"` | 对比表标注 `仅章节（待核页码）` / `section only (verify page)` |
+| 完全无定位锚点 | `pdf_anchor = null`，`provenance_status = "ungrounded"`，`localization_tier = "L0"` | 对比表标注 `未定位（待核原文）` / `ungrounded (verify PDF)` |
+| 摘录超 260 字导出 | 后端保留 480 字窗口 | 导出表尾部追加 `… [已截断，请回看原文]` / `… [clipped — verify source]` |
+| `asset_status` 非 `ready` | `bridge_evidence[].status.asset_status` 实时继承计算结果（不再硬编码 `"ready"`） | 如实反映磁盘可用态 |
+
+#### 4. 身份归一化与禁静默覆写表
+| 场景 | 允许自动操作 | 禁止行为 |
+| :--- | :--- | :--- |
+| 引用边发现 | 按标准化 DOI 优先匹配入库文献 | 禁止仅靠模糊标题静默把无关文献标为 `verified` 引用 |
+| 候选超 `MAX_REF_FILES_SCANNED` | 按 `sem_map.max(lex_map)` 相关度降序扫描 Top-20 | 禁止字典序静默截断高相关候选 |
+| `embed.db` 不可用 | 退回 `bm25_metadata_fallback` 并附 `degraded_reason` | 禁止无向量时仍展示「语义关联」徽标 |
+
+#### 5. 黄金论文样本手检演练 & L1 夹具锚点
+| 样本场景 | 预期检查值 | 对应 L1 黄金测试 |
+| :--- | :--- | :--- |
+| 桥接证据带 `page_span=[4]`、`block_span=["b_0042"]` | `content_kind=="verbatim_excerpt"`、`block_id=="b_0042"`、`provenance_status=="indexed"`、`pdf_anchor.page==4`、`status.asset_status` 与磁盘一致 | `related_ops::tests::test_sch002_related_bridge_evidence_preserves_provenance_and_verbatim_kind` |
+| 对比表含 `L1_section` 缺页码、`L0_unresolved` 与 280 字摘录 | 双语导出分别包含「仅章节（待核页码）」/「未定位（待核原文）」/「… [已截断，请回看原文]」及对应英文 | `tests/scholarly-fidelity-pilot.test.ts`（SCH-002 Batch 2） |
+
 ---
 
 ## 五、迭代与问题溯源日志（Stage 4 · Living Revision & PDCA Log）
@@ -146,3 +198,4 @@ contracts:
 | 2026-12-29 | `v1.1-wave2` | Wave 2 闭环修复与验证 | 闭合 `GAP-SEARCH-05`/`06(a)(b)`/`12(对比篮)`/`14`/`14b`/`15`/`15b` | 覆盖 `related_ops.rs`、`paperforge/plugin/src/views/related-papers.ts`、`paperforge/plugin/src/views/deep-search-session.ts`、`paperforge/plugin/src/views/evidence-list.ts`、`paperforge/plugin/src/views/dashboard.ts`、`paperforge/plugin/src/i18n.ts`、`paperforge/plugin/styles.css`；`status` 推进至 `verifying`，保留真实库 OCR/跳转复核项 `[ ]` | `325/325` Rust、`1,467/1,467` Vitest（含 `wave2-search-companion-closed-loop.test.ts`）、`4/4` Chromium UI chaos、`87 CLI / 50 RPC / 2 job` IPC 门禁 PASS | `22bea4ea` |
 | 2026-12-30 | `v1.2-loop2` | Loop 2 源码深审与盲区建档 | 逐行核查 `related_ops.rs`/`main.rs`/`related-papers.ts` 调度与排序边界 | 新增 `## 0` 闭环总览与 6 维审查清单；修正 `views/deep-search-session.ts` 路径；定位 `main.rs:1138-1141` 同步阻塞与 `related_ops.rs:1077-1083` 字典序截断 | 已全部于 `v1.3-loop2-closed` 修复并单测覆盖 | `22bea4ea` |
 | 2026-12-30 | `v1.3-loop2-closed` | Loop 2 盲区修复闭环 | 关闭 `native.embed.relations` 同步阻塞与 `discover_citations` 字典序截断 2 项 P1 盲区 | `main.rs:141-265,1138-1246` 迁至 `Deferred`；`related_ops.rs:1068-1080` 按 `sem_map[k].max(lex_map[k])` 降序扫描并补单测 | Rust Daemon **336/336** + Reconstruct **18/18** + Vitest **112 文件 / 1,471** + Preflight **12/12** + IPC **87 CLI / 58 RPC / 2 job** 全绿 | `working-tree` |
+| 2026-12-30 | `v1.4-sch002-batch2` | 学术保真 `SCH-002` 深审闭环 | 桥接证据补齐 `content_kind`/`block_id`/`provenance_status` 并同步真实 `asset_status`，对比表导出诚实标注缺页码与截断 | `related_ops.rs` + `views/evidence-list.ts`；回填 5 表耦合契约并升 `rigor.domain: done` | 新增 Rust + Vitest 黄金测试并全套门禁复核通过 | `working-tree` |

@@ -28,6 +28,22 @@ contracts:
 
 # [FE] PDF 原文视口缩放、高倍瓦片、响应式工具栏与暗色护图闭环 活 RFC 与闭环设计文档
 
+```yaml rfc-status
+module: "阅读与翻译"
+ceo_summary: "PDF 视口缩放、瓦片上限、40px 工具栏与暗色护图已闭环；待 Windows 物理滚轮、触控板与高分屏真机抽检。"
+rings:
+  outer: done
+  middle: done
+  l1: done
+  l2: pending
+rigor:
+  six_dim: done
+  domain: na
+open_gaps: 0
+ceo_decisions: []
+verified_commit: "e970df98"
+```
+
 > **文档角色**：PaperForge PDF 原文主视口缩放手势守卫、高倍视口瓦片、40px 单行响应式工具栏、跨论文对称清理、PDF 视觉灯箱以及 Sepia/Dark 暗色护图竞态保护的原子活 RFC（拆分自 2026-12-29 Wave 1 审计归档快照）。
 > **分工边界**：实时译文叠加/并排同步归属 [FE-2026-003B-live-translation-overlay-and-side-by-side.md](FE-2026-003B-live-translation-overlay-and-side-by-side.md)；重构流式阅读器归属 [FE-2026-003C-reconstruct-reflowable-reader.md](FE-2026-003C-reconstruct-reflowable-reader.md)；灯箱与手势仲裁分别引用 `XC-2026-001` 与 `XC-2026-006`。
 

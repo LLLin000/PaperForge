@@ -52,6 +52,22 @@ contracts:
 
 # [BE] Daemon --stdio IPC 传输协议、子进程回收与路由覆盖门禁 活 RFC 与闭环设计文档
 
+```yaml rfc-status
+module: "AI 助手与扩展"
+ceo_summary: "--stdio 64 MiB 限顶、现代密钥剥离与 100% 路由覆盖已闭环；待三平台强退孤儿回收与慢请求压测。"
+rings:
+  outer: done
+  middle: done
+  l1: done
+  l2: pending
+rigor:
+  six_dim: done
+  domain: na
+open_gaps: 0
+ceo_decisions: []
+verified_commit: "e970df98"
+```
+
 > **使用说明**：本文件聚焦 `009 协议与扩展` 族中的 **Daemon `--stdio` 双工 IPC / CLI 传输协议、跨平台子进程生命周期与 IPC 路由覆盖门禁** 单一后端子系统（T2）。
 > 跨模块共享的非阻塞调度（`Immediate` vs `Deferred`）、协作取消与子进程回收基座契约直接引用 [XC-2026-004-daemon-dispatch-cancel-lifecycle](XC-2026-004-daemon-dispatch-cancel-lifecycle.md)，**不重复定义**。同族 MCP 服务与 Skills Hub 分发见 [BE-2026-009B-rust-mcp-server-and-probe](BE-2026-009B-rust-mcp-server-and-probe.md) 与 [BE-2026-009C-zero-dependency-skills-hub-and-distribution](BE-2026-009C-zero-dependency-skills-hub-and-distribution.md)。
 > 流程规范见 [docs/DEVELOPMENT-WORKFLOW.md](../DEVELOPMENT-WORKFLOW.md)，架构底线见 [AGENTS.md](../../AGENTS.md)。审计基线：commit `8dc0a378`（溯源原全量规范 2026-12-29 Wave 1 审计归档快照）。

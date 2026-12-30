@@ -945,6 +945,7 @@ fn build_tables_json(doc: &DocumentIr) -> Vec<Value> {
                 "page": tbl.provenance.page,
                 "row_count": tbl.rows.len(),
                 "col_count": tbl.col_count,
+                "low_confidence": tbl.low_confidence,
             })
         })
         .collect()

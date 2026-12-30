@@ -12731,6 +12731,14 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
   overflow-wrap: anywhere;
 }
 
+.pf-ocr-conflict-uncertain-hint {
+  margin-top: 4px;
+  font-size: var(--font-ui-smaller, 12px);
+  line-height: 1.4;
+  color: var(--text-warning);
+  overflow-wrap: anywhere;
+}
+
 .pf-ocr-conflict-actions {
   display: flex;
   align-items: center;
@@ -19036,6 +19044,17 @@ body.pf-reduce-motion .pf-upgrade-modal *,
   background: color-mix(in srgb, var(--interactive-accent) 12%, transparent);
   border: 1px solid
     color-mix(in srgb, var(--interactive-accent) 45%, transparent);
+  padding: 1px 6px;
+  border-radius: var(--pf-radius-control, 6px);
+}
+
+.pf-cite-suggest-dup-badge {
+  flex-shrink: 0;
+  font-size: 0.72em;
+  font-weight: 600;
+  color: var(--text-warning);
+  background: color-mix(in srgb, var(--text-warning) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--text-warning) 45%, transparent);
   padding: 1px 6px;
   border-radius: var(--pf-radius-control, 6px);
 }

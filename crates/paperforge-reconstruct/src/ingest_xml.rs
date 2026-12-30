@@ -1582,6 +1582,7 @@ fn parse_table_wrap(
         footnote,
         col_count,
         rows,
+        low_confidence: false,
         provenance: prov,
     }
 }

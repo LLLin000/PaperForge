@@ -21,6 +21,22 @@ contracts:
 
 # [FS] 校园网 WebVPN 登录、Chrome 解锁与跨表面状态同步 活 RFC 与闭环设计文档
 
+```yaml rfc-status
+module: "文献抓取与入库"
+ceo_summary: "已通过 SCH-005 学术保真深审：stderr 错误摘要自动脱敏 Cookie/Ticket/Authorization/密钥，严防校园网会话凭据泄漏。"
+rings:
+  outer: done
+  middle: done
+  l1: done
+  l2: pending
+rigor:
+  six_dim: done
+  domain: done
+open_gaps: 0
+ceo_decisions: []
+verified_commit: "e970df98"
+```
+
 > **文档角色**：PaperForge 校园网 WebVPN 认证、出版商人工 Chrome 解锁异步调度、诚实会话探针以及 Settings ↔ Floating Orb 双向状态同步的原子活 RFC（拆分自 2026-12-29 Wave 1 审计归档快照）。
 > **分工边界**：模糊检索、抓取队列、统一分类器、错误透传与项目归档归属 [FS-2026-002A-fetch-fuzzy-search-queue-and-filing.md](FS-2026-002A-fetch-fuzzy-search-queue-and-filing.md)；非阻塞调度与跨表面总线分别引用 `XC-2026-004` 与 `XC-2026-002`。
 
@@ -145,6 +161,35 @@ contracts:
 | **5. UX / CJK / 窄视口 / 空态 / 诚实文案** | `✅ 已闭环` | 未配置 WebVPN 时诚实返回引导提示而非静默无响应（`tool_bridges.rs:3894-3905`）；英文底层错误在中文界面自动降级为可读中文引导（`settings-v21-layout.ts:4370-4379`）；WebVPN `.is-error`/`.is-idle` 样式齐备（零 `!important`）。 |
 | **6. 安全 / 凭据 / 权限 / 主权边界** | `✅ 已闭环` | `handle_login` 与 `handle_unlock` 强制校验 `validate_http_url_basic` 拒绝非 `http(s)` URL 与换行注入（`tool_bridges.rs:3870-3885, 4155-4165`）；绝不存储用户校园网密码，仅依托 Chrome 隔离 Profile 与加密 Cookie/DPAPI。 |
 
+### 学术保真 × UX 耦合契约
+
+#### 1. 引用公理清单
+| 公理 | 适用条款 | 本组件落位 |
+| :--- | :--- | :--- |
+| `SCH-005` | `3` 登录墙诚实止步与校园网会话凭据零泄漏 | `tool_bridges.rs` `sanitize_sensitive_tokens` + `summarize_stderr` |
+
+#### 2. 证据 / 字段溯源矩阵
+| 字段 / 输出 | 安全边界 |
+| :--- | :--- |
+| `summarize_stderr`（返回给 RPC/UI 的诊断摘要） | 大小写不敏感剥离 `Cookie:`/`Set-Cookie:`/`Authorization:` 与 `wengine_vpn_ticket=`/`JSESSIONID=`/`PHPSESSID=`/`password=`/`api_key=`/`access_token=` 为 `[REDACTED]` |
+| Chrome 会话探针 `detect_chrome_session_ready_in_dir` | 校验真实有效期与非空 Cookie，仅返布尔就绪态，不返回会话值 |
+
+#### 3. 保真底线与不确定态诚实表达
+| 不确定 / 异常态 | 行为 |
+| :--- | :--- |
+| 登录墙 / 验证码 / 过期会话 | 诚实止步返回 `WEBVPN_EXPIRED` / `NEEDS_LOGIN` 引导用户手动在 Chrome 解锁 |
+| 子进程报错日志含会话头 | 展示前强制替换为 `[REDACTED]`，零凭据泄漏到前端/日志 |
+
+#### 4. 身份归一化与禁静默覆写表
+| 场景 | 允许自动操作 | 禁止行为 |
+| :--- | :--- | :--- |
+| WebVPN 会话保存 | 仅托管在隔离 Chrome Profile / DPAPI 中 | 禁止将 Cookie、票据或校园网密码写入仓库、前端状态或错误日志 |
+
+#### 5. 黄金论文样本手检演练 & L1 夹具锚点
+| 样本场景 | 预期检查值 | 对应 L1 黄金测试 |
+| :--- | :--- | :--- |
+| `stderr` 含 `Cookie: wengine_vpn_ticket=secret999; JSESSIONID=sess123` 与 `Authorization: Bearer tok_abc123` | 返回文本不含任一明文值且包含 `[REDACTED]` | `tool_bridges::tests::test_sch005_webvpn_stderr_sanitizes_cookies_tickets_and_auth_headers` |
+
 ---
 
 ## 五、迭代与问题溯源日志（Stage 4 · Living Revision & PDCA Log）
@@ -156,3 +201,4 @@ contracts:
 | 2026-12-29 | `v1.2-rfc-split` | 活 RFC 拆分升格 | 独立 WebVPN/Chrome 解锁与同步职责 | 拆为 `FS-2026-002B`，共享机制链接至 `XC-2026-002` / `XC-2026-004` | 完整保留 GAP ID 与源码锚点 | `229b67f9` |
 | 2026-12-30 | `v1.3-loop2` | Loop 2 六维源码深审 | 深审 `main.rs`、`tool_bridges.rs`、`settings-v21-layout.ts` 解锁调度、会话探测与清理逻辑 | 定位 1 项 P1 盲区（`main.rs:1277-1280` `native.fetch.login` 同步睡眠 `300ms` 阻塞 `Immediate` 读循环）并补齐 §0 与 6 维矩阵 | 已于 `v1.4-loop2-closed` 迁至 `Deferred` 并单测覆盖 | `22bea4ea` |
 | 2026-12-30 | `v1.4-loop2-closed` | Loop 2 盲区修复闭环 | 关闭 `native.fetch.login` 阻塞 `Immediate` 线程 P1 盲区 | `crates/paperforge-daemon/src/main.rs:141-265, 1383-1394` 将 `native.fetch.login` 纳入 `spawn_deferred_guarded` 异步分发 | Rust Daemon **336/336** + Reconstruct **18/18** + Vitest **112 文件 / 1,471** + Preflight **12/12** + IPC **87 CLI / 58 RPC / 2 job** 全绿 | `working-tree` |
+| 2026-12-30 | `v1.5-sch005-batch3` | 学术保真 `SCH-005` 深审闭环 | 新增 `sanitize_sensitive_tokens` 并接入 `summarize_stderr` 自动脱敏会话头与密钥令牌 | `tool_bridges.rs`；回填 5 表耦合契约并升 `rigor.domain: done` | 新增 Rust 黄金测试并全套门禁复核通过 | `working-tree` |

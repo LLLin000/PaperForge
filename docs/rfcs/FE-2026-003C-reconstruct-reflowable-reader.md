@@ -22,6 +22,22 @@ contracts:
 
 # [FE] 重构流式阅读器（iframe 复用、快捷键转发、灯箱优先级与加载 ERP 闭环） 活 RFC 与闭环设计文档
 
+```yaml rfc-status
+module: "阅读与翻译"
+ceo_summary: "重构流式阅读器、跨篇守卫、灯箱占位及 SCH-001 保真展示（无损公式/单位/低置信表格回退提示 + 一键返回 PDF）已闭环；待真机快切验。"
+rings:
+  outer: done
+  middle: done
+  l1: done
+  l2: pending
+rigor:
+  six_dim: done
+  domain: done
+open_gaps: 0
+ceo_decisions: []
+verified_commit: "e970df98"
+```
+
 > **使用说明**：本 RFC 聚焦精读三模中的**重构流式阅读器（Reconstruct iframe）**单一前端子系统（T2），派生自 2026-12-29 Wave 1 审计归档快照。
 > 全局 `LayerStack` Esc 退栈/三套灯箱统一契约、错误降级 ERP、以及双模阅读器视口手势 vs 批注控制权仲裁直接引用 [XC-2026-001-layerstack-focus-lightbox.md](XC-2026-001-layerstack-focus-lightbox.md)、[XC-2026-005-error-erp-honest-degradation.md](XC-2026-005-error-erp-honest-degradation.md) 与 [XC-2026-006-reader-viewport-vs-annotations-arbitration.md](XC-2026-006-reader-viewport-vs-annotations-arbitration.md)，本文不重复定义共享基础设施。
 > 流程规范见 [docs/DEVELOPMENT-WORKFLOW.md](../DEVELOPMENT-WORKFLOW.md)，设计系统见 [docs/DESIGN-SYSTEM.md](../DESIGN-SYSTEM.md)。
@@ -142,6 +158,16 @@ contracts:
 | **4. 规模 / 内存 / 性能边界** | `✅ 已闭环` | 同篇暖复用 0ms 零重算；`unmount()` 对称移除 `message`/`pointerdown`/`keydown`、`MutationObserver`、`LayerStack` 与 `_lightboxRevealTimer`；正文图表带 `loading="lazy"` |
 | **5. UX / CJK / IME / 窄屏 / 焦点 / A11y** | `✅ 已闭环（Loop 2 修复并单测覆盖）` | iframe 键盘转发与行内批注输入均带 `isComposing \|\| keyCode === 229` 守卫；灯箱 `role="dialog"`/`aria-modal`、焦点归位至 `target -> iframe -> hostEl`；兄弟灯箱 `dashboard.ts:3978-3986` 已完成 `alt` 双语本地化 |
 | **6. 安全 / XSS / SVG 净化 / 笔记主权** | `✅ 已闭环（Loop 2 修复并单测覆盖）` | 后端 `html.rs` 全量 `esc_html` 实体转义且 `HTML_JS` 零 `innerHTML`；前后端（`reconstruct-reader.ts:112-123` + `ingest_html.rs:2025-2070` / `ingest_xml.rs:1642-1684`）均已双层拦截 `javascript:`/`vbscript:`/`data:text/html` 协议 |
+
+### 学术保真 × UX 耦合契约（对齐 `home/standards/SCHOLARLY-FIDELITY-CORE.md` `SCH-001`）
+
+| 签收项 | 结论 |
+| :--- | :--- |
+| **引用公理** | `SCH-001`（公式/角标/单位/低置信表格保真与一键回看原文） |
+| **证据 / 字段溯源矩阵** | 渲染自 `BE-2026-003D` 的 `article.html`：段落/表格保留 `data-page` 与 `data-blocks`；回退表带 `data-fidelity="fallback"` 与 `.pf-table-fidelity-note` 双语提示；错误态保留 `reconstruct-back-to-pdf-btn`（「返回 PDF」） |
+| **保真底线与不确定态表达** | 行内/行间公式消除 `\left`→`≤ft` 等词边界破坏并保留 `$50 to $100` 货币字符串；空坐标表格诚实保留原文并提示对照原 PDF 核对数值 |
+| **身份归一化与禁静默覆写** | 暖复用 iframe 收到空高亮强制清旧高亮、`_commitSelection` 绑定 `_mountSeq`/`_paperKey` 防跨篇高亮串写 |
+| **黄金论文样本演练** | 依赖 `html.rs::test_sch001_latex_word_boundary_and_display_math` 与 `table.rs::test_sch001_empty_spans_fallback_marks_low_confidence_and_protects_numbers`，以及 `spec3-pdf-reader-closed-loop.test.ts` |
 
 ---
 

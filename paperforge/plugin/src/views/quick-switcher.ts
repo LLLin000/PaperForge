@@ -337,7 +337,9 @@ export function scorePaperQuickMatch(
 
 /** Primary citekey for a row: citation_key when present, else the Zotero key. */
 export function citationKeyOf(row: BasePaperRowDto): string {
-  return row.citation_key || row.zotero_key || "";
+  return String(row.citation_key || row.zotero_key || "")
+    .trim()
+    .replace(/[[\]\r\n]/g, "");
 }
 
 /**

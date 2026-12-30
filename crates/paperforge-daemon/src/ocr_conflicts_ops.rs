@@ -647,8 +647,11 @@ fn collect_pdf_candidates_for_paper(vault: &Path, key: &str, entry: &Value) -> V
     }
 
     // Deduplicate by canonical path and build structured candidate records
+    let paper_title = entry.get("title").and_then(Value::as_str).unwrap_or("");
+    let paper_doi = entry.get("doi").and_then(Value::as_str).unwrap_or("");
+    let role_model = crate::pdf_role_model::PdfRoleModel::load_for_vault(vault);
     let mut seen: HashSet<PathBuf> = HashSet::new();
-    let mut records: Vec<(i64, u64, String, Value)> = Vec::new();
+    let mut records: Vec<(u8, i64, u64, String, Value)> = Vec::new();
     for path in raw_paths {
         if !path.is_file() {
             continue;
@@ -665,6 +668,13 @@ fn collect_pdf_candidates_for_paper(vault: &Path, key: &str, entry: &Value) -> V
         let size_bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         let locator = normalize_candidate_locator(vault, &path);
         let path_str = path.to_string_lossy().into_owned();
+        let pred = role_model.classify_pdf(&path, &filename, paper_title, paper_doi, pages);
+        let role_rank: u8 = match pred.pdf_role {
+            "main_candidate" => 0,
+            "uncertain" => 1,
+            _ => 2,
+        };
+        let conf = (pred.role_confidence * 1000.0).round() / 1000.0;
         let obj = json!({
             "locator": locator,
             "filename": filename,
@@ -672,13 +682,22 @@ fn collect_pdf_candidates_for_paper(vault: &Path, key: &str, entry: &Value) -> V
             "path": path_str,
             "pages": pages,
             "size_bytes": size_bytes,
+            "pdf_role": pred.pdf_role,
+            "is_supplementary": pred.is_supplementary,
+            "role_confidence": conf,
+            "role_model_version": pred.model_version,
         });
-        records.push((pages, size_bytes, filename.to_ascii_lowercase(), obj));
+        records.push((role_rank, pages, size_bytes, filename.to_ascii_lowercase(), obj));
     }
 
-    // Sort: highest page count first, then largest byte size, then filename ascending
-    records.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)).then_with(|| a.2.cmp(&b.2)));
-    records.into_iter().map(|(_, _, _, v)| v).collect()
+    // Sort: main_candidate (0) -> uncertain (1) -> supplementary (2), then pages desc, size desc, filename asc
+    records.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.3.cmp(&b.3))
+    });
+    records.into_iter().map(|(_, _, _, _, v)| v).collect()
 }
 
 pub fn list_ocr_conflicts(vault: &Path, keys: Option<&[String]>) -> Value {
@@ -1416,5 +1435,95 @@ mod tests {
                 .expect_err("unsafe key must be rejected");
             assert!(err.contains("Invalid or unsafe"), "bad={bad} err={err}");
         }
+    }
+
+    #[test]
+    fn test_sch004_si_pdf_is_isolated_and_never_outranks_shorter_main_manuscript() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("pf_conflicts_sch004_si_{nanos}"));
+        let _ = fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        let ws = vault.join("Literature").join("Ortho").join("SIKEY001 - Paper");
+        fs::create_dir_all(vault.join(".paperforge").join("indexes")).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+
+        let mk_pdf = |pages: usize, stream_text: &str| -> Vec<u8> {
+            use flate2::write::ZlibEncoder;
+            use flate2::Compression;
+            use std::io::Write;
+            let mut pdf = Vec::from(b"%PDF-1.4\n".as_slice());
+            for i in 1..=pages {
+                pdf.extend_from_slice(format!("{i} 0 obj << /Type /Page >> endobj\n").as_bytes());
+            }
+            if !stream_text.is_empty() {
+                let content = format!("BT ({stream_text}) Tj ET");
+                let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+                enc.write_all(content.as_bytes()).unwrap();
+                let compressed = enc.finish().unwrap();
+                let obj_id = pages + 1;
+                pdf.extend_from_slice(
+                    format!("{obj_id} 0 obj << /Filter /FlateDecode >>\nstream\n").as_bytes(),
+                );
+                pdf.extend_from_slice(&compressed);
+                pdf.extend_from_slice(b"\nendstream\nendobj\n");
+            }
+            pdf
+        };
+        let main_pdf = ws.join("manuscript.pdf");
+        let zh_si_pdf = ws.join("补充材料.pdf");
+        let moesm_pdf = ws.join("41586_2024_MOESM1_ESM.pdf");
+        let plos_si_pdf = ws.join("pone.0310001.s001.pdf");
+        fs::write(
+            &main_pdf,
+            mk_pdf(
+                2,
+                "Main Paper with Longer SI Abstract Introduction Conclusions doi:10.1038/s41586-024-00001-1",
+            ),
+        )
+        .unwrap();
+        // Unseen-language empty PDF stays conservatively `uncertain` and ranks after `main_candidate`
+        fs::write(&zh_si_pdf, mk_pdf(4, "")).unwrap();
+        fs::write(
+            &moesm_pdf,
+            mk_pdf(6, "Supplementary Information Figure S1 Table S1"),
+        )
+        .unwrap();
+        fs::write(&plos_si_pdf, mk_pdf(4, "Supplementary Data Table S1")).unwrap();
+
+        fs::write(
+            vault.join("paperforge.json"),
+            serde_json::to_string_pretty(&json!({
+                "schema_version": 2,
+                "vault_config": { "system_dir": ".paperforge", "literature_dir": "Literature" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let entry = json!({
+            "zotero_key": "SIKEY001",
+            "title": "Main Paper with Longer SI",
+            "doi": "10.1038/s41586-024-00001-1",
+            "paper_root": "Literature/Ortho/SIKEY001 - Paper",
+            "pdf_path": main_pdf.to_string_lossy(),
+            "pdf_selection_conflict": true
+        });
+        let cands = collect_pdf_candidates_for_paper(&vault, "SIKEY001", &entry);
+        assert_eq!(cands.len(), 4);
+        assert_eq!(cands[0]["filename"], "manuscript.pdf");
+        assert_eq!(cands[0]["pdf_role"], "main_candidate");
+        assert_eq!(cands[0]["is_supplementary"], false);
+        assert_eq!(cands[0]["pages"], 2);
+        assert_eq!(cands[1]["filename"], "补充材料.pdf");
+        assert_eq!(cands[1]["pdf_role"], "uncertain");
+        assert_eq!(cands[1]["is_supplementary"], false);
+        for si in &cands[2..] {
+            assert_eq!(si["pdf_role"], "supplementary");
+            assert_eq!(si["is_supplementary"], true);
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

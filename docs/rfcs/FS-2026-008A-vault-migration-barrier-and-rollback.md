@@ -32,6 +32,22 @@ contracts:
 
 # [FS] Vault 无损升级迁移 × 排他屏障与时光机回滚 活 RFC 与闭环设计文档
 
+```yaml rfc-status
+module: "升级与存储管理"
+ceo_summary: "老库无损升级、排他屏障与失败回滚防越界已闭环；待 Windows Defender 下大库切分与回滚实机演练。"
+rings:
+  outer: done
+  middle: done
+  l1: done
+  l2: pending
+rigor:
+  six_dim: done
+  domain: na
+open_gaps: 0
+ceo_decisions: []
+verified_commit: "e970df98"
+```
+
 > **文档角色**：PaperForge 老库归属识别、Census、双速无损升级迁移（`upgrade --plan/--apply/--heal/--refresh-assets/--rollback`）、大库退出后原子切目录（`finalize_on_parent_exit`）、全链路排他屏障（`exclusive_barrier`）与 `PaperForgeUpgradeModal` 的唯一权威原子 RFC。
 > 流程规范见 [docs/DEVELOPMENT-WORKFLOW.md](../DEVELOPMENT-WORKFLOW.md)；源审计快照见 2026-12-29 Wave 1 审计归档快照（基线 `8dc0a378`）。
 

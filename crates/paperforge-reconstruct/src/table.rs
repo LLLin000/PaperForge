@@ -29,7 +29,15 @@ struct RawSpan {
 }
 
 static TRAILING_STAT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\s+([<>≤≥]?\d+(?:\.\d+)?(?:\s*\([^)]*\))?(?:\s*[†‡*])?)\s*$").unwrap()
+    Regex::new(r"\s+([<>≤≥+\-−±]?\d+(?:\.\d+)?(?:\s*\([^)]*\))?(?:\s*[†‡*])?)\s*$").unwrap()
+});
+
+static NUMERIC_UNIT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^[+\-−±<>≤≥]?\s*\d+(?:\.\d+)?(?:\s*[×x]\s*10\^\{?[+\-−]?\d+\}?)?\s*(?:%|°C|℃|K|mg/mL|μg/mL|µg/mL|ng/mL|pg/mL|g/L|mg/L|mmol/L|μmol/L|µmol/L|nmol/L|mM|μM|µM|nM|pM|fM|M|mL|μL|µL|nL|L|kg|mg|μg|µg|ng|g|mm|μm|µm|nm|cm|m|ms|min|hr|h|s|d|bp|kb|Mb|kDa|Da|Gy|Hz|kHz|MHz|V|mV|W|mW|rpm|U/mL|IU/mL)(?:\s*[†‡*])?$").unwrap()
+});
+
+static COMPACT_STAT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^(?:p|q|r|r²|r2|n|hr|ahr|or|aor|rr|auc|auroc|auprc|ic50|ec50|sd|se|sem|iqr|ci|df|t|f|z|χ²|chi2)\s*[=<>≤≥≈]\s*[+\-−±]?\d+(?:\.\d+)?(?:\s*\([^)]*\))?(?:\s*[†‡*])?$").unwrap()
 });
 
 pub fn is_numeric_stat_text(s: &str) -> bool {
@@ -46,12 +54,17 @@ pub fn is_numeric_stat_text(s: &str) -> bool {
         || t == "-"
         || t == "—"
         || t == "–"
+        || t == "−"
     {
         return true;
     }
-    if (first == '.' || first == '<' || first == '>' || first == '≤' || first == '≥')
-        && t.chars().nth(1).is_some_and(|c| c.is_ascii_digit())
-    {
+    if matches!(first, '.' | '<' | '>' | '≤' | '≥' | '+' | '-' | '−' | '±') {
+        let rest = t[first.len_utf8()..].trim_start();
+        if rest.chars().next().is_some_and(|c| c.is_ascii_digit() || c == '.') {
+            return true;
+        }
+    }
+    if NUMERIC_UNIT_RE.is_match(t) || COMPACT_STAT_RE.is_match(t) {
         return true;
     }
     let non_ws: Vec<char> = t.chars().filter(|c| !c.is_whitespace()).collect();
@@ -117,6 +130,8 @@ pub fn reconstruct_table(
     }
 
     if spans.is_empty() {
+        let raw_txt = table_block.text.trim();
+        let is_num = is_numeric_stat_text(raw_txt);
         return TableNode {
             id,
             label,
@@ -128,16 +143,17 @@ pub fn reconstruct_table(
                 is_group_row: false,
                 cells: vec![TableCell {
                     text: BilingualText::new(
-                        table_block.text.trim(),
-                        lookup_translation(table_block.text.trim()),
+                        raw_txt,
+                        if is_num { None } else { lookup_translation(raw_txt) },
                     ),
                     colspan: 1,
                     rowspan: 1,
                     is_header: false,
-                    is_numeric: false,
+                    is_numeric: is_num,
                     is_bold: false,
                 }],
             }],
+            low_confidence: true,
             provenance: Provenance {
                 page: table_block.page,
                 block_ids: vec![table_block.block_id.clone()],
@@ -402,6 +418,7 @@ pub fn reconstruct_table(
         footnote,
         col_count,
         rows: out_rows,
+        low_confidence: false,
         provenance: Provenance {
             page: table_block.page,
             block_ids: vec![table_block.block_id.clone()],
@@ -870,4 +887,98 @@ pub fn normalize_lookup_key(s: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
         .to_ascii_lowercase()
+}
+
+#[cfg(test)]
+mod sch001_tests {
+    use super::*;
+    use crate::model::{ArticleMeta, Block, DocumentIr, ReconstructStats, Rect};
+
+    #[test]
+    fn test_sch001_numeric_and_unit_cells_never_translated() {
+        for num in [
+            "-0.42",
+            "−1.25",
+            "± 0.05",
+            "< 0.001",
+            "5 mg/mL",
+            "-1.2 µM",
+            "10 μM",
+            "37 °C",
+            "HR = 1.42",
+            "OR = 0.83",
+            "p < 0.001",
+            "AUC = 0.91",
+            "n = 48",
+        ] {
+            assert!(
+                is_numeric_stat_text(num),
+                "expected numeric/stat cell to be protected: {num:?}"
+            );
+        }
+        for label in ["Overall survival", "Age, years", "Baseline characteristics"] {
+            assert!(
+                !is_numeric_stat_text(label),
+                "expected prose label to remain translatable: {label:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_sch001_empty_spans_fallback_marks_low_confidence_and_protects_numbers() {
+        let blk = Block {
+            block_id: "t1".into(),
+            role: "table_asset".into(),
+            page: 2,
+            rect: Rect {
+                x0: 10.0,
+                y0: 20.0,
+                x1: 200.0,
+                y1: 120.0,
+            },
+            text: "5 mg/mL".into(),
+            ..Default::default()
+        };
+        let tbl = reconstruct_table(
+            "table-1".into(),
+            "Table 1".into(),
+            &blk,
+            &[],
+            None,
+            None,
+            &|_| Some("被误译文本".into()),
+        );
+        assert!(tbl.low_confidence, "empty-spans table must be marked low_confidence");
+        assert!(tbl.rows[0].cells[0].is_numeric);
+        assert!(
+            tbl.rows[0].cells[0].text.translated.is_none(),
+            "numeric fallback text must never be overwritten by translation"
+        );
+
+        let doc = DocumentIr {
+            schema_version: 1,
+            meta: ArticleMeta {
+                doc_id: "SCH001".into(),
+                title: BilingualText::new("Fallback Table Test", None),
+                source_kind: "bundle".into(),
+                ..Default::default()
+            },
+            abstract_sections: vec![],
+            sections: vec![crate::model::SectionNode {
+                id: "sec-1".into(),
+                level: 1,
+                title: BilingualText::new("Results", None),
+                provenance: Provenance::default(),
+                elements: vec![crate::model::BodyElement::Table(tbl.clone())],
+                subsections: vec![],
+            }],
+            tables: vec![tbl],
+            figures: vec![],
+            references: vec![],
+            stats: ReconstructStats::default(),
+        };
+        let html = crate::html::emit_html(&doc);
+        assert!(html.contains(r#"data-fidelity="fallback""#));
+        assert!(html.contains("pf-table-fidelity-note"));
+    }
 }

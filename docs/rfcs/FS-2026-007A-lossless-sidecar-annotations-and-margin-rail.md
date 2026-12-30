@@ -38,6 +38,22 @@ contracts:
 
 # [FS] 无损 PDF 批注（Sidecar JSONL × 三级 Grounding × 旁注栏）活 RFC 与闭环设计文档
 
+```yaml rfc-status
+module: "批注与记忆卡"
+ceo_summary: "无损批注、SVG XSS 防护及 PDF 换版漂移汇总（provenance_summary）已落地并过单测；待 Windows Defender 下并发实测。"
+rings:
+  outer: done
+  middle: done
+  l1: done
+  l2: pending
+rigor:
+  six_dim: done
+  domain: done
+open_gaps: 0
+ceo_decisions: []
+verified_commit: "e970df98"
+```
+
 > **文档角色**：PaperForge 单篇级无损批注事件日志（`<ws>/annotations.jsonl`）、三级 PDF Grounding、SQLite 查询镜像与重建回灌、旁注栏（Margin Rail）、PDF ↔ Reconstruct ↔ Companion 批注同步及高保真撤销栈的唯一权威原子 RFC。
 > 流程规范见 [docs/DEVELOPMENT-WORKFLOW.md](../DEVELOPMENT-WORKFLOW.md)；源审计快照见 2026-12-29 Wave 1 审计归档快照（基线 `8dc0a378`）。
 
@@ -193,6 +209,31 @@ sequenceDiagram
 | **4. 规模 / 内存 / 性能边界** | ✅ 已闭环 | 行数 `>=100` 且 `>2×` 活跃数自动压缩；旁注栏按页卸载 `_marginMdComponents` 防长生命周期泄漏；单次批注上限 `max_items.clamp(1, 25)`。 |
 | **5. UX / CJK / IME / 键盘 / 诚实文案** | ✅ 已闭环 | 批注弹层 `role="dialog"` + Tab 焦点陷阱 + IME 守卫 + `mutating` 关锁；持久 `ToastQueue` 撤销不自动消失；`_formatGroundingTierLabel` 零内部枚举泄漏；窄屏容器查询流式退避。 |
 | **6. 安全 / 边界 / 隐私隔离** | `✅ 已闭环（Loop 2 修复并单测覆盖）` | `pdf-rich-render.ts:20-217` 已重构为严格 `DOMParser` SVG 树白名单净化（`tests/pdf-rich-render.test.ts:34-70` 覆盖无引号/实体/动画/XSS 向量）；`annotations_ops.rs:521-570` & `annotations_batch_ops.rs:343-378` 对未创建 `ws_dir` 强制执行 `Component::Normal` + 最近祖先归属 + 防 symlink 校验。 |
+
+### 学术保真 × UX 耦合契约（试点样板：对齐 `home/standards/SCHOLARLY-FIDELITY-CORE.md` `SCH-002` / `SCH-005`）
+
+#### ① 引用公理清单
+- `SCH-002`（证据链可溯源与换版漂移告警）：批注必须保留原文/定位/PDF 哈希，换版后显式标明 `changed` 并输出聚合汇总 `provenance_summary`。
+- `SCH-005`（原始主权与 AI 写回可归因）：原始 PDF 字节流零污染；人类 `"user"` 与 AI `author` 明确区分。
+
+#### ② 证据 / 字段溯源矩阵（`annotations list` & `pdf-info`）
+| 输出字段 | 暴露层级 | 约束与含义 |
+| :--- | :--- | :--- |
+| `annotations[].author` | Sidecar / CLI / MCP / UI | 人类为 `"user"`，AI/Agent 写回带独立标识 |
+| `annotations[].grounding_tier` | Sidecar / CLI / MCP | 定位等级（`exact` / `manual` / `margin_fallback`），UI 经 `_formatGroundingTierLabel` 映射为人类语言 |
+| `annotations[].provenance_status` | CLI / MCP / UI | 对比当前 PDF SHA-256：`verified` / `changed` / `unknown` |
+| `provenance_summary` | CLI / MCP（`list` & `pdf-info`） | `{ total, human, ai, verified, changed, unknown }`，一眼识别 AI 条目与换版漂移数 |
+
+#### ③ 保真底线与不确定态诚实表达
+- PDF 换版后绝不静默把旧批注标为已核验：`stored_sha != current_sha` 时强制输出 `provenance_status: "changed"` 并计入 `provenance_summary.changed`。
+- 缺少任一方哈希时诚实标记 `"unknown"`，绝不假绿为 `"verified"`。
+
+#### ④ 身份归一化与禁静默覆写表
+- 批注永不写入原始 PDF 字节流，仅写入单篇 `<ws>/annotations.jsonl`。
+- 损坏行/非法 UTF-8 字节保真保留并禁用自动压缩，防止数据静默丢失。
+
+#### ⑤ 黄金论文样本手检演练（Golden Paper Walkthrough — L1 夹具）
+- **场景（同篇含 1 条人类已核验批注 + 1 条旧 PDF 哈希 AI 批注）**：Rust 单测 `query_ops::test_sch002_annotations_list_reports_provenance_summary_on_pdf_drift` 校验 `provenance_summary == { total: 2, human: 1, ai: 1, verified: 1, changed: 1, unknown: 0 }`。
 
 ---
 

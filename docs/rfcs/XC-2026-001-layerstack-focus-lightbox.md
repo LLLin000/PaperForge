@@ -32,6 +32,22 @@ contracts:
 
 # [XC] 全局 `LayerStack` Esc 退栈 × 快捷键/IME × 焦点归位 × 三套灯箱统一契约
 
+```yaml rfc-status
+module: "跨模块共享契约"
+ceo_summary: "全局 LayerStack、Esc 退栈、IME 守卫与灯箱归焦已通过 Loop 2 修复与单测；待 Windows 中文 IME 真机抽检。"
+rings:
+  outer: done
+  middle: done
+  l1: done
+  l2: pending
+rigor:
+  six_dim: done
+  domain: na
+open_gaps: 0
+ceo_decisions: []
+verified_commit: "e970df98"
+```
+
 > **文档类型**：跨切面共享机制 / 多域控制权仲裁契约（Cross-Cutting & Arbitration Contract）。
 > **触发条件**：跨 ≥2 个产品域/表面的共享机制，或两份及以上 RFC 对同一状态/手势/数据存在控制权冲突时，**严禁在各功能 RFC 中重复定义**，必须在此建立唯一权威裁决。
 > 流程规范见 [docs/DEVELOPMENT-WORKFLOW.md](../DEVELOPMENT-WORKFLOW.md)。

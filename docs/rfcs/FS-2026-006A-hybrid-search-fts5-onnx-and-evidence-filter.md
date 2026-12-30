@@ -31,6 +31,22 @@ contracts:
 
 # [FS] 混合检索（FTS5 + ONNX/云端向量 RRF）、证据过滤与协作取消 活 RFC 与闭环设计文档
 
+```yaml rfc-status
+module: "混合检索与引用"
+ceo_summary: "检索覆盖率（coverage）与跨语言生效状态（crosslingual_effective）已贯通 Rust/插件/MCP 并过单测；待千篇实库抽查。"
+rings:
+  outer: done
+  middle: done
+  l1: done
+  l2: pending
+rigor:
+  six_dim: done
+  domain: done
+open_gaps: 0
+ceo_decisions: []
+verified_commit: "e970df98"
+```
+
 > **使用说明**：本 RFC 聚焦 PaperForge 混合检索主干引擎（`search`、`retrieve`、`native.embed.search`、`retrieve.cancel`、`embed.warmup`）、`--evidence-type body|object` 筛选、云端向量 `vault` 注入、协作取消槽位、降级诚实度契约及 Companion 检索抽屉的查询执行与结果归一化（T3）。
 > Spotlight/Quick Switcher/`[@` 引用补全已拆归 [FS-2026-006B-spotlight-quick-switcher-and-citations.md](FS-2026-006B-spotlight-quick-switcher-and-citations.md)；相关论文星图与证据对比篮已拆归 [FS-2026-006C-related-papers-and-evidence-comparison.md](FS-2026-006C-related-papers-and-evidence-comparison.md)；协作取消与诚实降级分别直接引用 [XC-2026-004-daemon-dispatch-cancel-lifecycle.md](XC-2026-004-daemon-dispatch-cancel-lifecycle.md) 与 [XC-2026-005-error-erp-honest-degradation.md](XC-2026-005-error-erp-honest-degradation.md)。
 > 流程规范见 [docs/DEVELOPMENT-WORKFLOW.md](../DEVELOPMENT-WORKFLOW.md)。
@@ -162,6 +178,34 @@ contracts:
 | **4. 规模 / 内存 / 性能边界** | 🧪 待真机验 | CLI `retrieve` 分页上限已抬至 500、索引同步按 256-unit 分批流式写入；1,000+ 篇真实库端到端延迟与云端/断网切换待真机实测。 |
 | **5. UX / CJK / IME / 键盘 / 诚实文案** | ✅ 已闭环 | 5 级 CJK/连字符 FTS5 回退（`query_ops.rs:1642-1903`）、Companion IME 守卫、方向键选卡回车直开、4 类空态分治与 `search_fts_fallback_notice` 双语无黑话（`i18n.ts:173,1771`）。 |
 | **6. 安全 / 边界 / 隐私隔离** | ✅ 已闭环 | `paperforge.db` 与 `embed.db` 严格物理隔离（`query_ops.rs:2117`）、API Key 仅经进程环境注入不落盘日志、研究记录脱敏隐藏裸 `paper_id`/`error.message`。 |
+
+### 学术保真 × UX 耦合契约（试点样板：对齐 `home/standards/SCHOLARLY-FIDELITY-CORE.md` `SCH-003`）
+
+#### ① 引用公理清单
+- `SCH-003`（检索覆盖率与召回诚实）：全库检索（CLI / 插件 UI / MCP `paperforge_retrieve`）必须诚实披露 `coverage` 与 `route_explanation.crosslingual_effective`，绝不把「未索引」包装成「文献里没写」。
+
+#### ② 证据 / 字段溯源矩阵（`retrieve` & `parseRetrievalMeta`）
+| 输出字段 | 暴露层级 | 约束与含义 |
+| :--- | :--- | :--- |
+| `coverage.total_papers` | CLI / MCP / UI | 库内登记论文总数 |
+| `coverage.ocr_indexed_papers` | CLI / MCP / UI | 具备可检索 `body_units`（`indexable = 1`）的去重论文数（不超过 `total_papers`） |
+| `coverage.vector_indexed_papers` | CLI / MCP / UI | 具备有效向量的去重论文数（优先 `embed.db`，回退 `vec_body_meta`） |
+| `coverage.unindexed_papers` | CLI / MCP / UI | 尚未解析索引、未计入本次检索结果的论文数 |
+| `coverage.complete` | CLI / MCP / UI | 仅当 `total_papers == 0 || unindexed_papers == 0` 为 `true` |
+| `route_explanation.crosslingual_effective` | CLI / MCP / UI | 与运行时能力位分离：BM25 纯词法降级时强制为 `false`，真实混合语义检索时为 `true` |
+
+#### ③ 保真底线与不确定态诚实表达
+- **部分索引提示**：全库模式下只要 `!complete && unindexed_papers > 0`，Companion（无论有结果还是 0 命中）均显示平静提示条 `retrieval_coverage_partial`（`data-pf-testid="dash-search-coverage-notice"`）。
+- **语义降级提示**：`mode_effective === "bm25"` 或 `fallback === true` 时，`degraded = true`、`crosslingualEffective = false`，展示词法降级提示而非谎报语义检索。
+- **旧版兼容**：无 `coverage` 字段的历史响应解析为 `undefined`，不抛错也不误报运行时过旧。
+
+#### ④ 身份归一化与禁静默覆写表
+- **单篇作用域**：勾选「本篇」时（`_searchScopePaperOnly = true`）不弹全库覆盖率提示条；仅对已核验 `paper_id` 检索。
+- **能力位 vs 生效位隔离**：保留 `runtime.capabilities.crosslingual_retrieval: true` 兼容旧版检测；本次实际是否生效严格由 `route_explanation.crosslingual_effective` 表达。
+
+#### ⑤ 黄金论文样本手检演练（Golden Paper Walkthrough — L1 夹具）
+- **场景 A（5 篇库仅 2 篇建 OCR、0 向量）**：Rust 单测 `board_ops::test_sch003_bm25_retrieve_reports_honest_partial_coverage` 验证 `total_papers=5, ocr_indexed_papers=2, vector_indexed_papers=0, unindexed_papers=3, complete=false` 且 `crosslingual_effective=false`。
+- **场景 B（前端 `parseRetrievalMeta`）**：Vitest 单测 `paperforge/plugin/tests/scholarly-fidelity-pilot.test.ts` 验证部分索引 BM25 降级、全量混合检索与旧版缺省字段 3 种形态。
 
 ---
 

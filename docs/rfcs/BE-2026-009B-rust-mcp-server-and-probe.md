@@ -34,6 +34,22 @@ contracts:
 
 # [BE] Rust 原生 MCP 服务器、会话在线态与 mcp-check 探针 活 RFC 与闭环设计文档
 
+```yaml rfc-status
+module: "AI 助手与扩展"
+ceo_summary: "16 个 MCP 工具已复用单源 coverage 与 provenance_summary，并完成双封包/无黑框加固；待四大真实宿主联调。"
+rings:
+  outer: done
+  middle: done
+  l1: done
+  l2: pending
+rigor:
+  six_dim: done
+  domain: done
+open_gaps: 0
+ceo_decisions: []
+verified_commit: "e970df98"
+```
+
 > **使用说明**：本文件聚焦 `009 协议与扩展` 族中的 **Rust 原生 MCP 服务器（`--mcp`）、`McpSessionTracker` 会话追踪、跨平台配置安装与 `mcp-check --probe-mcp` 自检探针** 单一后端子系统（T2）。
 > 跨模块禁假绿探针、诚实降级与结构化错误契约直接引用 [XC-2026-005-error-erp-honest-degradation](XC-2026-005-error-erp-honest-degradation.md)，**不重复定义**。Daemon `--stdio` 传输与 Skills Hub 分发分别见 [BE-2026-009A-daemon-ipc-transport-and-route-coverage](BE-2026-009A-daemon-ipc-transport-and-route-coverage.md) 与 [BE-2026-009C-zero-dependency-skills-hub-and-distribution](BE-2026-009C-zero-dependency-skills-hub-and-distribution.md)。
 > 流程规范见 [docs/DEVELOPMENT-WORKFLOW.md](../DEVELOPMENT-WORKFLOW.md)，架构底线见 [AGENTS.md](../../AGENTS.md)。审计基线：commit `8dc0a378`（溯源原全量规范 2026-12-29 Wave 1 审计归档快照）。
@@ -236,6 +252,32 @@ Entry: paperforge-daemon --mcp [--vault <VAULT>]
 | **4. 规模 / 内存 / 性能边界** | ✅ 已闭环 | 双封包共享 `MAX_MCP_MESSAGE_BYTES = 64 MiB`（`mcp.rs:5104`）；`historical_clients` 截断 20 条、`changed_keys` 截断 50 个、`annotate_batch` 限 `maxItems=25`。 |
 | **5. UX / CJK / IME / 窄窗 / 焦点 / 诚实文案** | ✅ 已闭环 | 诚实探针：`mcp-check --probe-mcp` 未配置必返 `mcp_handshake_ok: false`，与进程内 `self_test_ok` 及 `skill_status` 严格解耦（遵守 `XC-2026-005`）。 |
 | **6. 安全 / 凭据卫生 / 供应链完整性** | ✅ 已闭环 | `--vault` 锁定 100% fail-closed 拒跨库；`annotations list`/`retrieve` 补齐 `--` 防参数注入与 NUL 校验；稳定入口 re-exec 校验 `.daemon-meta.json` 路径受限 + SHA-256 匹配；不破坏已有 MCP 配置 JSON。 |
+
+### 学术保真 × UX 耦合契约（试点样板：对齐 `home/standards/SCHOLARLY-FIDELITY-CORE.md` `SCH-002` / `SCH-003` / `SCH-005`）
+
+#### ① 引用公理清单
+- `SCH-002`（证据链可溯源与换版漂移告警）：`paperforge_annotations` 直接透传单源 `provenance_summary` 与每条批注 `provenance_status`。
+- `SCH-003`（检索覆盖率与召回诚实）：`paperforge_retrieve` 直接委托 `try_handle_retrieve_cli` / `try_retrieve_bm25_native`，自动返回 `coverage` 与 `route_explanation.crosslingual_effective`。
+- `SCH-005`（原始主权与 AI 写回可归因）：所有写工具强制通过 `active_exclusive_barrier`，`paperforge_annotate_batch` 写入带 AI `author` 归因且支持 `clear_agent` 按 `lens` 撤销。
+
+#### ② 证据 / 字段溯源矩阵（MCP 工具信封）
+| MCP 工具 / 输出字段 | 暴露层级 | 约束与含义 |
+| :--- | :--- | :--- |
+| `paperforge_retrieve` → `coverage` | MCP JSON | `{ total_papers, ocr_indexed_papers, vector_indexed_papers, unindexed_papers, complete }` |
+| `paperforge_retrieve` → `route_explanation.crosslingual_effective` | MCP JSON | 纯关键词 BM25 回退为 `false`，真实混合语义检索为 `true` |
+| `paperforge_annotations` → `provenance_summary` | MCP JSON | `{ total, human, ai, verified, changed, unknown }` |
+| `paperforge_annotate_batch` → `items[].author` | MCP JSON | 与人类 `"user"` 隔离，支持按 `lens` 整批清除 |
+
+#### ③ 保真底线与不确定态诚实表达
+- 任何未建索引论文绝不被 MCP 隐匿为「库内无相关内容」；调用方（LLM Agent）可直接依据 `coverage.unindexed_papers > 0` 与 `crosslingual_effective == false` 向研究者如实披露检索边界。
+- 探针未配置必返 `mcp_handshake_ok: false`，不以进程内自检冒充 MCP 连通。
+
+#### ④ 身份归一化与禁静默覆写表
+- `--vault` 锁定时跨库请求 fail-closed 拒绝；`paper` 参数显式传空串/非法值 fail-closed 拒绝，绝不静默扩为全库检索。
+- `paperforge_annotate_batch` 不触碰原始 PDF 字节流，仅走单篇 sidecar 原子写盘。
+
+#### ⑤ 黄金论文样本手检演练（Golden Paper Walkthrough — L1 夹具）
+- **委托复用**：`paperforge_retrieve` 与 `paperforge_annotations` 复用 `board_ops::test_sch003_bm25_retrieve_reports_honest_partial_coverage` 与 `query_ops::test_sch002_annotations_list_reports_provenance_summary_on_pdf_drift`，确保 CLI / 插件 / MCP 三端单一事实源零漂移。
 
 ---
 

@@ -145,6 +145,8 @@ pub struct TableNode {
     pub footnote: Option<BilingualText>,
     pub col_count: usize,
     pub rows: Vec<TableRow>,
+    #[serde(default)]
+    pub low_confidence: bool,
     pub provenance: Provenance,
 }
 

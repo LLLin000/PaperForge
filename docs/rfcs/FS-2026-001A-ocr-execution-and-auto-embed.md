@@ -34,6 +34,22 @@ contracts:
 
 # [FS] OCR 执行流水线、失败落盘与自动建向量单源收敛 活 RFC 与闭环设计文档
 
+```yaml rfc-status
+module: "OCR 与向量索引"
+ceo_summary: "OCR→DB→自动建向量、取消回收与 SCH-001 学术内容保真（done_degraded 显式透传、原 PDF 零污染、块级溯源）已闭环；待 3 篇混合文献批量真机验。"
+rings:
+  outer: done
+  middle: done
+  l1: done
+  l2: pending
+rigor:
+  six_dim: done
+  domain: done
+open_gaps: 0
+ceo_decisions: []
+verified_commit: "e970df98"
+```
+
 > **文档角色**：PaperForge 后端 `OCR → memory_db → 自动建向量` 核心执行流水线与强制重跑/优雅取消机制的单一原子活 RFC（拆分自 Wave 1 闭环文档 2026-12-29 Wave 1 审计归档快照）。
 > **分工边界**：五表面状态单一真源消费、活动队列进度与词表展示归属兄弟 RFC [FS-2026-001B-five-surface-status-and-activity-queue.md](FS-2026-001B-five-surface-status-and-activity-queue.md)；共享状态总线与调度取消契约直接引用 `XC-2026-002` 与 `XC-2026-004`，本文不重复定义。
 
@@ -188,6 +204,16 @@ sequenceDiagram
 | **4. 规模 / 内存 / 性能边界** | `✅ 已闭环（Loop 2 修复并单测覆盖）` | 批量 OCR 与 Embed 按单篇流式推进，不常驻全库正文；`MAX_CONCURRENT_RASTER_JOBS` 限制栅格并发；`supervisor.rs:6067-6091` `run_native_ocr_queue` 已将 `stderr` 保留截断至 `256 KiB` 并持续排空管道至 EOF。 |
 | **5. UX / CJK / 窄视口 / 空态 / 诚实文案** | `✅ 已闭环` | `L1_provider` 阶段有单调进度心跳避免进度条卡 `0%`（`supervisor.rs:6070-6105`）；空目标/缺失 PDF 显式逐篇上报 `item_result: failed`（`supervisor.rs:5916-5931`）；五表面 L3 展示由 `FS-2026-001B` 承接。 |
 | **6. 安全 / 凭据 / 权限 / 主权边界** | `✅ 已闭环` | OCR API Key 经 `resolve_ocr_api_key_for_vault` 仅通过子进程 env 注入不落盘（`supervisor.rs:5883, 6014-6021`）；`plan_token` 仅存 SHA-256 摘要不落明文（`supervisor.rs:429-456`）；绝不覆写用户手写 `.md` 笔记。 |
+
+### 学术保真 × UX 耦合契约（对齐 `home/standards/SCHOLARLY-FIDELITY-CORE.md` `SCH-001`）
+
+| 签收项 | 结论 |
+| :--- | :--- |
+| **引用公理** | `SCH-001`（学术内容零篡改保真：原貌只读、低置信显式透传、可回查原文） |
+| **证据 / 字段溯源矩阵** | `meta.json` `status`（`done` / `done_degraded`）→ `index_ops.rs:1046-1060` 同步至 `paperforge.db` `ocr_status`；结构块与公式/表格保留在 `derived/blocks.structured.jsonl` 与 `fulltext.md` |
+| **保真底线与不确定态表达** | 降级解析产物保持 `done_degraded` 绝不假绿升为 `done`；解析失败或 `build_memory_db` 出错显式落盘 `needs_repair`（`persist_ocr_item_failure`） |
+| **身份归一化与禁静默覆写** | 原始 PDF 字节流严格只读；`--force`/`--redo` 仅覆盖派生 OCR 产物并清除残留错误字段，绝不覆写用户 `.md` 笔记 |
+| **黄金论文样本演练** | 见 `supervisor.rs` 回归测试（正常/损坏 PDF/已有 OCR 混批 + 中途取消收敛）与 `FE-2026-003C` / `BE-2026-003D` `SCH-001` 黄金单测 |
 
 ---
 

@@ -4,6 +4,7 @@ import { diffParagraphs } from "../services/version-diff";
 import type {
   PaperForgeClient,
   VersionEntryDTO,
+  VersionSidecarImpactDTO,
 } from "../client/paperforge-client";
 import { getActiveLang, t } from "../i18n";
 import { formatHumanError } from "../services/feedback";
@@ -14,6 +15,7 @@ export interface VersionRestoreModalOptions {
   /** Explicitly indicate whether live fulltext currently diverges from canonical (e.g. restore_provenance present). */
   isRestored?: boolean;
   layerStack?: LayerStack | null;
+  sidecarImpact?: VersionSidecarImpactDTO;
 }
 
 function getPluginLayerStack(app: unknown): LayerStack | null {
@@ -52,6 +54,7 @@ export class VersionRestoreModal extends PaperForgeModal {
     | null;
   private _isRestored: boolean | undefined;
   private _explicitLayerStack: LayerStack | null;
+  private _sidecarImpact: VersionSidecarImpactDTO | null;
   private restoreFeedback: string | null = null;
   private pendingRestoreVer: VersionEntryDTO | null = null;
   private pendingResetLive = false;
@@ -87,6 +90,7 @@ export class VersionRestoreModal extends PaperForgeModal {
     this.onRestored = onRestored ?? null;
     this._isRestored = options?.isRestored;
     this._explicitLayerStack = options?.layerStack ?? null;
+    this._sidecarImpact = options?.sidecarImpact ?? null;
     this.mdComponent = new Component();
     this.mdComponent.load();
     if (previewContentByLabel) {
@@ -190,6 +194,33 @@ export class VersionRestoreModal extends PaperForgeModal {
         cls: "pf-version-restore-status",
         text: this.restoreFeedback,
         attr: { role: "alert" },
+      });
+    }
+    const impact = this._sidecarImpact;
+    if (
+      impact &&
+      (impact.annotations.changed > 0 ||
+        impact.annotations.total > 0 ||
+        impact.memory_card_facets > 0)
+    ) {
+      const changed = impact.annotations.changed;
+      const total = impact.annotations.total;
+      const facets = impact.memory_card_facets;
+      const noticeText =
+        changed > 0
+          ? isZhVr
+            ? `版本漂移提醒：检测到 ${changed} 条 PDF 批注存在版本漂移（共 ${total} 条批注、${facets} 个记忆卡维度）。切换展示层 OCR 版本仅改变预览文本，不会重写批注坐标或记忆卡。`
+            : `Version drift notice: ${changed} PDF annotation(s) drifted (${total} total annotations, ${facets} memory card facet(s)). Switching OCR display versions only updates preview text without rewriting annotation coordinates or memory cards.`
+          : isZhVr
+            ? `仅切换展示层预览：当前共有 ${total} 条批注与 ${facets} 个记忆卡维度，切换 OCR 展示版本不会改动或重写这些记录。`
+            : `Display-only switch: ${total} annotation(s) and ${facets} memory card facet(s) remain untouched when switching OCR display versions.`;
+      contentEl.createDiv({
+        cls: `pf-vr-provenance-notice${changed > 0 ? " is-drift" : ""}`,
+        text: noticeText,
+        attr: {
+          role: changed > 0 ? "alert" : "status",
+          "data-pf-testid": "version-sidecar-impact-notice",
+        },
       });
     }
 

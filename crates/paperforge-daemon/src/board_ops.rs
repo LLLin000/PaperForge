@@ -2505,6 +2505,24 @@ pub(crate) fn load_memory_card_native(
                                 let content =
                                     entry.get("content").and_then(|v| v.as_str()).unwrap_or("");
                                 if !slug.is_empty() && !content.is_empty() {
+                                    let author = entry
+                                        .get("author")
+                                        .and_then(|v| v.as_str())
+                                        .filter(|s| !s.trim().is_empty())
+                                        .unwrap_or("unknown");
+                                    let content_kind = entry
+                                        .get("content_kind")
+                                        .and_then(|v| v.as_str())
+                                        .filter(|s| !s.trim().is_empty())
+                                        .unwrap_or_else(|| {
+                                            if author.eq_ignore_ascii_case("user") {
+                                                "human_synthesis"
+                                            } else if author == "unknown" {
+                                                "synthesis"
+                                            } else {
+                                                "ai_synthesis"
+                                            }
+                                        });
                                     facet_map.insert(
                                         slug.to_string(),
                                         json!({
@@ -2513,6 +2531,8 @@ pub(crate) fn load_memory_card_native(
                                             "content": content,
                                             "revision": entry.get("revision").and_then(|v| v.as_i64()).unwrap_or(1),
                                             "updated_at": entry.get("updated_at").and_then(|v| v.as_str()).unwrap_or(""),
+                                            "author": author,
+                                            "content_kind": content_kind,
                                         }),
                                     );
                                 }
@@ -2524,6 +2544,24 @@ pub(crate) fn load_memory_card_native(
                             let content =
                                 entry.get("content").and_then(|v| v.as_str()).unwrap_or("");
                             if !content.is_empty() {
+                                let author = entry
+                                    .get("author")
+                                    .and_then(|v| v.as_str())
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or("unknown");
+                                let content_kind = entry
+                                    .get("content_kind")
+                                    .and_then(|v| v.as_str())
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or_else(|| {
+                                        if author.eq_ignore_ascii_case("user") {
+                                            "human_synthesis"
+                                        } else if author == "unknown" {
+                                            "synthesis"
+                                        } else {
+                                            "ai_synthesis"
+                                        }
+                                    });
                                 facet_map.insert(
                                     slug.clone(),
                                     json!({
@@ -2532,6 +2570,8 @@ pub(crate) fn load_memory_card_native(
                                         "content": content,
                                         "revision": entry.get("revision").and_then(|v| v.as_i64()).unwrap_or(1),
                                         "updated_at": entry.get("updated_at").and_then(|v| v.as_str()).unwrap_or(""),
+                                        "author": author,
+                                        "content_kind": content_kind,
                                     }),
                                 );
                             }
@@ -2568,6 +2608,8 @@ pub(crate) fn load_memory_card_native(
                                         "content": content,
                                         "revision": rev,
                                         "updated_at": upd,
+                                        "author": "unknown",
+                                        "content_kind": "synthesis",
                                     }),
                                 );
                             }
@@ -2602,10 +2644,35 @@ pub(crate) fn load_memory_card_native(
         .unwrap_or("")
         .to_string();
 
+    let mut attr_human = 0usize;
+    let mut attr_ai = 0usize;
+    let mut attr_unknown = 0usize;
+    for f in &ordered_facets {
+        let a = f
+            .get("author")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown")
+            .trim();
+        if a.eq_ignore_ascii_case("user") {
+            attr_human += 1;
+        } else if a.is_empty() || a.eq_ignore_ascii_case("unknown") {
+            attr_unknown += 1;
+        } else {
+            attr_ai += 1;
+        }
+    }
+
     json!({
         "paper_id": zotero_key,
         "updated_at": updated_at,
         "facet_count": ordered_facets.len(),
+        "content_kind": "synthesis_card",
+        "attribution_summary": {
+            "total": ordered_facets.len(),
+            "human": attr_human,
+            "ai": attr_ai,
+            "unknown": attr_unknown,
+        },
         "facets": ordered_facets,
     })
 }
@@ -2643,6 +2710,7 @@ pub(crate) fn load_memory_history_native(
                             "content": content,
                             "revision": e.get("revision").and_then(|v| v.as_i64()).unwrap_or(1),
                             "created_at": e.get("created_at").or_else(|| e.get("updated_at")).and_then(|v| v.as_str()).unwrap_or(""),
+                            "author": e.get("author").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()).unwrap_or("unknown"),
                         }));
                     }
                 }
@@ -2675,6 +2743,7 @@ pub(crate) fn load_memory_history_native(
                                 "content": content,
                                 "revision": rev,
                                 "created_at": ca,
+                                "author": "unknown",
                             }));
                         }
                     }
@@ -4502,6 +4571,58 @@ pub fn try_retrieve_bm25_native(
     )
 }
 
+/// Compute honest library-wide retrieval index coverage (`SCH-003`) so callers
+/// (CLI, Obsidian Plugin, MCP) never mistake unindexed papers for zero matches.
+pub(crate) fn compute_retrieval_coverage(
+    conn: &rusqlite::Connection,
+    embed_snap: &crate::embed_bridge::EmbedDbSnapshot,
+) -> Value {
+    let total_papers: i64 = if table_exists(conn, "papers") {
+        conn.query_row("SELECT COUNT(*) FROM papers", [], |r| r.get::<_, i64>(0))
+            .unwrap_or(0)
+            .max(0)
+    } else {
+        0
+    };
+    let mut ocr_indexed_papers: i64 = if table_exists(conn, "body_units") {
+        conn.query_row(
+            "SELECT COUNT(DISTINCT paper_id) FROM body_units WHERE paper_id <> '' AND indexable = 1",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        .max(0)
+    } else {
+        0
+    };
+    let mut vector_indexed_papers: i64 = if embed_snap.paper_count() > 0 {
+        embed_snap.paper_count().max(0)
+    } else if table_exists(conn, "vec_body_meta") {
+        conn.query_row(
+            "SELECT COUNT(DISTINCT paper_id) FROM vec_body_meta WHERE paper_id <> ''",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        .max(0)
+    } else {
+        0
+    };
+    if total_papers > 0 {
+        ocr_indexed_papers = ocr_indexed_papers.min(total_papers);
+        vector_indexed_papers = vector_indexed_papers.min(total_papers);
+    }
+    let unindexed_papers = (total_papers - ocr_indexed_papers).max(0);
+    let complete = total_papers == 0 || unindexed_papers == 0;
+    json!({
+        "total_papers": total_papers,
+        "ocr_indexed_papers": ocr_indexed_papers,
+        "vector_indexed_papers": vector_indexed_papers,
+        "unindexed_papers": unindexed_papers,
+        "complete": complete,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn try_retrieve_bm25_native_with_filter(
     vault: &Path,
@@ -4602,6 +4723,7 @@ pub fn try_retrieve_bm25_native_with_filter(
     if clean_q.is_empty() {
         return Some(Err("`query` is required.".into()));
     }
+    let coverage = compute_retrieval_coverage(&conn, &embed_snap);
     if let Some(ref rp) = resolved_paper {
         let (scoped_usable, scoped_ocr_state) =
             is_paper_retrieval_usable(&conn, &vault_root, &ocr_root, &rp.zotero_key);
@@ -4614,10 +4736,12 @@ pub fn try_retrieve_bm25_native_with_filter(
                 "ocr_asset_state": scoped_ocr_state,
                 "scoped_paper": rp.zotero_key,
                 "native_rust": true,
+                "coverage": coverage,
                 "route_explanation": {
                     "primary_arm": "rust_bm25_fts",
                     "mode_effective": "bm25",
                     "hybrid": false,
+                    "crosslingual_effective": false,
                     "degraded": true,
                     "degraded_reason": degraded_reason.unwrap_or("fulltext_unavailable"),
                 },
@@ -4766,10 +4890,12 @@ pub fn try_retrieve_bm25_native_with_filter(
         "count": matches.len(),
         "deep": true,
         "native_rust": true,
+        "coverage": coverage,
         "route_explanation": {
             "primary_arm": "rust_bm25_fts",
             "mode_effective": "bm25",
             "hybrid": false,
+            "crosslingual_effective": false,
             "degraded": true,
             "degraded_reason": eff_reason,
         },
@@ -5960,6 +6086,82 @@ mod tests {
         let parsed3: Value = serde_json::from_str(out3.trim()).unwrap();
         assert_eq!(parsed3["ok"], false);
         assert_eq!(parsed3["error"]["code"], "PDF_SOURCE_REQUIRES_OCR");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_sch003_bm25_retrieve_reports_honest_partial_coverage() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "pf_sch003_cov_{}_{nanos}",
+            std::process::id()
+        ));
+        let vault = root.join("vault");
+        let idx_dir = vault.join(".paperforge/indexes");
+        fs::create_dir_all(&idx_dir).unwrap();
+        fs::write(
+            vault.join("paperforge.json"),
+            r#"{"schema_version":2,"vault_config":{"system_dir":".paperforge"}}"#,
+        )
+        .unwrap();
+
+        let db_path = idx_dir.join("paperforge.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE papers (
+                zotero_key TEXT PRIMARY KEY,
+                citation_key TEXT,
+                title TEXT,
+                year TEXT,
+                doi TEXT,
+                journal TEXT,
+                first_author TEXT,
+                domain TEXT,
+                ocr_status TEXT,
+                has_pdf INTEGER,
+                paper_root TEXT,
+                pdf_path TEXT
+            );
+            CREATE TABLE body_units (
+                unit_id TEXT PRIMARY KEY,
+                paper_id TEXT,
+                block_id TEXT,
+                page INTEGER,
+                section_title TEXT,
+                text TEXT,
+                indexable INTEGER DEFAULT 1
+            );
+            CREATE VIRTUAL TABLE body_units_fts USING fts5(
+                unit_id, paper_id, text
+            );
+            INSERT INTO papers VALUES ('P1','p12024','Paper 1','2024','','J','A','AI','done',1,'','');
+            INSERT INTO papers VALUES ('P2','p22024','Paper 2','2024','','J','B','AI','done',1,'','');
+            INSERT INTO papers VALUES ('P3','p32024','Paper 3','2024','','J','C','AI','pending',1,'','');
+            INSERT INTO papers VALUES ('P4','p42024','Paper 4','2024','','J','D','AI','pending',1,'','');
+            INSERT INTO papers VALUES ('P5','p52024','Paper 5','2024','','J','E','AI','pending',0,'','');
+            INSERT INTO body_units VALUES ('P1:b1','P1','b1',1,'Intro','alpha kinase pathway',1);
+            INSERT INTO body_units VALUES ('P2:b1','P2','b1',2,'Methods','beta receptor assay',1);
+            INSERT INTO body_units_fts VALUES ('P1:b1','P1','alpha kinase pathway');
+            INSERT INTO body_units_fts VALUES ('P2:b1','P2','beta receptor assay');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let res = try_retrieve_bm25_native_with_filter(
+            &vault, "kinase", 10, None, None, None, true, None, None,
+        )
+        .expect("bm25 handled")
+        .expect("bm25 ok");
+        assert_eq!(res["route_explanation"]["crosslingual_effective"], false);
+        assert_eq!(res["coverage"]["total_papers"], 5);
+        assert_eq!(res["coverage"]["ocr_indexed_papers"], 2);
+        assert_eq!(res["coverage"]["vector_indexed_papers"], 0);
+        assert_eq!(res["coverage"]["unindexed_papers"], 3);
+        assert_eq!(res["coverage"]["complete"], false);
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -27,6 +27,22 @@ contracts:
 
 # [FE] PaperForge Hub 工作台（表格/卡片双模、双树与 5 类空态闭环） 活 RFC 与闭环设计文档
 
+```yaml rfc-status
+module: "文献库与整理"
+ceo_summary: "Hub 表格/卡片双模、双树保位与弹窗焦点陷阱已闭环；待 600+ 篇真实库滚动与拖拽撤回体验实机验。"
+rings:
+  outer: done
+  middle: done
+  l1: done
+  l2: pending
+rigor:
+  six_dim: done
+  domain: na
+open_gaps: 0
+ceo_decisions: []
+verified_commit: "e970df98"
+```
+
 > **使用说明**：本 RFC 聚焦 **PaperForge Hub 主工作台前端**（`Bases/PaperForge Hub.base` 表格/卡片双模、左侧项目文件树 + 只读 Zotero 树、FilterBar、选择坞、SidePeek 与 5 类空态/降级分治），派生自 2026-12-29 Wave 1 审计归档快照。
 > 全局 `LayerStack`、跨表面单一真源总线（`paperforge:state-changed`）与统一错误降级/5 类空态规范直接引用 [XC-2026-001-layerstack-focus-lightbox.md](XC-2026-001-layerstack-focus-lightbox.md)、[XC-2026-002-cross-surface-state-ssot.md](XC-2026-002-cross-surface-state-ssot.md) 与 [XC-2026-005-error-erp-honest-degradation.md](XC-2026-005-error-erp-honest-degradation.md)，本文不重复定义共享机制。
 > 流程规范见 [docs/DEVELOPMENT-WORKFLOW.md](../DEVELOPMENT-WORKFLOW.md)，设计系统见 [docs/DESIGN-SYSTEM.md](../DESIGN-SYSTEM.md)。

@@ -31,6 +31,22 @@ contracts:
 
 # [FS] 存储浏览器 × 原子回收站 × 孤儿清理与诊断修复 活 RFC 与闭环设计文档
 
+```yaml rfc-status
+module: "升级与存储管理"
+ceo_summary: "存储浏览器、原子回收站与保护红线（含 embed.db）已闭环；待 500+ 篇真实库回收还原全链路实机验。"
+rings:
+  outer: done
+  middle: done
+  l1: done
+  l2: pending
+rigor:
+  six_dim: done
+  domain: na
+open_gaps: 0
+ceo_decisions: []
+verified_commit: "e970df98"
+```
+
 > **文档角色**：PaperForge 孤儿文献检测与可恢复剪枝（`probe lineage` / `library.prune`）、Apple Storage 风格存储浏览器、`TrashBatch` 原子回收站、SQLite 安全影子压缩、`doctor`/`repair`/`reconcile` 诊断修复与 Settings Tab 6 维护面板的唯一权威原子 RFC。
 > 流程规范见 [docs/DEVELOPMENT-WORKFLOW.md](../DEVELOPMENT-WORKFLOW.md)；源审计快照见 2026-12-29 Wave 1 审计归档快照（基线 `8dc0a378`）。
 

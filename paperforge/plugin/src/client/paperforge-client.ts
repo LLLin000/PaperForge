@@ -1579,11 +1579,26 @@ export interface PaperVersionInfoDTO {
   total_size: number;
 }
 
+export interface VersionSidecarImpactDTO {
+  scope: string;
+  annotations: {
+    total: number;
+    human: number;
+    ai: number;
+    verified: number;
+    changed: number;
+    unknown: number;
+  };
+  memory_card_facets: number;
+  drift_warning: boolean;
+}
+
 export interface VersionShowDTO {
   versions: VersionEntryDTO[];
   current_label: string;
   current_path: string;
   restored_pinned?: boolean;
+  sidecar_impact?: VersionSidecarImpactDTO;
 }
 
 export interface VersionPathsDTO {
@@ -2509,11 +2524,21 @@ export interface EvidenceQualityStatusDto {
 /** Capability facts reported by the runtime that actually served a retrieve.
  * `runtime` is absent on pre-2.0.37 runtimes; absence is treated as
  * unsupported (not a normal zero-result search). */
+export interface RetrievalCoverageDto {
+  totalPapers: number;
+  ocrIndexedPapers: number;
+  vectorIndexedPapers: number;
+  unindexedPapers: number;
+  complete: boolean;
+}
+
 export interface RetrievalMetaDto {
   runtimeVersion?: string;
   crosslingualRetrieval: boolean;
+  crosslingualEffective?: boolean;
   degraded: boolean;
   degradedReason?: string;
+  coverage?: RetrievalCoverageDto;
 }
 
 export function parseRetrievalMeta(raw: unknown): RetrievalMetaDto {
@@ -2536,12 +2561,13 @@ export function parseRetrievalMeta(raw: unknown): RetrievalMetaDto {
       ? (obj.route_explanation as Record<string, unknown>)
       : null;
   const modeStr = String(
-    obj.mode_effective ?? obj.mode ?? route?.mode ?? ""
+    obj.mode_effective ?? obj.mode ?? route?.mode_effective ?? route?.mode ?? ""
   ).toLowerCase();
   const isFtsFallback =
     obj.fallback === true ||
     route?.fallback === true ||
-    modeStr === "fts_fallback";
+    modeStr === "fts_fallback" ||
+    modeStr === "bm25";
   const reason = route?.degraded_reason ?? obj.degraded_reason;
   const trimmedReason =
     typeof reason === "string" && reason.trim()
@@ -2549,6 +2575,54 @@ export function parseRetrievalMeta(raw: unknown): RetrievalMetaDto {
       : isFtsFallback
         ? "fts_fallback"
         : undefined;
+  const degraded = route?.degraded === true || isFtsFallback;
+  const crosslingualRetrieval =
+    !isFtsFallback && caps?.crosslingual_retrieval === true;
+  const crosslingualEffective =
+    typeof route?.crosslingual_effective === "boolean"
+      ? route.crosslingual_effective
+      : !degraded && crosslingualRetrieval;
+  let coverage: RetrievalCoverageDto | undefined;
+  const covRaw =
+    obj.coverage &&
+    typeof obj.coverage === "object" &&
+    !Array.isArray(obj.coverage)
+      ? (obj.coverage as Record<string, unknown>)
+      : null;
+  if (
+    covRaw &&
+    typeof covRaw.total_papers === "number" &&
+    Number.isFinite(covRaw.total_papers) &&
+    covRaw.total_papers >= 0
+  ) {
+    const totalPapers = Math.trunc(covRaw.total_papers);
+    const ocrIndexedPapers =
+      typeof covRaw.ocr_indexed_papers === "number" &&
+      Number.isFinite(covRaw.ocr_indexed_papers)
+        ? Math.max(0, Math.trunc(covRaw.ocr_indexed_papers))
+        : 0;
+    const vectorIndexedPapers =
+      typeof covRaw.vector_indexed_papers === "number" &&
+      Number.isFinite(covRaw.vector_indexed_papers)
+        ? Math.max(0, Math.trunc(covRaw.vector_indexed_papers))
+        : 0;
+    const unindexedPapers =
+      typeof covRaw.unindexed_papers === "number" &&
+      Number.isFinite(covRaw.unindexed_papers)
+        ? Math.max(0, Math.trunc(covRaw.unindexed_papers))
+        : Math.max(0, totalPapers - ocrIndexedPapers);
+    const complete =
+      typeof covRaw.complete === "boolean"
+        ? covRaw.complete
+        : totalPapers === 0 || unindexedPapers === 0;
+    coverage = {
+      totalPapers,
+      ocrIndexedPapers,
+      vectorIndexedPapers,
+      unindexedPapers,
+      complete,
+    };
+  }
   return {
     runtimeVersion:
       typeof runtime?.package_version === "string" && runtime.package_version
@@ -2556,10 +2630,11 @@ export function parseRetrievalMeta(raw: unknown): RetrievalMetaDto {
         : typeof obj.version === "string" && obj.version && runtime !== null
           ? obj.version
           : undefined,
-    crosslingualRetrieval:
-      !isFtsFallback && caps?.crosslingual_retrieval === true,
-    degraded: route?.degraded === true || isFtsFallback,
+    crosslingualRetrieval,
+    crosslingualEffective,
+    degraded,
     degradedReason: trimmedReason,
+    coverage,
   };
 }
 
@@ -4103,6 +4178,7 @@ export class PaperForgeClient {
       ...(typeof data?.restored_pinned === "boolean"
         ? { restored_pinned: data.restored_pinned }
         : {}),
+      ...(data?.sidecar_impact ? { sidecar_impact: data.sidecar_impact } : {}),
     };
   }
 
@@ -7815,7 +7891,16 @@ export class PaperForgeClient {
       recorded_pages: number;
       note_path: string;
       recommended_action: "accept_existing" | "lock_pdf" | "re_ocr";
-      candidates: Array<{ locator: string; filename: string; pages: number }>;
+      candidates: Array<{
+        locator: string;
+        filename: string;
+        pages: number;
+        path?: string;
+        pdf_role?: "main_candidate" | "uncertain" | "supplementary";
+        is_supplementary?: boolean;
+        role_confidence?: number;
+        role_model_version?: string;
+      }>;
     }>;
   }> {
     const argv = ["ocr", "conflicts"];
