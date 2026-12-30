@@ -7716,7 +7716,7 @@ mod tests {
         assert_eq!(ok_unlock["data"]["launched"], true);
 
         let logged = fs::read_to_string(&log_file).unwrap_or_default();
-        assert!(logged.contains("search Disrupting Biofilm Tolerance --limit 5 --json --oa"), "logged={logged}");
+        assert!(logged.contains("search --limit 5 --json --oa -- Disrupting Biofilm Tolerance"), "logged={logged}");
         assert!(!logged.contains("--sources openalex,crossref,europepmc"), "default search must not truncate to 3 sources: logged={logged}");
         assert!(logged.contains("unlock --url https://onlinelibrary.wiley.com/doi/10.1002/adma.202501234 --doi 10.1002/adma.202501234"), "logged={logged}");
 
@@ -7727,7 +7727,7 @@ mod tests {
         );
         assert_eq!(res_explicit["ok"], true, "res_explicit={res_explicit}");
         let logged2 = fs::read_to_string(&log_file).unwrap_or_default();
-        assert!(logged2.contains("search Custom Sources --limit 3 --sources openalex,pubmed --json"), "logged2={logged2}");
+        assert!(logged2.contains("search --limit 3 --sources openalex,pubmed --json -- Custom Sources"), "logged2={logged2}");
 
         if let Some(v) = old_fetch {
             env::set_var("PAPERFORGE_FETCH_BIN", v);
