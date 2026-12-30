@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""10-Axis Extreme Adversarial Stress-Test Suite for PaperForge VaultHealthEngine (FS-2026-008C).
+"""13-Axis Extreme Adversarial Stress-Test Suite for PaperForge VaultHealthEngine (FS-2026-008C).
 
 Runs against the real compiled `paperforge-daemon.exe` (Medium-IL installed
-binary by default, or `--bin <path>`). Never modifies user files in
-`D:\\L\\OB\\Literature-hub` (Axis 10 is strictly read-only). All destructive
-tests run inside isolated temp vaults under `D:\\L\\AI\\.tmp_pf_stress\\` and
+binary by default, or `--bin <path>`). Never modifies user files in the live
+vault specified via `PF_STRESS_LIVE_VAULT` (Axis 10 is strictly read-only).
+All destructive tests run inside isolated temp vaults under `PF_STRESS_ROOT` and
 clean up in `finally` (unlinking Windows junctions via `cmd /c rmdir` first).
 """
 
@@ -625,6 +625,214 @@ def axis10_live_vault_readonly(d: DaemonClient) -> None:
     )
 
 
+def axis11_unrecognized_user_files(d: DaemonClient) -> None:
+    t0 = time.perf_counter()
+    vp = mk_vault("axis11_unrecognized")
+    lit = vp / "Resources" / "Literature"
+    dom = lit / "Ortho"
+    nest = lit / "Literature"
+    clean_act = dom / "CLN11111 - Clean"
+    extra_act = dom / "EXT22222 - Extra"
+    clean_nest = nest / "CLN11111 - Clean"
+    extra_nest = nest / "EXT22222 - Extra"
+    custom_dir = nest / "我的综述草稿"
+    for p in (clean_act, extra_act, clean_nest, extra_nest, custom_dir):
+        p.mkdir(parents=True, exist_ok=True)
+
+    (clean_act / "CLN11111.md").write_text("# Clean\n\nBody.\n", encoding="utf-8")
+    (clean_nest / "CLN11111.md").write_text("# Clean\n\nBody.\n", encoding="utf-8")
+    (clean_nest / ".paper-meta.json.abcd1234.tmp").write_text("{}", encoding="utf-8")
+    (clean_nest / "paper-meta.json").write_text("{}", encoding="utf-8")
+
+    (extra_act / "EXT22222.md").write_text("# Extra\n\nBody.\n", encoding="utf-8")
+    (extra_nest / "EXT22222.md").write_text("# Extra\n\nBody.\n", encoding="utf-8")
+    summary_p = extra_nest / "总结.md"
+    pdf_p = extra_nest / "custom.pdf"
+    draft_p = custom_dir / "draft.md"
+    notes_p = nest / "notes.md"
+    summary_p.write_text("Handwritten summary!\n", encoding="utf-8")
+    pdf_p.write_bytes(b"%PDF-1.4\nCUSTOM_USER_PDF\n")
+    draft_p.write_text("Chapter 1 draft\n", encoding="utf-8")
+    notes_p.write_text("Scratch notes inside Literature/Literature\n", encoding="utf-8")
+
+    pre_hashes = {
+        str(p): sha256_file(p)
+        for p in (summary_p, pdf_p, draft_p, notes_p)
+    }
+
+    _, pd, _ = d.call({"op": "health.scan", "vault": str(vp), "mode": "deep"})
+    findings = (pd or {}).get("data", {}).get("findings", [])
+    has_t2_clean = any(
+        f["check_id"] == "workspace.nested_same_name_dir" and f["tier"] == 2 and f["affected_count"] == 1
+        for f in findings
+    )
+    has_t3_protect = any(
+        f["check_id"] == "workspace.nested_same_name_dir" and f["tier"] == 3
+        for f in findings
+    )
+
+    d.call({"op": "health.apply", "vault": str(vp), "confirm_tier2": True})
+
+    clean_archived = not clean_nest.exists()
+    all_intact = all(
+        pathlib.Path(k).is_file() and sha256_file(pathlib.Path(k)) == h
+        for k, h in pre_hashes.items()
+    )
+    ok = has_t2_clean and has_t3_protect and clean_archived and all_intact
+    record(
+        "Axis11_Unrecognized_User_Files",
+        ok,
+        (time.perf_counter() - t0) * 1000,
+        f"t2_clean={has_t2_clean} t3_protect={has_t3_protect} clean_archived={clean_archived} user_files_sha_intact={all_intact}",
+    )
+    unlink_junctions_and_rmtree(vp)
+
+
+def axis12_5000_trash_restore_roundtrip(d: DaemonClient) -> None:
+    t0 = time.perf_counter()
+    vp = mk_vault("axis12_restore_5000")
+    lit = vp / "Resources" / "Literature"
+    dom = lit / "Ortho"
+    nest = lit / "Literature"
+    dom.mkdir(parents=True, exist_ok=True)
+    nest.mkdir(parents=True, exist_ok=True)
+
+    N = 5000
+    expected_hashes: dict[str, str] = {}
+    for i in range(N):
+        k = zkey(i)
+        ws = dom / f"{k} - 文献 {i}"
+        nws = nest / f"{k} - 文献 {i}"
+        ws.mkdir(exist_ok=True)
+        nws.mkdir(exist_ok=True)
+        txt = f"---\nzotero_key: {k}\n---\n# Title {i}\n\nShared body {i}.\n"
+        (ws / f"{k}.md").write_text(txt, encoding="utf-8")
+        nf = nws / f"{k}.md"
+        nf.write_text(txt, encoding="utf-8")
+        expected_hashes[str(nf)] = hashlib.sha256(nf.read_bytes()).hexdigest()
+
+    # Warm VaultWorldManager cache BEFORE health.apply to verify instant invalidation!
+    d.call({"op": "storage.snapshot", "vault": str(vp), "refresh": True})
+
+    # Apply nested dir quarantine
+    _, pa, ma = d.call(
+        {
+            "op": "health.apply",
+            "vault": str(vp),
+            "check_ids": ["workspace.nested_same_name_dir"],
+            "confirm_tier2": True,
+        },
+        timeout=300,
+    )
+    batches = (pa or {}).get("data", {}).get("trash_batch_ids", [])
+    if not batches:
+        record("Axis12_5000_Trash_Restore_RoundTrip", False, (time.perf_counter() - t0) * 1000, f"no trash_batch_ids returned: {pa}")
+        unlink_junctions_and_rmtree(vp)
+        return
+    bid = batches[0]
+
+    # Immediately verify storage.snapshot (refresh=False!) sees the new Trash batch!
+    _, ps, _ = d.call({"op": "storage.snapshot", "vault": str(vp), "refresh": False})
+    trash_obj = (ps or {}).get("trash", {}) or {}
+    groups = trash_obj.get("groups", []) or trash_obj.get("batches", []) or []
+    cache_fresh = any(
+        (g.get("group_id") == bid or g.get("id") == bid) for g in groups
+    )
+    archived_gone = sum(1 for p in expected_hashes if not pathlib.Path(p).exists())
+
+    # Execute trash_restore for the batch
+    _, pr, _ = d.call(
+        {
+            "op": "storage.op.start",
+            "vault": str(vp),
+            "action": "trash_restore",
+            "group_id": bid,
+        },
+        timeout=120,
+    )
+    restore_started = bool((pr or {}).get("ok")) or pr is None
+
+    # Poll until files finish restoring (up to 180s)
+    deadline = time.time() + 180
+    while time.time() < deadline:
+        restored_cnt = sum(1 for p in expected_hashes if pathlib.Path(p).is_file())
+        if restored_cnt == N:
+            break
+        time.sleep(0.5)
+
+    # Verify byte-for-byte SHA-256 of ALL 5,000 restored files
+    mismatched = 0
+    missing = 0
+    for p, exp in expected_hashes.items():
+        fp = pathlib.Path(p)
+        if not fp.is_file():
+            missing += 1
+        elif sha256_file(fp) != exp:
+            mismatched += 1
+
+    ok = (
+        cache_fresh
+        and archived_gone == N
+        and restore_started
+        and missing == 0
+        and mismatched == 0
+    )
+    record(
+        "Axis12_5000_Trash_Restore_RoundTrip",
+        ok,
+        (time.perf_counter() - t0) * 1000,
+        f"apply={ma:.0f}ms batch={bid} cache_fresh={cache_fresh} archived={archived_gone}/{N} missing={missing} sha_mismatch={mismatched}",
+    )
+    unlink_junctions_and_rmtree(vp)
+
+
+def axis13_concurrency_lock_busy(d: DaemonClient) -> None:
+    t0 = time.perf_counter()
+    vp = mk_vault("axis13_apply_lock")
+    lock_p = vp / ".paperforge" / "health.apply.lock"
+    lock_p.parent.mkdir(parents=True, exist_ok=True)
+    lock_p.write_text("held-by-test", encoding="utf-8")
+
+    # Acquire exclusive Windows advisory byte lock matching platform::acquire_advisory_lock
+    k32 = ctypes.windll.kernel32
+    class OVERLAPPED(ctypes.Structure):
+        _fields_ = [
+            ("Internal", ctypes.c_void_p),
+            ("InternalHigh", ctypes.c_void_p),
+            ("Offset", ctypes.c_uint32),
+            ("OffsetHigh", ctypes.c_uint32),
+            ("hEvent", ctypes.c_void_p),
+        ]
+    ov = OVERLAPPED()
+    h = k32.CreateFileW(str(lock_p), 0xC0000000, 0x3, None, 3, 0x80, None)
+    assert h not in (-1, 0xFFFFFFFFFFFFFFFF), "failed to open test lock file"
+    locked = bool(k32.LockFileEx(ctypes.c_void_p(h), 0x3, 0, 1, 0, ctypes.byref(ov)))
+    assert locked, "failed to acquire test LockFileEx"
+    try:
+        r, p, _ = d.call({"op": "health.apply", "vault": str(vp), "dry_run": False})
+        err_code = (
+            ((p or {}).get("error") or {}).get("code", "")
+            if isinstance(p, dict)
+            else ""
+        )
+        ok = (not r.get("ok") or (isinstance(p, dict) and p.get("ok") is False)) and err_code == "HEALTH_APPLY_BUSY"
+    finally:
+        k32.UnlockFileEx(ctypes.c_void_p(h), 0, 1, 0, ctypes.byref(ov))
+        k32.CloseHandle(ctypes.c_void_p(h))
+
+    # After releasing lock, apply must succeed cleanly
+    r2, p2, _ = d.call({"op": "health.apply", "vault": str(vp), "dry_run": False})
+    after_ok = bool((p2 or {}).get("ok")) if isinstance(p2, dict) else bool(r2.get("ok"))
+
+    record(
+        "Axis13_Concurrency_Lock_Busy",
+        ok and after_ok,
+        (time.perf_counter() - t0) * 1000,
+        f"busy_code={err_code} after_unlock_ok={after_ok}",
+    )
+    unlink_junctions_and_rmtree(vp)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--bin", default=DEFAULT_BIN)
@@ -643,6 +851,9 @@ def main() -> int:
             ("Axis8", lambda: axis8_frankenstein_convergence(d)),
             ("Axis9", lambda: axis9_50cycle_soak(args.bin)),
             ("Axis10", lambda: axis10_live_vault_readonly(d)),
+            ("Axis11", lambda: axis11_unrecognized_user_files(d)),
+            ("Axis12", lambda: axis12_5000_trash_restore_roundtrip(d)),
+            ("Axis13", lambda: axis13_concurrency_lock_busy(d)),
         ]:
             try:
                 fn()

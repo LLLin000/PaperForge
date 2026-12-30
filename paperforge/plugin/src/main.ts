@@ -589,6 +589,7 @@ export default class PaperForgePlugin extends Plugin {
   private _vaultHealthCache:
     | import("./client/paperforge-client").VaultHealthScanDto
     | null = null;
+  private _vaultHealthError: { code?: string; message: string } | null = null;
   private _quarantinedBinDir: string | null = null;
   private _upgradeModalOpen = false;
   private _lastAutoSyncError: { message: string; at: number } | null = null;
@@ -1228,21 +1229,36 @@ export default class PaperForgePlugin extends Plugin {
     return this._vaultHealthCache;
   }
 
+  getVaultHealthError(): { code?: string; message: string } | null {
+    return this._vaultHealthError;
+  }
+
   async refreshVaultHealth(opts?: {
     mode?: "fast" | "deep";
   }): Promise<import("./client/paperforge-client").VaultHealthScanDto | null> {
     if (this._unloaded) return this._vaultHealthCache;
     try {
-      const report = await this.getClient().vaultHealthScan({
+      const cli = this.getClient();
+      const report = await cli.vaultHealthScan({
         mode: opts?.mode ?? "fast",
       });
       if (report) {
         this._vaultHealthCache = report;
+        this._vaultHealthError = null;
         this._emitStateChanged();
+        return report;
       }
-      return report;
-    } catch {
-      return this._vaultHealthCache;
+      this._vaultHealthError = cli.getLastVaultHealthError?.() ?? {
+        message: "Health check returned no data",
+      };
+      this._emitStateChanged();
+      return null;
+    } catch (err) {
+      this._vaultHealthError = {
+        message: err instanceof Error ? err.message : String(err ?? ""),
+      };
+      this._emitStateChanged();
+      return null;
     }
   }
 

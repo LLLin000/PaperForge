@@ -1174,6 +1174,10 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           getVaultHealth?: () =>
             | import("./client/paperforge-client").VaultHealthScanDto
             | null;
+          getVaultHealthError?: () => {
+            code?: string;
+            message: string;
+          } | null;
           refreshVaultHealth?: (opts?: {
             mode?: "fast" | "deep";
           }) => Promise<
@@ -1184,6 +1188,10 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         const panel = renderVaultHealthPanel(el, {
           isZh: v21Host.isZh,
           getCachedHealth: () => pluginAny.getVaultHealth?.() ?? null,
+          getLastError: () =>
+            pluginAny.getVaultHealthError?.() ??
+            pluginAny.getClient?.()?.getLastVaultHealthError?.() ??
+            null,
           scanHealth: (mode) =>
             pluginAny.refreshVaultHealth?.({ mode }) ?? Promise.resolve(null),
           applyHealth: (opts) =>
@@ -1195,6 +1203,41 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           getHistory: (limit) =>
             pluginAny.getClient?.()?.vaultHealthHistory(limit) ??
             Promise.resolve([]),
+          restoreTrashBatch: async (groupId: string) => {
+            const cli = pluginAny.getClient?.();
+            if (!cli || typeof cli.storageOpStart !== "function") {
+              return {
+                ok: false,
+                error: v21Host.isZh
+                  ? "当前后台服务不支持直接还原"
+                  : "Direct restore unavailable",
+              };
+            }
+            try {
+              const res = await cli.storageOpStart({
+                op: "trash_restore",
+                groupId,
+              });
+              if (res?.ok === false) {
+                const errText =
+                  typeof res.error === "string"
+                    ? res.error
+                    : v21Host.isZh
+                      ? "还原未完成"
+                      : "Restore did not complete";
+                return { ok: false, error: errText };
+              }
+              return { ok: true };
+            } catch (err) {
+              return {
+                ok: false,
+                error:
+                  err instanceof Error
+                    ? err.message
+                    : String(err ?? "Restore failed"),
+              };
+            }
+          },
           onAfterApply: () => {
             this.display();
           },

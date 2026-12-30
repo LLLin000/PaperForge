@@ -451,6 +451,56 @@ struct NestedDirInspection {
     skipped_reparse_count: usize,
 }
 
+#[inline]
+fn is_os_junk_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(lower.as_str(), ".ds_store" | "thumbs.db" | "desktop.ini")
+}
+
+/// Checks whether a nested Zotero-key paper folder contains any unrecognized
+/// user-created file, folder, or symlink/junction that is NOT a known
+/// PaperForge machine-generated artifact. Returns the first flagged entry name.
+fn has_unrecognized_user_files(child: &Path, key: &str) -> Option<String> {
+    let Ok(rd) = fs::read_dir(child) else {
+        return Some("<unreadable directory>".to_string());
+    };
+    let key_md_lower = format!("{key}.md").to_ascii_lowercase();
+    for ent in rd.flatten() {
+        let name = ent.file_name().to_string_lossy().into_owned();
+        if is_os_junk_name(&name) {
+            continue;
+        }
+        let p = ent.path();
+        let Ok(md) = fs::symlink_metadata(&p) else {
+            return Some(name);
+        };
+        if is_reparse_or_symlink(&p, &md) {
+            return Some(format!("symlink/junction {name}"));
+        }
+        let lower = name.to_ascii_lowercase();
+        if md.is_dir() {
+            if !matches!(lower.as_str(), "images" | "assets" | "ai") {
+                return Some(format!("{name}/"));
+            }
+            continue;
+        }
+        let is_machine_meta_tmp =
+            lower.starts_with(".paper-meta.json.") && lower.ends_with(".tmp");
+        let is_allowed_file = lower == key_md_lower
+            || lower == "fulltext.md"
+            || matches!(
+                lower.as_str(),
+                "paper-meta.json" | "ocr-meta.json" | "parse-meta.json" | "meta.json"
+            )
+            || lower.ends_with(".edtz")
+            || is_machine_meta_tmp;
+        if !is_allowed_file {
+            return Some(name);
+        }
+    }
+    None
+}
+
 fn inspect_nested_same_name_dirs(
     lit_dir: &Path,
     deep: bool,
@@ -477,26 +527,39 @@ fn inspect_nested_same_name_dirs(
         };
         let mut child_dirs = Vec::new();
         for ch in children.flatten() {
+            let ch_name = ch.file_name().to_string_lossy().into_owned();
+            if is_os_junk_name(&ch_name) {
+                continue;
+            }
             res.child_count += 1;
             let cp = ch.path();
             let Ok(cmd) = fs::symlink_metadata(&cp) else {
+                res.unique_content_keys.push(ch_name.clone());
+                if res.unique_samples.len() < 5 {
+                    res.unique_samples
+                        .push(format!("unreadable entry: {ch_name}"));
+                }
                 continue;
             };
             if is_reparse_or_symlink(&cp, &cmd) {
                 res.skipped_reparse_count += 1;
-                res.unique_content_keys.push(
-                    ch.file_name().to_string_lossy().into_owned(),
-                );
+                res.unique_content_keys.push(ch_name.clone());
                 if res.unique_samples.len() < 5 {
-                    res.unique_samples.push(format!(
-                        "symlink/junction skipped: {}",
-                        ch.file_name().to_string_lossy()
-                    ));
+                    res.unique_samples
+                        .push(format!("symlink/junction skipped: {ch_name}"));
                 }
                 continue;
             }
             if cmd.is_dir() {
                 child_dirs.push(cp);
+            } else {
+                // Fail-closed: any standalone file inside the nested directory
+                // blocks whole-folder archival so user notes/files are never lost.
+                res.unique_content_keys.push(ch_name.clone());
+                if res.unique_samples.len() < 5 {
+                    res.unique_samples
+                        .push(format!("unrecognized file: {ch_name}"));
+                }
             }
         }
         res.nested_dirs.push(p.clone());
@@ -518,12 +581,26 @@ fn inspect_nested_same_name_dirs(
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
             let Some(key) = extract_zotero_key_from_dir(&cname) else {
+                // Fail-closed: custom non-Zotero folders inside nested dir MUST be protected.
+                res.unique_content_keys.push(cname.clone());
+                if res.unique_samples.len() < 5 {
+                    res.unique_samples
+                        .push(format!("unrecognized folder: {cname}"));
+                }
                 continue;
             };
             let Some(active_md) = canon_map.get(&key) else {
                 res.missing_keys.push(key);
                 continue;
             };
+            if let Some(extra) = has_unrecognized_user_files(&child, &key) {
+                res.unique_content_keys.push(key.clone());
+                if res.unique_samples.len() < 5 {
+                    res.unique_samples
+                        .push(format!("{key}: extra user file {extra}"));
+                }
+                continue;
+            }
             let legacy_md_path = child.join(format!("{key}.md"));
             if !legacy_md_path.is_file() {
                 let sz = dir_disk_bytes(&child);
@@ -727,7 +804,7 @@ fn check_legacy_engine_dir(vault: &Path) -> Option<HealthFinding> {
         reclaimable_bytes: 0,
         safety_evidence: json!({ "legacy_dirs": found }),
         samples: found,
-        action_kind: "archive_to_trash".to_string(),
+        action_kind: "open_resolver".to_string(),
         reversible: true,
         barrier_required: true,
         dismissed: false,
@@ -1278,7 +1355,7 @@ fn check_ocr_upgrades(vault: &Path) -> Option<HealthFinding> {
         reclaimable_bytes: 0,
         safety_evidence: json!({ "candidate_count": count }),
         samples: Vec::new(),
-        action_kind: "one_click".to_string(),
+        action_kind: "open_resolver".to_string(),
         reversible: true,
         barrier_required: false,
         dismissed: false,
@@ -1984,6 +2061,23 @@ pub fn apply_vault_health(
         .filter(|s: &HashSet<String>| !s.is_empty());
 
     let engine_root = resolve_engine_dir(vault);
+    let _apply_lock = if !dry_run {
+        let lock_path = engine_root.join("health.apply.lock");
+        match acquire_advisory_lock(&lock_path, 0) {
+            Ok(g) => Some(g),
+            Err(_) => {
+                return pf_err(
+                    "health.apply",
+                    "HEALTH_APPLY_BUSY",
+                    "Another maintenance operation is already running.",
+                    json!({}),
+                    &["Wait for the active health repair to finish and retry."],
+                );
+            }
+        }
+    } else {
+        None
+    };
     let lit_dir = resolve_lit_dir(vault);
     let cancel = AtomicBool::new(false);
     let mut applied: Vec<Value> = Vec::new();
@@ -2284,6 +2378,10 @@ pub fn apply_vault_health(
                     Err(val.to_string())
                 }
             }
+            "embed.incomplete_or_hash_stub" => {
+                daemon.maybe_trigger_auto_embed(vault);
+                Ok((1, "Triggered background semantic index rebuild".to_string()))
+            }
             other => {
                 skipped.push(json!({ "check_id": other, "finding_id": f.finding_id, "reason": "delegate_via_specialized_flow" }));
                 continue;
@@ -2353,6 +2451,10 @@ pub fn apply_vault_health(
 
     if did_mutate {
         let _ = bump_vault_state_seq(vault, "health.apply", &[]);
+        daemon.invalidate_vault(Some(vault));
+        if !trash_batch_ids.is_empty() {
+            daemon.vault_world().refresh_trash_and_emit(daemon, vault);
+        }
     }
     let rescan = scan_vault_health(vault, "fast", None);
     let _ = ensure_safe_child_rel("config");
@@ -2745,6 +2847,90 @@ mod tests {
             !journal.exists(),
             "leftover migration journal should be archived to Trash"
         );
+
+        let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn unrecognized_files_and_folders_in_nested_dir_stay_protected_while_clean_archive() {
+        let vault = mk_vault("unrecognized-nested");
+        let lit = vault.join("Resources").join("Literature");
+        let clean_act = lit.join("骨科").join("CLN11111 - Clean");
+        let extra_act = lit.join("骨科").join("EXT22222 - Extra");
+        let nest = lit.join("Literature");
+        let clean_nest = nest.join("CLN11111 - Clean");
+        let extra_nest = nest.join("EXT22222 - Extra");
+        let custom_dir = nest.join("我的综述草稿");
+        for d in [&clean_act, &extra_act, &clean_nest, &extra_nest, &custom_dir] {
+            fs::create_dir_all(d).unwrap();
+        }
+        // Clean sibling includes known atomic-write temp file `.paper-meta.json.*.tmp`.
+        fs::write(clean_act.join("CLN11111.md"), "# Clean\n\nBody.\n").unwrap();
+        fs::write(clean_nest.join("CLN11111.md"), "# Clean\n\nBody.\n").unwrap();
+        fs::write(clean_nest.join(".paper-meta.json.abcd1234.tmp"), "{}").unwrap();
+        fs::write(clean_nest.join("paper-meta.json"), "{}").unwrap();
+
+        // Extra user files inside nested paper dir must block archival of EXT22222.
+        fs::write(extra_act.join("EXT22222.md"), "# Extra\n\nBody.\n").unwrap();
+        fs::write(extra_nest.join("EXT22222.md"), "# Extra\n\nBody.\n").unwrap();
+        fs::write(extra_nest.join("总结.md"), "My handwritten summary\n").unwrap();
+        fs::write(extra_nest.join("custom.pdf"), b"%PDF-1.4").unwrap();
+
+        // Top-level custom folder & standalone note inside Literature/Literature/.
+        fs::write(custom_dir.join("draft.md"), "Draft chapter\n").unwrap();
+        fs::write(nest.join("notes.md"), "Top-level scratch notes\n").unwrap();
+
+        let daemon = NativeControlDaemon::new(None, None);
+        let deep = scan_vault_health(&vault, "deep", None);
+        let fs_arr = deep["data"]["findings"].as_array().unwrap();
+        let t2 = fs_arr
+            .iter()
+            .find(|f| f["check_id"] == "workspace.nested_same_name_dir" && f["tier"] == 2)
+            .expect("clean sibling should be offered for Tier 2 archive");
+        assert_eq!(t2["affected_count"], 1);
+        assert!(
+            fs_arr
+                .iter()
+                .any(|f| f["check_id"] == "workspace.nested_same_name_dir" && f["tier"] == 3),
+            "unrecognized files/folders must trigger Tier 3 protection"
+        );
+
+        let app = apply_vault_health(
+            &daemon,
+            &vault,
+            &json!({ "check_ids": ["workspace.nested_same_name_dir"], "confirm_tier2": true }),
+        );
+        assert_eq!(app["ok"], true);
+        assert!(!clean_nest.exists(), "clean sibling should be archived to Trash");
+        assert!(extra_nest.exists(), "nested dir with extra user files MUST stay protected");
+        assert!(extra_nest.join("总结.md").is_file());
+        assert!(extra_nest.join("custom.pdf").is_file());
+        assert!(custom_dir.join("draft.md").is_file(), "custom non-key folder MUST stay untouched");
+        assert!(nest.join("notes.md").is_file(), "standalone nested file MUST stay untouched");
+
+        let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn legacy_engine_dir_uses_open_resolver_and_apply_lock_blocks_concurrent_run() {
+        let vault = mk_vault("resolver-and-lock");
+        fs::create_dir_all(vault.join("System").join("PaperForge")).unwrap();
+
+        let scan = scan_vault_health(&vault, "fast", None);
+        let leg = scan["data"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["check_id"] == "layout.legacy_engine_dir")
+            .expect("legacy engine dir finding");
+        assert_eq!(leg["action_kind"], "open_resolver");
+
+        let lock_path = resolve_engine_dir(&vault).join("health.apply.lock");
+        let _held = acquire_advisory_lock(&lock_path, 0).expect("acquire lock in test");
+        let daemon = NativeControlDaemon::new(None, None);
+        let busy = apply_vault_health(&daemon, &vault, &json!({ "dry_run": false }));
+        assert_eq!(busy["ok"], false);
+        assert_eq!(busy["error"]["code"], "HEALTH_APPLY_BUSY");
 
         let _ = fs::remove_dir_all(&vault);
     }

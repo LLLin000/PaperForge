@@ -2867,6 +2867,8 @@ export class PaperForgeClient {
 
   readonly operationQueue = new OperationQueue();
   private _lastRetrievalMeta: RetrievalMetaDto | null = null;
+  private _lastVaultHealthError: { code?: string; message: string } | null =
+    null;
 
   private readonly _syncBlockReason?: () => string | null;
 
@@ -3883,10 +3885,20 @@ export class PaperForgeClient {
     return this.storageReport(refresh);
   }
 
+  getLastVaultHealthError(): { code?: string; message: string } | null {
+    return this._lastVaultHealthError;
+  }
+
   async vaultHealthScan(
     opts: { mode?: "fast" | "deep"; categories?: string[] } = {}
   ): Promise<VaultHealthScanDto | null> {
-    if (typeof this._transport.rpc !== "function") return null;
+    if (typeof this._transport.rpc !== "function") {
+      this._lastVaultHealthError = {
+        code: "DAEMON_OFFLINE",
+        message: "Native daemon RPC unavailable",
+      };
+      return null;
+    }
     try {
       const mode = opts.mode === "deep" ? "deep" : "fast";
       const raw = await this._transport.rpc(
@@ -3900,12 +3912,39 @@ export class PaperForgeClient {
       const parsed = JSON.parse(raw) as {
         ok?: boolean;
         data?: VaultHealthScanDto;
+        error?: { code?: string; message?: string } | string;
       } | null;
       if (parsed?.ok && parsed.data && Array.isArray(parsed.data.findings)) {
+        this._lastVaultHealthError = null;
         return parsed.data;
       }
+      const errObj =
+        parsed?.error && typeof parsed.error === "object"
+          ? parsed.error
+          : undefined;
+      const errMsg =
+        errObj?.message ??
+        (typeof parsed?.error === "string"
+          ? parsed.error
+          : "Unexpected response from daemon");
+      this._lastVaultHealthError = {
+        ...(errObj?.code ? { code: errObj.code } : {}),
+        message: errMsg,
+      };
       return null;
-    } catch {
+    } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : String(err ?? "");
+      const code = /UNKNOWN_OP|METHOD_NOT_FOUND|unsupported/i.test(rawMsg)
+        ? "UNKNOWN_OP"
+        : /timeout|timed out/i.test(rawMsg)
+          ? "TIMEOUT"
+          : /offline|not running|unavailable|ENOENT|ECONNREFUSED/i.test(rawMsg)
+            ? "DAEMON_OFFLINE"
+            : undefined;
+      this._lastVaultHealthError = {
+        ...(code ? { code } : {}),
+        message: rawMsg || "Health check request failed",
+      };
       return null;
     }
   }
@@ -3918,7 +3957,13 @@ export class PaperForgeClient {
       confirmTier2?: boolean;
     } = {}
   ): Promise<VaultHealthApplyDto | null> {
-    if (typeof this._transport.rpc !== "function") return null;
+    if (typeof this._transport.rpc !== "function") {
+      this._lastVaultHealthError = {
+        code: "DAEMON_OFFLINE",
+        message: "Native daemon RPC unavailable",
+      };
+      return null;
+    }
     try {
       const raw = await this._transport.rpc(
         {
@@ -3933,15 +3978,37 @@ export class PaperForgeClient {
       const parsed = JSON.parse(raw) as {
         ok?: boolean;
         data?: Omit<VaultHealthApplyDto, "ok">;
+        error?: { code?: string; message?: string } | string;
       } | null;
       if (parsed?.ok && parsed.data) {
+        this._lastVaultHealthError = null;
         if (!opts.dryRun) {
           this.invalidateTags(["storage", "library", "ocr"]);
         }
         return { ok: true, ...parsed.data };
       }
+      const errObj =
+        parsed?.error && typeof parsed.error === "object"
+          ? parsed.error
+          : undefined;
+      const errMsg =
+        errObj?.message ??
+        (typeof parsed?.error === "string"
+          ? parsed.error
+          : "Health repair did not complete");
+      this._lastVaultHealthError = {
+        ...(errObj?.code ? { code: errObj.code } : {}),
+        message: errMsg,
+      };
       return null;
-    } catch {
+    } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : String(err ?? "");
+      this._lastVaultHealthError = {
+        ...(/UNKNOWN_OP|METHOD_NOT_FOUND/i.test(rawMsg)
+          ? { code: "UNKNOWN_OP" }
+          : {}),
+        message: rawMsg || "Health repair request failed",
+      };
       return null;
     }
   }

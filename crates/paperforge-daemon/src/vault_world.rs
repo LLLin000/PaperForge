@@ -1057,6 +1057,48 @@ impl VaultWorldManager {
         snap
     }
 
+    /// Rescan `TrashIndex` (and arena checkpoint) immediately after out-of-band
+    /// mutations such as `health.apply` so `storage.snapshot` never returns a
+    /// stale Trash list and live UI clients receive a fresh `storage.updated` push.
+    pub fn refresh_trash_and_emit(&self, daemon: &NativeControlDaemon, vault: &Path) {
+        let vkey = vault.to_string_lossy().into_owned();
+        let st_opt = {
+            let map = self.vaults.lock_recover();
+            map.get(&vkey).cloned()
+        };
+        let eng_p = resolve_engine_and_lit(vault).0;
+        let new_trash = TrashIndex::scan(&eng_p);
+        new_trash.save_checkpoint(&eng_p);
+        let Some(st_arc) = st_opt else {
+            return;
+        };
+        let (vault_p, lit_p) = {
+            let st = st_arc.lock_recover();
+            (st.vault_path.clone(), st.literature_dir.clone())
+        };
+        let disk = disk_space_stats(&eng_p);
+        let snap = {
+            let mut st = st_arc.lock_recover();
+            st.trash = new_trash;
+            if let Some((av, tot)) = disk {
+                st.disk_available = Some(av);
+                st.disk_total = Some(tot);
+            }
+            let (db, papers, titles) =
+                read_db_and_papers(&vault_p, &eng_p, lit_p.as_deref(), &st.arena);
+            st.db_stats = db;
+            st.papers = papers;
+            st.paper_titles = titles;
+            st.recompute_backups_from_arena();
+            st.recompute_paper_storage_from_arena();
+            st.revision += 1;
+            let b = daemon.has_exclusive_barrier(&vault_p);
+            st.snapshot_json(&self.activity_runtime, b.as_deref())
+        };
+        daemon.emit_push("storage.updated", Some(&vkey), snap.clone());
+        daemon.emit_push("vault.delta", Some(&vkey), snap);
+    }
+
     pub fn browse(&self, vault: &Path, req: &Value, daemon: &NativeControlDaemon) -> Value {
         let st_arc = self.get_or_create(vault);
         {

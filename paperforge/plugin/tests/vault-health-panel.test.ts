@@ -61,10 +61,11 @@ function mkHost(
   return {
     isZh: true,
     getCachedHealth: () => report,
+    getLastError: () => null,
     scanHealth: vi.fn().mockResolvedValue(report),
     applyHealth: vi.fn().mockResolvedValue({
       dry_run: false,
-      applied: [],
+      applied: [{ check_id: "workspace.nested_same_name_dir" }],
       skipped: [],
       failed: [],
       trash_batch_ids: ["batch-1"],
@@ -74,8 +75,11 @@ function mkHost(
     }),
     dismissFinding: vi.fn().mockResolvedValue(true),
     getHistory: vi.fn().mockResolvedValue([]),
+    restoreTrashBatch: vi.fn().mockResolvedValue({ ok: true }),
     notify: vi.fn(),
     onAfterApply: vi.fn(),
+    onOpenConflicts: vi.fn(),
+    onOpenUpgrade: vi.fn(),
     ...overrides,
   };
 }
@@ -131,7 +135,7 @@ describe("vault-health-panel (FS-2026-008C)", () => {
     renderVaultHealthPanel(root, host);
 
     expect(root.textContent).not.toMatch(
-      /layout_version|domain_mode|TrashBatch|SHA-256|Tier\s*\d/i
+      /layout_version|domain_mode|TrashBatch|SHA-256|Tier\s*\d|一键/i
     );
     root
       .querySelector<HTMLButtonElement>(
@@ -166,9 +170,144 @@ describe("vault-health-panel (FS-2026-008C)", () => {
       }),
     ]);
     renderVaultHealthPanel(root, host);
-    expect(root.textContent).toContain("已保护，系统不会自动修改这些内容");
+    expect(root.textContent).toContain("已保护，不会自动修改");
     expect(
       root.querySelector('[data-pf-testid^="vault-health-archive-"]')
     ).toBeNull();
+  });
+
+  it("surfaces honest error banner when daemon returns UNKNOWN_OP", async () => {
+    const root = document.createElement("div");
+    const host = mkHost([], {
+      getCachedHealth: () => null,
+      getLastError: () => ({
+        code: "UNKNOWN_OP",
+        message: "Unknown op: health.scan",
+      }),
+      scanHealth: vi.fn().mockResolvedValue(null),
+    });
+    const panel = renderVaultHealthPanel(root, host);
+    await panel.refresh("deep");
+
+    const errBanner = root.querySelector(
+      '[data-pf-testid="vault-health-error"]'
+    );
+    expect(errBanner).not.toBeNull();
+    expect(errBanner!.textContent).toContain("后台服务版本较旧");
+    expect(
+      root.querySelector('[data-pf-testid="vault-health-retry"]')
+    ).not.toBeNull();
+  });
+
+  it("allows deep scan click to preempt an in-flight fast scan", async () => {
+    let resolveFast!: (v: VaultHealthScanDto | null) => void;
+    const fastPromise = new Promise<VaultHealthScanDto | null>((r) => {
+      resolveFast = r;
+    });
+    const deepReport = mkScan([mkFinding({ finding_id: "hf_deep" })]);
+    const scanHealth = vi.fn().mockImplementation((mode: "fast" | "deep") => {
+      return mode === "fast" ? fastPromise : Promise.resolve(deepReport);
+    });
+    const root = document.createElement("div");
+    const host = mkHost([], { getCachedHealth: () => null, scanHealth });
+    const panel = renderVaultHealthPanel(root, host);
+
+    const fastTask = panel.refresh("fast");
+    root
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="vault-health-deep-scan"]'
+      )!
+      .click();
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(scanHealth).toHaveBeenCalledWith("fast");
+    expect(scanHealth).toHaveBeenCalledWith("deep");
+    expect(root.textContent).toContain("发现历史嵌套重复目录");
+
+    // Resolving the stale fast scan afterwards must not wipe deep results.
+    resolveFast(mkScan([]));
+    await fastTask;
+    expect(root.textContent).toContain("发现历史嵌套重复目录");
+  });
+
+  it("renders open_resolver actions for legacy engine dir and OCR upgrades", () => {
+    const root = document.createElement("div");
+    const onOpenUpgrade = vi.fn();
+    const onOpenConflicts = vi.fn();
+    const host = mkHost(
+      [
+        mkFinding({
+          finding_id: "hf_leg",
+          check_id: "layout.legacy_engine_dir",
+          tier: 2,
+          action_kind: "open_resolver",
+          title_zh: "发现旧版系统目录残留",
+        }),
+        mkFinding({
+          finding_id: "hf_ocr",
+          check_id: "ocr.bundle_upgrade_available",
+          tier: 1,
+          action_kind: "open_resolver",
+          title_zh: "部分已解析文献可升级结构",
+        }),
+      ],
+      { onOpenUpgrade, onOpenConflicts }
+    );
+    renderVaultHealthPanel(root, host);
+
+    root
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="vault-health-open-layout.legacy_engine_dir"]'
+      )!
+      .click();
+    expect(onOpenUpgrade).toHaveBeenCalledTimes(1);
+
+    root
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="vault-health-open-ocr.bundle_upgrade_available"]'
+      )!
+      .click();
+    expect(onOpenConflicts).toHaveBeenCalledTimes(1);
+  });
+
+  it("provides direct restore button on maintenance history rows with trash_batch_id", async () => {
+    const root = document.createElement("div");
+    const restoreTrashBatch = vi.fn().mockResolvedValue({ ok: true });
+    const host = mkHost([], {
+      restoreTrashBatch,
+      getHistory: vi.fn().mockResolvedValue([
+        {
+          event_id: "hev-1",
+          timestamp: "2026-12-30T15:00:00Z",
+          action: "apply",
+          check_id: "workspace.nested_same_name_dir",
+          finding_id: "hf_test_1",
+          tier: 2,
+          affected_count: 10,
+          status: "ok",
+          summary: "Archived 10 nested item(s) to Trash",
+          trash_batch_id: "batch-xyz",
+          rollback_kind: "trash_restore",
+        },
+      ]),
+    });
+    renderVaultHealthPanel(root, host);
+
+    const hist = root.querySelector<HTMLDetailsElement>(
+      '[data-pf-testid="vault-health-history"]'
+    )!;
+    hist.open = true;
+    hist.dispatchEvent(new Event("toggle"));
+    await new Promise((r) => setTimeout(r, 0));
+
+    const undoBtn = root.querySelector<HTMLButtonElement>(
+      '[data-pf-testid="vault-health-undo-hev-1"]'
+    );
+    expect(undoBtn).not.toBeNull();
+    expect(undoBtn!.textContent).toContain("放回原处");
+    undoBtn!.click();
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(restoreTrashBatch).toHaveBeenCalledWith("batch-xyz");
   });
 });
