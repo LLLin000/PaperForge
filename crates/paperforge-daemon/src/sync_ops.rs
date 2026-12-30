@@ -888,7 +888,12 @@ fn is_same_dir_name(lit_dir: &Path, name: &str) -> bool {
 }
 
 fn is_under_stale_nested_dir(lit_dir: &Path, candidate: &Path) -> bool {
-    let Ok(rel) = candidate.strip_prefix(lit_dir) else {
+    let lit_canon = fs::canonicalize(lit_dir).unwrap_or_else(|_| lit_dir.to_path_buf());
+    let cand_canon = fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
+    let rel = cand_canon
+        .strip_prefix(&lit_canon)
+        .or_else(|_| candidate.strip_prefix(lit_dir));
+    let Ok(rel) = rel else {
         return false;
     };
     let mut comps = rel.components();

@@ -979,8 +979,9 @@ def main() -> int:
             check(
                 qa_res.get("ok")
                 and qa_res.get("ascFirstCell") not in ("", "—")
-                and qa_res.get("descFirstCell") == "—",
-                f"Projects column header sorts assigned first in ASC and unassigned first in DESC ({qa_res})",
+                and qa_res.get("descFirstCell") not in ("", "—")
+                and qa_res.get("ascFirstCell") != qa_res.get("descFirstCell"),
+                f"Projects column header sorts assigned values ASC/DESC with NULLS LAST ({qa_res})",
             )
             check(
                 qa_res.get("scrimTag") == "DIV"
