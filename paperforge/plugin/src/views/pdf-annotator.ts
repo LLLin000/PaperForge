@@ -19,6 +19,7 @@ import {
   type TransPaperStatusLike,
   type TransPdfClient,
 } from "./pdf-live-translation";
+import type { ToastQueue } from "../uikit/toast";
 
 function escapeAnnIdForSelector(id: string): string {
   if (typeof CSS !== "undefined" && typeof CSS.escape === "function") {
@@ -186,6 +187,7 @@ export function resolvePdfDeepLinkTarget(
 
 interface PdfPluginHost {
   getClient(): PaperForgeClient;
+  toastQueue?: ToastQueue;
 }
 
 interface PdfPageLike {
@@ -5400,7 +5402,8 @@ export class PaperForgePdfView extends ItemView {
       (totalPx > 12_000_000 && this._hiTileLru.size > 1)
     ) {
       const oldestKey = this._hiTileLru.keys().next().value as
-        string | undefined;
+        | string
+        | undefined;
       if (!oldestKey) break;
       const old = this._hiTileLru.get(oldestKey);
       this._hiTileLru.delete(oldestKey);
@@ -5915,8 +5918,8 @@ export class PaperForgePdfView extends ItemView {
 
       // Fast-path LRU containment hit (<0.5ms, zero PDF.js re-rasterization!)
       let lruHit:
-        [string, NonNullable<ReturnType<typeof this._hiTileLru.get>>] | null =
-        null;
+        | [string, NonNullable<ReturnType<typeof this._hiTileLru.get>>]
+        | null = null;
       for (const entry of this._hiTileLru.entries()) {
         const v = entry[1];
         if (
@@ -10720,6 +10723,30 @@ export class PaperForgePdfView extends ItemView {
   }
 
   private _showUndoNotice(message: string, entry: UndoEntry): void {
+    const runUndo = () => {
+      if (this._undoInFlight) return;
+      const idx = this._undoStack.indexOf(entry);
+      if (idx >= 0) {
+        this._undoStack.splice(idx, 1);
+        void this._executeUndoEntry(entry, true);
+      }
+    };
+    const toastQueue = this.plugin?.toastQueue;
+    if (typeof toastQueue?.push === "function") {
+      const entryId =
+        entry.type === "delete" || entry.type === "adopt"
+          ? entry.ann.ann_id
+          : entry.annId;
+      toastQueue.push({
+        id: `pdf-ann-undo-${entry.type}-${entryId}`,
+        tone: "info",
+        message,
+        undoLabel: lbl("撤销", "Undo"),
+        persistent: true,
+        onUndo: runUndo,
+      });
+      return;
+    }
     try {
       const doc = this._domDoc();
       const frag = doc.createDocumentFragment();
@@ -10735,17 +10762,13 @@ export class PaperForgePdfView extends ItemView {
       undoBtn.textContent = lbl("撤销", "Undo");
       wrap.appendChild(undoBtn);
       frag.appendChild(wrap);
-      const notice = new Notice(frag as unknown as string, 6000) as Notice & {
+      const notice = new Notice(frag as unknown as string, 0) as Notice & {
         hide?: () => void;
       };
       undoBtn.addEventListener("click", () => {
         if (this._undoInFlight) return;
         undoBtn.disabled = true;
-        const idx = this._undoStack.indexOf(entry);
-        if (idx >= 0) {
-          this._undoStack.splice(idx, 1);
-          void this._executeUndoEntry(entry, true);
-        }
+        runUndo();
         notice.hide?.();
       });
     } catch {

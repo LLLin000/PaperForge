@@ -98,5 +98,5 @@ flowchart LR
 | **一键本地预检** | `python3 -I scripts/preflight.py` | 串联全套 L0 静态检查、ESLint、CSS、Obsidian Review 与活 RFC 门禁 |
 | **活 RFC 与双向互链门禁** | `python3 -I scripts/check_closed_loop_hygiene.py` | 校验 5 套模板、全部 `docs/rfcs/` 命名/元数据/阶段闸门、**`related_rfcs` 100% 双向对称**、CSS `0 !important` / 尾部唯一 `.pf-is-hidden` / `0 @container` 自查、L3 零黑话 |
 | **IPC 跨端路由覆盖** | `node scripts/check_ipc_route_coverage.mjs` | 防止前端调用未注册后端路由或协议漂移 |
-| **产品行为契约** | `python3 -I scripts/contracts_lint.py` | 226+ 条产品行为契约双向对齐 |
+| **产品行为契约** | `python3 -I scripts/contracts_lint.py` | 226 条产品行为契约（`docs/PRODUCT-BEHAVIOR-CONTRACT.md`）与 `tests/contracts_ratchet.json` 双向对齐 |
 | **真实 Chromium UI 混沌** | `python3 scripts/dev/run_all_ui_chaos.py` | 真引擎校验多宽度溢出、工具栏单行、隐藏泄漏、滚轮物理与并排同步 |

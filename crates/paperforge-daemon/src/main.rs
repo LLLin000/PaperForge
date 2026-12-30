@@ -138,6 +138,142 @@ where
     DispatchOutcome::Deferred
 }
 
+fn execute_native_embed_search(
+    daemon: &NativeControlDaemon,
+    req: &Value,
+    vault_path: Option<&std::path::Path>,
+) -> Value {
+    let started = std::time::Instant::now();
+    let retrieve_slot = vault_path.map(|vp| (vp.to_path_buf(), daemon.begin_retrieve_slot(vp)));
+    let is_cancelled = || -> bool {
+        retrieve_slot
+            .as_ref()
+            .map(|(vp, seq)| !daemon.is_retrieve_current(vp, *seq))
+            .unwrap_or(false)
+    };
+    let mut payload = daemon
+        .embed_bridge()
+        .handle_search_cancellable(req, Some(&is_cancelled));
+    if payload["ok"].as_bool() != Some(true) {
+        let err_code = payload
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if err_code == "RETRIEVE_CANCELLED" || is_cancelled() {
+            return payload;
+        }
+        if let Some(vault) = vault_path {
+            let query = req
+                .get("query")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if !query.is_empty() {
+                let limit = req
+                    .get("limit")
+                    .or_else(|| req.get("top_k"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(10)
+                    .clamp(1, 500) as usize;
+                let offset = req
+                    .get("offset")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    .min(500) as usize;
+                let doc_id = req
+                    .get("doc_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let kind_filter = req
+                    .get("kind")
+                    .or_else(|| req.get("evidence_type"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let fetch_limit = limit.saturating_add(offset).clamp(1, 500);
+                if let Some(Ok(bm25)) = crate::board_ops::try_retrieve_bm25_native_with_filter(
+                    vault,
+                    query,
+                    fetch_limit,
+                    doc_id,
+                    None,
+                    None,
+                    true,
+                    kind_filter,
+                    Some("embed_search_failed"),
+                ) {
+                    let default_kind = kind_filter.unwrap_or("body");
+                    let hits: Vec<Value> = bm25
+                        .get("matches")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .skip(offset)
+                                .take(limit)
+                                .map(|m| {
+                                    let page = m
+                                        .get("page_span")
+                                        .and_then(Value::as_array)
+                                        .and_then(|ps| ps.first())
+                                        .and_then(Value::as_i64)
+                                        .or_else(|| {
+                                            m.get("pdf_anchor")
+                                                .and_then(|a| a.get("page"))
+                                                .and_then(Value::as_i64)
+                                        });
+                                    let block_id = m
+                                        .get("pdf_anchor")
+                                        .and_then(|a| a.get("anchor_id"))
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("");
+                                    let hit_kind = m
+                                        .get("kind")
+                                        .or_else(|| m.get("evidence_type"))
+                                        .and_then(Value::as_str)
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or(default_kind);
+                                    json!({
+                                        "unit_id": m.get("unit_id").cloned().unwrap_or_else(|| json!("")),
+                                        "doc_id": m.get("paper_id").or_else(|| m.get("zotero_key")).cloned().unwrap_or_else(|| json!("")),
+                                        "kind": hit_kind,
+                                        "text": m.get("text").cloned().unwrap_or_else(|| json!("")),
+                                        "score": m.get("score").cloned().unwrap_or_else(|| json!(0.0)),
+                                        "page": page,
+                                        "section_path": m.get("section_path").cloned().unwrap_or_else(|| json!("")),
+                                        "block_id": block_id,
+                                        "metadata": {
+                                            "title": m.get("title").cloned().unwrap_or_else(|| json!("")),
+                                            "citation_key": m.get("citation_key").cloned().unwrap_or_else(|| json!("")),
+                                            "domain": m.get("domain").cloned().unwrap_or_else(|| json!("")),
+                                            "section_path": m.get("section_path").cloned().unwrap_or_else(|| json!("")),
+                                            "source": "rust_bm25_fts",
+                                        },
+                                    })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+                    payload = json!({
+                        "ok": true,
+                        "command": "native.embed.search",
+                        "data": {
+                            "hits": hits,
+                            "mode": "fts_fallback",
+                            "fallback": true,
+                            "degraded_reason": "embed_search_failed",
+                            "duration_ms": (elapsed_ms * 10.0).round() / 10.0,
+                        }
+                    });
+                }
+            }
+        }
+    }
+    payload
+}
+
 /// Process-lifetime dedicated warmup thread so `paperforge-embed` spawned under
 /// Linux never dies when a short-lived `embed.warmup` RPC thread exits (`GAP-PROTO-03`).
 fn enqueue_embed_warmup(daemon: NativeControlDaemon, vault: Option<PathBuf>) {
@@ -884,7 +1020,9 @@ fn dispatch_request_inner(
                     return Err(err);
                 }
                 use std::os::windows::process::CommandExt;
-                cmd.creation_flags(0x0000_0208);
+                // Keep CREATE_NO_WINDOW (0x0800_0000) alongside CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS
+                // when retrying without CREATE_BREAKAWAY_FROM_JOB after ERROR_ACCESS_DENIED (5).
+                cmd.creation_flags(0x0800_0208);
                 cmd.spawn()
             });
             match outcome {
@@ -1005,6 +1143,18 @@ fn dispatch_request_inner(
             );
         }
         "sdk.ocr.capability" => {
+            if let Some(sink) = frame_sink {
+                let d_clone = daemon.clone();
+                let id_clone = id.clone();
+                return spawn_deferred_guarded(sink, id_clone, move || {
+                    let cap = d_clone.sdk_bridge().ocr_capability();
+                    let payload = json!({
+                        "registered_tools": d_clone.sdk_bridge().registered_tools(),
+                        "capability": cap,
+                    });
+                    json_ok_resp(id, payload)
+                });
+            }
             let cap = daemon.sdk_bridge().ocr_capability();
             let payload = json!({
                 "registered_tools": daemon.sdk_bridge().registered_tools(),
@@ -1013,11 +1163,29 @@ fn dispatch_request_inner(
             return DispatchOutcome::Immediate(json_ok_resp(id, payload), false);
         }
         "sdk.ocr.doctor" => {
+            if let Some(sink) = frame_sink {
+                let d_clone = daemon.clone();
+                let id_clone = id.clone();
+                return spawn_deferred_guarded(sink, id_clone, move || {
+                    let res = d_clone.sdk_bridge().ocr_doctor();
+                    let payload = serde_json::to_value(&res).unwrap_or(Value::Null);
+                    json_ok_resp(id, payload)
+                });
+            }
             let res = daemon.sdk_bridge().ocr_doctor();
             let payload = serde_json::to_value(&res).unwrap_or(Value::Null);
             return DispatchOutcome::Immediate(json_ok_resp(id, payload), false);
         }
         "sdk.ocr.providers" => {
+            if let Some(sink) = frame_sink {
+                let d_clone = daemon.clone();
+                let id_clone = id.clone();
+                return spawn_deferred_guarded(sink, id_clone, move || {
+                    let res = d_clone.sdk_bridge().ocr_providers();
+                    let payload = serde_json::to_value(&res).unwrap_or(Value::Null);
+                    json_ok_resp(id, payload)
+                });
+            }
             let res = daemon.sdk_bridge().ocr_providers();
             let payload = serde_json::to_value(&res).unwrap_or(Value::Null);
             return DispatchOutcome::Immediate(json_ok_resp(id, payload), false);
@@ -1040,100 +1208,43 @@ fn dispatch_request_inner(
             return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
         }
         "native.embed.search" => {
-            let started = std::time::Instant::now();
-            let mut payload = daemon.embed_bridge().handle_search(req);
-            if payload["ok"].as_bool() != Some(true) {
-                if let Some(vault) = vault_path.as_deref() {
-                    let query = req
-                        .get("query")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .unwrap_or("");
-                    if !query.is_empty() {
-                        let limit = req
-                            .get("limit")
-                            .or_else(|| req.get("top_k"))
-                            .and_then(Value::as_u64)
-                            .unwrap_or(10)
-                            .clamp(1, 50) as usize;
-                        let doc_id = req
-                            .get("doc_id")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty());
-                        if let Some(Ok(bm25)) = crate::board_ops::try_retrieve_bm25_native(
-                            vault,
-                            query,
-                            limit,
-                            doc_id,
-                            None,
-                            None,
-                            true,
-                        ) {
-                            let hits: Vec<Value> = bm25
-                                .get("matches")
-                                .and_then(Value::as_array)
-                                .map(|arr| {
-                                    arr.iter()
-                                        .map(|m| {
-                                            let page = m
-                                                .get("page_span")
-                                                .and_then(Value::as_array)
-                                                .and_then(|ps| ps.first())
-                                                .and_then(Value::as_i64)
-                                                .or_else(|| {
-                                                    m.get("pdf_anchor")
-                                                        .and_then(|a| a.get("page"))
-                                                        .and_then(Value::as_i64)
-                                                });
-                                            let block_id = m
-                                                .get("pdf_anchor")
-                                                .and_then(|a| a.get("anchor_id"))
-                                                .and_then(Value::as_str)
-                                                .unwrap_or("");
-                                            json!({
-                                                "unit_id": m.get("unit_id").cloned().unwrap_or_else(|| json!("")),
-                                                "doc_id": m.get("paper_id").or_else(|| m.get("zotero_key")).cloned().unwrap_or_else(|| json!("")),
-                                                "kind": "body",
-                                                "text": m.get("text").cloned().unwrap_or_else(|| json!("")),
-                                                "score": m.get("score").cloned().unwrap_or_else(|| json!(0.0)),
-                                                "page": page,
-                                                "section_path": m.get("section_path").cloned().unwrap_or_else(|| json!("")),
-                                                "block_id": block_id,
-                                                "metadata": {
-                                                    "title": m.get("title").cloned().unwrap_or_else(|| json!("")),
-                                                    "citation_key": m.get("citation_key").cloned().unwrap_or_else(|| json!("")),
-                                                    "domain": m.get("domain").cloned().unwrap_or_else(|| json!("")),
-                                                    "section_path": m.get("section_path").cloned().unwrap_or_else(|| json!("")),
-                                                    "source": "rust_bm25_fts",
-                                                },
-                                            })
-                                        })
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-                            let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-                            payload = json!({
-                                "ok": true,
-                                "command": "native.embed.search",
-                                "data": {
-                                    "hits": hits,
-                                    "mode": "fts_fallback",
-                                    "fallback": true,
-                                    "duration_ms": (elapsed_ms * 10.0).round() / 10.0,
-                                }
-                            });
-                        }
-                    }
-                }
+            if let Some(sink) = frame_sink {
+                let d_clone = daemon.clone();
+                let req_owned = req.clone();
+                let vp_owned = vault_path.clone();
+                let id_clone = id.clone();
+                return spawn_deferred_guarded(sink, id_clone, move || {
+                    let payload =
+                        execute_native_embed_search(&d_clone, &req_owned, vp_owned.as_deref());
+                    native_rpc_resp(id, payload)
+                });
             }
+            let payload = execute_native_embed_search(daemon, req, vault_path.as_deref());
             return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
         }
         "native.embed.index" => {
+            if let Some(sink) = frame_sink {
+                let d_clone = daemon.clone();
+                let req_owned = req.clone();
+                let id_clone = id.clone();
+                return spawn_deferred_guarded(sink, id_clone, move || {
+                    let payload = d_clone.embed_bridge().handle_index(&req_owned);
+                    native_rpc_resp(id, payload)
+                });
+            }
             let payload = daemon.embed_bridge().handle_index(req);
             return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
         }
         "native.embed.relations" => {
+            if let Some(sink) = frame_sink {
+                let d_clone = daemon.clone();
+                let req_owned = req.clone();
+                let id_clone = id.clone();
+                return spawn_deferred_guarded(sink, id_clone, move || {
+                    let payload = d_clone.embed_bridge().handle_relations(&req_owned);
+                    native_rpc_resp(id, payload)
+                });
+            }
             let payload = daemon.embed_bridge().handle_relations(req);
             return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
         }
@@ -1273,6 +1384,14 @@ fn dispatch_request_inner(
             return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
         }
         "native.fetch.login" => {
+            if let Some(sink) = frame_sink {
+                let req_owned = req.clone();
+                let id_clone = id.clone();
+                return spawn_deferred_guarded(sink, id_clone, move || {
+                    let payload = tool_bridges::FetchBridge::handle_login(&req_owned);
+                    native_rpc_resp(id, payload)
+                });
+            }
             let payload = tool_bridges::FetchBridge::handle_login(req);
             return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
         }
@@ -1743,6 +1862,31 @@ fn append_finalize_log(vp: &std::path::Path, msg: &str) {
         let _ = writeln!(f, "[{ts}] {msg}");
     }
 }
+fn finalize_heavy_cutover_with_barrier(
+    daemon: &NativeControlDaemon,
+    vp: &std::path::Path,
+    legacy_dir: Option<&str>,
+) -> Option<String> {
+    let _barrier =
+        daemon.acquire_exclusive_barrier_guard(vp, "heavy_cutover_finalize_parent_exit");
+    match finalize_heavy_cutover_native(vp, legacy_dir) {
+        Ok(v) if v.get("fallback_needed").and_then(|b| b.as_bool()) == Some(true) => {
+            Some("legacy items still pending; originals retained".to_string())
+        }
+        Ok(v) => {
+            append_finalize_log(
+                vp,
+                &format!(
+                    "finalize completed; preserved conflicts={}",
+                    v["legacy_conflicts_count"]
+                ),
+            );
+            None
+        }
+        Err(e) => Some(format!("error={e}")),
+    }
+}
+
 fn run_finalize_on_parent_exit(args: &[String]) {
     let ppid = parse_cli_kv(args, "--parent-pid")
         .and_then(|s| s.parse::<u32>().ok())
@@ -1780,16 +1924,11 @@ fn run_finalize_on_parent_exit(args: &[String]) {
         std::process::exit(1);
     }
     append_finalize_log(&vp, &format!("parent exited; finalizing legacy_dir={legacy_dir:?}"));
-    let finalize_failure: Option<String> = match finalize_heavy_cutover_native(&vp, legacy_dir.as_deref()) {
-        Ok(v) if v.get("fallback_needed").and_then(|b| b.as_bool()) == Some(true) => {
-            Some("legacy items still pending; originals retained".to_string())
-        }
-        Ok(v) => {
-            append_finalize_log(&vp, &format!("finalize completed; preserved conflicts={}", v["legacy_conflicts_count"]));
-            None
-        }
-        Err(e) => Some(format!("error={e}")),
-    };
+    // Acquire and release ExclusiveBarrierGuard strictly around finalization so
+    // the vault barrier is dropped before Obsidian is relaunched on success or failure.
+    let daemon = NativeControlDaemon::new(Some(target_pid), None);
+    let finalize_failure = finalize_heavy_cutover_with_barrier(&daemon, &vp, legacy_dir.as_deref());
+    drop(daemon);
     let had_finalize_failure = if let Some(detail) = finalize_failure {
         append_finalize_log(
             &vp,
@@ -5400,6 +5539,42 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         let next = read_bounded_line(&mut cursor, 64).unwrap().unwrap();
         assert_eq!(next.trim(), "{\"ping\":1}");
+    }
+
+    #[test]
+    fn finalize_heavy_cutover_with_barrier_acquires_and_releases_guard() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pf-finalize-barrier-test-{}-{}",
+            std::process::id(),
+            crate::platform::now_unix_secs() as u64
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join(".paperforge")).unwrap();
+        let daemon = NativeControlDaemon::new(None, None);
+        assert!(daemon.has_exclusive_barrier(&tmp).is_none());
+
+        // Even when no legacy directory exists, the guard is acquired during
+        // finalization and released cleanly before returning (prior to relaunch).
+        let _ = finalize_heavy_cutover_with_barrier(&daemon, &tmp, None);
+        assert!(
+            daemon.has_exclusive_barrier(&tmp).is_none(),
+            "ExclusiveBarrierGuard must be dropped before relaunching Obsidian"
+        );
+
+        // Verify the guard actively blocks concurrent ops while held and releases on drop.
+        {
+            let _guard = daemon.acquire_exclusive_barrier_guard(
+                &tmp,
+                "heavy_cutover_finalize_parent_exit",
+            );
+            assert_eq!(
+                daemon.has_exclusive_barrier(&tmp).as_deref(),
+                Some("heavy_cutover_finalize_parent_exit")
+            );
+        }
+        assert!(daemon.has_exclusive_barrier(&tmp).is_none());
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
 

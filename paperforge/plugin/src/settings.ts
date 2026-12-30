@@ -15,6 +15,7 @@ import { migrateLegacySecret } from "./services/secret-storage";
 import {
   MAX_CHECKSUMS_BYTES,
   createObsidianRequestFetcher,
+  getLastNativeDaemonError,
   managedNativeDaemonPath,
   resolveNativeDaemonBinary,
   syncStableDaemonEntry,
@@ -1081,7 +1082,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           this.plugin as unknown as {
             getBaseSnapshotCache?: () => {
               inbox_state?:
-                import("./client/paperforge-client").InboxEngineStateDto | null;
+                | import("./client/paperforge-client").InboxEngineStateDto
+                | null;
             } | null;
           }
         )?.getBaseSnapshotCache?.()?.inbox_state ?? null,
@@ -1846,7 +1848,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       };
       picker.addEventListener("change", () => {
         const file = picker.files?.[0] as
-          (File & { path?: string; webkitRelativePath?: string }) | undefined;
+          | (File & { path?: string; webkitRelativePath?: string })
+          | undefined;
         cleanup();
         if (!file) {
           resolve(null);
@@ -2636,7 +2639,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           this._setupOperation = "failed";
           this._setupFeedback = t("runtime_installer_failed").replace(
             "{error}",
-            "native engine binary unavailable"
+            getLastNativeDaemonError() || "native engine binary unavailable"
           );
           this.display();
         }
@@ -2669,7 +2672,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     firstPdfKey: string | null;
   } {
     const details = this._capabilityState?.library?.details as
-      Record<string, unknown> | undefined;
+      | Record<string, unknown>
+      | undefined;
     const probeImported =
       typeof details?.paper_count === "number" ? details.paper_count : null;
     const host = this.plugin as unknown as {
@@ -2864,7 +2868,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
 
     // #173 corrective: explicit SecretStorage → keyring migration bridge.
     let legacyStorage:
-      { getSecret?: (id: string) => Promise<string | null> } | undefined;
+      | { getSecret?: (id: string) => Promise<string | null> }
+      | undefined;
     try {
       legacyStorage = (
         this.app as unknown as {
@@ -3376,7 +3381,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     });
     const orphanCount = (
       this._capabilityState?.maintenance as
-        { orphan?: { count?: number } } | undefined
+        | { orphan?: { count?: number } }
+        | undefined
     )?.orphan?.count;
     const orphanRow = facts.createDiv({ cls: "pf-module-fact" });
     orphanRow.createEl("span", { text: t("md_library_orphans") });
@@ -4842,7 +4848,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       >;
       if ((platform || "").toLowerCase() === "opencode") {
         const mcp = parsed.mcp as
-          Record<string, Record<string, unknown>> | undefined;
+          | Record<string, Record<string, unknown>>
+          | undefined;
         const pf = mcp?.paperforge;
         if (!pf) return "not_configured";
         const cmdArr = Array.isArray(pf.command) ? pf.command : [];
@@ -4850,7 +4857,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         return bin && fs.existsSync(bin) ? "ready" : "stale_binary";
       }
       const servers = parsed.mcpServers as
-        Record<string, Record<string, unknown>> | undefined;
+        | Record<string, Record<string, unknown>>
+        | undefined;
       const pf = servers?.paperforge;
       if (!pf) return "not_configured";
       const bin = String(pf.command || "");
@@ -5712,7 +5720,9 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     }
     if (typeof this.plugin.getAgentPresence === "function") {
       const fromPlugin = this.plugin.getAgentPresence() as
-        AgentPresenceSnapshotDto | null | undefined;
+        | AgentPresenceSnapshotDto
+        | null
+        | undefined;
       if (fromPlugin && typeof fromPlugin === "object") {
         return fromPlugin;
       }
@@ -7637,7 +7647,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           const failed = failedKeys.filter(Boolean).join(", ");
           const payload = result.payload as Record<string, unknown> | null;
           const payloadError = payload?.error as
-            { message?: unknown } | undefined;
+            | { message?: unknown }
+            | undefined;
           const payloadReason =
             typeof payload?.availability_reason === "string"
               ? payload.availability_reason
@@ -7797,7 +7808,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         } else {
           const payload = result.payload as Record<string, unknown> | null;
           const payloadError = payload?.error as
-            { message?: unknown } | undefined;
+            | { message?: unknown }
+            | undefined;
           const reason =
             typeof payload?.availability_reason === "string"
               ? payload.availability_reason
@@ -8459,7 +8471,9 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         } else {
           const errObj = (
             result as
-              { error?: { code?: string; message?: string } } | null | undefined
+              | { error?: { code?: string; message?: string } }
+              | null
+              | undefined
           )?.error;
           const vaultBlock = classifyVaultUpgradeSyncError(
             errObj?.code,
@@ -8850,7 +8864,9 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     }
     try {
       const cli = this.getClient?.() as
-        { hasDaemonRpc?: () => boolean } | null | undefined;
+        | { hasDaemonRpc?: () => boolean }
+        | null
+        | undefined;
       if (cli && typeof cli.hasDaemonRpc === "function") {
         return Boolean(cli.hasDaemonRpc());
       }
@@ -8916,7 +8932,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
 
     const prevLib = this._capabilityState?.library;
     const prevLibDetails = prevLib?.details as
-      Record<string, unknown> | undefined;
+      | Record<string, unknown>
+      | undefined;
     const preserveRealLib = Boolean(
       prevLibDetails &&
       !this._probing.has("library") &&
@@ -8944,7 +8961,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
 
     const prevMem = this._capabilityState?.memory;
     const prevMemDetails = prevMem?.details as
-      Record<string, unknown> | undefined;
+      | Record<string, unknown>
+      | undefined;
     const prevMemVec =
       prevMemDetails?.["vector_count"] ?? prevMemDetails?.["indexed_count"];
     const prevMemZero = typeof prevMemVec === "number" && prevMemVec === 0;
@@ -14600,7 +14618,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     // before the first `display()`.
     if (this._focusTargetId) return;
     const saved = this.plugin.settings._navMemory as
-      { destination?: string; module?: string } | undefined;
+      | { destination?: string; module?: string }
+      | undefined;
     const destination = saved?.destination;
     if (!destination || !CC_NAV_DESTINATIONS.includes(destination)) return;
     if (destination === "module-detail") {

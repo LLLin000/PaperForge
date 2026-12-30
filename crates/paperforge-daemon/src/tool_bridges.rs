@@ -2050,7 +2050,7 @@ fn get_env_map_or_proc(cfg_map: &BTreeMap<String, String>, names: &[&str]) -> Op
     None
 }
 
-enum BoundedCommandResult {
+pub(crate) enum BoundedCommandResult {
     Exited {
         status: ExitStatus,
         stdout: Vec<u8>,
@@ -2105,13 +2105,41 @@ fn resolve_widget_lang(params: &Value) -> String {
     "zh".to_string()
 }
 
-/// Spawn `cmd` with piped stdout/stderr drained concurrently and wait up to `timeout`.
+const MAX_BOUNDED_STDOUT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_BOUNDED_STDERR_BYTES: usize = 512 * 1024;
+
+fn read_bounded_to_eof<R: Read>(mut reader: R, limit: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if out.len() < limit {
+                    let take = (limit - out.len()).min(n);
+                    out.extend_from_slice(&chunk[..take]);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    out
+}
+
+/// Spawn `cmd` with piped stdout/stderr drained concurrently (bounded capture, drained to EOF)
+/// and wait up to `timeout`.
 /// If the deadline expires, terminates the entire child process tree and reaps the child
 /// so no zombie or orphaned process remains.
-fn run_command_with_timeout(
+pub(crate) fn run_command_with_timeout(
     cmd: &mut Command,
     timeout: Duration,
 ) -> std::io::Result<BoundedCommandResult> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
     let mut child = cmd.spawn()?;
     attach_child_to_job(&child);
     let pid = child.id();
@@ -2119,18 +2147,18 @@ fn run_command_with_timeout(
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
     let stdout_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut p) = stdout_pipe {
-            let _ = p.read_to_end(&mut buf);
+        if let Some(p) = stdout_pipe {
+            read_bounded_to_eof(p, MAX_BOUNDED_STDOUT_BYTES)
+        } else {
+            Vec::new()
         }
-        buf
     });
     let stderr_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut p) = stderr_pipe {
-            let _ = p.read_to_end(&mut buf);
+        if let Some(p) = stderr_pipe {
+            read_bounded_to_eof(p, MAX_BOUNDED_STDERR_BYTES)
+        } else {
+            Vec::new()
         }
-        buf
     });
 
     let deadline = Instant::now() + timeout;
@@ -4007,7 +4035,6 @@ impl FetchBridge {
         let unpaywall_email = resolve_canonical_string(vault, "fetch_unpaywall_email", "");
         let mut cmd = Command::new(&bin);
         cmd.arg("search")
-            .arg(query)
             .arg("--limit")
             .arg(limit.to_string());
         if let Some(src) = sources {
@@ -4026,6 +4053,7 @@ impl FetchBridge {
         if let Some(s) = sort {
             cmd.arg("--sort").arg(s);
         }
+        cmd.arg("--").arg(query);
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -7583,6 +7611,15 @@ mod tests {
         assert!(detect_chrome_session_ready_in_dir(&root));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_bounded_to_eof_caps_capture_and_drains_all_bytes() {
+        let payload = vec![b'x'; 25_000];
+        let mut cursor = std::io::Cursor::new(payload.as_slice());
+        let captured = read_bounded_to_eof(&mut cursor, 4096);
+        assert_eq!(captured.len(), 4096);
+        assert_eq!(cursor.position() as usize, payload.len());
     }
 }
 

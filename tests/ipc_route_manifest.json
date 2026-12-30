@@ -120,6 +120,10 @@
     "native.reconstruct.render": { "probe_params": { "paper_key": "DUMMY001" } },
     "native.reconstruct.status": { "probe_params": { "paper_key": "DUMMY001" } },
     "native.trans.layout": { "probe_params": { "paper_key": "DUMMY001" } },
+    "native.trans.paper_status": { "probe_params": { "paper_key": "DUMMY001" } },
+    "native.trans.pdf": { "probe_params": { "paper_key": "DUMMY001" } },
+    "native.trans.render": { "probe_params": { "paper_key": "DUMMY001" } },
+    "native.trans.start": { "probe_params": { "paper_key": "DUMMY001" } },
     "native.trans.status": { "probe_params": {} },
     "native.zotero.collections": { "probe_params": {} },
     "native.zotero.discover": { "probe_params": {} },
@@ -143,7 +147,8 @@
     "storage.snapshot": { "probe_params": {} },
     "storage.trash.items": { "probe_params": {} },
     "upgrade.finalize_heavy_cutover": { "probe_params": {} },
-    "upgrade.finalize_on_parent_exit": { "probe_params": {} }
+    "upgrade.finalize_on_parent_exit": { "probe_params": {} },
+    "vault.reconcile": { "probe_params": { "force": false } }
   },
   "job_kinds": {
     "embed": { "probe_params": { "argv": ["build", "--keys", "NONEXISTENT_PROBE_KEY"] } },

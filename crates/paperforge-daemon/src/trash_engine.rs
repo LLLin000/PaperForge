@@ -551,14 +551,8 @@ impl TrashIndex {
     pub fn save_checkpoint(&self, engine_root: &Path) {
         let cp = self.summary_json();
         let path = engine_root.join("cache").join("trash-checkpoint-v1.json");
-        if let Some(p) = path.parent() {
-            let _ = fs::create_dir_all(p);
-        }
         if let Ok(bytes) = serde_json::to_vec(&cp) {
-            let tmp = path.with_extension("json.tmp");
-            if fs::write(&tmp, &bytes).is_ok() {
-                let _ = fs::rename(&tmp, &path);
-            }
+            let _ = crate::platform::atomic_write_bytes(&path, &bytes);
         }
     }
 
@@ -794,10 +788,20 @@ where
         item_count: moved,
         total_bytes: moved_bytes,
     };
-    if let Ok(bytes) = serde_json::to_vec_pretty(&meta) {
-        let tmp = batch_dir.join("batch.json.tmp");
-        if fs::write(&tmp, &bytes).is_ok() {
-            let _ = fs::rename(&tmp, batch_dir.join("batch.json"));
+    match serde_json::to_vec_pretty(&meta) {
+        Ok(bytes) => {
+            if let Err(e) =
+                crate::platform::atomic_write_bytes(&batch_dir.join("batch.json"), &bytes)
+            {
+                if errs.len() < 10 {
+                    errs.push(format!("failed to write batch.json for {batch_id}: {e}"));
+                }
+            }
+        }
+        Err(e) => {
+            if errs.len() < 10 {
+                errs.push(format!("failed to serialize batch.json for {batch_id}: {e}"));
+            }
         }
     }
 
@@ -1077,39 +1081,42 @@ where
                 }
             }
         } else {
-            match File::create(&nd_path) {
-                Ok(nf) => {
-                    let mut w = BufWriter::new(nf);
-                    for ent in &remaining {
-                        if let Ok(l) = serde_json::to_string(ent) {
-                            if let Err(e) = writeln!(w, "{l}") {
-                                if errs.len() < 10 {
-                                    errs.push(format!("failed to update entries.ndjson for {batch_id}: {e}"));
-                                }
-                                break;
-                            }
-                        }
-                    }
-                    if let Err(e) = w.flush() {
-                        if errs.len() < 10 {
-                            errs.push(format!("failed to flush entries.ndjson for {batch_id}: {e}"));
-                        }
-                    }
+            let mut nd_bytes = Vec::new();
+            for ent in &remaining {
+                if let Ok(l) = serde_json::to_string(ent) {
+                    nd_bytes.extend_from_slice(l.as_bytes());
+                    nd_bytes.push(b'\n');
                 }
-                Err(e) => {
-                    if errs.len() < 10 {
-                        errs.push(format!("failed to open entries.ndjson for {batch_id}: {e}"));
-                    }
+            }
+            if let Err(e) = crate::platform::atomic_write_bytes(&nd_path, &nd_bytes) {
+                if errs.len() < 10 {
+                    errs.push(format!(
+                        "failed to update entries.ndjson for {batch_id}: {e}"
+                    ));
                 }
             }
             if let Ok(raw) = fs::read_to_string(batch_dir.join("batch.json")) {
                 if let Ok(mut meta) = serde_json::from_str::<BatchMeta>(&raw) {
                     meta.item_count = remaining.len() as u64;
                     meta.total_bytes = remaining.iter().map(|r| r.bytes).sum();
-                    if let Ok(bytes) = serde_json::to_vec_pretty(&meta) {
-                        if let Err(e) = fs::write(batch_dir.join("batch.json"), bytes) {
+                    match serde_json::to_vec_pretty(&meta) {
+                        Ok(bytes) => {
+                            if let Err(e) = crate::platform::atomic_write_bytes(
+                                &batch_dir.join("batch.json"),
+                                &bytes,
+                            ) {
+                                if errs.len() < 10 {
+                                    errs.push(format!(
+                                        "failed to update batch.json for {batch_id}: {e}"
+                                    ));
+                                }
+                            }
+                        }
+                        Err(e) => {
                             if errs.len() < 10 {
-                                errs.push(format!("failed to update batch.json for {batch_id}: {e}"));
+                                errs.push(format!(
+                                    "failed to serialize batch.json for {batch_id}: {e}"
+                                ));
                             }
                         }
                     }
@@ -1188,20 +1195,44 @@ pub fn purge_batch_entries(
     if remaining.is_empty() {
         let _ = fs::remove_dir_all(&canon_batch);
     } else if moved > 0 {
-        if let Ok(nf) = File::create(&nd_path) {
-            let mut w = BufWriter::new(nf);
-            for ent in &remaining {
-                if let Ok(l) = serde_json::to_string(ent) {
-                    let _ = writeln!(w, "{l}");
-                }
+        let mut nd_bytes = Vec::new();
+        for ent in &remaining {
+            if let Ok(l) = serde_json::to_string(ent) {
+                nd_bytes.extend_from_slice(l.as_bytes());
+                nd_bytes.push(b'\n');
+            }
+        }
+        if let Err(e) = crate::platform::atomic_write_bytes(&nd_path, &nd_bytes) {
+            if errs.len() < 10 {
+                errs.push(format!(
+                    "failed to update entries.ndjson for {batch_id}: {e}"
+                ));
             }
         }
         if let Ok(raw) = fs::read_to_string(canon_batch.join("batch.json")) {
             if let Ok(mut meta) = serde_json::from_str::<BatchMeta>(&raw) {
                 meta.item_count = remaining.len() as u64;
                 meta.total_bytes = remaining.iter().map(|r| r.bytes).sum();
-                if let Ok(bytes) = serde_json::to_vec_pretty(&meta) {
-                    let _ = fs::write(canon_batch.join("batch.json"), bytes);
+                match serde_json::to_vec_pretty(&meta) {
+                    Ok(bytes) => {
+                        if let Err(e) = crate::platform::atomic_write_bytes(
+                            &canon_batch.join("batch.json"),
+                            &bytes,
+                        ) {
+                            if errs.len() < 10 {
+                                errs.push(format!(
+                                    "failed to update batch.json for {batch_id}: {e}"
+                                ));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        if errs.len() < 10 {
+                            errs.push(format!(
+                                "failed to serialize batch.json for {batch_id}: {e}"
+                            ));
+                        }
+                    }
                 }
             }
         }

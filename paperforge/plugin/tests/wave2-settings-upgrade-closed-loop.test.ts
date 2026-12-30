@@ -327,7 +327,10 @@ describe("Wave 2 Settings, Onboarding, Spotlight, Upgrade & Skill Sync Closed Lo
     expect(regSpy).toHaveBeenCalledWith(
       "setup-wizard-modal",
       expect.any(Function),
-      50
+      expect.objectContaining({
+        priority: 50,
+        element: expect.anything(),
+      })
     );
 
     // Esc while busy must NOT close and must stay registered on LayerStack

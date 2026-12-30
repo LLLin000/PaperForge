@@ -193,7 +193,7 @@ function linesUpTo(editor: obsidian.Editor, line: number): string[] {
 
 function hasUnclosedInlineCode(s: string): boolean {
   let open = 0;
-  for (let i = 0; i < s.length;) {
+  for (let i = 0; i < s.length; ) {
     if (s[i] === "\\") {
       i += 2;
       continue;
@@ -215,7 +215,7 @@ function hasUnclosedInlineCode(s: string): boolean {
 function hasUnclosedMath(prefix: string, currentBefore: string): boolean {
   // $$ may span lines: scan whole prefix. $...$ is line-scoped here.
   let inDisplay = false;
-  for (let i = 0; i < prefix.length;) {
+  for (let i = 0; i < prefix.length; ) {
     if (prefix[i] === "\\") {
       i += 2;
       continue;
@@ -229,7 +229,7 @@ function hasUnclosedMath(prefix: string, currentBefore: string): boolean {
   }
   if (inDisplay) return true;
   let inInline = false;
-  for (let i = 0; i < currentBefore.length;) {
+  for (let i = 0; i < currentBefore.length; ) {
     if (currentBefore[i] === "\\") {
       i += 2;
       continue;
@@ -311,7 +311,7 @@ export class PaperForgeCitationSuggest extends BaseEditorSuggest<BasePaperRowDto
     // The plugin coalesces concurrent refreshes, so this is cheap when a
     // daemon-connected refresh is already in flight.
     if (
-      this._rows().length === 0 &&
+      !this._snapshot() &&
       typeof this.plugin.refreshBaseSnapshot === "function"
     ) {
       try {
@@ -452,7 +452,7 @@ export class PaperForgeCitationSuggest extends BaseEditorSuggest<BasePaperRowDto
   ): Promise<BasePaperRowDto[]> {
     this._lastQuery = (context.query ?? "").trim();
     let rows = this._rows();
-    if (rows.length === 0 && this.plugin.refreshBaseSnapshot) {
+    if (!this._snapshot() && this.plugin.refreshBaseSnapshot) {
       const awaited = await this._awaitFirstRows();
       if (awaited === "loading") return [citationLoadingRow()];
       if (awaited === "error") return [citationErrorRow(this.app)];

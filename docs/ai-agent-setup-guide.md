@@ -1,17 +1,19 @@
-# PaperForge Headless Setup — For LLM Agents (English)
+# PaperForge Setup Guide — For LLM Agents (English)
 
-> **IMPORTANT**: Read this file directly. Do NOT use WebFetch or summarization — you will lose critical CLI flags and decision logic.
-> 
-> For the full installation reference, see [INSTALLATION.md](../INSTALLATION.md).
+> **IMPORTANT**: Read this file directly. Do NOT summarize away CLI flags or security constraints.
+>
+> **Architecture (`v2.1.14`, ADR-024)**: PaperForge runs on a **100% Zero-Python Rust Core** (`paperforge-daemon` + 4 companion binaries). Do **NOT** run `pip install paperforge`, install `uv`/virtualenvs, require Better BibTeX, or store API keys in `.env`.
+>
+> For human installation instructions, see [INSTALLATION.md](../INSTALLATION.md).
 
 ---
 
 ## For Humans
 
-Copy this and paste it to your AI agent:
+Paste this prompt into Claude Code, Codex, Cursor, or Windsurf:
 
 ```
-Install PaperForge in this vault by following:
+Configure PaperForge in this vault by following:
 https://raw.githubusercontent.com/LLLin000/PaperForge/master/docs/ai-agent-setup-guide.md
 ```
 
@@ -19,265 +21,104 @@ https://raw.githubusercontent.com/LLLin000/PaperForge/master/docs/ai-agent-setup
 
 ## For LLM Agents
 
-You are installing PaperForge into the user's Obsidian Vault. Follow each step in order. **Do not skip steps.** Report results at each step before proceeding.
+Follow each step in order and report results after every step. **Speak to the user in English.**
 
-**Speak to the user in English.**
+### Step 0: Collect Required Information (Ask Before Executing)
 
----
+Ask all four questions below before modifying any files:
 
-### Step 0: Collect information — ask before doing anything
-
-Ask ALL questions below before running any command. Do not guess. Do not skip.
-
-**Q1: Vault Path**
-
-> What is the absolute path to your Obsidian Vault?
-> (If you don't know: Open Obsidian → bottom-left vault name → "Manage Vaults" → right-click → "Show in system explorer". Send me the full path.)
-
-Require an absolute path. Do not accept relative paths.
-
-**Q2: AI Agent Platform**
-
-> Which AI Agent are you using?
-
-Show the table and wait for one choice:
-
-| Key | Name |
-|-----|------|
-| `opencode` | OpenCode |
-| `cursor` | Cursor |
-| `claude` | Claude Code |
-| `windsurf` | Windsurf |
-| `github_copilot` | GitHub Copilot |
-| `cline` | Cline |
-| `augment` | Augment |
-| `trae` | Trae |
-
-Default if no answer: `opencode`.
-
-**Q3: Zotero Data Directory**
-
-First try auto-detection:
-```bash
-python -c "from pathlib import Path; d = Path.home() / 'Zotero'; print(str(d) if (d / 'zotero.sqlite').exists() else 'NOT_FOUND')"
-```
-
-Then tell the user and ask for confirmation:
-
-> I detected a Zotero data directory at: `<path>`
-> This should contain zotero.sqlite and a storage/ folder.
-> — Reply "yes" if correct
-> — Otherwise send me the full path to your Zotero data directory
-
-If `NOT_FOUND`:
-
-> Could not auto-detect Zotero data directory. Please send me the full path.
-> (Should contain zotero.sqlite and storage/)
-
-**Do not proceed without this path.**
-
-**Q4: Research Compute API Keys (OCR / Embedding, Optional BYOK)**
-
-> PaperForge itself is free; skipping cloud compute services does not affect Zotero sync, PDF reading/annotations, metadata search, or built-in zero-API local semantic search (`potion-multilingual-128M`).
-> To use **Index** (`paperforge index`) for cloud layout OCR and figure extraction, you will need a Document Parsing key (PaddleOCR, free tier at https://aistudio.baidu.com/paddleocr/task). You can also optionally switch from the built-in local embedding model to a cloud Embedding provider or Ollama anytime in Settings.
-> Skip cloud OCR setup for now and start with free library, PDF & local semantic search features?
-
-**Q5: Directory Names**
-
-Explain each directory and ask user to confirm or change, one by one:
-
-| Parameter | Default | Purpose |
-|-----------|---------|---------|
-| System dir | `.paperforge` (default for `--modular`) | PaperForge hidden internal files (SQLite DB, OCR cache, backups) |
-| Resources dir | `Resources` (default) | Literature notes; `Literature` nests under it |
-| Literature dir | `Literature` | Formal literature note cards |
-| Base dir | `Bases` (default) | Base view files (tabular queue browser) |
-
-Final vault structure:
-```
-<Vault>/
-├── <system-dir>/         ← default: .paperforge/ (SQLite, OCR, backups)
-├── <resources-dir>/
-│   └── <literature-dir>/  ← formal notes
-└── <base-dir>/            ← Obsidian Base views
-```
-
-Ask:
-> 1. System directory, default `.paperforge` (hidden from Obsidian indexer). Keep or change?
-> 2. Resources directory, default `Resources`?
-> 3. Literature directory, default `Literature`?
-> 4. Base directory, default `Bases`?
-
-Use defaults for any the user doesn't change.
+1. **Obsidian Vault Path (`<vault>`)**: Ask for the absolute path to the user's Obsidian Vault (never guess or use relative paths).
+2. **AI Agent Host (`<platform>`)**: Ask which host to wire up:
+   - `claude` (Claude Code — `.mcp.json`)
+   - `codex` (Codex CLI — prints `[mcp_servers.paperforge]` TOML snippet)
+   - `cursor` (Cursor — `.cursor/mcp.json`)
+   - `windsurf` (Windsurf — `.mcp.json`)
+   - `opencode` (OpenCode — `opencode.json`)
+   - Other supported IDs: `github_copilot`, `cline`, `augment`, `trae`
+3. **Zotero Data Directory (`<zotero_dir>`)**: Check whether `~/Zotero/zotero.sqlite` exists; ask the user to confirm or provide the absolute path containing `zotero.sqlite` and `storage/`. **Better BibTeX is NOT required.**
+4. **Optional BYOK Services**: Inform the user that Zotero sync, PaperForge Hub, 7+1 OA Fetch, PDF reading/annotations, `native_pdf` offline extraction, Day-1 local ONNX semantic search (`potion-multilingual-128M`), and all **16 native MCP tools** are **100% free and offline** with zero API keys. Ask whether they want to skip cloud keys for now (PaddleOCR / MinerU, EasyScholar `.cc`, Translation LLM, Cloud Embedding) and configure them later in Obsidian Settings (OS Keyring).
 
 ---
 
-### Step 1: Check Python version
+### Step 1: Verify or Install `paperforge-daemon` (Zero Python)
+
+Check if the Obsidian Express Setup has already installed `~/.paperforge/bin/paperforge-daemon` (`.exe` on Windows):
 
 ```bash
-python --version
+# macOS / Linux
+~/.paperforge/bin/paperforge-daemon --version
+
+# Windows (PowerShell)
+& "$env:USERPROFILE\.paperforge\bin\paperforge-daemon.exe" --version
 ```
 
-- Python >= 3.11 → proceed to Step 2
-- Python < 3.11 or missing → **STOP**.
-
-> PaperForge requires Python 3.11+. Please install from https://python.org (check "Add Python to PATH"), then tell me when done.
-
-**Wait for user before continuing.**
+If missing:
+- **Recommended path**: Ask the user to install the PaperForge plugin in Obsidian Desktop (`>= 1.11.4`) via BRAT (`https://github.com/LLLin000/PaperForge`) or [GitHub Releases](https://github.com/LLLin000/PaperForge/releases), open **Settings → PaperForge → Overview**, and click **Enable Engine & Sync Library**. This automatically downloads and SHA-256-verifies `paperforge-daemon` plus all 4 companion Rust binaries (`paperforge-ocr-rs v0.2.2`, `paperforge-trans v0.4.4`, `paperforge-fetch v0.1.7`, `paperforge-embed v0.2.0`) into `~/.paperforge/bin/`.
+- **Headless / CLI-only path**: Download the platform-matched `paperforge-daemon` binary and `checksums.txt` from [GitHub Releases](https://github.com/LLLin000/PaperForge/releases), verify SHA-256, and place the binary into `~/.paperforge/bin/`.
 
 ---
 
-### Step 2: Install paperforge package
+### Step 2: Verify Vault Initialization (`paperforge.json`)
+
+Inspect whether `<vault>/paperforge.json` exists and passes health checks:
 
 ```bash
-pip install paperforge
+paperforge-daemon agent-brief --vault "<vault>"
 ```
 
-- Success → "paperforge installed." Proceed to Step 3.
-- Permission error → retry: `pip install --user paperforge`
-- Other errors → show the error to user, **STOP**.
+- If `paperforge.json` does not exist yet, initialize it via Obsidian **Settings → PaperForge → Express Setup** (selecting `<zotero_dir>` and target Zotero collections), or write a schema-v2 `paperforge.json` pointing to `system_dir: ".paperforge"` (never put secrets in `paperforge.json`).
+- **Folder-collision safety**: If `<vault>/Bases` or `<vault>/Resources` already contains unrelated personal notes, let PaperForge isolate its directories under `PaperForge/Bases` and `PaperForge/Resources`.
 
 ---
 
-### Step 3: Check Zotero
+### Step 3: Install & Probe Native MCP Server (16 Tools)
+
+Run `mcp-install` for the user's host platform:
 
 ```bash
-python -c "from paperforge.setup_wizard import EnvChecker; from pathlib import Path; c = EnvChecker(Path('<vault_path>')); r = c.check_zotero(); print('OK' if r.passed else 'NOT_FOUND'); print(r.detail)"
+paperforge-daemon mcp-install --vault "<vault>" --platform <platform>
 ```
 
-- `OK` → proceed to Step 4
-- `NOT_FOUND` → **STOP**.
+- For **Claude Code**, **Cursor**, **Windsurf**, and **OpenCode**, this non-destructively merges `paperforge` into `.mcp.json` / `.cursor/mcp.json` / `opencode.json` without clobbering existing MCP servers.
+- For **Codex**, print the generated TOML snippet via:
+  ```bash
+  paperforge-daemon mcp-config --vault "<vault>" --platform codex
+  ```
+  and add the `[mcp_servers.paperforge]` block into `~/.codex/config.toml`.
 
-> Zotero not found. Please install from https://zotero.org, then tell me when done.
+Next, run the live JSON-RPC handshake probe:
 
-**Wait for user before continuing.**
+```bash
+paperforge-daemon mcp-check --vault "<vault>" --platform <platform> --probe-mcp
+```
+
+Confirm `"ok": true` and all **16 native MCP tools** (including `paperforge_brief`, `paperforge_paper_board`, `paperforge_pull`, `paperforge_retrieve`, `paperforge_related`, `paperforge_deep_read`, and `paperforge_job`) are advertised.
 
 ---
 
-### Step 4: Check Better BibTeX plugin
+### Step 4: Sync Zero-Dependency Offline Agent Skills
+
+Deploy the zero-dependency skills bundle (packaged as `paperforge-skills-<tag>.tar.gz`, stdlib-only helpers with zero external Python packages) into the Skill Hub and detected agent directories:
 
 ```bash
-python -c "from paperforge.setup_wizard import EnvChecker; from pathlib import Path; c = EnvChecker(Path('<vault_path>')); r = c.check_bbt(); print('OK' if r.passed else 'NOT_FOUND'); print(r.detail)"
-```
-
-- `OK` → proceed to Step 5
-- `NOT_FOUND` → **STOP**.
-
-> Better BibTeX plugin not found. Please install:
-> 1. Download: https://retorque.re/zotero-better-bibtex/
-> 2. Zotero → Tools → Add-ons → gear icon → Install Add-on From File
-> 3. Select the .xpi → restart Zotero
-> Tell me when done.
-
-**Wait for user before continuing.**
-
----
-
-### Step 5: Create directories and deploy files
-
-Important safety rule: this setup flow is additive. If the target vault or selected directories already contain files, PaperForge should create only missing directories/files and preserve existing content.
-
-Assemble one command from all Step 0 values:
-
-```bash
-paperforge --vault "<vault_path>" setup --modular \
-  --agent "<agent_key>" \
-  --zotero-data "<zotero_data_dir>" \
-  --system-dir "<system_dir>" \
-  --resources-dir "<resources_dir>" \
-  --literature-dir "<literature_dir>" \
-  --base-dir "<base_dir>" \
-  --skip-checks
-```
-
-- Replace each `<...>` with the actual value from Step 0
-- If the user skipped OCR in Q4, just skip `paperforge auth set ocr` (OCR is an optional capability)
-- If any directory kept the default, use the default value
-- `--skip-checks` because Steps 1-4 already verified everything
-
-**Example (Windows, all defaults):**
-```bash
-paperforge --vault "D:\Documents\MyVault" setup --modular --agent opencode --zotero-data "C:\Users\name\Zotero" --system-dir "System" --resources-dir "Resources" --literature-dir "Literature" --base-dir "Bases" --skip-checks
-```
-
-**Expected output:**
-```
-[*] Phase 2: Creating directories...    [OK] 10 directories ready
-[*] Phase 4: Deploying files...         [OK] worker scripts / skill files / ...
-[*] Phase 5: Creating config files...   [OK] .env / paperforge.json
-[*] Phase 6: Registering CLI...         [OK] paperforge CLI registered
-[*] Phase 7: Verifying installation...  [OK] All 12 checks passed
-```
-
-**Failure exit codes:**
-
-| Exit code | Meaning | Action |
-|-----------|---------|--------|
-| 1 | Package root not found | Reinstall: `pip install --force-reinstall paperforge` |
-| 4 | Worker scripts missing | Same as above |
-| 5 | Skill files missing | Same as above |
-| 6 | File integrity check failed | Check disk space and write permissions on vault path |
-
----
-
-### Step 6: Verify installation
-
-```bash
-paperforge status
-```
-
-If `paperforge` command not found, try:
-```bash
-python -m paperforge status
+paperforge-daemon skill sync-hub
+paperforge-daemon skill-sync-all
 ```
 
 ---
 
-### Step 7: Tell user next steps
+### Step 5: Store Optional API Keys Safely (OS Keyring Only)
 
-> Installation complete. Three things to do next:
->
-> **1. Configure Zotero auto-export JSON (required)**
-> This is PaperForge's data source. Sync won't work without it:
-> - Open Zotero
-> - Right-click the library or collection you want to sync → Export
-> - Format: Better BibTeX JSON
-> - Must check "Keep Updated"
-> - Save to <system_dir>/PaperForge/exports/ in your vault
->
-> **2. Enable PaperForge plugin in Obsidian**
-> - Settings → Community Plugins → Installed → PaperForge → Enable
-> - Ctrl+P, type "PaperForge" and open the dashboard
->
-> **3. Sync literature**
-> - In the dashboard, click `Sync Library`
->
-> **4. If you skipped PaddleOCR Key**
-> - Add to <system_dir>/PaperForge/.env:
->   PADDLEOCR_API_TOKEN=<your key>
+Never write API keys into `.env`, `paperforge.json`, shell history, or chat transcripts:
+- **Recommended**: Have the user enter optional keys (OCR, Embedding, EasyScholar `.cc`, Translation LLM) inside Obsidian **Settings → PaperForge** (`Tab 2` / `Tab 3` / `Tab 4`), which saves directly into Windows Credential Manager, macOS Keychain, or Linux Secret Service.
+- **Headless CLI**: Pipe the token via stdin into the daemon `auth set <ocr|embed|easyscholar>` route rather than passing secrets as command-line arguments.
 
 ---
 
-## Common Issues
+### Step 6: Final Verification Checklist
 
-### User stuck on a step
-
-Go back to that step and re-check. Confirm user completed it before continuing.
-
-### Vault path has spaces
-
-Wrap in quotes: `--vault "D:\My Documents\MyVault"`
-
-### pip permission error on macOS/Linux
-
-Add `--user`:
-```bash
-pip install --user paperforge
-```
-
-### User already has PaperForge (upgrade scenario)
-
-Skip Steps 0-1. Run:
-```bash
-paperforge --vault "<path>" setup --modular --agent "<key>" --skip-checks
-```
+Report these four verification items to the user:
+1. `paperforge-daemon --version` reports `v2.1.14` (or latest release) from `~/.paperforge/bin/`.
+2. `paperforge-daemon agent-brief --vault "<vault>"` succeeds and shows synced papers & healthy capabilities.
+3. `paperforge-daemon mcp-check --vault "<vault>" --platform <platform> --probe-mcp` passes live MCP handshake with 16 tools.
+4. `paperforge-daemon skill-sync-all` succeeds so `/pf-deep`, `/pf-paper`, `/pf-sync`, `/pf-ocr`, and `/pf-status` are ready in the agent host.

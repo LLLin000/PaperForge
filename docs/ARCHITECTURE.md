@@ -2,7 +2,7 @@
 
 > Maintainer-facing documentation covering the control/data/retrieval planes, provider seams, module-boundary gates, key design decisions, and extension points.
 >
-> **Last updated:** 2026-12-25 | **Version:** v2.1 | **Target audience:** maintainers and contributors
+> **Last updated:** 2026-12-30 | **Version:** v2.1.14 (Zero-Python Rust Core — ADR-024) | **Target audience:** maintainers and contributors
 
 ---
 
@@ -27,7 +27,7 @@
 PaperForge is a local-first literature workflow that bridges Zotero (reference management) and Obsidian (knowledge management) for medical researchers. Following **ADR-024 (Full Zero-Python Rust Core Cutover)**, its architecture runs with **zero Python runtime dependencies** by combining a native Rust daemon, standalone Rust companion binaries, a typed Obsidian thin client, and zero-dependency agent skills:
 
 - **Control & Data Core (`crates/paperforge-daemon/`, `crates/paperforge-reconstruct/`, `paperforge/plugin/src/client/`)**: The Obsidian plugin (`PaperForgeClient` in `paperforge/plugin/src/client/paperforge-client.ts`) communicates exclusively over JSON-RPC + duplex NDJSON streaming with the single-binary native Rust `paperforge-daemon` (`~4–6 MB` RSS, `< 2ms` control/query fast-path). `paperforge-daemon` owns schema-v2 `paperforge.json`, Zotero sync, EasyScholar `.cc` 4-layer anti-ban metrics, unified SQLite `paperforge.db` (`papers`, FTS5, `org_folders`/`org_memberships`, annotations, memory cards), native `ocr` orchestration (`OCR -> build_memory_db -> maybe_trigger_auto_embed`), Day-1 `:meta_abstract` local ONNX embedding, TF-IDF `related`, and MCP server surfaces.
-- **Standalone Rust Companion Binaries (`~/.paperforge/bin/`)**: Heavy compute engines ship as pinned, SHA-256-verified native companion binaries managed by `companion-bins.ts` — `paperforge-ocr-rs v0.2.1` (R0–R4 parity-verified Rust OCR engine replacing legacy 42.7K-line Python V3 OCR), `paperforge-embed v0.2.0` (`potion-multilingual-128M` local ONNX sidecar), `paperforge-trans v0.4.3` (bilingual PDF translation), and `paperforge-fetch v0.1.5` (OA/TDM/WebVPN fulltext fetcher).
+- **Standalone Rust Companion Binaries (`~/.paperforge/bin/`)**: Heavy compute engines ship as pinned, SHA-256-verified native companion binaries managed by `companion-bins.ts` — `paperforge-ocr-rs v0.2.2` (R0–R4 parity-verified Rust OCR engine replacing legacy 42.7K-line Python V3 OCR), `paperforge-embed v0.2.0` (`potion-multilingual-128M` local ONNX sidecar), `paperforge-trans v0.4.4` (bilingual PDF translation), and `paperforge-fetch v0.1.7` (7+1 source OA/TDM/WebVPN fulltext fetcher).
 - **Retrieval & Pluggable Embedding Plane (`crates/paperforge-daemon/src/{query_ops,index_ops,sync_ops}.rs`)**: Unified SQLite + FTS5 metadata/body retrieval (`paperforge.db`) combined with Day-1 `:meta_abstract` + post-OCR fulltext vector search (local ONNX via `paperforge-embed` or remote OpenAI-compatible APIs) and Title+Abstract TF-IDF `related` scoring.
 - **Agent Layer (`paperforge/skills/paperforge/`)**: Interactive cognitive workflows (`/pf-deep`, `/pf-paper`, retrieval routing via `query-plan`) operate strictly over daemon/CLI contracts and zero-dependency stdlib helpers (`pf_deep.py`, `pf_bootstrap.py`). Workers never trigger Agents, and Agents never mutate underlying SQLite/OCR stores directly.
 
@@ -42,339 +42,172 @@ PaperForge is a local-first literature workflow that bridges Zotero (reference m
 
 ---
 
-## Data Flow & V3 OCR Contract
+## Data Flow & Rust Companion Pipeline
 
-The complete pipeline flows from Zotero exports to Obsidian notes and retrieval stores through deterministic, resumable stages:
+The complete Zero-Python pipeline flows directly from Zotero SQLite (and built-in `paperforge-fetch`) into Obsidian notes, unified SQLite `paperforge.db`, and companion Rust engines through deterministic, resumable stages:
 
 ```text
-+----------+     Better BibTeX      +-----------------------------------+
-|  Zotero  |  ------------------->  | <system_dir>/PaperForge/exports/  |
-| Library  |     auto-export        | library.json                      |
-+----------+                        +-----------------+-----------------+
-                                                      |
-                                              paperforge sync
-                                                      v
-+-----------------------------------+  +-----------------------------------+
-| <resources_dir>/<literature_dir>/ |  | <system_dir>/PaperForge/indexes/  |
-| <KEY> - <Title>.md (Formal Notes) |  | formal-library.json (v2 envelope) |
-+-----------------------------------+  +-----------------+-----------------+
-                                                         |
-                                      paperforge ocr run / action ocr.run
-                                                         v
-+-------------------------------------------------------------------------+
-| <system_dir>/PaperForge/ocr/<KEY>/                                      |
-|   raw/                  source_metadata.json, raw_meta.json              |
-|   canonical/            blocks.raw.jsonl (provider-normalized truth)    |
-|   structure/            blocks.structured.jsonl, figure_inventory.json, |
-|                         table_inventory.json, reader_figures.json       |
-|   render/               fulltext.md, render-map.json,                   |
-|                         render.consistency.json, materialization...json |
-|   assets/               cropped figure & table images                   |
-|   health/               ocr_health.json                                 |
-|   index/                structure-tree.json, role-index.json,           |
-|                         result-hash.txt (atomic publication gate)       |
-|   meta.json, fulltext.md (compat projection)                            |
-+------------------------------------+------------------------------------+
-                                     |
-              paperforge memory build + paperforge embed build
-                                     v
-+-------------------------------------------------------------------------+
-| <system_dir>/PaperForge/indexes/paperforge.db                           |
-|   papers + paper_fts (FTS5) + body_units / body_units_fts               |
-|   object_units + vec_body / vec_objects / vec_fulltext (sqlite-vec)     |
-+-------------------------------------------------------------------------+
++--------------------+   Read-Only Online Snapshot    +----------------------------------+
+|  Zotero Library    | -----------------------------> |  paperforge-daemon (sync_ops.rs) |
+|  (zotero.sqlite)   |     (+ paperforge-fetch 7+1)   |  + EasyScholar .cc 4-Layer Cache |
++--------------------+                                +----------------+-----------------+
+                                                                       |
+                                                                native sync
+                                                                       v
++--------------------------------------+  +---------------------------------------------+
+| <resources_dir>/<literature_dir>/    |  | <vault>/.paperforge/indexes/                |
+| <domain>/<KEY> - <slug>/<KEY>.md     |  |   paperforge.db (SQLite SSOT + FTS5 + org)  |
+|   annotations.jsonl / assets/        |  |   formal-library.json (compat projection)   |
++--------------------------------------+  +----------------------+----------------------+
+                                                                 |
+                                       native ocr (paperforge-ocr-rs v0.2.2)
+                                                                 v
++---------------------------------------------------------------------------------------+
+| <vault>/.paperforge/ocr/<KEY>/                                                        |
+|   raw/                  source_metadata.json, raw_meta.json                           |
+|   canonical/            blocks.raw.jsonl (Tier-0 provider-normalized truth)           |
+|   structure/            blocks.structured.jsonl, figure_inventory.json,               |
+|                         table_inventory.json, reader_figures.json                     |
+|   render/               fulltext.md, render-map.json, render.consistency.json,        |
+|                         materialization.provenance.json                               |
+|   assets/               cropped figure & table images                                 |
+|   health/               ocr_health.json                                               |
+|   index/                structure-tree.json, role-index.json, result-hash.txt         |
+|   meta.json             (compat summary)                                              |
++----------------------------------------+----------------------------------------------+
+                                         |
+                  build_memory_db -> maybe_trigger_auto_embed (paperforge-embed v0.2.0)
+                                         v
++---------------------------------------------------------------------------------------+
+| <vault>/.paperforge/indexes/                                                          |
+|   paperforge.db         papers, paper_fts, body_units, object_units, org_folders,     |
+|                         org_memberships, paper_annotations, paper_memory_cards        |
+|   embed.db              local ONNX (potion-multilingual-128M) / cloud vector index    |
++---------------------------------------------------------------------------------------+
 ```
 
-### Pluggable OCR Provider Seam (`paperforge/providers/`)
+### Companion OCR Pipeline Contract (`paperforge-ocr-rs v0.2.2`)
 
-- `paperforge/providers/base.py` defines the runtime-checkable `OCRProvider` protocol (`submit_pdf`, `poll_job`, `parse_result`) and `ProviderStatus`.
-- `paperforge/providers/__init__.py` exposes `resolve_ocr_provider(provider_name)` and inbound schema helpers (`extract_paddleocr_result_url`, `iter_paddleocr_page_results`, `parse_paddleocr_page_blocks`, `parse_paddleocr_raw_blocks`).
-- `paperforge/worker/ocr_blocks.py` and `paperforge/worker/ocr.py` normalize vendor responses exclusively through the provider boundary before writing `canonical/blocks.raw.jsonl`.
-
-### V3 OCR Pipeline Stage Contract
-
-The V3 derived pipeline (enabled by default; `OCR_PIPELINE_V3=0` reverts to legacy order) executes a strict contract sequence because downstream stages consume candidate and ownership fields stamped by earlier ones:
+OCR layout structuring runs exclusively in standalone Rust companion `paperforge-ocr-rs v0.2.2` (`LLLin000/PaperForge-ocr`, invoked via `crates/paperforge-daemon/src/sdk_bridge.rs` and `ocr_artifact.rs`). The stage ordering is strictly preserved:
 
 ```text
 raw blocks
-  → build_structured_blocks(..., normalize_mode="seed_only")   # seed_role + signatures
-  → pre_match_normalize                                        # shadow role_candidate
-  → run_association_stage (ocr_object_stage.py)                # figures, bio cleanup, tables, conflicts
-  → post_match_normalize                                       # tail settlement + role commit
-  → commit_object_roles / apply_object_writebacks              # _object_owner_id + figure_inner_text
+  → seed roles
+  → pre_match_normalize (shadow role_candidate)
+  → figure/table matching & asset conflict resolution
+  → post_match_normalize (role commit)
+  → apply_object_writebacks (_object_owner_id + figure_inner_text absorption)
   → write inventories & blocks.structured.jsonl
-  → extract_and_write_objects                                  # bbox-expanded image/table crops
-  → render_fulltext_markdown & write_render_outputs            # fulltext.md + render.consistency.json
-  → publish_ocr_result_hash                                    # clear result-hash.pending gate
+  → extract objects (bbox-expanded figure/table crops)
+  → render fulltext.md + render.consistency.json + result-hash.txt
 ```
-
-Heavy native libraries (`pymupdf`, `PIL`, `torch`, `chromadb`, `pdfplumber`) are strictly lazy-loaded inside worker functions (enforced by `tests/test_import_weight.py` and `check_module_graph.py` R4) so Windows multiprocessing spawn never imports them at module load time.
 
 ### Stage-by-Stage Overview
 
-| Stage | Primary Command / Module | Inputs | Authoritative Outputs |
-|-------|--------------------------|--------|-----------------------|
-| **1. Export** | Better BibTeX | Zotero items | `exports/library.json` |
-| **2. Sync** | `paperforge sync` | `library.json` | `indexes/formal-library.json`, Formal Notes |
-| **3. OCR Raw** | `paperforge ocr run` | Source PDF via `pdf_resolver.py` | `canonical/blocks.raw.jsonl`, `raw/` |
-| **4. OCR Derived** | `paperforge ocr rebuild` / `ocr_rebuild.py` | `blocks.raw.jsonl`, `source_metadata.json` | `structure/`, `assets/`, `render/`, `index/result-hash.txt` |
-| **5. Memory Substrate** | `paperforge memory build` | `formal-library.json`, published OCR `index/` + `structure/` | `indexes/paperforge.db` (FTS5 + structural units) |
-| **6. Vector Index** | `paperforge embed build` | `body_units`, `object_units` | `vec_*` virtual tables in `paperforge.db` |
+| Stage | Primary Rust Module / Companion | Inputs | Authoritative Outputs |
+| :--- | :--- | :--- | :--- |
+| **1. Fetch (Optional)** | `paperforge-fetch v0.1.7` (`tool_bridges.rs`) | DOI / PMID / arXiv / 7+1 query / WebVPN Chrome session | Downloaded PDF / JATS XML filed into Zotero + `org_folders` |
+| **2. Sync & Metrics** | `sync_ops.rs` + `journal_metrics.rs` | Read-only `zotero.sqlite` snapshot + EasyScholar `.cc` | `paperforge.db` (`papers`, `paper_fts`), Formal Notes (`<KEY>.md`), Day-1 `:meta_abstract` embed |
+| **3. OCR & Structure** | `paperforge-ocr-rs v0.2.2` (`sdk_bridge.rs`, `ocr_artifact.rs`) | Source PDF (`native_pdf` offline or PaddleOCR/MinerU BYOK) | `.paperforge/ocr/<KEY>/{raw,canonical,structure,assets,render,index}/` |
+| **4. Memory & Vector** | `index_ops.rs` + `embed_bridge.rs` (`paperforge-embed v0.2.0`) | Published OCR `structure/` + `index/` | `paperforge.db` (`body_units`, `object_units`) + `embed.db` vectors |
+| **5. Translate & Reconstruct** | `paperforge-trans v0.4.4` + `crates/paperforge-reconstruct/` | Source PDF + OCR bundle / JATS XML | `trans-layout.<lang>.json`, `translated.<lang>.pdf`, reflowable bilingual HTML5 |
 
 ---
 
 ## Retrieval & Pluggable Embedding Plane
 
-All embedding operations route through `paperforge/embedding/providers/__init__.py`:
+All search, retrieval, and related-paper scoring live natively in `crates/paperforge-daemon/src/{query_ops,embed_bridge,related_ops}.rs` backed by companion `paperforge-embed v0.2.0`:
 
-- `check_embedding_provider_prereqs(vault)` verifies runtime dependencies for the configured `vector_db_provider_type` (`openai_sdk` checks `openai`; `requests` checks `requests` and does not require `openai`).
-- `resolve_embedding_provider(vault, default_cls=...)` instantiates `paperforge.embedding.providers.openai_compatible.OpenAICompatibleProvider` or `paperforge.embedding.providers.requests_fallback.OpenAICompatibleProvider` uniformly across `preflight.py`, `builder.py`, `dim_detect.py`, and `search.py`.
+- **Warm Local ONNX Sidecar (`paperforge-embed serve --stdio`)**: Runs `minishlab/potion-multilingual-128M` (or configured local ONNX model) in a persistent stdio bridge warmed on a dedicated daemon thread (`pf-embed-warmup`), delivering sub-2 ms hybrid semantic search with zero API cost.
+- **Day-1 `:meta_abstract` to Fulltext Upgrade**: `sync` immediately indexes `Title + Authors + Journal + Abstract` (`<KEY>:meta_abstract`), and post-OCR `maybe_trigger_auto_embed` automatically upgrades papers to chunk-level `body_units` + `object_units` vectors.
+- **Cloud / Ollama Providers**: Configurable via `vector_db_provider_type` (`onnx_local`, `ollama`, `openai_compatible` / SiliconFlow / DashScope / Zhipu / OpenAI), with API keys stored exclusively in the OS Keyring (`auth_ops.rs`).
+- **Retrieval Contract**:
+  - **Metadata search (`search` / `paperforge_search`)**: SQLite FTS5 across title, abstract, authors, journal, domain, memory cards, annotations, and reading logs (supports hyphenated biomedical tokens like `PD-1` and CJK recall).
+  - **Fulltext evidence retrieval (`retrieve` / `paperforge_retrieve`)**: Hybrid vector + FTS5 BM25 fusion (`deep=true` forces FTS5 BM25), with cooperative `retrieve.cancel` / `AbortController` cancellation and honest FTS-only degradation when vectors are unavailable.
+  - **Related papers (`related` / `paperforge_related`)**: Blends IDF-weighted Title+Abstract TF-IDF with semantic vector k-NN and intra-vault citation mentions, emitting real `pdf_anchor` and canonical `bridge_role` evidence.
 
 ---
 
-## Retrieval Architecture
-
-PaperForge 的检索系统分两层：**工作流意图**（由 Agent molecule 编排）和 **检索意图**（由 query-plan 规划）。
-
-```
-用户工作流意图
-├── read_known_paper
-├── discover_papers
-├── find_supporting_evidence
-├── deep_analyze_paper
-└── capture_project_knowledge
-        ↓
-检索意图（query-plan 分类）
-├── locate    — 定位一篇已明确的论文
-├── discover  — 发现一批相关论文
-└── content   — 查找正文中的事实、参数、方法或证据
-        ↓
-CLI 执行器
-├── paper-context [--structure]
-├── search
-└── retrieve [--deep] [--paper KEY]
-```
-
-### 合约要点
-
-1. **query-plan 是唯一的检索规划器。** Agent 不自行选择检索策略。query-plan 返回 `primary` + 最多一个 `fallback`。
-2. **最多一次 fallback。** primary 零结果时才触发 fallback。scope=paper 时不执行 fallback。
-3. **StructureTree** 是章节导航地图，不是全文内容替代品。`paper-context --structure` 返回论文的章节树（node_id、parent_id、path、depth、page_span），用于确定 evidence 所在章节；同时返回用户在内置 PDF 批注器留下的 `user_annotations`（`questions` 与 `highlights`）。
-4. **Evidence 由结构化字段判定。** `source_kind=body` + `structure_resolved=true` = 可靠正文证据；`source_kind=object` = 图表证据。
-5. **全并集混合检索（BM25 ∪ Vector）。** `retrieve --deep` 对 FTS5 BM25 与 `vec_body` / `vec_objects` 执行并集融合与元数据水合，不会因单一 BM25 命中而截断纯语义向量结果，亦可在未构建向量索引时回退到 BM25 检索。
-6. **Agent 只理解 CLI contract。** 不接触 vec0、FTS5、embedding、SQLite 等存储层实现。
-
-### 简化过程
-
-v1.5 用三个检索意图取代了旧版的 L4 gateway 系统（content-discovery、scoped-fetch、paper-lookup、paper-navigation）。
-旧 gateway 命令保留向后兼容，但 Agent 不再使用。
-
 ## Directory Structure
 
-PaperForge uses structured directories under the Obsidian vault root. All paths are configured in schema-v2 `paperforge.json` and resolved through `paperforge/config.py` (`load_config` / `resolve_paths`, see [ADR-001](#adr-001-config-precedence)). Fresh setups default `system_dir` to hidden `.paperforge` (keeping tens of thousands of OCR JSONL/markdown intermediates invisible to Obsidian's file scanner), while legacy `System/PaperForge` vaults remain supported and can migrate in place via `paperforge migrate-storage`. Internal `fulltext.md` stays inside the engine directory; user-facing visual crops materialize as `<workspace>/assets/<KEY>_figure_NNN.jpg` / `<KEY>_table_NNN.jpg` and non-destructive PDF highlights/crops persist in `<workspace>/annotations.jsonl` (+ SQLite `paper_annotations`).
+All vault paths are configured in schema-v2 `paperforge.json` and resolved solely by `crates/paperforge-daemon/src/config_ops.rs` (see [ADR-001](#adr-001-config-precedence--fail-closed-authority)). Fresh vaults default `system_dir` to hidden `.paperforge/` so Obsidian's file scanner ignores SQLite DBs and OCR intermediates.
 
 ```text
-{vault_root}/
-|-- <resources_dir/>                          # User data and notes (indexed by Obsidian)
-|   |-- <literature_dir/>                     # Formal literature notes & per-paper workspaces
+<ObsidianVault>/
+|-- Bases/                                     # Native Obsidian .base views (PaperForge Hub.base)
+|-- Resources/
+|   |-- Literature/                            # Human-sovereign formal notes & per-paper workspaces
 |       |-- <domain>/
-|           |-- ABCDEFG - Paper Title/
-|               |-- ABCDEFG - Paper Title.md  # Formal note + ## 精读 + ![[ABCDEFG_figure_001.jpg]]
-|               |-- annotations.jsonl         # Non-destructive Zotero-style PDF sidecar annotations
+|           |-- <KEY> - <slug>/
+|               |-- <KEY>.md                   # Formal note (human-sovereign YAML + body)
+|               |-- annotations.jsonl          # Non-destructive PDF sidecar annotations
 |               |-- assets/
-|                   |-- ABCDEFG_figure_001.jpg  # Unique key-prefixed figure crop (collision-free)
-|                   |-- ABCDEFG_ann_xxx.jpg     # PDF area selection screenshot crop
-|
-|-- .paperforge/ (or <system_dir>/PaperForge/) # Engine artifacts hidden from Obsidian indexer
-|   |-- exports/
-|   |   |-- library.json                      # Zotero BBT auto-export
+|                   |-- <KEY>_figure_001.jpg   # Key-prefixed figure/table crops
+|                   |-- <KEY>_ann_<id>.jpg     # PDF area selection screenshot crop
+|-- .paperforge/                               # Engine store hidden from Obsidian indexer
+|   |-- config/org-snapshot.json               # Atomic SQLite Organizer recovery mirror
 |   |-- indexes/
-|   |   |-- formal-library.json               # Canonical asset index (v2 envelope)
-|   |   |-- paperforge.db                     # SQLite FTS5 + retrieval units + vec0 + paper_annotations
-|   |-- ocr/
-|       |-- ABCDEFG/                          # One OCR store per zotero_key
-|           |-- raw/                          # source_metadata.json, raw_meta.json
-|           |-- canonical/blocks.raw.jsonl
-|           |-- structure/                    # blocks.structured.jsonl, figure/table inventories
-|           |-- render/                       # internal machine fulltext.md, render.consistency.json
-|           |-- assets/                       # source figure/table crops (syncs to workspace/assets/)
-|           |-- health/ocr_health.json
-|           |-- index/                        # structure-tree.json, role-index.json, result-hash.txt
-|           |-- meta.json
-|           |-- fulltext.md                   # Internal machine projection (hidden from user workspaces)
-|
-|-- Zotero/storage/                           # External or vault-local Zotero PDF attachments
-|
-|-- .agents/skills/paperforge/                # Deployed PaperForge agent skill
-|-- paperforge.json                           # Canonical schema-v2 configuration
-|-- .env                                      # Local secrets/overrides (never exported by diagnostics)
+|   |   |-- paperforge.db                      # Unified SQLite SSOT (Schema v7, FTS5, org_*, annotations, memory)
+|   |   |-- embed.db                           # Vector embedding store
+|   |   |-- .state-seq.json                    # Atomic sequence counter driving live Obsidian UI refresh
+|   |-- ocr/<KEY>/                             # Tier-0 raw OCR truth, structure, assets, internal fulltext.md
+|   |-- trash/                                 # Soft-delete & rollback recovery quarantine
+|-- .agents/skills/paperforge/                 # Deployed zero-dependency Agent Skills
+|-- paperforge.json                            # Canonical schema-v2 configuration (zero secrets)
+
+~/.paperforge/                                 # Shared machine-local binaries & models (never inside vault)
+|-- bin/                                       # paperforge-daemon + ocr-rs + trans + fetch + embed + .daemon-meta.json
+|-- models/                                    # Local ONNX models (potion-multilingual-128M + reranker)
+|-- skills/paperforge/                         # Offline Skills Hub mirror
+|-- state/agent-sessions.json                  # Live MCP agent session presence
 ```
 
 ### Directory Rationale
 
-| Directory | Purpose | Generated By | Modified By |
-|-----------|---------|--------------|-------------|
-| `<resources_dir>/<literature_dir>/` | Formal notes (`<KEY>.md`), per-paper `annotations.jsonl`, unique `<KEY>_*.jpg` crops | `paperforge sync`, PDF Annotator (`PaperForgePdfView`) | Agent (writes `## 精读`), User |
-| `.paperforge/exports/` | Better BibTeX JSON export | Zotero + BBT | Read-only for PaperForge |
-| `.paperforge/indexes/` | Canonical asset index + SQLite FTS5/`vec0`/`paper_annotations` database | `paperforge sync`, `memory build`, `embed build` | Python backend only |
-| `.paperforge/ocr/` | Normalized raw OCR, V3 structured blocks, internal machine `fulltext.md` (hidden from Obsidian) | `paperforge ocr`, `ocr rebuild` | Read-only for Agent / OCR Workspace diagnostic preview |
-| `<zotero_data_dir>/` | Vault-local or external Zotero data directory (`storage/`) | User (setup step) | Read-only for PaperForge |
+| Directory | Purpose | Authoritative Writer |
+| :--- | :--- | :--- |
+| `<resources_dir>/<literature_dir>/` | Formal notes (`<KEY>.md`), per-paper `annotations.jsonl`, `<KEY>_*.jpg` crops | User + `paperforge-daemon` (`sync_ops.rs`, `org_ops.rs`, `annotations_ops.rs`) |
+| `.paperforge/indexes/` | Unified `paperforge.db`, `embed.db`, `.state-seq.json` | `paperforge-daemon` & `paperforge-embed` only |
+| `.paperforge/ocr/` | Tier-0 raw OCR truth, structured inventories, internal `fulltext.md` | `paperforge-ocr-rs` & `paperforge-daemon` |
+| `<zotero_data_dir>/` | Local Zotero data directory (`zotero.sqlite` + `storage/`) | Read-only online backup snapshot by `paperforge-daemon` |
+| `~/.paperforge/bin/` | Platform-matched native Rust binaries & `.daemon-meta.json` | `native-daemon.ts` & `companion-bins.ts` (SHA-256 verified + `replaceFileAtomicWithRetry`) |
 
 ---
 
 ## Module Boundaries & Architecture Gates
 
-Module boundaries are enforced in automated CI (`L0 static` + Python/Plugin suites) rather than convention alone:
+Module boundaries, contracts, and hygiene are enforced automatically in CI (`L0`–`L5`):
 
-| Gate | Tool / Test | What It Enforces |
-|------|-------------|------------------|
-| **Module Graph & Layering** | `scripts/check_module_graph.py --check` (`tests/test_module_graph.py`) | **R1** zero import cycles (`rings: []`); **R2/R2b** no cross-module `_private` access (aliased or local-shadowed) outside shrinking frozen ratchet; **R3** zero `worker/ -> commands/` or `worker/ -> plugin/` violations (`layer_violations: {}`); **R4** no new top-level heavy imports (`torch`, `chromadb`, `fitz`, `pymupdf`, `pdfplumber`, `PIL`). |
-| **Worker Import Weight** | `tests/test_import_weight.py` | Subprocess check proving importing `paperforge.worker.ocr` never pulls in `torch`, `chromadb`, `pdfplumber`, `fitz`, `pymupdf`, or `PIL`. |
-| **Cross-Layer Contract Audit** | `paperforge/architecture_audit/` (`docs/architecture-audit-2026-08-06/build_audit.py --check`) | Python AST + TypeScript AST collectors verifying single mutation/publication authorities, read-only query surfaces, cooperative stop authority, and display-only version restore. |
-| **Plugin Transport Ratchet** | `tests/test_architecture_boundaries.py` & plugin Vitest | `PaperForgeClient` owns all subprocess spawns and error redaction; UI views consume typed DTOs only. |
-| **CI Shard Partition** | `scripts/ci_shard.py --write` (`tests/test_ci_shard_map.py`, `tests/test_ci_coverage_contract.py`) | Ensures every tracked test file is covered by the merge gate without blind spots. |
+| Gate | Tool / Script | What It Enforces |
+| :--- | :--- | :--- |
+| **Preflight & Hygiene** | `scripts/preflight.py`, `scripts/check_closed_loop_hygiene.py` | RFC frontmatter/stage gates, 100% bidirectional `related_rfcs`, CSS zero `!important` / `.pf-is-hidden` tail rule, L3 zero-jargon `i18n.ts`, ESLint, CSS & Obsidian review lint |
+| **IPC Route Coverage** | `scripts/check_ipc_route_coverage.mjs` (`tests/ipc_route_manifest.json`) | Static TS AST scan of all plugin CLI/RPC/stream calls cross-verified against the live compiled `paperforge-daemon` binary (`--verify-daemon <bin>`) |
+| **Product Behavior Contract** | `scripts/contracts_lint.py` (`docs/PRODUCT-BEHAVIOR-CONTRACT.md`, `tests/contracts_ratchet.json`) | Structural validation, path existence, and non-regression ratchet across all user-visible contracts |
+| **Version & Path Hygiene** | `scripts/check_version_sync.py`, `scripts/check_machine_paths.py`, `scripts/check_no_evidence_tracking.py`, `scripts/consistency_audit.py` | Manifest version SSOT parity, zero machine paths, zero tracked evidence corpus, zero dead links or retired commands |
+| **Module Graph & Zero-Dep Skills** | `scripts/check_module_graph.py --check`, `python3 -I paperforge/skills/paperforge/scripts/pf_deep.py --help` | Clean module layering and isolated stdlib-only skill helpers |
+| **Multi-Layer Automated Tests** | Rust `cargo test` (`paperforge-daemon` + `paperforge-reconstruct`), Plugin Vitest + strict `bench`, Chromium UI Chaos (`run_all_ui_chaos.py`), L4/L4b real-binary E2E, L5 Obsidian Electron CDP | End-to-end correctness, performance budgets, and zero-mock verification across Windows/macOS/Linux |
 
 ---
 
 ## Diagnostics & Troubleshooting
 
-PaperForge provides layered read-only diagnostic surfaces before mutating vault artifacts:
+PaperForge exposes layered read-only diagnostics natively through `paperforge-daemon`:
 
-1. **System & Environment Health (`paperforge probe all --json`)**: Queries the 6 modular probes in `paperforge/probes/` (`installation`, `library`, `ocr`, `memory`, `help`, `maintenance`) to inspect managed runtime status, config validity, index health, and pending repairs without side effects.
-2. **Per-Paper End-to-End Bottleneck Locator (`paperforge inspect <query> [--json]`)**: Implemented in `paperforge/commands/inspect_paper.py`. Resolves a paper by `zotero_key`, `citation_key`, `DOI`, title, or OCR directory and reports structured status across all 6 stages (`source`, `lineage`, `ocr`, `objects_and_render`, `memory`, `vectors`) plus actionable remediation commands. Opens `paperforge.db` strictly via SQLite `?mode=ro` URI when present and leaves the vault byte-identical.
-3. **OCR Provider Connectivity (`paperforge ocr doctor [--live]`)**: Verifies OCR endpoint reachability and response parsing.
-4. **Offline V3 Stage Debugger (`python scripts/dev/ocr_rebuild_paper.py --dump-stages-only --ocr-dir <ocr_root> <KEY>`)**: Replays the 5 in-memory V3 structural stages (`1_seed_roles` → `2_pre_match_normalize` → `3_object_matching` → `4_post_match_normalize` → `5_object_writebacks`) from `canonical/blocks.raw.jsonl` and emits role counts and block-level state transitions to `stages_summary.json`.
+1. **Runtime & Module Health (`kernel.state`, `daemon.health`, `probe all`, `doctor`)**: Inspects config schema v2 validity, companion binary availability, OS Keyring metadata (never returning secret values), SQLite/FTS5 integrity, and Zotero discoverability in `<10ms` with zero fake-green states (`D-8`).
+2. **Per-Paper & OCR Diagnostics (`paper-board`, `paper-status`, `sdk.ocr.doctor`, `ocr-upgrades`, `render audit`)**: Reports exact OCR artifact health, missing/stale bundles, upgrade eligibility, and render consistency without mutating vault state.
+3. **Fetch & WebVPN Diagnostics (`native.fetch.diagnostics`, `native.fetch.status`)**: Distinguishes unconfigured campus access (`webvpn_state: "unconfigured"`) from genuinely expired WebVPN sessions and checks proxy passthrough (`HTTP_PROXY`/`HTTPS_PROXY`).
+4. **Render Reconciliation & R/P Authority**: Post-render reconciliation (`reconcile`, `render audit`, `render promote-r`, `render accept-proposal`) stays strictly governed by [`docs/RECONCILE-EXTENSION-CONTRACT.md`](RECONCILE-EXTENSION-CONTRACT.md) and [`docs/OBJECT-LIFECYCLE-CONTRACT.md`](OBJECT-LIFECYCLE-CONTRACT.md) — staging-only by default, requiring explicit plan hashes and human approval for P-proposals.
 
 ---
 
-### Render Reconciliation and R/P Authority
+## Daemon Command & IPC Routing (`crates/paperforge-daemon/`)
 
-The render reconciliation layer is an independent post-render consumer. It reads existing OCR inventory, render artifacts, materialization provenance, audit output, and optional PDF evidence. It does not modify the preceding OCR or front-render modules (`ocr_figures.py`, `ocr_objects.py`, `ocr.py`, `ocr_rebuild.py`, or `ocr_render.py`).
+All CLI subcommands, Obsidian JSON-RPC operations, and MCP tools share one unified Rust kernel rather than duplicating logic across separate Python/TS layers:
 
-```text
-existing OCR/render output
-        ↓
-render audit
-        ↓
-R/P reconciliation report
-        ├── R exact plans → isolated staging → manifest-gated promote-r
-        ├── P proposals → human review → accept-proposal
-        └── blocked identity/ownership/source cases
-```
-
-The authority boundary is deliberate:
-
-- Duplicate canonical `figure_id` occurrences, cross-canonical `(page, block_id, normalized_bbox)` claims, duplicate provenance paths, malformed provenance, and unavailable fulltext sources are blocked. Reconcile never chooses a winner or merges `table_html` into a figure.
-- R promotion is relationship-exact: it verifies identity, ordered refs, ownership, source snapshot, staged outputs, destination CAS, journal recovery, and post-audit rollback. Recovery accepts only journal schema 2, transaction paths under `.paperforge-r-promotion/<32-hex-id>`, shared allowlisted destinations (`assets/figures/*.jpg`, `render/figures/*.md`, `render/materialization.provenance.json`, plus P-only `structure/figure_inventory.json` and `render/reconciliation.proposals.json`), in-transaction integer `.bak` files, and non-symlink raw path components; unsafe paths fail closed. It does not prove semantic figure coverage.
-- A committed promotion never rolls back because the final report refresh or cleanup fails. `state=committed` recovery does not require backups, best-effort cleans the transaction directory, and removes the journal while preserving production. Normal promotion catches cleanup `OSError` after the commit marker and returns `committed=true, cleanup=pending` with `cleanup_error`, leaving the journal for the next recovery. A report that writes successfully but returns audit `state=FAILED` is surfaced as `report_refresh=written` plus `report_audit_state=FAILED`; refresh exceptions/non-object results use `report_refresh=failed`. The shared `write_render_outputs` boundary handles automatic audit exceptions fail-closed by atomically replacing any prior consistency report with `state=FAILED`; if replacement fails, it attempts to remove the prior report rather than leave it as current.
-
-- P acceptance is the sole authority action that may create a reviewed canonical figure. It requires the caller-supplied SHA-256 of the exact reviewed `final-plan.json`, then revalidates that plan's live snapshot, exact staged paths, plan-owned member refs, unique canonical identity/asset ownership, and valid staged image/Markdown. It uses the same paper lock, schema-v2 journal, destination CAS, atomic writes, rollback-before-commit, committed-cleanup recovery, provenance merge, and post-audit/report-refresh boundary as R. It may update only the accepted figure's canonical inventory row, JPG, Markdown, materialization provenance, and proposal report; it never changes OCR blocks, source PDFs, asset indexes, `meta.json`, or user-authored notes.
-- An existing image is not considered authoritative merely because it exists. Missing, ambiguous, unreadable, or mismatched materialization provenance is surfaced as `R_CONTENT_UNVERIFIED` and cannot be promoted or treated as an exact repair.
-- Fulltext reconciliation requires a valid canonical figure inventory. Missing, unreadable, non-object, non-list, or malformed authority rows produce `F0_CANONICAL_AUTHORITY_UNAVAILABLE`, set `mutation_blocked`, and emit no patches.
-- P remains a human-authority action, not an automatic consequence of a dry-run. `render reconcile --json` exposes each staged plan's `final_plan_hash`; acceptance may create the canonical object only when the supplied hash selects the exact reviewed plan bytes (identical duplicate bytes use a stable path tie-break) and its live authority checks pass. Bounded-slot anchors derive from unique, non-conflicted `main` rows.
-- `render reconcile` is staging-only. `render promote-r` requires explicit object IDs or `--all`; production batch rollout is a separate owner gate.
-Current known limits are part of the contract: semantic figure-coverage suspects remain diagnostic and never auto-repaired; no bbox/pixel ratio establishes that a panel was not absorbed by `table_html`. Fulltext duplicate canonical identities and unavailable fulltext authority block all patches rather than allowing a partial mutation.
-
-The Reconcile mutation engine is **FROZEN** under the extension contract (`docs/RECONCILE-EXTENSION-CONTRACT.md`). Future detectors must remain read-only finding producers without implementing private execution paths. The system's cross-layer integration follows the 5 backend contracts and 6 product projection domains documented in `docs/BACKEND-FRONTEND-CONTRACT-MAPPING.md`.
----
-
-
-
-## Commands Package
-
-### Why `paperforge/commands/`?
-
-In v1.1 and earlier, CLI commands were implemented directly in `cli.py` or invoked through the legacy `literature_pipeline.py` script. This created three problems:
-
-1. **Code duplication**: The same sync logic existed in the CLI path and the worker script path.
-2. **Test fragility**: CLI tests had to patch `sys.path` and mock imports differently from worker tests.
-3. **Agent divergence**: Agent commands (`/pf-deep`) could not reuse CLI logic because the CLI was tightly coupled to `argparse`.
-
-In Phase 9 (v1.2), we extracted shared command logic into `paperforge/commands/` — a package where each module implements a single command as a pure function taking an `args` namespace. Both the CLI (`cli.py`) and Agent skills import from this package.
-
-### Registry Pattern
-
-The `commands/__init__.py` exposes a registry for dynamic dispatch:
-
-```python
-# paperforge/commands/__init__.py
-_COMMAND_REGISTRY: dict[str, str] = {
-    "sync":   "paperforge.commands.sync",
-    "ocr":    "paperforge.commands.ocr",
-    "deep":   "paperforge.commands.deep",
-    "repair": "paperforge.commands.repair",
-    "status": "paperforge.commands.status",
-}
-
-def get_command_module(name: str):
-    """Dynamically import a command module by name."""
-    import importlib
-    module_path = _COMMAND_REGISTRY.get(name)
-    if module_path is None:
-        raise ValueError(f"Unknown command: {name}")
-    return importlib.import_module(module_path)
-```
-
-### Command Module Structure
-
-Each command module follows a uniform contract:
-
-```python
-# paperforge/commands/sync.py
-import argparse
-
-def run(args: argparse.Namespace) -> int:
-    """Execute the command. Returns exit code (0 = success)."""
-    # 1. Resolve inputs from args namespace
-    vault = getattr(args, "vault_path", None)
-    cfg = getattr(args, "cfg", {})
-
-    # 2. Import worker functions (with fallback for test patching)
-    run_selection_sync = _get_run_selection_sync()
-
-    # 3. Execute business logic
-    if getattr(args, "selection", False) or not getattr(args, "index", False):
-        run_selection_sync(vault)
-    if getattr(args, "index", False) or not getattr(args, "selection", False):
-        run_index_refresh(vault)
-
-    return 0
-```
-
-### CLI Integration
-
-`cli.py` dispatches to command modules after resolving the vault and loading config:
-
-```python
-# paperforge/cli.py (excerpt)
-if args.command == "sync":
-    from paperforge.commands import sync
-    return sync.run(args)
-
-if args.command == "status":
-    from paperforge.commands import status
-    return status.run(args)
-
-if args.command == "deep-reading":
-    from paperforge.commands import deep
-    return deep.run(args)
-```
-
-### Agent Integration
-
-Deployed skills in `.agents/skills/paperforge/` call documented `paperforge` CLI JSON contracts (`query-plan`, `paper-context`, `search`, `retrieve`, `inspect`) rather than mutating vault stores or SQLite directly.
-
-### Backward Compatibility
-
-Old command names (`selection-sync`, `index-refresh`, `ocr run`) are mapped to the new unified commands in `cli.py`:
-
-```python
-if args.command == "selection-sync":
-    from paperforge.commands import sync
-    args.selection = True
-    args.index = False
-    return sync.run(args)
-```
+- **Entry & Multiplexer (`crates/paperforge-daemon/src/main.rs`)**: Handles standalone CLI modes (`--stdio`, `--mcp`, `--version`, `agent-brief`, `paper-board`, `pull`, `ocr-upgrades`, `agent-sessions`, `agent-onboarding`, `mcp-config`, `mcp-install`, `mcp-check`, `skill sync-hub`, `skill-sync-all`) plus the bounded 64 MiB NDJSON `--stdio` RPC loop (`dispatch_request`).
+- **Centralized Router (`crates/paperforge-daemon/src/kernel_router.rs`)**: Declares `KERNEL_ROUTES`, builds side-effect-free `kernel.state` snapshots, and dispatches vault-scoped CLI commands (`sync`, `ocr`, `search`, `retrieve`, `related`, `annotations`, `memory-card`, `reading-log`, `project-log`, `storage`, `versions`, `upgrade`, `repair`, `reconcile`, `render`, `action`, `probe`, `auth`, `config`).
+- **Domain Modules**: Dedicated Rust modules (`sync_ops.rs`, `org_ops.rs`, `index_ops.rs`, `query_ops.rs`, `board_ops.rs`, `reconstruct_ops.rs`, `tool_bridges.rs`, `sdk_bridge.rs`, `embed_bridge.rs`, `mcp.rs`, `supervisor.rs`) enforce single-authority writes, advisory locks, and OS Job Object child-process reaping.
+- **Full Command & MCP Inventory**: See [`docs/COMMANDS.md`](COMMANDS.md) and [`tests/ipc_route_manifest.json`](../tests/ipc_route_manifest.json).
 
 ---
 
@@ -687,59 +520,21 @@ Old commands remain as backward-compatible aliases in `cli.py` but are deprecate
 
 ## Extension Points
 
-### Adding a New CLI Command
+### Adding a New Daemon RPC or CLI Route
 
-1. **Create command module** in `paperforge/commands/<command_name>.py`:
-   ```python
-   import argparse
+1. Implement the handler in the appropriate Rust module under `crates/paperforge-daemon/src/` (or add a focused `*_ops.rs` module).
+2. Wire the route in `crates/paperforge-daemon/src/main.rs` (`dispatch_request_inner`) and/or `crates/paperforge-daemon/src/kernel_router.rs` (`KERNEL_ROUTES`, `try_dispatch_native_cli`).
+3. Register the route in `tests/ipc_route_manifest.json` and add typed client methods in `paperforge/plugin/src/client/paperforge-client.ts`.
+4. Freeze or update the owning RFC under `docs/rfcs/` and verify with `node scripts/check_ipc_route_coverage.mjs --verify-daemon <daemon_bin>`.
 
-   def run(args: argparse.Namespace) -> int:
-       """Execute the new command."""
-       # Your logic here
-       return 0
-   ```
+### Adding an OCR or Embedding Provider
 
-2. **Register in `paperforge/commands/__init__.py`**:
-   ```python
-   _COMMAND_REGISTRY = {
-       # ... existing commands ...
-       "mycommand": "paperforge.commands.mycommand",
-   }
-   ```
-
-3. **Add CLI parser entry** in `paperforge/cli.py` `build_parser()`:
-   ```python
-   sub.add_parser("mycommand", help="Description of my command")
-   ```
-
-4. **Add dispatch branch** in `paperforge/cli.py` `main()`:
-   ```python
-   if args.command == "mycommand":
-       from paperforge.commands import mycommand
-       return mycommand.run(args)
-   ```
-
-5. **Assign the new test file to a CI shard and check module boundaries**:
-   ```bash
-   python scripts/ci_shard.py --write
-   python scripts/check_module_graph.py --check
-   ```
-
-### Adding an OCR Provider
-
-1. Implement the `OCRProvider` protocol (`paperforge/providers/base.py`) so `submit_pdf`, `poll_job`, and `parse_result` return normalized canonical raw-block schemas.
-2. Register the provider in `resolve_ocr_provider()` inside `paperforge/providers/__init__.py`.
-3. Add offline contract tests under `tests/unit/` asserting zero impact on `paperforge/worker/ocr_blocks.py` or downstream V3 stages.
-
-### Adding an Embedding Provider
-
-1. Implement `EmbeddingProvider` (`paperforge/embedding/providers/base.py`).
-2. Add its prerequisite check and instantiation branch to `check_embedding_provider_prereqs()` and `resolve_embedding_provider()` in `paperforge/embedding/providers/__init__.py`, and register the `vector_db_provider_type` choice in `paperforge/config.py`.
-3. Verify `preflight.py`, `builder.py`, `dim_detect.py`, and `search.py` resolve through the factory uniformly without extra optional SDK imports at preflight time.
+- **OCR Providers**: Implement inside `LLLin000/PaperForge-ocr` (`paperforge-ocr-rs`), expose via `providers --json` / `sdk.ocr.providers`, and register credential metadata in `crates/paperforge-daemon/src/auth_ops.rs` and Settings Tab 3.
+- **Embedding / Translation Providers**: Add provider presets in `paperforge/plugin/src/settings.ts` and `crates/paperforge-daemon/src/embed_bridge.rs` / `tool_bridges.rs`, keeping API keys strictly inside the OS Keyring (`auth_ops.rs`).
 
 ### Agent Skill Packaging & Platforms
 
-Packaged Agent skill prompts and workflows live in `paperforge/skills/paperforge/` and are deployed into any supported harness directory via `paperforge skill deploy --to <dir>` (default `.agents/skills`). Supported platform IDs are enumerated in `paperforge/config.py:AGENT_PLATFORM_IDS`.
+Packaged Agent skill prompts, atoms, molecules, workflows, and stdlib-only scripts live in `paperforge/skills/` and ship in deterministic release tarballs (`paperforge-skills-<tag>.tar.gz`). Deploy into user agent workspaces via `paperforge-daemon skill sync-hub` / `skill-sync-all` or Settings Tab 6.
 
 ---
 
@@ -919,12 +714,12 @@ Any final role in `VERIFY_REQUIRED` must have `role_verification_status: ACCEPT`
 
 | Repository | Role | Pinned Version / Tag | Notes |
 | :--- | :--- | :--- | :--- |
-| **`LLLin000/PaperForge`** | Monorepo host (Zero-Python — ADR-024): Rust Daemon (`crates/paperforge-daemon`), Reconstruct SDK (`crates/paperforge-reconstruct`), Obsidian Plugin (`paperforge/plugin/`), Standalone Agent Skills (`paperforge/skills/`) | Base `v2.1.10` (`0822f847`) | Next patch cut: `v2.1.11` |
-| **`LLLin000/PaperForge-trans`** | Bilingual academic PDF translator (`paperforge-trans` binary + fonts + bundled OCR invocation) | **`v0.4.3`** (`f143dca`, released) | Fixes bundled OCR `--cancel-stdin` deadlock, 2-col layout/placeholder isolation, Ollama `think: false`, inline LaTeX sub/sup |
-| **`LLLin000/paperforge-fetch`** | OA / TDM / Institutional WebVPN PDF & JATS fulltext fetcher (`paperforge-fetch` binary) | **`v0.1.5`** (`e8fa05d`, released) | Fixes API-key redaction, publisher DOI-prefix TDM gating, terminal batch states, honest WebVPN diagnostics, EuropePMC JATS refs, zero CWD `./out/` side effects |
-| **`LLLin000/PaperForge-ocr`** | Standalone Rust OCR engine (`paperforge-ocr-rs`) | **`v0.2.1`** | R0–R4 parity-verified (`1.7x–2.75x` faster, `20/20` byte-deterministic); replaces legacy 42.7K-line Python V3 OCR |
-| **`LLLin000/PaperForge-embed`** | Standalone local ONNX embedding sidecar (`paperforge-embed`, `potion-multilingual-128M`) | **`v0.2.0`** | Zero-Python cross-lingual CN↔EN vector inference (Day-1 `:meta_abstract` + post-OCR fulltext) |
-| **`LLLin000/PaperForge-sdk`** | Shared Rust schemas & SDK crates (`paperforge-sdk`) | `v0.3.1` | Keep as sibling directory of `PaperForge-trans` for local Cargo `path = "../PaperForge-sdk/..."` builds |
+| **`LLLin000/PaperForge`** | Monorepo host (Zero-Python — ADR-024): Rust Daemon (`crates/paperforge-daemon`), Reconstruct SDK (`crates/paperforge-reconstruct`), Obsidian Plugin (`paperforge/plugin/`), Standalone Agent Skills (`paperforge/skills/`) | **`v2.1.14`** (dev trunk; Stable `Latest`: `v2.1.11`) | Zero-Python Rust Core + Wave 1–2 closed-loop hardening |
+| **`LLLin000/PaperForge-ocr`** | Standalone pure Rust OCR engine (`paperforge-ocr-rs`) | **`v0.2.2`** | R0–R4 parity-verified (`1.7x–2.75x` faster, `20/20` byte-deterministic); bundled ML arbiter; all legacy Python removed |
+| **`LLLin000/PaperForge-trans`** | Pure Rust bilingual academic PDF translator (`paperforge-trans`) | **`v0.4.4`** | Zero-Python Rust translation, reuses sibling `paperforge-ocr-rs`, hardened 2-column/page-1 layout, Ollama `think: false` |
+| **`LLLin000/paperforge-fetch`** | Pure Rust OA / TDM / Institutional WebVPN PDF & JATS fetcher (`paperforge-fetch`) | **`v0.1.7`** | 7 default sources + optional SemanticScholar (`7+1`), Chrome WebVPN unlock, JATS parsing, Zotero auto-collection filing |
+| **`LLLin000/PaperForge-embed`** | Standalone local ONNX embedding sidecar (`paperforge-embed`, `potion-multilingual-128M`) | **`v0.2.0`** | Persistent `--stdio serve` warm bridge for Day-1 `:meta_abstract` + post-OCR fulltext vectors |
+| **`LLLin000/PaperForge-sdk`** | Shared Rust schemas & SDK crates (`paperforge-sdk`, `paperforge-ground`, `paperforge-zotero`, `paperforge-formats`) | **`v0.3.1`** | Shared protocol and cross-repo grounding/Zotero crates |
 | **`LLLin000/paperforge-dsh`** | Auxiliary dataset/helper tooling | Archived / on-demand | Independent utility repo |
 
 ### Patch-Only Default Release Policy
@@ -936,23 +731,24 @@ Any final role in `VERIFY_REQUIRED` must have `role_verification_status: ACCEPT`
 
 ## Glossary
 
-- **Canonical Fact** — a fact whose single authority is a canonical storage location (paperforge.json, formal-library.json, OCR meta/artifacts, paperforge.db, build_state). Never re-derived or duplicated as a competing truth.
-- **Semantic Read Model** — a Python-produced, versioned interpretation of canonical facts (`probe(module)`, `probe all`, typed detail commands). The only surface clients may consume for meaning; provenance/freshness-stamped projections, never competing facts.
-- **Action Contract** — the declarative Python ActionSpec registry + generic runner: stable `action_id` names an executable operation, producers emit intent only, policy lives in one registry, confirmation is exact per-action, follow-up execution is explicit, and no command string or argv appears on any wire.
-- **Bootstrap Adapter** — now read-only in Obsidian: it reads the Python-published runtime pointer and launches Core commands. A separate `paperforge runtime` CLI owns candidate environment creation, package lifecycle, verification, and pointer publication; Vault setup remains per-Vault configuration.
-- **Client Cache** — the plugin's display-only last-known CLI responses in `data.json` (per module, `received_at`-stamped), rendered only for stale/error display; actions stay disabled until a fresh response newer than the last mutation arrives. Detail sets are in-memory only.
-- **Convergence Tick** — one invocation of `paperforge sync` (external source detection + library sync + `reconcile(all)`), fired by a dumb client timer or headless scheduler. All triggers converge on the same Python semantics.
+- **Canonical Fact** — a fact whose single authority is a canonical storage location (`paperforge.json`, `paperforge.db`, OCR Tier-0 artifacts, `annotations.jsonl`, `memory-card.json`). Never duplicated as a competing truth.
+- **Semantic Read Model** — a Rust-daemon-produced, versioned interpretation of canonical facts (`kernel.state`, `probe all`, `paper-board`, typed RPC responses). The only surface clients consume for readiness and action gating.
+- **Companion Rust Binary** — one of the 4 SHA-256-verified standalone native binaries managed in `~/.paperforge/bin/` (`paperforge-ocr-rs`, `paperforge-trans`, `paperforge-fetch`, `paperforge-embed`) orchestrated by `paperforge-daemon` with OS Job Object reaping.
+- **Unified SQLite Organizer** — `org_folders` and `org_memberships` inside `paperforge.db` (mirrored atomically to `.paperforge/config/org-snapshot.json`), enabling `<0.5ms` folder moves with zero vector rebuilds and selective `projects: [...]` frontmatter projection.
+- **Exclusive Migration Barrier** — RAII `ExclusiveBarrierGuard` acquired around vault cutover and rollback (`upgrade --apply` / `--rollback` / `finalize_on_parent_exit`) to cancel active jobs and prevent concurrent writes.
+- **Tier-0 OCR Truth** — raw provider OCR output cached permanently under `.paperforge/ocr/<KEY>/`, allowing local zero-API-cost structural rebuilds whenever `paperforge-ocr-rs` upgrades.
 
 ## Cross-References
 
-- User-facing guide: [`AGENTS.md`](../AGENTS.md)
-- Cloud-dev handoff & decision log: [`docs/HANDOFF.md`](HANDOFF.md)
+- Agent operating rules: [`AGENTS.md`](../AGENTS.md)
+- Development handoff & decision log: [`docs/HANDOFF.md`](HANDOFF.md)
+- Living RFCs & cross-cutting contracts: [`docs/rfcs/README.md`](rfcs/README.md)
+- UI & UX Design System (SSOT): [`docs/DESIGN-SYSTEM.md`](DESIGN-SYSTEM.md)
 - Installation instructions: [`docs/getting-started.md`](getting-started.md)
-- Command reference: [`docs/COMMANDS.md`](COMMANDS.md)
-- Migration guide: [`docs/MIGRATION-v1.2.md`](MIGRATION-v1.2.md)
-- UI & Base visual design specification: [`docs/OBSIDIAN-UI-AND-BASE-DESIGN.md`](OBSIDIAN-UI-AND-BASE-DESIGN.md)
-- Desktop installation & fast-update blueprint: [`docs/INSTALL-AND-UPDATE-ARCHITECTURE.md`](INSTALL-AND-UPDATE-ARCHITECTURE.md)
-- Product requirements: `docs/prd-*.md`
+- Daemon CLI, RPC & 16 MCP tools reference: [`docs/COMMANDS.md`](COMMANDS.md)
+- Desktop installation & fast-update architecture: [`docs/INSTALL-AND-UPDATE-ARCHITECTURE.md`](INSTALL-AND-UPDATE-ARCHITECTURE.md)
+- Pure Rust OCR engine: [`docs/ocr/paperforge-ocr-engine.md`](ocr/paperforge-ocr-engine.md)
+- Historical archive (Python v2.0 & v1.x migrations): [`docs/archive/README.md`](archive/README.md)
 
 ---
 

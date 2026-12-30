@@ -3111,100 +3111,105 @@ impl NativeControlDaemon {
                 j.to_json()
             };
 
-            {
+            let was_active = {
                 let mut g = sup.inner.lock_recover();
-                g.active_jobs.remove(&jid_owned);
-                if g.recent_jobs.len() >= MAX_RECENT_JOBS {
-                    g.recent_jobs.pop_front();
-                }
-                g.recent_jobs.push_back(final_snap.clone());
-            }
-
-            let act_status = match final_status {
-                JobStatus::Succeeded => crate::activity_runtime::ActivityStatus::Succeeded,
-                JobStatus::Cancelled => crate::activity_runtime::ActivityStatus::Cancelled,
-                _ => crate::activity_runtime::ActivityStatus::Failed,
-            };
-            let _ = sup.activity_runtime.finish_external_activity(
-                &jid_owned,
-                act_status,
-                if err_msg.is_empty() {
-                    None
-                } else {
-                    Some(err_msg.as_str())
-                },
-            );
-
-            // Persist interrupted pause BEFORE emitting stream.end so any UI or test
-            // reading pause state on stream termination observes the final truth.
-            if final_status == JobStatus::Cancelled && kind_owned == "embed" {
-                sup.mark_auto_embed_interrupted(&vault_owned);
-            }
-
-            if let (Some(ref sink), Some(ref sid)) = (&on_frame, &sid_owned) {
-                sink(json!({
-                    "event": "stream.end",
-                    "stream_id": sid,
-                    "job_id": jid_owned,
-                    "trace_id": tid_owned,
-                    "exit_code": rc,
-                    "cancelled": final_status == JobStatus::Cancelled,
-                    "stderr": err_msg,
-                }));
-            }
-
-            if (final_status == JobStatus::Succeeded || !ocr_succeeded_keys.is_empty())
-                && matches!(
-                    kind_owned.as_str(),
-                    "embed" | "ocr" | "index" | "ocr.rebuild_structure" | "sync" | "setup"
-                )
-            {
-                sup.invalidate_vault(Some(&vault_owned));
-            }
-            sup.emit_push("task.updated", Some(&vkey_owned), final_snap);
-            let _ = sup.get_or_refresh_vault(&vault_owned);
-            sup.write_heartbeat(&vault_owned);
-
-            if final_status == JobStatus::Failed {
-                if matches!(kind_owned.as_str(), "embed" | "embed.model_install") {
-                    {
-                        let mut g = sup.inner.lock_recover();
-                        let cnt = g.auto_embed_failures.entry(vkey_owned.clone()).or_insert(0);
-                        *cnt = cnt.saturating_add(1);
+                let removed = g.active_jobs.remove(&jid_owned).is_some();
+                if removed {
+                    if g.recent_jobs.len() >= MAX_RECENT_JOBS {
+                        g.recent_jobs.pop_front();
                     }
-                    sup.persist_auto_embed_error(&vault_owned, &kind_owned, &err_msg);
+                    g.recent_jobs.push_back(final_snap.clone());
                 }
-            } else if final_status == JobStatus::Succeeded {
-                if matches!(kind_owned.as_str(), "embed" | "embed.model_install") {
-                    sup.inner
-                        .lock_recover()
-                        .auto_embed_failures
-                        .insert(vkey_owned.clone(), 0);
-                    sup.clear_auto_embed_error(&vault_owned);
+                removed
+            };
+
+            if was_active {
+                let act_status = match final_status {
+                    JobStatus::Succeeded => crate::activity_runtime::ActivityStatus::Succeeded,
+                    JobStatus::Cancelled => crate::activity_runtime::ActivityStatus::Cancelled,
+                    _ => crate::activity_runtime::ActivityStatus::Failed,
+                };
+                let _ = sup.activity_runtime.finish_external_activity(
+                    &jid_owned,
+                    act_status,
+                    if err_msg.is_empty() {
+                        None
+                    } else {
+                        Some(err_msg.as_str())
+                    },
+                );
+
+                // Persist interrupted pause BEFORE emitting stream.end so any UI or test
+                // reading pause state on stream termination observes the final truth.
+                if final_status == JobStatus::Cancelled && kind_owned == "embed" {
+                    sup.mark_auto_embed_interrupted(&vault_owned);
                 }
-                if matches!(
-                    kind_owned.as_str(),
-                    "ocr" | "ocr.rebuild_structure" | "embed.model_install"
-                ) {
-                    sup.clear_auto_embed_throttle(&vault_owned);
+
+                if let (Some(ref sink), Some(ref sid)) = (&on_frame, &sid_owned) {
+                    sink(json!({
+                        "event": "stream.end",
+                        "stream_id": sid,
+                        "job_id": jid_owned,
+                        "trace_id": tid_owned,
+                        "exit_code": rc,
+                        "cancelled": final_status == JobStatus::Cancelled,
+                        "stderr": err_msg,
+                    }));
                 }
-                if kind_owned == "ocr.rebuild_structure" && ocr_succeeded_keys.is_empty() {
-                    let ocr_keys = parse_argv_keys(&argv_owned);
-                    sup.trigger_post_ocr_embed(&vault_owned, &ocr_keys);
-                } else if matches!(kind_owned.as_str(), "sync" | "embed.model_install") {
-                    sup.maybe_trigger_auto_embed(&vault_owned);
+
+                if (final_status == JobStatus::Succeeded || !ocr_succeeded_keys.is_empty())
+                    && matches!(
+                        kind_owned.as_str(),
+                        "embed" | "ocr" | "index" | "ocr.rebuild_structure" | "sync" | "setup"
+                    )
+                {
+                    sup.invalidate_vault(Some(&vault_owned));
                 }
-                if kind_owned == "embed" {
-                    sup.clear_interrupted_pause_on_success(&vault_owned);
-                    sup.record_auto_embed_settled(&vault_owned);
-                    let had_deferred = sup
-                        .inner
-                        .lock_recover()
-                        .deferred_auto_embed
-                        .remove(&vkey_owned);
-                    if had_deferred {
+                sup.emit_push("task.updated", Some(&vkey_owned), final_snap);
+                let _ = sup.get_or_refresh_vault(&vault_owned);
+                sup.write_heartbeat(&vault_owned);
+
+                if final_status == JobStatus::Failed {
+                    if matches!(kind_owned.as_str(), "embed" | "embed.model_install") {
+                        {
+                            let mut g = sup.inner.lock_recover();
+                            let cnt = g.auto_embed_failures.entry(vkey_owned.clone()).or_insert(0);
+                            *cnt = cnt.saturating_add(1);
+                        }
+                        sup.persist_auto_embed_error(&vault_owned, &kind_owned, &err_msg);
+                    }
+                } else if final_status == JobStatus::Succeeded {
+                    if matches!(kind_owned.as_str(), "embed" | "embed.model_install") {
+                        sup.inner
+                            .lock_recover()
+                            .auto_embed_failures
+                            .insert(vkey_owned.clone(), 0);
+                        sup.clear_auto_embed_error(&vault_owned);
+                    }
+                    if matches!(
+                        kind_owned.as_str(),
+                        "ocr" | "ocr.rebuild_structure" | "embed.model_install"
+                    ) {
                         sup.clear_auto_embed_throttle(&vault_owned);
+                    }
+                    if kind_owned == "ocr.rebuild_structure" && ocr_succeeded_keys.is_empty() {
+                        let ocr_keys = parse_argv_keys(&argv_owned);
+                        sup.trigger_post_ocr_embed(&vault_owned, &ocr_keys);
+                    } else if matches!(kind_owned.as_str(), "sync" | "embed.model_install") {
                         sup.maybe_trigger_auto_embed(&vault_owned);
+                    }
+                    if kind_owned == "embed" {
+                        sup.clear_interrupted_pause_on_success(&vault_owned);
+                        sup.record_auto_embed_settled(&vault_owned);
+                        let had_deferred = sup
+                            .inner
+                            .lock_recover()
+                            .deferred_auto_embed
+                            .remove(&vkey_owned);
+                        if had_deferred {
+                            sup.clear_auto_embed_throttle(&vault_owned);
+                            sup.maybe_trigger_auto_embed(&vault_owned);
+                        }
                     }
                 }
             }
@@ -3214,6 +3219,9 @@ impl NativeControlDaemon {
             if matches!(kind_owned.as_str(), "ocr" | "ocr.rebuild_structure")
                 && !ocr_succeeded_keys.is_empty()
             {
+                if !was_active {
+                    sup.invalidate_vault(Some(&vault_owned));
+                }
                 sup.clear_auto_embed_throttle(&vault_owned);
                 sup.trigger_post_ocr_embed(&vault_owned, &ocr_succeeded_keys);
             }
@@ -3784,12 +3792,15 @@ impl NativeControlDaemon {
             let vkey = Self::norm_vault(v);
             let entry = g.latest_retrieve_seq.entry(vkey).or_insert(0);
             *entry = entry.saturating_add(1);
+            1
         } else {
+            let mut bumped = 0usize;
             for v in g.latest_retrieve_seq.values_mut() {
                 *v = v.saturating_add(1);
+                bumped += 1;
             }
+            bumped
         }
-        0
     }
 
     fn auto_embed_error_path(vault: &Path) -> PathBuf {
@@ -6034,11 +6045,27 @@ fn run_native_ocr_queue(
                 let key_ref = key.as_str();
 
                 let (wait_res, stderr_text, stdout_err_hint) = thread::scope(|scope| {
-                    let stderr_handle = child_stderr.map(|pipe| {
+                    let stderr_handle = child_stderr.map(|mut pipe| {
                         scope.spawn(move || {
-                            let mut buf = String::new();
-                            let _ = BufReader::new(pipe).read_to_string(&mut buf);
-                            buf
+                            const MAX_OCR_STDERR_BYTES: usize = 256 * 1024;
+                            let mut buf = Vec::new();
+                            let mut chunk = [0u8; 8192];
+                            loop {
+                                match pipe.read(&mut chunk) {
+                                    Ok(0) => break,
+                                    Ok(n) => {
+                                        if buf.len() < MAX_OCR_STDERR_BYTES {
+                                            let take = (MAX_OCR_STDERR_BYTES - buf.len()).min(n);
+                                            buf.extend_from_slice(&chunk[..take]);
+                                        }
+                                    }
+                                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                                        continue
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            String::from_utf8_lossy(&buf).into_owned()
                         })
                     });
 
@@ -10227,6 +10254,24 @@ for line in sys.stdin:
             "RAII guard must release barrier even on panic"
         );
         let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn cancel_retrieve_returns_bumped_slot_count() {
+        let v1 = env::temp_dir().join(format!("pf-ret-v1-{}", std::process::id()));
+        let v2 = env::temp_dir().join(format!("pf-ret-v2-{}", std::process::id()));
+        let daemon = NativeControlDaemon::new(None, None);
+        let s1 = daemon.begin_retrieve_slot(&v1);
+        let s2 = daemon.begin_retrieve_slot(&v2);
+        assert!(daemon.is_retrieve_current(&v1, s1));
+        assert!(daemon.is_retrieve_current(&v2, s2));
+
+        assert_eq!(daemon.cancel_retrieve(Some(&v1)), 1);
+        assert!(!daemon.is_retrieve_current(&v1, s1));
+        assert!(daemon.is_retrieve_current(&v2, s2));
+
+        assert_eq!(daemon.cancel_retrieve(None), 2);
+        assert!(!daemon.is_retrieve_current(&v2, s2));
     }
 }
 

@@ -384,6 +384,34 @@ describe("Version history is Python authority (step 6 item 6)", () => {
     ]);
   });
 
+  it("versionsShow preserves restored_pinned boolean from daemon response", async () => {
+    transport.executeHandler = () =>
+      JSON.stringify({
+        ok: true,
+        data: {
+          versions: [],
+          current_label: "v1",
+          current_path: "/ocr/K1/render/fulltext.md",
+          restored_pinned: true,
+        },
+      });
+    const showTrue = await client.versionsShow("K1");
+    expect(showTrue.restored_pinned).toBe(true);
+
+    transport.executeHandler = () =>
+      JSON.stringify({
+        ok: true,
+        data: {
+          versions: [],
+          current_label: "v2",
+          current_path: "/ocr/K1/render/fulltext.md",
+          restored_pinned: false,
+        },
+      });
+    const showFalse = await client.versionsShow("K1");
+    expect(showFalse.restored_pinned).toBe(false);
+  });
+
   it("restore is a mutation: exact argv + epoch invalidation", async () => {
     transport.executeHandler = (argv) => {
       expect(argv).toEqual([

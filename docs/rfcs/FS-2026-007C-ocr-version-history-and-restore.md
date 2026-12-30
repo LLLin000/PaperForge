@@ -6,12 +6,17 @@ tier: T3
 status: verifying
 owner: "PaperForge Core"
 created: 2026-12-29
-updated: 2026-12-29
+updated: 2026-12-30
 target_version: "2.1.14"
 pr_or_commit: "36ab6249"
 related_rfcs:
   - XC-2026-001-layerstack-focus-lightbox
+  - XC-2026-002-cross-surface-state-ssot
   - XC-2026-003-storage-locks-atomic-io-recovery
+  - XC-2026-004-daemon-dispatch-cancel-lifecycle
+  - XC-2026-007-human-sovereign-notes-and-zotero-boundary
+  - FS-2026-001C-ocr-artifacts-conflicts-and-upgrades
+  - FS-2026-007A-lossless-sidecar-annotations-and-margin-rail
   - FS-2026-007B-living-memory-card-and-research-records
 contracts:
   - "UI-003"
@@ -22,7 +27,21 @@ contracts:
 # [FS] OCR 展示层版本历史与恢复（L4b Display-Only）活 RFC 与闭环设计文档
 
 > **文档角色**：PaperForge 单篇 OCR 展示层全文版本时间轴、段落 Diff 对比、安全恢复（`L4b` `restore.display_only`）、重置为最新规范版本及旧 `backups/` 兼容可见性的唯一权威原子 RFC。
-> 流程规范见 [docs/DEVELOPMENT-WORKFLOW.md](../DEVELOPMENT-WORKFLOW.md)；源审计快照见 `PF-20261229-fs-annotations-living-memory-versions.md`（基线 `8dc0a378`）。
+> 流程规范见 [docs/DEVELOPMENT-WORKFLOW.md](../DEVELOPMENT-WORKFLOW.md)；源审计快照见 2026-12-29 Wave 1 审计归档快照（基线 `8dc0a378`）。
+
+---
+
+## 0. 闭环状态总览（一眼可读）
+
+- **✅ 已完成并有自动化验证**：
+  - `versions_ops.rs` 严守 `L4b`（仅写 `render/fulltext.md` 与 `meta.json.restore_provenance`，永不碰 `raw/`/`derived/`）、持单篇 `versions.lock`、路径防逃逸（`safe_segment` + `contained`）、`restore`/`reset-live` 触发 `bump_vault_state_seq`、`list`/`show` 兼容旧 `backups/fulltext.pre-rebuild.*.md` 并透传 `restored_pinned`；
+  - Companion 与命令面板共享对等参数（`isRestored`/`onRestored`/`resetLive`/`versionsBackups` 回退）、异步 `fs.promises.readFile`（带 `_renderSeq`/`_compareSeq`/`_closed` 守卫）、`LayerStack`+行内确认条焦点归位、切换版本卸载旧 `MarkdownRenderer` 子组件与容器查询窄屏布局；自动化门禁：Rust Daemon **336/336** + Reconstruct **18/18**、Vitest **112 文件 / 1,471**、Chromium UI chaos `4/4`、Preflight **12/12 PASS** 全绿。
+- **✅ Loop 2 源码深审发现与修复闭环（2 项已 100% 闭环）**：
+  - `✅ 已闭环（Loop 2 修复并单测覆盖）` **[P1]** `paperforge/plugin/src/services/version-diff.ts:62-66, 86`：`diffParagraphs` 现已先归一化 `\r\n` → `\n` 再按空行切段，Windows CRLF 全文准确分段对比。
+  - `✅ 已闭环（Loop 2 修复并单测覆盖）` **[P1]** `paperforge/plugin/src/views/version-restore-modal.ts:472-514`：`renderDiffView` 已增设初始 200 行渲染上限并提供双语「展开全部」按钮，彻底避免 200+ 页大文档 Diff 一次性创建数千 DOM 节点卡顿主线程。
+- **🔲 尚未完成 / 待真机验收与有意边界**：
+  - `[ ] 真机物理验收项`：在 Zero-Python 真机包下打开「版本历史」恢复旧版再重置为最新解析版本，确认无 Python 报错、重开弹窗 `current_label` 准确且 Companion/预览同步刷新。
+  - **有意不做（Non-Goals / 延后边界）**：严格限定展示层切换（`L4b`），不回滚 OCR `raw/` 或 `derived/` 权威结构与向量索引；无损批注归属 `FS-2026-007A`，Living Memory 归属 `FS-2026-007B`。
 
 ---
 
@@ -37,8 +56,8 @@ contracts:
 
 ### 1.2 范围、非目标与引用的 XC 契约
 - **In Scope（前端 / 后端）**：
-  - 后端（`crates/paperforge-daemon/src/`）：`versions_ops.rs`（`versions list/show/backups/paths/restore/reset-live`）、`kernel_router.rs`。
-  - 前端（`paperforge/plugin/src/`）：`views/version-restore-modal.ts`、`views/dashboard.ts`（Companion `versions` 模式与弹窗入口）、`main.ts`（命令面板打开 `VersionRestoreModal` 入口）、`services/feedback.ts`（版本/锁超时错误映射）、`styles.css`（`.pf-vr-layout`、`.pf-vr-sidebar`）。
+  - 后端（`crates/paperforge-daemon/src/`）：`crates/paperforge-daemon/src/versions_ops.rs`（`versions list/show/backups/paths/restore/reset-live`）、`crates/paperforge-daemon/src/kernel_router.rs`。
+  - 前端（`paperforge/plugin/src/`）：`views/version-restore-modal.ts`、`services/version-diff.ts`（`diffFulltext` / `diffParagraphs` / `DiffResult` 段落级 Diff 计算）、`client/paperforge-client.ts`（`versionsShow` 保留 `restored_pinned`）、`views/dashboard.ts`（Companion `versions` 模式与弹窗入口）、`paperforge/plugin/src/main.ts`（`_openPaperVersionsModal` 命令面板入口）、`services/feedback.ts`（版本/锁超时错误映射）、`paperforge/plugin/styles.css`（`.pf-vr-layout`、`.pf-vr-sidebar`）。
 - **Non-Goals**：
   - 不修改 OCR `raw/` 或 `derived/` 权威事实（`L4b`）。
   - 无损批注拆归 `FS-2026-007A`（非本 RFC 直接依赖）；Living Memory Card 与研究记录拆归 [FS-2026-007B](FS-2026-007B-living-memory-card-and-research-records.md)。
@@ -97,7 +116,7 @@ sequenceDiagram
 - **兼容与三轴预算**（遵守 `XC-2026-003`）：
   - 兼容仅存旧 `backups/fulltext.pre-rebuild.*.md`（无 `manifest.json`）的历史论文。
   - 预览读取大文件（`> 256KB`）走异步 I/O，Diff 段落渲染设上限或分片；版本切换预览主线程阻塞 `< 16ms`；每次切换版本卸载旧 Markdown 子 `Component`。
-  - **横向兄弟约束**：`VersionRestoreModal` 与 `modals.ts`（`PaperForgeModal`）保持统一 A11y、`LayerStack` 与焦点归位规范。
+  - **横向兄弟约束**：`VersionRestoreModal` 与 `paperforge/plugin/src/views/modals.ts`（`PaperForgeModal`）保持统一 A11y、`LayerStack` 与焦点归位规范。
 
 ---
 
@@ -108,13 +127,13 @@ sequenceDiagram
 ### 3.1 后端与跨端契约落地
 | # | 后端/契约维度 | 关键核验点 | 状态 | 源码锚点与说明 |
 | :-: | :--- | :--- | :-: | :--- |
-| **B1** | **L4b 展示层边界、路径防逃逸与 `versions_ops` 闭环** | `raw/`/`derived/` 零改动；持锁；调用 `bump_vault_state_seq`；`show` 认 `restore_provenance`；`list` 含旧备份 | `[x]` | ✅ **GAP-ANNO-06 已闭环**：`versions_ops.rs:660, 730` 新增单篇 `versions.lock`；`684, 748` 在 `restore`/`reset-live` 调用 `bump_vault_state_seq`；`289, 366` 在 `show`/`list` 读取 `meta.json.restore_provenance.label`；`120, 181` `list` 纳入仅含旧 `backups/fulltext.pre-rebuild.*.md` 论文；`dashboard.ts:7065-7068` 恢复确认文案已对齐展示层切换语义（`L4b`）。 |
+| **B1** | **L4b 展示层边界、路径防逃逸与 `versions_ops` 闭环** | `raw/`/`derived/` 零改动；持锁；调用 `bump_vault_state_seq`；`show` 认 `restore_provenance`；`list` 含旧备份 | `[x]` | ✅ **GAP-ANNO-06 已闭环**：`crates/paperforge-daemon/src/versions_ops.rs:660, 730` 新增单篇 `versions.lock`；`684, 748` 在 `restore`/`reset-live` 调用 `bump_vault_state_seq`；`289, 366` 在 `show`/`list` 读取 `meta.json.restore_provenance.label`；`120, 181` `list` 纳入仅含旧 `backups/fulltext.pre-rebuild.*.md` 论文；`paperforge/plugin/src/views/dashboard.ts` 恢复确认文案已对齐展示层切换语义（`L4b`）。 |
 
 ### 3.2 前端七维组件完备契约落地
 | # | 前端闭环维度 | 关键核验点 | 状态 | 源码锚点与说明 |
 | :-: | :--- | :--- | :-: | :--- |
-| **F1** | **入口能力对等、空态分治与异步预览** | Companion/命令面板参数对等；空备份回退；异步读文件；不显示 `"Invalid Date"`；区分恢复态 | `[x]` | ✅ **GAP-ANNO-13 / 14b 已闭环**：`dashboard.ts:3233-3265` 统一传入 `onRestored`、`resetLive` 与 `versionsBackups` 回退；`dashboard.ts:6889-6922` 分离筛选 0 命中与 `version_no_backups` 并提供重置筛选按钮；`version-restore-modal.ts:30-38` `formatVersionTimestamp` 将空/非法时间戳渲染为 `"—"`；`109-113` `_canShowResetLive()` 在 `options.isRestored === false` 时隐藏重置键；`126-145` 改为异步 `fs.promises.readFile` 并带 `_renderSeq`/`_compareSeq`/`_closed` 守卫；`feedback.ts:143-200` 补齐版本/恢复/锁超时 L3 错误映射。<br>ℹ️ 后续小项：调用方 `main.ts:7927-7941`（`_openPaperVersionsModal`）尚未加 `versionsBackups` 回退，待 `versionsShow` 透出 `isRestored` 后一并透传。 |
-| **F2** | **A11y/焦点、窄屏弹窗布局与子组件清理** | 接 `LayerStack`；解除 `300px` 限高；`<=680px` 垂直堆叠；切换版本卸载旧 Markdown 子组件 | `[x]` | ✅ **GAP-ANNO-15a / b / c 已闭环**：`version-restore-modal.ts:169-179, 578` 直接注册/注销 `LayerStack`（`LAYER_PRIORITY.modal = 50`），行内确认条打开聚焦取消并在取消时归位；`115-123` `_resetMdComponent()` 每次 `renderAll()`/切版及 `onClose()` 卸载旧 `MarkdownRenderer` 子组件；`styles.css:5296-5317, 5398-5458, 8946-8950` 将 `max-height: 300px` 替换为 `min(540px, 72vh)`，并在 `@container pf-vr (max-width: 620px)` 下将侧栏垂直堆叠（0 self-queries，`wave2-annotations-modals-closed-loop.test.ts` 9/9）。 |
+| **F1** | **入口能力对等、段落 Diff、空态分治与异步预览** | Companion/命令面板参数对等；`versionsShow` 透传 `restored_pinned`；空备份回退；`version-diff.ts` 段落 Diff；异步读文件；不显示 `"Invalid Date"` | `[x]` | ✅ **GAP-ANNO-13 / 14b + Wave A `restored_pinned` 已闭环**：`paperforge/plugin/src/client/paperforge-client.ts#VersionShowDTO`（`:1564`）/`#versionsShow`（`:4063`）保留 `restored_pinned`；`paperforge/plugin/src/views/dashboard.ts`（`:3236, :3252`）与 `paperforge/plugin/src/main.ts#_openPaperVersionsModal`（`:7972`）均透传 `{ isRestored: show.restored_pinned }`、`onRestored`、`resetLive`、`versionsBackups` 回退并统一经 `formatHumanError` 翻译报错（消除裸 `err.message`）；`paperforge/plugin/src/services/version-diff.ts#diffFulltext` / `#diffParagraphs` 驱动段落级 Diff 对比；`paperforge/plugin/src/views/version-restore-modal.ts#formatVersionTimestamp` / `#_canShowResetLive` 隐藏非恢复态重置键并异步 `fs.promises.readFile`（带 `_renderSeq`/`_compareSeq`/`_closed` 守卫）；`paperforge/plugin/src/services/feedback.ts#formatHumanError` 映射版本/恢复/锁超时 L3 错误。 |
+| **F2** | **A11y/焦点、窄屏弹窗布局与子组件清理** | 接 `LayerStack`；解除 `300px` 限高；`<=680px` 垂直堆叠；切换版本卸载旧 Markdown 子组件 | `[x]` | ✅ **GAP-ANNO-15a / b / c 已闭环**：`paperforge/plugin/src/views/version-restore-modal.ts:169-179, 578` 直接注册/注销 `LayerStack`（`LAYER_PRIORITY.modal = 50`），行内确认条打开聚焦取消并在取消时归位；`115-123` `_resetMdComponent()` 每次 `renderAll()`/切版及 `onClose()` 卸载旧 `MarkdownRenderer` 子组件；`paperforge/plugin/styles.css` 将 `max-height: 300px` 替换为 `min(540px, 72vh)`，并在 `@container pf-vr (max-width: 620px)` 下将侧栏垂直堆叠（0 self-queries，`wave2-annotations-modals-closed-loop.test.ts` 9/9）。 |
 
 ---
 
@@ -130,11 +149,24 @@ sequenceDiagram
 
 - **真机待确认项**（保持 `[ ]` 未在真机完成）：`[ ]` 在 Zero-Python 真机包下打开「版本历史」恢复旧版再重置为最新解析版本，确认无 Python 报错、重开弹窗 `current_label` 准确且 Companion/预览同步刷新。
 
+### 6 维边缘场景与盲区审查清单
+
+| 审查维度 | 状态 | 实证锚点与审查结论 |
+| :--- | :-: | :--- |
+| **1. 并发 / 竞态 / 重入** | ✅ 已闭环 | 后端单篇 `versions.lock`（`versions_ops.rs:660,730`）+ 全局升级屏障拦截（`main.rs:1532`）；前端 `_busy` 锁 + `_renderSeq`/`_compareSeq`/`_closed` 异步预览竞态守卫（`version-restore-modal.ts:53-57,417-504`）。 |
+| **2. 异常 / 坏数据 / 降级回退** | ✅ 已闭环 | 缺失/损坏 `meta.json` 拒绝覆写并返回 `provenance_persisted: false` 触发部分成功提示（`versions_ops.rs:289-310`、`version-restore-modal.ts:624-638`）；非法时间戳兜底 `—` 不出 `"Invalid Date"`；兼容纯旧 `backups/` 目录。 |
+| **3. Windows 平台专项风险** | `✅ 已闭环（Loop 2 修复并单测覆盖）` | 后端 `atomic_write_bytes` 与 `contained` 已兼容 Windows；`version-diff.ts:62-66, 86` 已先归一化 `\r\n` → `\n` 再切段，彻底修复 CRLF 全文分段失效。 |
+| **4. 规模 / 内存 / 性能边界** | `✅ 已闭环（Loop 2 修复并单测覆盖）` | 预览已走异步 `fs.promises.readFile` 并按切版卸载 `_resetMdComponent()`；`version-restore-modal.ts:472-514` `renderDiffView` 已实施初始 200 行渲染上限 + 双语「展开全部」按钮，根除大文档 DOM 膨胀。 |
+| **5. UX / CJK / IME / 键盘 / 诚实文案** | 🧪 待真机验 | `LayerStack` Esc 退栈、行内确认条焦点归位、`@container pf-vr (max-width: 620px)` 堆叠与 L4b 展示层诚实文案已闭环；Zero-Python 真机端到端恢复/重置待实测。 |
+| **6. 安全 / 边界 / 隐私隔离** | ✅ 已闭环 | `safe_segment` + `contained`（`versions_ops.rs:42-96,632-641`）+ 权威清单/合法备份正则双重约束，严防路径穿越与符号链接读取库外文件，`raw/`/`derived/` 零改动。 |
+
 ---
 
 ## 五、迭代与问题溯源日志（Stage 4 · Living Revision & PDCA Log）
 
 | 日期 | Revision / 版本 | 类型 | 现象或变更原因 | 根因与横向清扫范围 | 回归测试与规范反哺 | Commit / PR |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| 2026-12-29 | `v1.0` | 初建活 RFC（拆自 `PF-20261229-fs-annotations-living-memory-versions`） | 按单一原子职责将 OCR 展示层版本历史与恢复（`L4b`）拆出为独立 `FS-2026-007C` | 完整继承 `8dc0a378` 审计中的版本切片（`GAP-ANNO-06/13/14b/15`）及全部 `file:line` 锚点 | 待实现切片认领并补齐 Rust / Vitest / Chromium 回归 | `pending-closure` |
-| 2026-12-29 | `v1.1-wave2` | Wave 2 闭环收口（`in_progress` → `verifying`） | 关闭版本恢复核心闭环（`GAP-ANNO-06/13/14b/15a/15b/15c`） | 后端补 `versions.lock`、`bump_vault_state_seq`、`restore_provenance.label` 与旧备份列表兼容；前端补异步读文件、`formatVersionTimestamp`、`LayerStack`、子组件卸载、容器查询去 `300px` 限高与展示层文案对齐（记录 `main.ts:7927-7941` 回退小项） | `325/325` Rust 单测、`1,467/1,467` Vitest、`4/4` Chromium UI 混沌、`87 CLI / 50 RPC / 2 job` IPC 门禁；真机 Zero-Python 项保留 `[ ]` | `36ab6249` |
+| 2026-12-29 | `v1.0` | 初建活 RFC（拆自 2026-12-29 Wave 1 审计归档快照） | 按单一原子职责将 OCR 展示层版本历史与恢复（`L4b`）拆出为独立 `FS-2026-007C` | 完整继承 `8dc0a378` 审计中的版本切片（`GAP-ANNO-06/13/14b/15`）及全部 `file:line` 锚点 | 待实现切片认领并补齐 Rust / Vitest / Chromium 回归 | `22bea4ea` |
+| 2026-12-29 | `v1.1-wave2` | Wave 2 闭环收口（`in_progress` → `verifying`） | 关闭版本恢复核心闭环（`GAP-ANNO-06/13/14b/15a/15b/15c`） | 后端补 `versions.lock`、`bump_vault_state_seq`、`restore_provenance.label` 与旧备份列表兼容；前端补异步读文件、`formatVersionTimestamp`、`LayerStack`、子组件卸载、容器查询去 `300px` 限高与展示层文案对齐（记录 `paperforge/plugin/src/main.ts` 回退小项） | `325/325` Rust 单测、`1,467/1,467` Vitest、`4/4` Chromium UI 混沌、`87 CLI / 50 RPC / 2 job` IPC 门禁；真机 Zero-Python 项保留 `[ ]` | `36ab6249` |
+| 2026-12-30 | `v1.2-loop2` | Loop 2 源码深审与盲区建档 | 逐行核查 `versions_ops.rs`/`version-restore-modal.ts`/`version-diff.ts` | 新增 `## 0` 闭环总览与 6 维审查清单；定位 `version-diff.ts:62` CRLF 分段失效与 `version-restore-modal.ts:449-468` Diff 无上限渲染 | 已全部于 `v1.3-loop2-closed` 修复并单测覆盖 | `36ab6249` |
+| 2026-12-30 | `v1.3-loop2-closed` | Loop 2 盲区修复闭环 | 关闭 CRLF 分段失效与 Diff 无上限渲染 2 项 P1 盲区 | `version-diff.ts:62-66,86` + `version-restore-modal.ts:472-514` 落地修复并补单测 | Vitest **112 文件 / 1,471**（含 `tests/loop2-ts-closer.test.ts`）+ Rust Daemon **336/336** + Preflight **12/12** 全绿 | `working-tree` |

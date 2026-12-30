@@ -16,7 +16,8 @@ import {
   renderFilterBar,
   type FilterField,
 } from "../uikit/filter-bar";
-import type { LayerStack } from "../uikit/layer-stack";
+import { LAYER_PRIORITY, type LayerStack } from "../uikit/layer-stack";
+import { trapModalFocus } from "../uikit/focus-trap";
 import { renderInlineBanner } from "../uikit/primitives";
 import { SidePeekController } from "../uikit/side-peek";
 import type { ToastQueue } from "../uikit/toast";
@@ -1106,7 +1107,8 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       return;
     }
     const client = this.plugin.getClient?.() as
-      { orgTree?: () => Promise<OrgTreeDto | null> } | undefined;
+      | { orgTree?: () => Promise<OrgTreeDto | null> }
+      | undefined;
     if (typeof client?.orgTree !== "function") return;
     this._orgLoading = true;
     this._orgReloadQueued = false;
@@ -1494,9 +1496,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     const fileMissing =
       (row as { pdf_file_missing?: boolean }).pdf_file_missing === true;
     return (
-      row.has_pdf === false ||
-      fileMissing ||
-      row.index_status === "no_pdf"
+      row.has_pdf === false || fileMissing || row.index_status === "no_pdf"
     );
   }
 
@@ -1662,7 +1662,8 @@ export class PaperForgeBasesView extends RuntimeBasesView {
         "paperforge:base-focus-filter",
         (payload) => {
           const p = payload as
-            { filter?: string; orgFolderId?: string } | undefined;
+            | { filter?: string; orgFolderId?: string }
+            | undefined;
           if (!p) return;
           if (p.filter === "missing_pdf") {
             this._missingPdfHintDismissed = false;
@@ -1894,7 +1895,8 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       const flatIdx = this._currentFlatItems.findIndex(
         (it) => it.row.zotero_key === key
       );
-      const flatItem = flatIdx >= 0 ? this._currentFlatItems[flatIdx] : undefined;
+      const flatItem =
+        flatIdx >= 0 ? this._currentFlatItems[flatIdx] : undefined;
       const previousRow = flatItem?.row;
       if (flatItem) flatItem.row = fresh;
       if (this._selectedKeys.has(key)) touchedSelected = true;
@@ -1914,7 +1916,9 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       }
       const nextCard = this._buildPaperCard(
         fresh,
-        flatIdx >= 0 ? flatIdx : Number(cardEl.getAttribute("data-flat-idx") ?? "0"),
+        flatIdx >= 0
+          ? flatIdx
+          : Number(cardEl.getAttribute("data-flat-idx") ?? "0"),
         this._currentFlatItems,
         showCheckboxes,
         isZh
@@ -2101,6 +2105,8 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     this._closeZcolPopover();
     this.plugin.layerStack?.unregister("pf-base-filterbar-picker");
     this.plugin.layerStack?.unregister("pf-org-inline-folder");
+    this.plugin.layerStack?.unregister("pf-org-delete-confirm");
+    this.containerEl?.querySelector(".pf-org-confirm-backdrop")?.remove();
     this._sidePeek?.destroy();
     this._sidePeek = null;
     this._sidePeekKey = null;
@@ -2137,7 +2143,8 @@ export class PaperForgeBasesView extends RuntimeBasesView {
 
   private _dataRenderSig(): string {
     const raw = this.data as unknown as
-      { data?: unknown[]; groupedData?: unknown[] } | undefined;
+      | { data?: unknown[]; groupedData?: unknown[] }
+      | undefined;
     const entries = Array.isArray(raw?.data) ? raw.data.length : 0;
     const groups = Array.isArray(raw?.groupedData) ? raw.groupedData.length : 0;
     const snapshot = this.plugin.getBaseSnapshotCache();
@@ -3398,7 +3405,8 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     if (!clean) return;
     const isZh = getActiveLang(this.app ?? this.plugin.app) === "zh";
     const client = this.plugin.getClient?.() as
-      { orgFolderRename?: PaperForgeClient["orgFolderRename"] } | undefined;
+      | { orgFolderRename?: PaperForgeClient["orgFolderRename"] }
+      | undefined;
     if (typeof client?.orgFolderRename !== "function") {
       this._notifyToast(
         isZh
@@ -3600,16 +3608,22 @@ export class PaperForgeBasesView extends RuntimeBasesView {
         ev.preventDefault();
         ev.stopPropagation();
         close();
+        return;
       }
+      trapModalFocus(dialog, ev);
     });
-    this.plugin.layerStack?.register("pf-org-delete-confirm", close);
+    this.plugin.layerStack?.register("pf-org-delete-confirm", close, {
+      priority: LAYER_PRIORITY.modal,
+      element: backdrop,
+    });
     cancelBtn.focus();
   }
 
   private async _deleteOrgFolder(folder: OrgFolderDto): Promise<void> {
     const isZh = getActiveLang(this.app ?? this.plugin.app) === "zh";
     const client = this.plugin.getClient?.() as
-      { orgFolderDelete?: PaperForgeClient["orgFolderDelete"] } | undefined;
+      | { orgFolderDelete?: PaperForgeClient["orgFolderDelete"] }
+      | undefined;
     const gone = this._descendantFolderIds(folder.id);
     if (typeof client?.orgFolderDelete !== "function") {
       this._notifyToast(
@@ -3694,7 +3708,8 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       return val && val !== key ? val : fallback;
     };
     const client = this.plugin.getClient?.() as
-      { orgAssign?: PaperForgeClient["orgAssign"] } | undefined;
+      | { orgAssign?: PaperForgeClient["orgAssign"] }
+      | undefined;
     if (typeof client?.orgAssign !== "function") {
       this._notifyToast(
         isZh
@@ -4091,7 +4106,10 @@ export class PaperForgeBasesView extends RuntimeBasesView {
         this._renderSidebar(this._lastRawItems, this._getFilters());
       }
     };
-    this.plugin.layerStack?.register("pf-org-inline-folder", cancel);
+    this.plugin.layerStack?.register("pf-org-inline-folder", cancel, {
+      priority: LAYER_PRIORITY.popover,
+      element: input,
+    });
     input.addEventListener("keydown", (e) => {
       if (e.isComposing || e.keyCode === 229) return;
       e.stopPropagation();
@@ -5227,9 +5245,16 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     } else {
       this._openDockPopover = kind;
       if (kind !== "move") this._dockMoveSearchQuery = "";
-      this.plugin.layerStack?.register(`pf-base-dock-${kind}`, () => {
-        this._closeDockPopover();
-      });
+      this.plugin.layerStack?.register(
+        `pf-base-dock-${kind}`,
+        () => {
+          this._closeDockPopover();
+        },
+        {
+          priority: LAYER_PRIORITY.popover,
+          element: this._selectionSlotEl ?? this.containerEl,
+        }
+      );
     }
     if (this._selectionSlotEl) {
       this._renderSelectionBar(this._selectionSlotEl, this._currentFlatItems);
@@ -5513,7 +5538,8 @@ export class PaperForgeBasesView extends RuntimeBasesView {
             })
             .catch(() => {
               // Fall back to opening Orb fetch drawer on unlock RPC error
-              const ws = (this.app ?? this.plugin.app)?.workspace as unknown as {
+              const ws = (this.app ?? this.plugin.app)
+                ?.workspace as unknown as {
                 trigger?: (name: string, payload?: unknown) => void;
               };
               ws?.trigger?.("paperforge:open-orb-tool", {
@@ -6355,9 +6381,16 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       this._closeZcolPopover();
       this._selectedKeys.add(row.zotero_key);
       this._openDockPopover = "move";
-      this.plugin.layerStack?.register("pf-base-dock-move", () => {
-        this._closeDockPopover();
-      });
+      this.plugin.layerStack?.register(
+        "pf-base-dock-move",
+        () => {
+          this._closeDockPopover();
+        },
+        {
+          priority: LAYER_PRIORITY.popover,
+          element: this._selectionSlotEl ?? this.containerEl,
+        }
+      );
       this._syncSelectionUi();
     });
 
@@ -6380,9 +6413,16 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     pop.style.top = `${top}px`;
 
     this._zcolPopoverEl = pop;
-    this.plugin.layerStack?.register("pf-base-zcol-popover", () => {
-      this._closeZcolPopover();
-    });
+    this.plugin.layerStack?.register(
+      "pf-base-zcol-popover",
+      () => {
+        this._closeZcolPopover();
+      },
+      {
+        priority: LAYER_PRIORITY.popover,
+        element: pop,
+      }
+    );
     const onOutside = (ev: MouseEvent) => {
       const target = ev.target as Node | null;
       if (target && (pop.contains(target) || wrapEl.contains(target))) return;
@@ -6595,9 +6635,16 @@ export class PaperForgeBasesView extends RuntimeBasesView {
           e.stopPropagation();
           this._selectedKeys.add(row.zotero_key);
           this._openDockPopover = "move";
-          this.plugin.layerStack?.register("pf-base-dock-move", () => {
-            this._closeDockPopover();
-          });
+          this.plugin.layerStack?.register(
+            "pf-base-dock-move",
+            () => {
+              this._closeDockPopover();
+            },
+            {
+              priority: LAYER_PRIORITY.popover,
+              element: this._selectionSlotEl ?? this.containerEl,
+            }
+          );
           this._syncSelectionUi();
         });
         const moreBtn = createPfIconBtn(rowActions, {
@@ -7422,9 +7469,16 @@ export class PaperForgeBasesView extends RuntimeBasesView {
           this._selectedKeys.add(row.zotero_key);
         }
         this._openDockPopover = "move";
-        this.plugin.layerStack?.register("pf-base-dock-move", () => {
-          this._closeDockPopover();
-        });
+        this.plugin.layerStack?.register(
+          "pf-base-dock-move",
+          () => {
+            this._closeDockPopover();
+          },
+          {
+            priority: LAYER_PRIORITY.popover,
+            element: this._selectionSlotEl ?? this.containerEl,
+          }
+        );
         this._syncSelectionUi();
       },
       onFetchPdf: () => {
@@ -7623,9 +7677,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       this._renderZoteroSourcePills(footerLeft, row, true);
     }
     const rawOcr = row.ocr_status || "pending";
-    const isRunning = Boolean(
-      this.plugin.isOcrRunningForKey?.(row.zotero_key)
-    );
+    const isRunning = Boolean(this.plugin.isOcrRunningForKey?.(row.zotero_key));
     const derived = isRunning ? "indexing" : this._deriveIndexStatus(row);
     const needsRepair =
       !isRunning &&
@@ -7777,9 +7829,16 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       e.stopPropagation();
       this._selectedKeys.add(row.zotero_key);
       this._openDockPopover = "move";
-      this.plugin.layerStack?.register("pf-base-dock-move", () => {
-        this._closeDockPopover();
-      });
+      this.plugin.layerStack?.register(
+        "pf-base-dock-move",
+        () => {
+          this._closeDockPopover();
+        },
+        {
+          priority: LAYER_PRIORITY.popover,
+          element: this._selectionSlotEl ?? this.containerEl,
+        }
+      );
       this._syncSelectionUi();
     });
     const peekCardBtn = createPfIconBtn(acts, {
@@ -8109,7 +8168,8 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     const out: Record<string, number> = {};
     const raw =
       (this.config?.get?.("columnSize") as
-        Record<string, unknown> | undefined) ??
+        | Record<string, unknown>
+        | undefined) ??
       (this.config?.get?.("widths") as Record<string, unknown> | undefined);
     if (raw && typeof raw === "object") {
       for (const [k, v] of Object.entries(raw)) {
@@ -9458,7 +9518,10 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     }
 
     if (this._emptySlotEl) this._emptySlotEl.textContent = "";
-    const renderOfflineBanner = (hostEl: HTMLElement, errText: string | null) => {
+    const renderOfflineBanner = (
+      hostEl: HTMLElement,
+      errText: string | null
+    ) => {
       const isZh = getActiveLang(this.app ?? this.plugin.app) === "zh";
       const offlineTitle =
         t("base_offline_title") !== "base_offline_title"
@@ -9577,9 +9640,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
             : isEmptyInbox
               ? tr(
                   "base_empty_inbox_done",
-                  isZh
-                    ? "收件箱已清空，暂无待分拣文献"
-                    : "Inbox is all clear"
+                  isZh ? "收件箱已清空，暂无待分拣文献" : "Inbox is all clear"
                 )
               : isEmptyUncategorized
                 ? tr(
@@ -9646,7 +9707,8 @@ export class PaperForgeBasesView extends RuntimeBasesView {
               },
             });
             fetchBtn.addEventListener("click", () => {
-              const ws = (this.app ?? this.plugin.app)?.workspace as unknown as {
+              const ws = (this.app ?? this.plugin.app)
+                ?.workspace as unknown as {
                 trigger?: (name: string, payload?: unknown) => void;
               };
               ws?.trigger?.("paperforge:open-orb-tool", {

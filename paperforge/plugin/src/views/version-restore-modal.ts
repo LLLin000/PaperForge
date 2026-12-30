@@ -48,7 +48,8 @@ export class VersionRestoreModal extends PaperForgeModal {
     label: string
   ) => ReturnType<PaperForgeClient["versionsRestore"]>;
   private resetLive:
-    (() => ReturnType<PaperForgeClient["versionsResetLive"]>) | null;
+    | (() => ReturnType<PaperForgeClient["versionsResetLive"]>)
+    | null;
   private _isRestored: boolean | undefined;
   private _explicitLayerStack: LayerStack | null;
   private restoreFeedback: string | null = null;
@@ -469,18 +470,45 @@ export class VersionRestoreModal extends PaperForgeModal {
       );
       const body = diffArea.createEl("div", { cls: "pf-vr-diff-body" });
       const diffs = diffParagraphs(textA, textB);
-      for (const d of diffs) {
-        const line = body.createEl("div", {
-          cls: "pf-vr-diff-line pf-vr-diff-" + d.type,
+      const MAX_INITIAL_DIFF_ROWS = 200;
+      const appendDiffRows = (startIdx: number, endIdx: number) => {
+        for (let i = startIdx; i < endIdx; i++) {
+          const d = diffs[i];
+          const line = body.createEl("div", {
+            cls: "pf-vr-diff-line pf-vr-diff-" + d.type,
+          });
+          line.createEl("span", {
+            cls: "pf-vr-diff-prefix",
+            text:
+              d.type === "added"
+                ? "+ "
+                : d.type === "removed"
+                  ? "\u2212 "
+                  : "  ",
+          });
+          line.createEl("span", {
+            cls: "pf-vr-diff-text",
+            text: d.text.slice(0, 200) + (d.text.length > 200 ? "\u2026" : ""),
+          });
+        }
+      };
+      const initialEnd = Math.min(diffs.length, MAX_INITIAL_DIFF_ROWS);
+      appendDiffRows(0, initialEnd);
+      if (diffs.length > MAX_INITIAL_DIFF_ROWS) {
+        const remaining = diffs.length - MAX_INITIAL_DIFF_ROWS;
+        const showAllBtn = body.createEl("button", {
+          cls: "btn-secondary pf-vr-btn pf-vr-diff-show-all",
+          attr: {
+            type: "button",
+            "data-pf-testid": "version-diff-show-all",
+          },
+          text: isZhVr
+            ? `显示全部（剩余 ${remaining} 项）`
+            : `Show all (${remaining} more)`,
         });
-        line.createEl("span", {
-          cls: "pf-vr-diff-prefix",
-          text:
-            d.type === "added" ? "+ " : d.type === "removed" ? "\u2212 " : "  ",
-        });
-        line.createEl("span", {
-          cls: "pf-vr-diff-text",
-          text: d.text.slice(0, 200) + (d.text.length > 200 ? "\u2026" : ""),
+        showAllBtn.addEventListener("click", () => {
+          showAllBtn.remove();
+          appendDiffRows(MAX_INITIAL_DIFF_ROWS, diffs.length);
         });
       }
       if (diffs.length === 0)

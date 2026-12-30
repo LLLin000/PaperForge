@@ -14,8 +14,10 @@ Enforces the machine-verifiable floor of docs/DEVELOPMENT-WORKFLOW.md:
      `related_rfcs`, B MUST list A in `related_rfcs` (zero one-way or dangling
      cross-references!).
    - Stage-gate discipline: `approved`/`in_progress`/`verifying`/`shipped` RFCs
-     cannot leave `TBD` placeholders in the Outer Loop; `shipped` RFCs cannot
-     leave any `TBD` or unchecked checklist items (`[ ]`).
+     cannot leave `TBD` placeholders in the Outer Loop; `in_progress`/`verifying`/
+     `shipped` RFCs must include both `## 0. 闭环状态总览` and
+     `6 维边缘场景与盲区审查清单`; `shipped` RFCs cannot leave any `TBD` or
+     unchecked checklist items (`[ ]`).
 2. Defensive CSS Closed-Loop Guards (paperforge/plugin/styles.css):
    - Zero `!important` declarations.
    - Canonical global `.pf-is-hidden` utility remains within the last 40 lines.
@@ -73,6 +75,13 @@ FORBIDDEN_L3_TERMS = (
     "PaperForge-trans",
     "PaperForge-fetch",
     "PaperForge-ocr",
+    "PaperForge-embed",
+    "PaperForge-sdk",
+    "PaperForge-Desktop",
+    "paperforge-daemon",
+    "sqlite-vec",
+    "PyInstaller",
+    "ChromaDB",
     "margin_fallback",
     "local_query_worker",
 )
@@ -244,6 +253,16 @@ def check_rfcs(errors: list[str]) -> tuple[int, int, int]:
                     f"RFC `{rel}` has status `{status}` but Outer Loop still contains `TBD`."
                 )
 
+        if status in {"in_progress", "verifying", "shipped"}:
+            if "## 0. 闭环状态总览" not in plain_body:
+                errors.append(
+                    f"RFC `{rel}` has status `{status}` but is missing required section `## 0. 闭环状态总览`."
+                )
+            if "6 维边缘场景与盲区审查清单" not in plain_body:
+                errors.append(
+                    f"RFC `{rel}` has status `{status}` but is missing required section `6 维边缘场景与盲区审查清单`."
+                )
+
         if status == "shipped":
             if meta.get("pr_or_commit", "").upper() == "TBD":
                 errors.append(
@@ -306,15 +325,43 @@ def check_css_closed_loop(errors: list[str]) -> None:
         )
 
     clean = _strip_css_comments(raw)
+
+    # Disallow `transition: all` (causes layout thrash & janky transitions)
+    for m in re.finditer(r"(?:^|[;\s{])transition\s*:\s*all\b", clean):
+        lineno = clean[: m.start()].count("\n") + 1
+        errors.append(
+            f"styles.css:~{lineno} uses forbidden `transition: all`; transition explicit properties instead."
+        )
+
+    # Enforce 3-tier border-radius discipline (no ad-hoc 5px/7px/8px/9px literals)
+    for m in re.finditer(r"border-radius\s*:[^;{}]*\b(?:5|7|8|9)px\b", clean):
+        lineno = clean[: m.start()].count("\n") + 1
+        errors.append(
+            f"styles.css:~{lineno} uses non-3-tier border-radius `{m.group(0).strip()}` (use radius tokens)."
+        )
+
     container_owners: dict[str, set[str]] = {}
-    for m in re.finditer(r"([^{};]+)\{([^{}]*container-name\s*:\s*([a-zA-Z0-9_-]+)[^{}]*)\}", clean):
+    for m in re.finditer(r"([^{};]+)\{([^{}]*)\}", clean):
         sel_block = m.group(1).strip()
-        cname = m.group(3).strip()
+        decl_block = m.group(2)
+        cnames: set[str] = set()
+        for nm in re.finditer(r"container-name\s*:\s*([a-zA-Z0-9_-]+)", decl_block):
+            cnames.add(nm.group(1).strip())
+        for sm in re.finditer(
+            r"(?<![a-zA-Z0-9_-])container\s*:\s*([a-zA-Z0-9_-]+)\s*(?:/|;|$)",
+            decl_block,
+        ):
+            cand = sm.group(1).strip()
+            if cand not in {"none", "normal", "inline-size", "size", "initial", "inherit", "unset"}:
+                cnames.add(cand)
+        if not cnames:
+            continue
         for sel in sel_block.split(","):
             subject = sel.strip().split()[-1] if sel.strip() else ""
             subject = subject.split(":", 1)[0]
             if subject.startswith("."):
-                container_owners.setdefault(cname, set()).add(subject)
+                for cname in cnames:
+                    container_owners.setdefault(cname, set()).add(subject)
 
     at_re = re.compile(r"@container\s+([a-zA-Z0-9_-]+)\s*\([^)]*\)\s*\{")
     for m in at_re.finditer(clean):

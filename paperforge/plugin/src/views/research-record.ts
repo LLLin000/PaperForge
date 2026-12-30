@@ -187,7 +187,10 @@ export class ResearchRecordCaptureModal extends PaperForgeModal {
       text: t("record_save"),
       attr: { type: "submit" },
     });
-    close.onclick = () => this.close();
+    let saving = false;
+    close.onclick = () => {
+      if (!saving) this.close();
+    };
 
     form.addEventListener("keydown", (ev) => {
       if (ev.isComposing || ev.keyCode === 229) return;
@@ -199,8 +202,11 @@ export class ResearchRecordCaptureModal extends PaperForgeModal {
 
     form.onsubmit = async (event) => {
       event.preventDefault();
+      if (saving) return;
       if (!form.reportValidity()) return;
+      saving = true;
       submit.disabled = true;
+      close.disabled = true;
       try {
         const rawPage = fields.page.value.trim();
         const parsedPage = rawPage === "" ? undefined : Number(rawPage);
@@ -231,6 +237,7 @@ export class ResearchRecordCaptureModal extends PaperForgeModal {
           values,
           source
         );
+        if (!this.contentEl.isConnected) return;
         status.setText(
           `${t("record_saved")}: ${result.id} — ${t("record_" + result.provenance.status)}`
         );
@@ -245,18 +252,24 @@ export class ResearchRecordCaptureModal extends PaperForgeModal {
         close.setText(isZh ? "关闭" : "Close");
         close.classList.remove("pf-btn-secondary");
         close.classList.add("pf-btn-primary");
+        close.disabled = false;
         close.focus?.();
         this.saved();
       } catch (error) {
+        if (!this.contentEl.isConnected) return;
         status.setText(`${t("record_failed")}: ${formatHumanError(error)}`);
         status.classList.add("is-error");
         submit.disabled = false;
+        close.disabled = false;
+      } finally {
+        saving = false;
       }
     };
 
     this.installA11y({
       role: "dialog",
       initialFocusEl: fields.excerpt,
+      canClose: () => !saving,
       layerStack: getPluginLayerStack(this.app),
       layerId: "modal:research-record-capture",
       onLayerDismiss: () => this.close(),

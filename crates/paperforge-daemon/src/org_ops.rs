@@ -154,46 +154,6 @@ fn snapshot_path(vault: &Path) -> PathBuf {
         .join("org-snapshot.json")
 }
 
-fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    use std::io::Write as _;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create parent dir {}: {e}", parent.display()))?;
-    }
-    let seq = ID_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
-    {
-        let mut f = fs::File::create(&tmp)
-            .map_err(|e| format!("Failed to create temp file {}: {e}", tmp.display()))?;
-        if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
-            let _ = fs::remove_file(&tmp);
-            return Err(format!("Failed to write/sync temp file: {e}"));
-        }
-    }
-    if let Err(e) = fs::rename(&tmp, path) {
-        let windows_or_exists = cfg!(windows) || e.kind() == std::io::ErrorKind::AlreadyExists;
-        if windows_or_exists && path.exists() {
-            let _ = fs::remove_file(path);
-            if let Err(e2) = fs::rename(&tmp, path) {
-                let _ = fs::remove_file(&tmp);
-                return Err(format!(
-                    "Failed to rename {} -> {}: {e2}",
-                    tmp.display(),
-                    path.display()
-                ));
-            }
-        } else {
-            let _ = fs::remove_file(&tmp);
-            return Err(format!(
-                "Failed to rename {} -> {}: {e}",
-                tmp.display(),
-                path.display()
-            ));
-        }
-    }
-    Ok(())
-}
-
 fn quarantine_corrupt_snapshot(snap_file: &Path) {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -514,7 +474,8 @@ pub fn write_org_snapshot(conn: &Connection, vault: &Path) -> Result<(), String>
     };
     let bytes = serde_json::to_vec_pretty(&snap)
         .map_err(|e| format!("Failed to serialize org-snapshot.json: {e}"))?;
-    atomic_write_bytes(&snapshot_path(vault), &bytes)
+    crate::platform::atomic_write_bytes(&snapshot_path(vault), &bytes)
+        .map_err(|e| e.to_string())
 }
 
 fn inbox_state_logical_eq(a: &InboxEngineState, b: &InboxEngineState) -> bool {
@@ -1265,7 +1226,7 @@ pub fn ensure_managed_inbox_base(
         String::new(),
     ]
     .join("\n");
-    atomic_write_bytes(&inbox_path, content.as_bytes())
+    crate::platform::atomic_write_bytes(&inbox_path, content.as_bytes())
         .map_err(|e| format!("Failed to write managed inbox Base ({rel}): {e}"))?;
     Ok(true)
 }
@@ -1603,7 +1564,7 @@ fn project_frontmatter_for_keys(
         let Some(next_content) = update_frontmatter_projects(&raw, &proj_paths) else {
             continue;
         };
-        match atomic_write_bytes(&note_path, next_content.as_bytes()) {
+        match crate::platform::atomic_write_bytes(&note_path, next_content.as_bytes()) {
             Ok(()) => updated += 1,
             Err(e) => warnings.push(format!(
                 "{key}: failed to write note {}: {e}",

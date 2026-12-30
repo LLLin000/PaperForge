@@ -221,22 +221,18 @@ describe("PaperForgeCitationSuggest.getSuggestions", () => {
     expect(out.map((r) => r.zotero_key)).toEqual(["K1"]);
   });
 
-  it("refreshes a zero-row snapshot, and works without refreshBaseSnapshot", async () => {
-    const row = makeRow({ zotero_key: "K2", title: "Zero Rows Paper" });
-    let snap: unknown = { seq: 1, updated_at: "", rows: {} };
-    const refresh = vi.fn(async () => {
-      snap = { seq: 2, updated_at: "", rows: { K2: row } };
-      return snap;
-    });
+  it("does not re-fetch on a loaded zero-row snapshot, and works without refreshBaseSnapshot", async () => {
+    const snap: unknown = { seq: 1, updated_at: "", rows: {} };
+    const refresh = vi.fn(async () => snap);
     const host: CitationSuggestHost = {
       getBaseSnapshotCache: () => snap as never,
       refreshBaseSnapshot: refresh,
     };
     const suggest = new PaperForgeCitationSuggest(app, host);
-    expect(
-      await suggest.getSuggestions({ query: "Zero" } as never)
-    ).toHaveLength(1);
-    expect(refresh).toHaveBeenCalledTimes(1);
+    const emptyOut = await suggest.getSuggestions({ query: "Zero" } as never);
+    expect(emptyOut).toHaveLength(1);
+    expect(emptyOut[0].zotero_key).toBe(CITATION_EMPTY_KEY);
+    expect(refresh).not.toHaveBeenCalled();
 
     const bare = new PaperForgeCitationSuggest(app, {
       getBaseSnapshotCache: () => null,

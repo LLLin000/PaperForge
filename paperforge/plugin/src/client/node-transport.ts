@@ -148,6 +148,7 @@ export function hardKill(child: ChildProcess): void {
     try {
       spawn("taskkill", ["/T", "/F", "/PID", String(child.pid)], {
         stdio: "ignore",
+        windowsHide: true,
       });
     } catch {
       child.kill("SIGKILL");
@@ -173,6 +174,7 @@ export function hardKill(child: ChildProcess): void {
 export const DAEMON_GRACEFUL_SHUTDOWN_TIMEOUT_MS = 2500;
 const MAX_RETAINED_STREAM_EVENTS = 512;
 const DAEMON_STDERR_RING_MAX_CHARS = 8192;
+export const MAX_STDIO_LINE_BYTES = 64 * 1024 * 1024;
 const DEFAULT_DAEMON_BACKOFF_DELAYS_MS: readonly number[] = [
   5_000, 15_000, 45_000,
 ];
@@ -806,11 +808,61 @@ export class NodeProcessTransport implements Transport {
     };
     this._daemon = session;
 
+    const failPending = (reason: string): void => {
+      executeChildRegistry.delete(child);
+      const stderrTail = session.stderrRing.toString();
+      if (stderrTail) {
+        this._lastDaemonStderr = stderrTail;
+      }
+      const wasActive = this._daemon === session;
+      if (wasActive) {
+        this._daemon = null;
+      }
+      for (const [id, rpc] of session.pending.entries()) {
+        session.pending.delete(id);
+        if (rpc.timer) clearTimeout(rpc.timer);
+        rpc.reject(
+          Object.assign(new Error(reason), {
+            daemonUnavailable: !session.settledAny,
+            ...(stderrTail ? { daemonStderr: stderrTail } : {}),
+          })
+        );
+      }
+      for (const [sid, st] of session.streams.entries()) {
+        session.streams.delete(sid);
+        st.parser.finishEOF();
+        st.resolve({
+          ok: false,
+          exitCode: null,
+          cancelled: st.stopRequested && !st.parser.terminalSeen,
+          events: finalizeStreamEvents(st.eventsRing, st.terminalEvent),
+          protocolFailure: st.parser.protocolFailure ?? reason,
+          stderr: stderrTail ? `${reason}\n${stderrTail}` : reason,
+        });
+      }
+      if (wasActive)
+        this._emitDaemonEvent({
+          event: "daemon.disconnected",
+          data: { reason },
+        });
+    };
+
     if (typeof child.stdout?.setEncoding === "function") {
       child.stdout.setEncoding("utf-8");
     }
     child.stdout?.on("data", (chunk: string | Buffer) => {
       session.buffer += chunk.toString();
+      if (
+        session.buffer.length > Math.floor(MAX_STDIO_LINE_BYTES / 3) &&
+        Buffer.byteLength(session.buffer, "utf8") > MAX_STDIO_LINE_BYTES
+      ) {
+        session.buffer = "";
+        failPending(
+          `PaperForge daemon stdio buffer exceeded ${MAX_STDIO_LINE_BYTES} bytes`
+        );
+        hardKill(child);
+        return;
+      }
       const lines = session.buffer.split("\n");
       session.buffer = lines.pop() ?? "";
       for (const rawLine of lines) {
@@ -993,45 +1045,6 @@ export class NodeProcessTransport implements Transport {
       session.stderrRing.append(chunk.toString());
       this._lastDaemonStderr = session.stderrRing.toString();
     });
-
-    const failPending = (reason: string): void => {
-      executeChildRegistry.delete(child);
-      const stderrTail = session.stderrRing.toString();
-      if (stderrTail) {
-        this._lastDaemonStderr = stderrTail;
-      }
-      const wasActive = this._daemon === session;
-      if (wasActive) {
-        this._daemon = null;
-      }
-      for (const [id, rpc] of session.pending.entries()) {
-        session.pending.delete(id);
-        if (rpc.timer) clearTimeout(rpc.timer);
-        rpc.reject(
-          Object.assign(new Error(reason), {
-            daemonUnavailable: !session.settledAny,
-            ...(stderrTail ? { daemonStderr: stderrTail } : {}),
-          })
-        );
-      }
-      for (const [sid, st] of session.streams.entries()) {
-        session.streams.delete(sid);
-        st.parser.finishEOF();
-        st.resolve({
-          ok: false,
-          exitCode: null,
-          cancelled: st.stopRequested && !st.parser.terminalSeen,
-          events: finalizeStreamEvents(st.eventsRing, st.terminalEvent),
-          protocolFailure: st.parser.protocolFailure ?? reason,
-          stderr: stderrTail ? `${reason}\n${stderrTail}` : reason,
-        });
-      }
-      if (wasActive)
-        this._emitDaemonEvent({
-          event: "daemon.disconnected",
-          data: { reason },
-        });
-    };
 
     child.on("close", (code: number | null) => {
       failPending(`PaperForge daemon exited unexpectedly (code=${code})`);
@@ -1587,6 +1600,7 @@ export class NodeProcessTransport implements Transport {
     let ack: {
       accepted?: boolean;
       deduplicated?: boolean;
+      coalesced?: boolean;
       reason?: string;
       error?: string;
       job_id?: string;
@@ -1607,10 +1621,10 @@ export class NodeProcessTransport implements Transport {
 
     if (!ack.accepted) {
       session.streams.delete(streamId);
-      // Duplicate submission for an already-running job with the same plan_token:
+      // Duplicate or coalesced submission for an already-running job:
       // surface cleanly as deduplicated (attached to existing job_id) instead of
       // raising a protocolFailure error to the user.
-      if (ack.deduplicated) {
+      if (ack.deduplicated || ack.coalesced) {
         return {
           ok: true,
           exitCode: 0,

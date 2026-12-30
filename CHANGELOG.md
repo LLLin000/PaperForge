@@ -6,6 +6,42 @@ All notable changes to PaperForge.
 
 ## [Unreleased]
 
+## [2.1.14] - Unreleased (Development Trunk)
+
+### Added
+
+- **Enterprise Closed-Loop Workflow & Living RFCs (`docs/rfcs/`, `docs/DEVELOPMENT-WORKFLOW.md`, `docs/DESIGN-SYSTEM.md`, `docs/DESIGN-AUDIT-MATRIX.md`)**: Established tiered RFC-first governance (`XC-2026-001..007` + atomic `FE/BE/FS` RFCs), a 42-component UX design audit matrix, consumer-driven TS AST IPC route coverage (`scripts/check_ipc_route_coverage.mjs`), L4/L4b zero-mock real-binary E2E, and L5 real Obsidian Desktop Electron CDP CI gates.
+- **Fast Prerelease Channel (`.github/workflows/fast-prerelease.yml`)**: Added ~60-second plugin-only beta prerelease automation (`2.1.14-beta.x`) without touching Stable `Latest`.
+- **Companion Binary Sync**: Pinned companion binaries in `companion-bins.ts` to `paperforge-ocr-rs v0.2.2`, `paperforge-trans v0.4.4`, `paperforge-fetch v0.1.7`, and `paperforge-embed v0.2.0`.
+
+### Fixed
+
+- **Wave 1 & Wave 2 Full-System Closed-Loop Sweep (140 Gaps Closed)**:
+  - **PDF Reader, Translation & Reconstruct**: PDF.js-grade cursor-anchored wheel zoom, single-row 40px toolbar, side-by-side zoom/scroll sync, reconstruct translation alignment, and Companion lightbox zoom.
+  - **Hub, Fetch & Zotero**: Auto-healed legacy `pf-inbox.base`, fixed status pill overlap & 2,000+ row virtual scroll stability, added global Obsidian checkbox shield, fixed Zotero WAL/ONNX sync hang, aligned Fetch with 7+1 source search bar UI, and closed the Chrome WebVPN unlock loop.
+  - **OCR → Auto-Embed & Honest Probes**: Eliminated auto-embed deadlocks, allowed cloud post-OCR auto-embed when local ONNX is paused, exposed honest `embed` `binary_available` / `model_ready` in `kernel.state`, and accepted PaddleOCR `code=0` probes.
+  - **Vault Upgrade, IPC & Skills**: Added native `runtime status` CLI, `--keys` support in `action run`, RAII `ExclusiveBarrierGuard` across upgrade paths, `finalize_on_parent_exit` Obsidian relaunch safety, Windows `replaceFileAtomicWithRetry`, Codex TOML MCP snippet, and offline zero-dep skills bundle download.
+
+## [2.1.13] - 2026-12-27
+
+### Added
+
+- **PaperForge Hub & Dual Floating Organizer Cards**: Introduced `PaperForge Hub.base` with dedicated `projects` column, true `pf-inbox` split, dual floating organizer cards, and `paperforge-fetch v0.1.6` integration (`#517`).
+
+### Fixed
+
+- **Full-Stack Real-Machine Hardening (`#518`)**: Hardened Fetch/WebVPN unlock flows, Base virtual scroll/checkbox/drag-drop/column alignment, side-by-side PDF zoom sync, live translation & OCR rebuild, Settings/Companion interactions, and Daemon/MCP reliability.
+
+## [2.1.12] - 2026-12-26
+
+### Added
+
+- **Unified `pf-inbox` State Machine & Fetch/Project-Tree Linkage (`#516`)**: Connected Fetch downloads directly to the unified SQLite project tree (`我的课题`) and `pf-inbox` triage state machine, with companion binary synchronization.
+
+### Fixed
+
+- **Zero-Python QA Hotfixes (`#515`)**: Resolved frame-by-frame flicker, RPC error surfacing, layout shift (CLS), and GUI E2E edge cases following the Zero-Python Rust Core cutover.
+
 ## [2.1.11] - 2026-12-25
 
 ### Added

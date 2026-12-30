@@ -10,7 +10,7 @@
 | --- | --- |
 | **Baseline Commit (`master`)** | `2fcf81fb61330b94512d085819d4a0582d8b2eb2` (`v2.0.11`) |
 | **Host OS / Runtime** | Windows (`win32`), Node `v24.11.1`, Vitest `v2.1.9` (`jsdom`) |
-| **Real Browser Engine** | Chromium `158.0.8127.38` (`C:\Program Files\Google\Chrome\Application\chrome.exe`) via `playwright-core` + CDP |
+| **Real Browser Engine** | Chromium `158.0.8127.38` (`<chrome_path>`) via `playwright-core` + CDP |
 | **High-DPI Test Profile** | `devicePixelRatio = 2.5`, `scale = 1.65 ~ 2.0` (`1.8` scroll / `2.0` peak), A4 `595 × 842 pt` |
 | **Stress Workloads** | 100-page scroll (Vitest), 80-page / 240-annotation scroll + zoom (Chromium), 15× Ctrl+wheel burst in 150 ms, 15× `paperforge:state-changed` burst, 900-item/page dense 2-column selection fixture |
 

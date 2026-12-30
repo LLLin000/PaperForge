@@ -1745,6 +1745,14 @@ pub fn try_handle_sync_cli_with_progress_and_cancel(
                     }
                 }
             }
+        } else {
+            // Full sync: record deleted keys (`existing_map \ seen_keys`) in `changed_keys`
+            // so downstream state-seq invalidation & caches observe deletions.
+            for k in existing_map.keys() {
+                if !seen_keys.contains(k) {
+                    changed_keys.push(k.clone());
+                }
+            }
         }
     }
 

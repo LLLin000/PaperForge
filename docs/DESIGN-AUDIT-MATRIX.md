@@ -10,7 +10,7 @@
 
 ---
 
-## 0. 全局健康度快照（2026-12-29 · Wave 1–3 全量清零复核）
+## 0. 全局健康度快照（2026-12-30 · Wave 1–3 + Wave A 实机细节收口复核）
 
 | 模块分组 | 组件/子面总数 | ✅ 达标 | 🟡 待打磨 | 🔴 有缺陷 | 剩余 P0 | 剩余 P1 |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -21,7 +21,7 @@
 | **E. 设置中心 V2.1、引导与存储维护** | 4 | **4** | 0 | 0 | 0 | 0 |
 | **合计** | **42** | **42 (100%)** | **0 (0%)** | **0 (0%)** | **0** | **0** |
 
-> 变更历程：基线（`d02c19d2`）为 `8 ✅ / 25 🟡 / 9 🔴`（`14 P0 / 47 P1`）→ 经 Wave 1–3 全量治理与独立只读 `qa-verifier` 代码级验真，全部 **42 / 42** 组件达成 `✅ 达标`。
+> 变更历程：基线（`d02c19d2`）为 `8 ✅ / 25 🟡 / 9 🔴`（`14 P0 / 47 P1`）→ 经 Wave 1–3 全量治理与 Wave A 实机细节收口（Undo Toast 持久化、`ConfirmMigrationModal`/`ReleaseNotesModal` A11y、`VersionRestoreModal` `restored_pinned`、`.pf-upgrade-metrics` 窄屏折行、`i18n` 清零 `sqlite-vec`），全部 **42 / 42** 组件达成 `✅ 达标`。
 
 ---
 
@@ -31,12 +31,12 @@
 | :--- | :--- | :---: | :--- |
 | **全局 CSS Token 与主题预设** | `paperforge/plugin/styles.css`<br>`src/uikit/theme.ts` | ✅ 达标 | 4 套预设（`obsidian` / `asterlab` `#18181b/#f4f4f5` + 琥珀 `#c87010/#f0a52b` / `zinc` / `warm`）单源对齐；重复尾部主题块已清除；`0 !important`、`0 bare *`、`0 transition: all`、`0` 非三档散落圆角（含 `var()` 回退值收敛）。 |
 | **中文字号底线 & 焦点环 & 动效降级** | `paperforge/plugin/styles.css` | ✅ 达标 | 284 处非键帽 `<12px` 字号全部抬升至 `>=12px`（仅 `<kbd>`/快捷键帽为 `11px`）；补全 `.pf-focus-ring:focus-visible` 与全仓交互控件焦点环；`body.pf-reduce-motion` 与 `@media (prefers-reduced-motion: reduce)` 覆盖全仓根容器。 |
-| **ToastQueue 通知引擎** | `src/uikit/toast.ts` | ✅ 达标 | Sonner 堆叠景深与手势左滑关闭；带 `onUndo` / `onAction` 或 `tone === "danger"` 默认持久不自动消失；悬停/聚焦暂停恢复计时；`danger` 级设 `role="alert"` + `aria-live="assertive"`；死类 `.pf-kit-toast--ok` 已清理（`tests/ux-uikit-wave.test.ts`）。 |
+| **ToastQueue 通知引擎** | `src/uikit/toast.ts` | ✅ 达标 | Sonner 堆叠景深与手势左滑关闭；带 `onUndo` / `onAction` 或 `tone === "danger"` 默认持久不自动消失；悬停/聚焦暂停恢复计时；`danger` 级设 `role="alert"` + `aria-live="assertive"`；死类 `.pf-kit-toast--ok` 已清理；Wave A 已将 `pdf-annotator.ts` 批注删除撤销与 `dashboard.ts` 记忆清除撤销统一接入持久 `ToastQueue`（消除自动消失的 6s/6.5s 裸 `Notice`）（`tests/ux-uikit-wave.test.ts`）。 |
 | **LayerStack 层级退栈** | `src/uikit/layer-stack.ts`<br>`src/main.ts` | ✅ 达标 | 五级优先级（`modal > lightbox > drawer > popover > inline`）+ 同级 LIFO；IME 组合态守卫；前景存在未注册 Obsidian `.modal-container` 与非空搜索输入（如 `.pf-dock-pop-search`）时自动让渡 `Esc`（`tests/ux-uikit-wave.test.ts`）。 |
 | **Elevation & FocusRing 工具** | `src/uikit/elevation.ts` | ✅ 达标 | `.pf-focus-ring:focus-visible` 已在 `styles.css` 正式落地并与主题 `--pf-focus-ring` 令牌对齐。 |
 | **UIKit Primitives** | `src/uikit/primitives.ts`<br>`src/primitives.ts` | ✅ 达标 | `HoldToConfirm` 补全双语 `aria-description` 与 `:focus-visible`；`renderDisclosure` 改用 Lucide `chevron-right` SVG 旋转替代 `▶`/`▼`。 |
 | **UIKit ContextMenu** | `src/uikit/context-menu.ts` | ✅ 达标 | `checked` 项设 `role="menuitemcheckbox"` + `aria-checked`；`Tab` 关闭菜单并归还焦点；分组头字号 `>=12px`。 |
-| **Icons 图标库** | `src/views/icons.ts` | ✅ 达标 | 63 枚 `1.65px` Lucide SVG，按 Document `WeakMap` 缓存（含 `appendPfIcon` 零包装直插加速高帧率表格），全仓 `0` UI Emoji。 |
+| **Icons 图标库** | `src/views/icons.ts` | ✅ 达标 | 63 枚 `1.65px` Lucide SVG（`PfIconName` 与 `ICON_PATHS` 1:1 实测计数 63），按 Document `WeakMap` 缓存（含 `appendPfIcon` 零包装直插加速高帧率表格），全仓 `0` UI Emoji。 |
 | **CommandRegistry 命令注册表** | `src/uikit/commands.ts` | ✅ 达标 | `when` 情境门控、快捷键覆盖、与 Obsidian Command Palette 和 `>` 命令面板同源。 |
 | **ScrubNumber 拖曳微调器** | `src/uikit/scrub-number.ts` | ✅ 达标 | 横向拖曳 + 步进快捷键；编辑态 `editInput` 补齐 `aria-label` 与 IME 组合守卫。 |
 
@@ -85,9 +85,9 @@
 | **Related Papers 关联文献星图** | `views/related-papers.ts` | ✅ 达标 | SVG `<g>` 节点补 `tabindex="0"`/`role="button"`/`aria-label` 与 `Enter/Space` 激活；`L0`/`L0_unresolved` 映射人类可读徽章。 |
 | **Research Record 研究记录弹窗** | `views/research-record.ts` | ✅ 达标 | 统一 `installModalA11y`（`role="dialog"`/`aria-modal`/焦点陷阱/归还）+ `LayerStack` + `onClose` 清理 + `formatHumanError` + 隐去原始 `record.id`。 |
 | **OCR 单篇诊断弹窗** | `views/ocr-diagnostic-modal.ts` | ✅ 达标 | 统一 `installModalA11y` + `_closed` 卸载守卫 + `formatHumanError` + 重试按钮 + 状态词对齐 Base 6 态词表。 |
-| **核心弹窗组（Orphan / Confirm / IssueDraft / SetupWizard）** | `views/modals.ts` | ✅ 达标 | 统一导出 `PaperForgeModal` + `installModalA11y`；`OrphanModal` 默认不预选、纯危险样式（无 `mod-cta`）、行内二次确认、失败保留现场可重试；`SetupWizardModal` 补全 A11y；`IssueDraftModal` 双语模板。 |
-| **Vault 升级迁移弹窗** | `views/upgrade-modal.ts` | ✅ 达标 | `_busy === true` 拦截 `Esc` 与遮罩点击防误关；回滚报错双语化；清理原因中文化；统一焦点陷阱/归还。 |
-| **版本历史恢复弹窗** | `views/version-restore-modal.ts` | ✅ 达标 | `resetLive` 改行内二次确认 + 防连点锁；`versions` 空数组守卫防崩溃；侧栏版本列表 `listbox` 方向键导航；统一 A11y；删死接口 `VersionEntry`。 |
+| **核心弹窗组（Orphan / Confirm / IssueDraft / SetupWizard / Migration / ReleaseNotes）** | `views/modals.ts`<br>`src/main.ts` | ✅ 达标 | 统一导出 `PaperForgeModal` + `installModalA11y`；`OrphanModal` 默认不预选、纯危险样式（无 `mod-cta`）、行内二次确认、失败保留现场可重试；`SetupWizardModal` 补全 A11y；`IssueDraftModal` 双语模板；Wave A 将 `main.ts` 裸弹窗 `ConfirmMigrationModal` 与 `ReleaseNotesModal` 统一迁移至 `PaperForgeModal` / `installModalA11y` + `LayerStack`（零裸 `Modal`）。 |
+| **Vault 升级迁移弹窗** | `views/upgrade-modal.ts`<br>`styles.css` | ✅ 达标 | `_busy === true` 拦截 `Esc` 与遮罩点击防误关；回滚报错双语化；清理原因中文化；统一焦点陷阱/归还；Wave A 在 `styles.css` 为 `.pf-upgrade-metrics` 补齐 `<=540px` 窄屏弹性折行规则。 |
+| **版本历史恢复弹窗** | `views/version-restore-modal.ts`<br>`src/client/paperforge-client.ts`<br>`src/main.ts` | ✅ 达标 | `resetLive` 改行内二次确认 + 防连点锁；`versions` 空数组守卫防崩溃；侧栏版本列表 `listbox` 方向键导航；统一 A11y；删死接口 `VersionEntry`；Wave A 在 `paperforge-client.ts#versionsShow` 保留 `restored_pinned` 并在 `dashboard.ts` 与 `main.ts#_openPaperVersionsModal` 全量透传 `isRestored`、补齐 `versionsBackups` 兜底与 `formatHumanError`。 |
 | **首次欢迎弹窗** | `views/welcome-modal.ts` | ✅ 达标 | 统一 `installModalA11y`（`role="dialog"`/`aria-modal`/焦点陷阱/初始聚焦/焦点归还）。 |
 
 ---
@@ -96,7 +96,7 @@
 
 | 组件 / 子面 | 源码位置 | 状态 | 已落地规范与验收证据 |
 | :--- | :--- | :---: | :--- |
-| **Settings V2.1 六标签设置中心** | `src/settings-v21-layout.ts`<br>`src/settings.ts`<br>`src/i18n.ts` | ✅ 达标 | Tab 3 冷启动 `prependOption` 保持互斥单激活 + `.pf-v21-ocr-seg-slot` 防跳动；Tab 6 删除重复顶层压缩按钮；全部 `applyReactionToSlot` 传 `isZh`；密钥行新增两段轻确认「清除」（已注册 `auth delete` IPC 路由）与未保存新密钥直测；Tab 5 `registerCleanup` 解绑 `window` 监听；顶部 6 标签完整 WAI-ARIA Tabs 键盘导航；降级横幅补重新检测/前往维护 CTA；`i18n.ts` 与主标签 0 处黑话/禁用词，全仓统一 `getActiveLang()`（`tests/ux-settings-storage-wave.test.ts`）。 |
+| **Settings V2.1 六标签设置中心** | `src/settings-v21-layout.ts`<br>`src/settings.ts`<br>`src/i18n.ts` | ✅ 达标 | Tab 3 冷启动 `prependOption` 保持互斥单激活 + `.pf-v21-ocr-seg-slot` 防跳动；Tab 6 删除重复顶层压缩按钮；全部 `applyReactionToSlot` 传 `isZh`；密钥行新增两段轻确认「清除」（已注册 `auth delete` IPC 路由）与未保存新密钥直测；Tab 5 `registerCleanup` 解绑 `window` 监听；顶部 6 标签完整 WAI-ARIA Tabs 键盘导航；降级横幅补重新检测/前往维护 CTA；Wave A 清零 `i18n.ts` 中 `sqlite-vec` 底层黑话并纳入 `check_closed_loop_hygiene.py` 自动化门禁，全仓统一 `getActiveLang()`（`tests/ux-settings-storage-wave.test.ts`）。 |
 | **首次极速引导与预览** | `src/settings.ts`<br>`views/domain-preview.ts` | ✅ 达标 | Express Setup 首次同步落地引导卡（`setup-data-card`）迁入生产字典并真实可达；`EMBEDDING_PRESETS` 与 API Key 链接单源合并；Card 2 未配置改用中性 `.pf-express-pill.is-optional`；展开/切子标签走 `renderC2Body()` 局部原位更新保留草稿；清理死代码 `reqDone`/`progressPct`。 |
 | **Storage Explorer 存储浏览器与回收站** | `views/storage-explorer.ts` | ✅ 达标 | `loadBrowse`（`browseReqSeq` 防过期）与回收站明细补加载态 + 内联错误重试；整体加载失败补重试按钮；回收站筛选 0 命中渲染空态 +「清空筛选」；顶部标签补 WAI-ARIA Tabs 键盘导航；清理 `selectedTrashIds` 与 `未 OCR`/`一键解析全部` 残留。 |
 | **Asset Upgrade 资产升级卡** | `views/asset-upgrade-card.ts` | ✅ 达标 | 超 20 条清单显式展示 `+N 更多` 与「展开全部」；错误徽章人类化映射且底层字段收口到 `<details>`；不确定态显示 `.is-indeterminate` 进度条；按钮统一收口到 `.pf-kit-btn`。 |
@@ -130,3 +130,10 @@
 
 ### Wave 3 — P2 细节臻美与代码瘦身（1 / 1 已完成）
 - [x] **W3-01 · 95 处非三档圆角与 10 处 `var()` 回退收敛、双编码状态图标、冷启动加载态、`<mark>` 高亮、双语表头与剪贴板兜底、强制重译入口、本地 PDF 直开、全仓统一 `getActiveLang()` 与死代码清理**
+
+### Wave A — 审计收口补遗（2026-12-30 · 5 / 5 已对齐）
+- [x] **WA-01 · `pdf-annotator.ts` 与 `dashboard.ts` 撤销提示统一接入持久 `ToastQueue`**（清除自动消失 6s/6.5s 裸 `Notice`）
+- [x] **WA-02 · `ConfirmMigrationModal` 与 `ReleaseNotesModal` 迁入 `PaperForgeModal` / `installModalA11y` + `LayerStack`**（消除裸 `Modal`）
+- [x] **WA-03 · `versionsShow` 保留 `restored_pinned` 并补齐 `main.ts#_openPaperVersionsModal` `isRestored` / `versionsBackups` / `formatHumanError`**
+- [x] **WA-04 · `.pf-upgrade-metrics` `<=540px` 窄屏弹性折行规则补齐**（`styles.css`）
+- [x] **WA-05 · `i18n.ts` 移除 `sqlite-vec` 黑话并扩展 `check_closed_loop_hygiene.py` 违禁词库**

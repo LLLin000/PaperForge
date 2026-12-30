@@ -56,6 +56,7 @@ fn is_existing_executable(path: &Path) -> bool {
 ///
 /// Standalone binaries are invoked directly with empty prefix args so `paperforge-sdk`
 /// passes subcommand args (`--version`, `doctor --json`, `providers --json`) directly.
+#[cfg(test)]
 fn resolve_managed_ocr_command_with(
     env_ocr_bin: Option<&str>,
     current_exe: Option<&Path>,
@@ -113,14 +114,15 @@ pub fn resolve_standalone_ocr_rs_bin() -> Option<std::path::PathBuf> {
 /// Resolve the managed `paperforge-ocr-rs` command in priority order:
 /// 1. `PAPERFORGE_OCR_BIN` env var (existing executable)
 /// 2. Sibling `paperforge-ocr-rs.exe` / `paperforge-ocr-rs` next to `current_exe()`
-/// 3. Bare `"paperforge-ocr-rs"` fallback.
+/// 3. `~/.paperforge/bin/paperforge-ocr-rs(.exe)` (companion binary install directory)
+/// 4. Bare `"paperforge-ocr-rs"` fallback.
 ///
 /// Performs no subprocess spawning; the lazy capability probe will cleanly
 /// report `available: false` if absent.
 pub fn resolve_managed_ocr_command() -> ToolCommand {
-    let env_ocr_bin = std::env::var("PAPERFORGE_OCR_BIN").ok();
-    let current_exe = std::env::current_exe().ok();
-    resolve_managed_ocr_command_with(env_ocr_bin.as_deref(), current_exe.as_deref())
+    resolve_standalone_ocr_rs_bin()
+        .map(ToolCommand::new)
+        .unwrap_or_else(|| ToolCommand::new("paperforge-ocr-rs"))
 }
 
 fn build_ocr_only_client(command: ToolCommand) -> Arc<PaperForgeClient> {

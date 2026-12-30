@@ -3319,6 +3319,7 @@ pub fn finalize_heavy_cutover_native(vault: &Path, legacy_dir_arg: Option<&str>)
     }
 
     let mut moved: Vec<String> = Vec::new();
+    let mut moved_pairs: Vec<(String, String)> = Vec::new();
 
     let conflicts_root = dot_pf.join("backups").join("legacy-conflicts");
     let mut preserved_conflicts = Vec::new();
@@ -3329,6 +3330,10 @@ pub fn finalize_heavy_cutover_native(vault: &Path, legacy_dir_arg: Option<&str>)
             failed = true;
             continue;
         }
+        let lroot_rel = lroot
+            .strip_prefix(&vault_root)
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
         for sub_name in ["ocr", "trash"] {
             let src = lroot.join(sub_name);
             if !path_exists_no_follow(&src) {
@@ -3346,6 +3351,12 @@ pub fn finalize_heavy_cutover_native(vault: &Path, legacy_dir_arg: Option<&str>)
             if !path_exists_no_follow(&dst) {
                 if !subtree_has_symlink_or_reparse(&src) && rename_with_retry(&src, &dst).is_ok() {
                     moved.push(sub_name.to_string());
+                    if !lroot_rel.is_empty() {
+                        moved_pairs.push((
+                            format!("{lroot_rel}/{sub_name}"),
+                            format!(".paperforge/{sub_name}"),
+                        ));
+                    }
                 } else {
                     failed = true;
                 }
@@ -3360,6 +3371,12 @@ pub fn finalize_heavy_cutover_native(vault: &Path, legacy_dir_arg: Option<&str>)
                     && rename_with_retry(&src, &dst).is_ok()
                 {
                     moved.push(sub_name.to_string());
+                    if !lroot_rel.is_empty() {
+                        moved_pairs.push((
+                            format!("{lroot_rel}/{sub_name}"),
+                            format!(".paperforge/{sub_name}"),
+                        ));
+                    }
                 } else {
                     failed = true;
                 }
@@ -3416,6 +3433,12 @@ pub fn finalize_heavy_cutover_native(vault: &Path, legacy_dir_arg: Option<&str>)
                 }
                 if !path_exists_no_follow(&src) {
                     moved.push(sub_name.to_string());
+                    if !lroot_rel.is_empty() {
+                        moved_pairs.push((
+                            format!("{lroot_rel}/{sub_name}"),
+                            format!(".paperforge/{sub_name}"),
+                        ));
+                    }
                 }
             }
         }
@@ -3425,6 +3448,61 @@ pub fn finalize_heavy_cutover_native(vault: &Path, legacy_dir_arg: Option<&str>)
         if let Some(parent) = lroot.parent() {
             if parent != vault_root && heavy_dir_is_empty(parent) {
                 let _ = fs::remove_dir(parent);
+            }
+        }
+    }
+
+    // Append moved heavy dirs (`ocr`/`trash`) to the latest `rollback-meta.json`
+    // so `upgrade --rollback` can symmetrically restore them too.
+    if !moved_pairs.is_empty() {
+        let backups_dir = dot_pf.join("backups");
+        let mut snapshots: Vec<PathBuf> = fs::read_dir(&backups_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_dir()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("upgrade-"))
+            })
+            .collect();
+        snapshots.sort();
+        if let Some(latest) = snapshots.pop() {
+            let meta_path = latest.join("rollback-meta.json");
+            if meta_path.is_file() {
+                if let Ok(raw) = fs::read_to_string(&meta_path) {
+                    if let Ok(mut meta_val) = serde_json::from_str::<Value>(&raw) {
+                        if let Some(obj) = meta_val.as_object_mut() {
+                            let arr = obj
+                                .entry("moved_dirs".to_string())
+                                .or_insert_with(|| Value::Array(Vec::new()));
+                            if let Some(vec) = arr.as_array_mut() {
+                                let mut changed = false;
+                                for (src_rel, dst_rel) in &moved_pairs {
+                                    let exists = vec.iter().any(|e| {
+                                        e.get("src_rel").and_then(Value::as_str) == Some(src_rel.as_str())
+                                            && e.get("dst_rel").and_then(Value::as_str) == Some(dst_rel.as_str())
+                                    });
+                                    if !exists {
+                                        vec.push(json!({
+                                            "src_rel": src_rel,
+                                            "dst_rel": dst_rel,
+                                        }));
+                                        changed = true;
+                                    }
+                                }
+                                if changed {
+                                    if let Ok(bytes) = serde_json::to_vec_pretty(&meta_val) {
+                                        let _ = atomic_write_bytes(&meta_path, &bytes);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -3957,35 +4035,42 @@ pub fn handle_zero_python_upgrade_apply(vault: &Path, argv: &[String]) -> (i32, 
         }
     }
 
-    // 5. Write canonical .paperforge/vault-manifest.json (layout_version: 2).
-    let mut manifest_obj = fs::read_to_string(&manifest_path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default();
-    manifest_obj.insert("schema_version".into(), json!(1));
-    manifest_obj.insert("layout_version".into(), json!(2));
-    manifest_obj.insert("paperforge_version".into(), json!(PF_VERSION));
-    manifest_obj.insert("engine_ssot".into(), json!("sqlite"));
-    manifest_obj.insert("default_system_dir".into(), json!(".paperforge"));
-    manifest_obj.insert("heal_pending".into(), json!(false));
-    manifest_obj.insert("post_upgrade_sync_pending".into(), json!(false));
-    manifest_obj.insert("heavy_cutover_pending".into(), json!(heavy_cutover_pending));
-    manifest_obj.insert("reconcile_epoch".into(), json!(2));
-    manifest_obj
-        .entry("created_at".to_string())
-        .or_insert_with(|| json!(now_iso));
-    manifest_obj.insert("updated_at".into(), json!(now_iso));
-    if !backup_dir_rel.is_empty() {
-        manifest_obj.insert("last_backup_dir".into(), json!(backup_dir_rel));
-    }
-    if let Ok(mut bytes) = serde_json::to_vec_pretty(&Value::Object(manifest_obj)) {
-        bytes.push(b'\n');
-        if let Err(e) = atomic_write_bytes(&manifest_path, &bytes) {
-            errors.push(json!({
-                "step": "manifest.write",
-                "error": format!("Failed to write vault-manifest.json: {e}"),
-            }));
+    // 5. Write canonical .paperforge/vault-manifest.json (layout_version: 2)
+    // ONLY when prior upgrade steps had zero errors (never mark a partially failed
+    // migration as `layout_version: 2, heal_pending: false`).
+    let mut manifest_written = false;
+    if errors.is_empty() {
+        let mut manifest_obj = fs::read_to_string(&manifest_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        manifest_obj.insert("schema_version".into(), json!(1));
+        manifest_obj.insert("layout_version".into(), json!(2));
+        manifest_obj.insert("paperforge_version".into(), json!(PF_VERSION));
+        manifest_obj.insert("engine_ssot".into(), json!("sqlite"));
+        manifest_obj.insert("default_system_dir".into(), json!(".paperforge"));
+        manifest_obj.insert("heal_pending".into(), json!(false));
+        manifest_obj.insert("post_upgrade_sync_pending".into(), json!(false));
+        manifest_obj.insert("heavy_cutover_pending".into(), json!(heavy_cutover_pending));
+        manifest_obj.insert("reconcile_epoch".into(), json!(2));
+        manifest_obj
+            .entry("created_at".to_string())
+            .or_insert_with(|| json!(now_iso));
+        manifest_obj.insert("updated_at".into(), json!(now_iso));
+        if !backup_dir_rel.is_empty() {
+            manifest_obj.insert("last_backup_dir".into(), json!(backup_dir_rel));
+        }
+        if let Ok(mut bytes) = serde_json::to_vec_pretty(&Value::Object(manifest_obj)) {
+            bytes.push(b'\n');
+            if let Err(e) = atomic_write_bytes(&manifest_path, &bytes) {
+                errors.push(json!({
+                    "step": "manifest.write",
+                    "error": format!("Failed to write vault-manifest.json: {e}"),
+                }));
+            } else {
+                manifest_written = true;
+            }
         }
     }
 
@@ -3997,7 +4082,7 @@ pub fn handle_zero_python_upgrade_apply(vault: &Path, argv: &[String]) -> (i32, 
             "errors": errors,
             "fast_cutover": fast_cutover,
             "heavy_cutover_pending": heavy_cutover_pending,
-            "manifest_written": manifest_path.is_file(),
+            "manifest_written": manifest_written,
             "migrated_config": migrated_config,
             "moved_legacy_items": moved_items,
             "preserved_conflicts": preserved_conflicts,
@@ -4131,6 +4216,48 @@ pub fn handle_zero_python_upgrade_rollback(vault: &Path) -> (i32, String, String
     let mut restored_dirs: Vec<String> = Vec::new();
     let mut errors: Vec<Value> = Vec::new();
 
+    let validate_rollback_rel = |rel: &str| -> Result<PathBuf, &'static str> {
+        let norm = rel.replace('\\', "/");
+        let trimmed = norm.trim_end_matches('/');
+        if trimmed.is_empty() || trimmed.starts_with('/') {
+            return Err("empty or absolute relative path refused during rollback");
+        }
+        let rel_path = Path::new(trimmed);
+        let mut comp_count = 0usize;
+        let mut cur = vault_root.clone();
+        for comp in rel_path.components() {
+            match comp {
+                std::path::Component::Normal(seg) => {
+                    comp_count += 1;
+                    cur = cur.join(seg);
+                    if path_exists_no_follow(&cur) && is_symlink_or_reparse(&cur) {
+                        return Err("symlink/reparse segment refused during rollback");
+                    }
+                }
+                _ => return Err("non-normal path component refused during rollback"),
+            }
+        }
+        if comp_count == 0 {
+            return Err("empty relative path refused during rollback");
+        }
+        let mut anc: Option<&Path> = Some(cur.as_path());
+        let mut checked_ancestor = false;
+        while let Some(p) = anc {
+            if path_exists_no_follow(p) {
+                if is_symlink_or_reparse(p) || canonical_inside_root(p, &vault_root).is_none() {
+                    return Err("ancestor escapes vault root during rollback");
+                }
+                checked_ancestor = true;
+                break;
+            }
+            anc = p.parent();
+        }
+        if !checked_ancestor {
+            return Err("no valid ancestor inside vault root during rollback");
+        }
+        Ok(cur)
+    };
+
     // Symmetrically restore moved directories recorded in rollback-meta.json (GAP-UPG-02).
     if let Some(moved_arr) = meta
         .as_ref()
@@ -4143,11 +4270,25 @@ pub fn handle_zero_python_upgrade_rollback(vault: &Path) -> (i32, String, String
             if src_rel.is_empty() || dst_rel.is_empty() {
                 continue;
             }
-            let orig_src = vault_root.join(src_rel.replace('\\', "/"));
-            let cur_dst = vault_root.join(dst_rel.replace('\\', "/"));
-            if canonical_inside_root(&cur_dst, &vault_root).is_none()
-                || is_symlink_or_reparse(&cur_dst)
-                || is_symlink_or_reparse(&orig_src)
+            let (orig_src, cur_dst) = match (
+                validate_rollback_rel(src_rel),
+                validate_rollback_rel(dst_rel),
+            ) {
+                (Ok(s), Ok(d)) => (s, d),
+                (Err(msg), _) | (_, Err(msg)) => {
+                    errors.push(json!({
+                        "step": "rollback.dir",
+                        "src_rel": src_rel,
+                        "dst_rel": dst_rel,
+                        "error": msg,
+                    }));
+                    continue;
+                }
+            };
+            if cur_dst.exists()
+                && (canonical_inside_root(&cur_dst, &vault_root).is_none()
+                    || is_symlink_or_reparse(&cur_dst)
+                    || is_symlink_or_reparse(&orig_src))
             {
                 errors.push(json!({
                     "step": "rollback.dir",
@@ -4159,7 +4300,15 @@ pub fn handle_zero_python_upgrade_rollback(vault: &Path) -> (i32, String, String
             }
             if cur_dst.exists() && !orig_src.exists() {
                 if let Some(parent) = orig_src.parent() {
-                    let _ = fs::create_dir_all(parent);
+                    if let Err(e) = fs::create_dir_all(parent) {
+                        errors.push(json!({
+                            "step": "rollback.dir",
+                            "src_rel": src_rel,
+                            "dst_rel": dst_rel,
+                            "error": e.to_string(),
+                        }));
+                        continue;
+                    }
                 }
                 match rename_with_retry(&cur_dst, &orig_src) {
                     Ok(()) => restored_dirs.push(src_rel.to_string()),
@@ -4172,6 +4321,22 @@ pub fn handle_zero_python_upgrade_rollback(vault: &Path) -> (i32, String, String
                 }
             }
         }
+    }
+
+    // Abort rollback before touching `paperforge.json` / `vault-manifest.json` if any
+    // moved directory restoration failed (prevents split-brain config/layout state).
+    if !errors.is_empty() {
+        let out = pf_ok(
+            "upgrade",
+            json!({
+                "rolled_back": false,
+                "restored_from": latest.file_name().and_then(|n| n.to_str()).unwrap_or(""),
+                "restored_files": restored,
+                "restored_dirs": restored_dirs,
+                "errors": errors,
+            }),
+        );
+        return (1, format!("{out}\n"), String::new());
     }
 
     let cfg_bak = latest.join("paperforge.json");
@@ -5610,5 +5775,70 @@ mod table_columns_tests {
                 "UnknownCol".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn upgrade_rollback_rejects_traversal_and_aborts_before_config_restore() {
+        let dir = std::env::temp_dir().join(format!("pf-upg-rb-safe-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let dot_pf = dir.join(".paperforge");
+        let bak = dot_pf.join("backups").join("upgrade-20260101-000000");
+        fs::create_dir_all(&bak).unwrap();
+        fs::write(dir.join("paperforge.json"), r#"{"sentinel":"current"}"#).unwrap();
+        fs::write(bak.join("paperforge.json"), r#"{"sentinel":"backup"}"#).unwrap();
+        fs::write(
+            bak.join("rollback-meta.json"),
+            json!({
+                "schema_version": 2,
+                "had_manifest": false,
+                "moved_dirs": [
+                    { "src_rel": "../outside_escape", "dst_rel": ".paperforge/indexes" }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let (rc, out, _) = handle_zero_python_upgrade_rollback(&dir);
+        assert_eq!(rc, 1, "traversal must fail rollback: {out}");
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["data"]["rolled_back"], false);
+        assert!(
+            parsed["data"]["restored_files"].as_array().unwrap().is_empty(),
+            "must abort before restoring paperforge.json: {parsed}"
+        );
+        let cfg_after = fs::read_to_string(dir.join("paperforge.json")).unwrap();
+        assert!(cfg_after.contains("current"), "paperforge.json must remain untouched");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finalize_heavy_cutover_appends_moved_dirs_to_latest_rollback_meta() {
+        let dir = std::env::temp_dir().join(format!("pf-heavy-meta-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let dot_pf = dir.join(".paperforge");
+        let bak = dot_pf.join("backups").join("upgrade-20260101-000001");
+        fs::create_dir_all(&bak).unwrap();
+        fs::write(
+            bak.join("rollback-meta.json"),
+            json!({ "schema_version": 2, "had_manifest": true, "moved_dirs": [] }).to_string(),
+        )
+        .unwrap();
+        fs::create_dir_all(dir.join("System/PaperForge/ocr/K1")).unwrap();
+        fs::write(dir.join("System/PaperForge/ocr/K1/meta.json"), "{}").unwrap();
+
+        let res = finalize_heavy_cutover_native(&dir, Some("System/PaperForge")).unwrap();
+        assert_eq!(res["ok"], true, "{res}");
+        let meta: Value =
+            serde_json::from_str(&fs::read_to_string(bak.join("rollback-meta.json")).unwrap())
+                .unwrap();
+        let moved = meta["moved_dirs"].as_array().unwrap();
+        assert!(
+            moved.iter().any(|e| {
+                e["src_rel"] == "System/PaperForge/ocr" && e["dst_rel"] == ".paperforge/ocr"
+            }),
+            "expected moved ocr entry in rollback-meta.json: {meta}"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

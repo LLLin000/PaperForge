@@ -864,6 +864,8 @@ const LANG: Record<string, Record<string, string>> = {
     err_human_config_migration_required:
       "Legacy PaperForge 1.x configuration detected. Upgrade configuration before switching providers.",
     err_secret_save_failed: "Failed to save API key: {reason}",
+    credential_action_focus_input: "Focus API key input",
+    credential_action_copy_libsecret_cmd: "Copy install command",
     err_config_save_failed: "Failed to save setting: {reason}",
     err_human_api_key_missing:
       "API key is not configured. Enter your key above and save first.",
@@ -2247,6 +2249,8 @@ const LANG: Record<string, Record<string, string>> = {
     err_human_config_migration_required:
       "检测到旧版 PaperForge 配置（1.x），请先升级配置后再修改服务商。",
     err_secret_save_failed: "保存密钥失败：{reason}",
+    credential_action_focus_input: "聚焦输入框",
+    credential_action_copy_libsecret_cmd: "复制安装命令",
     err_config_save_failed: "保存配置失败：{reason}",
     err_human_api_key_missing:
       "尚未配置 API 密钥，请先在上方填写并保存密钥后再测试。",
@@ -2845,7 +2849,7 @@ if (typeof process !== "undefined" && process.env.PF_INCLUDE_GALLERY !== "0") {
     ocr_ws_detail_re_extract: "Re-extract This Paper",
     ocr_state_blocked_dispatch:
       "Cannot run for {keys} ({reason}). Nothing was dispatched for them.",
-    migrate_done: "Vector backend migrated to sqlite-vec",
+    migrate_done: "Local semantic index upgraded",
     api_key_missing: "Missing",
     api_key_set: "Entered",
     btn_install: "Open Setup Wizard",
@@ -3179,7 +3183,7 @@ if (typeof process !== "undefined" && process.env.PF_INCLUDE_GALLERY !== "0") {
     sr_db_stale: "索引过期",
     ocr_ws_detail_re_extract: "重新提取此论文",
     ocr_state_blocked_dispatch: "无法对 {keys} 执行（{reason}），未派发任务。",
-    migrate_done: "向量后端已迁移至 sqlite-vec",
+    migrate_done: "本地语义索引已完成升级",
     api_key_missing: "未配置",
     api_key_set: "已配置",
     btn_install: "打开安装向导",

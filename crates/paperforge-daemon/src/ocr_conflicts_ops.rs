@@ -144,6 +144,13 @@ fn as_pos_i64(val: Option<&Value>) -> i64 {
 
 /// Lightweight best-effort PDF page counter (scans for `/Type /Page` tokens excluding `/Pages`).
 fn pdf_pages_fast(path: &Path) -> i64 {
+    const MAX_FAST_PDF_BYTES: u64 = 64 * 1024 * 1024;
+    let Ok(meta) = fs::metadata(path) else {
+        return 0;
+    };
+    if meta.len() > MAX_FAST_PDF_BYTES {
+        return 0;
+    }
     let Ok(bytes) = fs::read(path) else {
         return 0;
     };
@@ -846,8 +853,11 @@ pub fn resolve_ocr_conflict(
 ) -> Result<Value, String> {
     let key = key.trim();
     let action = action.trim().to_ascii_lowercase();
-    if key.is_empty() {
-        return Err("Missing paper key".into());
+    if key.is_empty()
+        || key.contains(['/', '\\', ':'])
+        || matches!(key, "." | "..")
+    {
+        return Err("Invalid or unsafe paper key".into());
     }
     if !matches!(action.as_str(), "accept_existing" | "lock_pdf" | "re_ocr") {
         return Err(format!("Unsupported conflict resolution action: {action}"));
@@ -1396,5 +1406,15 @@ mod tests {
         assert_eq!(after["total"], 0);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_ocr_conflict_rejects_unsafe_keys() {
+        let vault = std::env::temp_dir().join("pf-conflict-unsafe-key");
+        for bad in ["", ".", "..", "../escape", "a/b", r"a\b", "C:evil"] {
+            let err = resolve_ocr_conflict(&vault, bad, "accept_existing", "")
+                .expect_err("unsafe key must be rejected");
+            assert!(err.contains("Invalid or unsafe"), "bad={bad} err={err}");
+        }
     }
 }

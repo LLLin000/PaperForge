@@ -1332,7 +1332,7 @@ impl EmbedBridge {
                 "EMBED_NOT_AVAILABLE",
                 "Standalone paperforge-embed binary not found (set PAPERFORGE_EMBED_BIN or place sibling binary next to paperforge-daemon).",
                 json!({ "available": false }),
-                &["Fall back to Python embed/retrieve path when paperforge-embed is absent."],
+                &["Install or repair the standalone paperforge-embed companion binary via Settings -> Local Embedding (or set PAPERFORGE_EMBED_BIN)."],
             );
         };
 
@@ -3193,12 +3193,18 @@ for line in sys.stdin:
         let old_md = std::env::var_os("PAPERFORGE_EMBED_MODEL_DIR");
         let old_fd = std::env::var_os("PAPERFORGE_FAST_EMBED_DIR");
         let old_mdir = std::env::var_os("PAPERFORGE_MODELS_DIR");
+        let old_home = std::env::var_os("PAPERFORGE_HOME");
         std::env::remove_var("VECTOR_DB_PROVIDER_TYPE");
         std::env::set_var("PAPERFORGE_EMBED_MODEL_DIR", dir.join("missing-model"));
         std::env::remove_var("PAPERFORGE_FAST_EMBED_DIR");
-        std::env::set_var("PAPERFORGE_MODELS_DIR", dir.join("empty-models"));
+        let empty_models = dir.join("empty-models");
+        fs::create_dir_all(&empty_models).unwrap();
+        std::env::set_var("PAPERFORGE_MODELS_DIR", &empty_models);
+        std::env::set_var("PAPERFORGE_HOME", dir.join("empty-home"));
 
-        let bridge = EmbedBridge::with_command(PathBuf::from("/bin/true"), Vec::new());
+        let dummy_bin =
+            std::env::current_exe().unwrap_or_else(|_| PathBuf::from("paperforge-daemon"));
+        let bridge = EmbedBridge::with_command(dummy_bin, Vec::new());
         let items = vec![json!({
             "zotero_key": "P1",
             "title": "Cloud Paper",
@@ -3231,6 +3237,7 @@ for line in sys.stdin:
             ("PAPERFORGE_EMBED_MODEL_DIR", old_md),
             ("PAPERFORGE_FAST_EMBED_DIR", old_fd),
             ("PAPERFORGE_MODELS_DIR", old_mdir),
+            ("PAPERFORGE_HOME", old_home),
         ] {
             if let Some(val) = v {
                 std::env::set_var(k, val);

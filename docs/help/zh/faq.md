@@ -1,61 +1,63 @@
-# 常见问题
+# 常见问题（`v2.1.14`）
 
 ## 为什么文献库显示未就绪？
 
-文献库模块只需要两个条件：有效的 Zotero 数据目录路径（包含 `zotero.sqlite`），以及一次成功的同步运行。
+文献库模块需要有效的 Zotero 数据目录（包含 `zotero.sqlite` 与 `storage/`）、至少勾选一个导入集合范围，以及一次成功的同步。
 
-PaperForge 默认通过只读在线快照**直接读取 `zotero.sqlite`**，**不再强制要求安装 Better BibTeX（BBT）**。请在 **设置 → PaperForge → 引导 / 文献库** 中检查 Zotero 数据目录路径，然后在概览或控制中心点击 **同步文献库**。
-
----
-
-## 免费离线本地模式和可选云端 OCR 有什么区别？
-
-- **100% 免费离线核心（零 API Key）**：
-  - `zotero.sqlite` 只读快照直连同步与单一原生 `.base` 文献工作台（`Bases/Literature Hub.base`）。
-  - 桌面级 PDF 阅读器（`multiply` 真荧光笔、人机双层批注、6 维活研究记忆卡片）。
-  - SQLite FTS5 元数据极速搜索，以及**原生数字 PDF 本地文本提取（`native_pdf`，基于 `pypdfium2`）**与内置本地 ONNX 语义检索（`potion-multilingual-128M` + `sqlite-vec` 或本地 Ollama），全程零云端上传。
-  - 全部 **16 个原生 MCP 工具**，供 AI Agent 溯源阅读、批注与精读。
-- **可选云端版面 OCR（PaddleOCR，自备 Key）**：
-  - 仅在需要深度版面解析扫描版 PDF、复杂多栏公式、多级 OCR 目录树或高精度图表裁剪目录时按需开启。
-  - 原始 Tier-0 OCR 识别块会永久缓存在 `.paperforge/ocr/<key>/`，未来 `paperforge-ocr` 结构规则升级时可**零 API 费本地重建**。
+PaperForge 默认通过只读在线快照**直接读取 `zotero.sqlite`**，**不再需要 Better BibTeX（BBT）**。请在 **设置 → PaperForge → Tab 2（文献库与 Zotero）** 检查路径与导入范围后点击 **同步文献库**。
 
 ---
 
-## OCR 提取为什么会失败？
+## 还需要安装 Python、Conda 或 `uv` 吗？
 
-OCR 失败通常由以下原因导致：Zotero 中缺少 PDF 附件、PDF 文件损坏或加密、接口限流，或启用了云端 OCR 但 PaddleOCR API Key 配置有误。
-
-请在 **`Bases/Literature Hub.base`** 文献工作台或 **设置 → PaperForge → 模块配置 → 文档解析（OCR）** 中查看状态并运行诊断。确认 Zotero 中 PDF 附件存在后重试；如为原生数字 PDF 且不希望配置云端 Key，也可使用本地离线文本提取模式。
+**完全不需要。** 自 `v2.1.11`（ADR-024）起，PaperForge 已全面运行在 **Zero-Python 纯 Rust 内核**（`paperforge-daemon` + 4 个伴生二进制：`paperforge-ocr-rs`、`paperforge-trans`、`paperforge-fetch`、`paperforge-embed`）之上，由插件自动校验并部署到 `~/.paperforge/bin/`。
 
 ---
 
-## 如何重建向量索引？
+## 免费本地核心和可选 BYOK 密钥有什么区别？
 
-打开 **设置 → PaperForge → 模块配置 → 智能检索**（或控制中心），点击 **重建索引**。
-
-在以下情况后可能需要重建：新增大量论文、在本地 ONNX（`potion-multilingual-128M` / `gte-multilingual-base`）、Ollama 与云端嵌入模型之间切换、或索引标记为过期。构建过程会实时流式显示进度。
-
----
-
-## 还需要手动导出 Better BibTeX（BBT）JSON 文件吗？
-
-**不需要。** PaperForge 默认采用安全的只读 SQLite Online Backup 快照直接同步 `zotero.sqlite`，不会锁库也不会改写 Zotero 数据库。
-
-BBT JSON 导出仅作为可选兼容模式保留；使用默认的 `zotero.sqlite` 模式时，每次在 Zotero 中增删或修改文献后，直接在 PaperForge 点击 **同步文献库** 即可。
+- **100% 免费本地优先核心（零 API Key）**：
+  - `zotero.sqlite` 只读同步、PaperForge Hub（`[表格 | 卡片]`）、统一 SQLite 课题树（`我的课题` / `pf-inbox`）与悬浮动作球。
+  - 内置 **7+1 多源文献抓取**与校园网 WebVPN Chrome 解锁（`paperforge-fetch`）。
+  - 桌面级 PDF 阅读器（`multiply` 真荧光笔、Oklab 暗色模式、人机双层批注、持久撤销）+ 重构流式阅读器。
+  - 原生数字 PDF 本地离线提取（`native_pdf`）、**首日即用本地 ONNX 语义检索**（`potion-multilingual-128M` 生成 `:meta_abstract`）、本地 Ollama 翻译/向量，以及全部 **16 个原生 MCP 工具**。
+- **可选 BYOK 增强（密钥加密存于操作系统钥匙串）**：
+  - **云端版面 OCR**（PaddleOCR / MinerU）：处理扫描版 PDF、复杂公式与高精度图表裁剪（Tier-0 本地永久缓存，未来升级零费重建）。
+  - **云端翻译 LLM** 或 **云端向量模型**（硅基流动、百炼、智谱、OpenAI 或自定义 OpenAI 兼容网关）。
+  - **精确 JCR 期刊指标**：EasyScholar（`.cc` 接口 + 4 层防封禁保护）。
 
 ---
 
-## 如何卸载 PaperForge？
+## 内置文献抓取与校园网 WebVPN Chrome 解锁怎么用？
 
-1. 在 **Obsidian 设置 → 第三方插件 → PaperForge** 中禁用并卸载插件（或删除 `<vault>/.obsidian/plugins/paperforge/`）。
-2. 删除保管库内的隐藏数据目录：**`<vault>/.paperforge/`**（包含 SQLite 索引、OCR 缓存与软删除回收站）。
-3. *（可选）* 删除跨库共享的本机运行环境目录：**`~/.paperforge/`**（包含 `paperforge-daemon`、独立 `uv` Python 与本地 ONNX 模型）。
+点击右下角 **`38×38` 悬浮动作球 → 文献抓取**（或在 Hub 对缺 PDF 条目点击 **补抓缺失 PDF**），即可跨 **7 个默认 OA/TDM/题录源 + 可选 SemanticScholar** 模糊搜索、粘贴 DOI/PMID/arXiv 或拖入 `.bib`/`.ris` 文件批量获取全文。
 
-你的 Zotero 数据、原始 PDF 和 Markdown 文献笔记不会被破坏性修改，将完整保留。
+在 **设置 → Tab 5（检索抓取与 WebVPN）** 配置所属高校 WebVPN 或出版商入口；遇到需要认证的论文时卡片会显示 `needs_login`，点击 **在 Chrome 中解锁** 完成登录后，PaperForge 会自动回刷登录状态、重试下载，并将 PDF 自动归入目标 Zotero 集合与「我的课题」。
 
 ---
 
-## 为什么 PaperForge 不内置在线文献下载功能？
+## 为什么 OCR 失败或停留在「仅 PDF」？
 
-1. 人类主导的文献检索与 Zotero 收集能够最大程度保证题录完整性和可复现性。
-2. PaperForge 专注于构建基于 Zotero + Obsidian 的本地优先阅读、PDF 批注、语义记忆与 MCP 证据底座，可与专用文献检索 Skill 无缝配合。
+常见原因包括 Zotero 缺少 PDF 附件、PDF 损坏或加密，或云端 OCR 密钥填写有误（注意：HTTP `401`/`403` 鉴权错误会诚实保持「仅 PDF」，不会误标为「待修复」）。
+
+请确认 Zotero 附件存在并在 **设置 → Tab 3（解析与语义检索）** 测试连接；原生数字 PDF 也可直接使用零 API 费的本地 `native_pdf` 模式。若本地已有 Tier-0 缓存，可在 PDF 左侧目录栏点击 **重新解析结构** 零费用重建。
+
+---
+
+## 如何重建向量索引或检查本地语义检索？
+
+`sync` 会自动完成首日 `:meta_abstract` 本地 ONNX 建向量（`potion-multilingual-128M`），OCR 完成后会自动触发增量全文建向量。
+
+如需查看本地模型状态、切换本地 ONNX / Ollama / 云端向量模型或手动重建索引，请前往 **设置 → Tab 3（解析与语义检索）**。
+
+---
+
+## 如何迁移老版 `System/PaperForge/` 库或安全卸载？
+
+- **老库安全迁移**：在 **设置 → Tab 1（概览）** 一键触发受 RAII 排他屏障保护的 `<3s` 快速迁移至 `.paperforge/`，并随时可在 **Tab 6（存储与维护）** 一键无损回滚。
+- **安全卸载**：
+  1. 在 **Obsidian 设置 → 第三方插件 → PaperForge** 中禁用并移除插件（或删除 `<vault>/.obsidian/plugins/paperforge/`）。
+  2. 删除库内隐藏数据目录 **`<vault>/.paperforge/`**（索引、OCR 缓存与软删回收站）。
+  3. *（可选）* 删除跨库共享的本机二进制与模型目录 **`~/.paperforge/`**。
+
+你的 Zotero 数据库、原始 PDF 与人类主权 Markdown 文献笔记均不会被破坏性修改，完整保留。

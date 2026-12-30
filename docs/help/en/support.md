@@ -1,5 +1,5 @@
 # Support Diagnostic
 
-Copies module states and version identifiers without secrets, content, identity, absolute paths, or raw logs. Use this when requesting help — it gives maintainers the information they need without exposing sensitive data.
+Copies sanitized module states, companion binary readiness, and version identifiers without secrets, note contents, personal identity, absolute machine paths, or raw logs. Use this when reporting an issue so maintainers have actionable diagnostics without exposing private data.
 
-Click the button below to copy the diagnostic to your clipboard.
+Click the button below to copy the diagnostic report to your clipboard.

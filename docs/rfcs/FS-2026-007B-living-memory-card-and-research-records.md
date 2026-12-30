@@ -6,14 +6,16 @@ tier: T3
 status: verifying
 owner: "PaperForge Core"
 created: 2026-12-29
-updated: 2026-12-29
+updated: 2026-12-30
 target_version: "2.1.14"
 pr_or_commit: "36ab6249"
 related_rfcs:
   - XC-2026-001-layerstack-focus-lightbox
   - XC-2026-002-cross-surface-state-ssot
   - XC-2026-003-storage-locks-atomic-io-recovery
+  - XC-2026-004-daemon-dispatch-cancel-lifecycle
   - XC-2026-007-human-sovereign-notes-and-zotero-boundary
+  - XC-2026-008-uikit-primitives-theme-and-vault-store
   - FS-2026-007A-lossless-sidecar-annotations-and-margin-rail
   - FS-2026-007C-ocr-version-history-and-restore
 contracts:
@@ -28,12 +30,29 @@ contracts:
   - "UI-003"
   - "UI-004"
   - "UI-016"
+  - "READ-002"
+  - "AGT-005"
 ---
 
 # [FS] Living Memory Card（6 维记忆）× 永久研究记录与 D-3 洁净笔记标记 活 RFC 与闭环设计文档
 
 > **文档角色**：PaperForge 6 维 Living Memory Card（`<ws>/ai/memory-card.json`）、永久研究记录（`<engine>/logs/{reading-log,project-log}.jsonl` 与 `methodology`）Zero-Python 原生读写与更正溯源，以及 D-3 人类主权洁净 `.md` 笔记约束下 `note set-flag` / `deep-finalize` 的唯一权威原子 RFC。
-> 流程规范见 [docs/DEVELOPMENT-WORKFLOW.md](../DEVELOPMENT-WORKFLOW.md)；源审计快照见 `PF-20261229-fs-annotations-living-memory-versions.md`（基线 `8dc0a378`）。
+> 流程规范见 [docs/DEVELOPMENT-WORKFLOW.md](../DEVELOPMENT-WORKFLOW.md)；源审计快照见 2026-12-29 Wave 1 审计归档快照（基线 `8dc0a378`）。
+
+---
+
+## 0. 闭环状态总览（一眼可读）
+
+- **✅ 已完成并有自动化验证**：
+  - 6 维 Living Memory Card（`<ws>/ai/memory-card.json`）持单篇写锁 + fail-closed 坏文件拒覆盖 + SQLite 镜像 + 重建 DB 回灌；永久研究记录 `reading-log`（含 `--correct` / `--source-check`）100% Zero-Python 原生 Rust 落地并入 `ipc_route_manifest`；
+  - `note set-flag` 持 `paperforge.db.write.lock`、校验 symlink/Vault 边界、保留 LF/CRLF 与列 0 顶层 YAML 精准更新；Companion 内联编辑器免疫后台 `state-changed` 草稿冲刷并接入 `LayerStack`+IME 守卫、持久 `ToastQueue` 清除撤销；研究记录弹窗空页码不送 `0`、显式 Close 与更正焦点定位；自动化门禁：Rust Daemon **336/336** + Reconstruct **18/18**、Vitest **112 文件 / 1,471**、Chromium UI chaos `4/4`、Preflight **12/12 PASS**、IPC **87 CLI / 58 RPC / 2 job** 全绿。
+- **✅ Loop 2 源码深审发现与修复闭环（3 项已 100% 闭环）**：
+  - `✅ 已闭环（Loop 2 修复并单测覆盖）` **[P1]** `crates/paperforge-daemon/src/ops_misc.rs:2599-2720`：`note set-flag` 现已正确保留 Windows UTF-8 BOM（`\u{feff}`）并完成 frontmatter 更新，且写盘失败严格上抛 `IO_ERROR` 不再吞错谎报成功。
+  - `✅ 已闭环（Loop 2 修复并单测覆盖）` **[P1]** `paperforge/plugin/src/views/research-record.ts:190-275`：`ResearchRecordCaptureModal` 已向 `installA11y` 传入 `canClose: () => !saving` 并在 `await` 返回后校验 `this.contentEl.isConnected`。
+  - `✅ 已闭环（Loop 2 修复并单测覆盖）` **[P2]** `crates/paperforge-daemon/src/index_ops.rs:2410-2476`：`reingest_sidecars_into_db` 只要 `memory-card.json` 存在即先删除该篇旧 `paper_memory_cards` 行，根除清空全部维度后的幽灵计数残留。
+- **🔲 尚未完成 / 待真机验收与有意边界**：
+  - `[ ] 真机物理验收项`：Windows 11 CRLF `.md` 主笔记验证 `note set-flag` 保留 `\r\n` 与正文零改动；Zero-Python 真机包验证 Companion「升格」→ 研究记录详情 → 「打开来源 PDF」→ 追加更正；真实中文 IME 下在 Living Memory 内联编辑器组合态按 `Esc`/`Enter` 不误关不丢草稿。
+  - **有意不做（Non-Goals / 延后边界）**：严禁自动向用户 `.md` 主笔记正文写入 `<!-- paperforge:memory -->` 区块（D-3 人类主权由 `XC-2026-007` 仲裁）；无损 PDF 批注归属 `FS-2026-007A`，OCR 版本历史归属 `FS-2026-007C`。
 
 ---
 
@@ -48,8 +67,8 @@ contracts:
 
 ### 1.2 范围、非目标与引用的 XC 契约
 - **In Scope（前端 / 后端）**：
-  - 后端（`crates/paperforge-daemon/src/`）：`memory_log_ops.rs`、`deep_read_ops.rs`、`ops_misc.rs`（`note set-flag`）、`board_ops.rs`（`memory-card get/history` & `load_reading_log_native`）、`index_ops.rs`（重建 DB 时回灌 `memory-card.json`、`reading-log.jsonl`、`project-log.jsonl`）、`kernel_router.rs`。
-  - 前端（`paperforge/plugin/src/`）：`views/dashboard.ts`（Companion `memory` 镜头、Living Memory 内联编辑、清除撤销、`MemoryFacetHistoryModal`）、`views/research-record.ts`（`ResearchRecordCaptureModal` 与 `ResearchRecordModal`）、`views/modals.ts`（统一模态基类交互）、`uikit/side-peek.ts`、`views/paperforge-base-view.ts`（记忆卡片与 `memory_facet_count`）、`services/feedback.ts`（记忆/记录/锁超时错误映射）、`client/paperforge-client.ts`（`reading-log` 客户端）、`styles.css`（`.pf-record-meta-grid`）。
+  - 后端（`crates/paperforge-daemon/src/`）：`crates/paperforge-daemon/src/memory_log_ops.rs`、`crates/paperforge-daemon/src/deep_read_ops.rs`、`crates/paperforge-daemon/src/ops_misc.rs`（`note set-flag`）、`crates/paperforge-daemon/src/board_ops.rs`（`memory-card get/history` & `load_reading_log_native`）、`crates/paperforge-daemon/src/index_ops.rs`（重建 DB 时回灌 `memory-card.json`、`reading-log.jsonl`、`project-log.jsonl`）、`crates/paperforge-daemon/src/kernel_router.rs`。
+  - 前端（`paperforge/plugin/src/`）：`views/dashboard.ts`（Companion `memory` 镜头、Living Memory 内联编辑、清除撤销、`MemoryFacetHistoryModal`）、`views/research-record.ts`（`ResearchRecordCaptureModal` 与 `ResearchRecordModal`）、`views/modals.ts`（统一模态基类交互）、`paperforge/plugin/src/uikit/side-peek.ts`、`paperforge/plugin/src/views/paperforge-base-view.ts`（记忆卡片与 `memory_facet_count`）、`services/feedback.ts`（记忆/记录/锁超时错误映射）、`client/paperforge-client.ts`（`reading-log` 客户端）、`paperforge/plugin/styles.css`（`.pf-record-meta-grid`）。
 - **Non-Goals**：
   - 无损 PDF 批注 CRUD、三级 Grounding 与旁注栏拆归 [FS-2026-007A](FS-2026-007A-lossless-sidecar-annotations-and-margin-rail.md)。
   - OCR 展示层版本历史与恢复（`L4b`）拆归 [FS-2026-007C](FS-2026-007C-ocr-version-history-and-restore.md)。
@@ -95,7 +114,7 @@ sequenceDiagram
 | :--- | :--- | :--- | :--- | :--- |
 | **Memory**：`empty` → `populated` | 6 标准维度均空 / 至少 1 维度有值 | 未填写 / 已记录 | 开始编辑、查看历史 | `editing_inline` |
 | **Memory**：`editing_inline` | `.pf-living-memory-editor` 聚焦输入中（免疫后台重绘） | 编辑中（草稿受保护） | 保存、取消(`Esc`，IME 守卫) | `saving` / `populated` |
-| **Memory**：`saving` / `cleared_undoable` / `history_restoring` | 写盘中 / 清除后保留 `history` 与 6.5s 撤销提示 / 回滚为新修订(`revision+1`) | 保存中… / 已清除（可撤销） | 等待回执、撤销清除 | `populated` / `empty` |
+| **Memory**：`saving` / `cleared_undoable` / `history_restoring` | 写盘中 / 清除后保留 `history` 并通过持久 `ToastQueue` 提供撤销（严禁自动消失，遵守 `DESIGN-SYSTEM.md` §6.1 与 [XC-2026-008](XC-2026-008-uikit-primitives-theme-and-vault-store.md)） / 回滚为新修订(`revision+1`) | 保存中… / 已清除（可撤销） | 等待回执、撤销清除 | `populated` / `empty` |
 | **Records**：`draft` → `recorded(active)` → `corrected` | 写 `<engine>/logs/reading-log.jsonl`（SHA-256 `source_binding` + `paper_id+excerpt` 去重）并镜像 SQLite `reading_log`；`provenance.status` ∈ `verified \| changed \| unknown` | 草稿 / 已记录 / 已更正 | 打开来源 PDF（原位校验溯源）、追加更正（不覆写原条）、跳父论文 | `recorded` / `corrected` |
 
 - **跨表面同步矩阵（遵守 `XC-2026-002`）**：
@@ -129,14 +148,14 @@ sequenceDiagram
 ### 3.1 后端与跨端契约落地
 | # | 后端/契约维度 | 关键核验点 | 状态 | 源码锚点与说明 |
 | :-: | :--- | :--- | :-: | :--- |
-| **B1** | **记忆卡片与日志无损读写、并发锁与尾换行保护** | `memory-card.json` 损毁不清空其余维度；写前持锁；DB 忙不跳过 `state_seq` | `[x]` | ✅ **GAP-ANNO-01 / 02 已闭环**：`memory_log_ops.rs` 为 `append_jsonl_atomic` 补尾换行守卫；新增 fail-closed `read_card_json_checked` / `read_card_facets_checked` / `read_card_history_checked` + 单篇 `memory-card.json.lock` RMW，并确保每次写入无条件 `bump_vault_state_seq`。 |
-| **B2** | **Zero-Python 研究记录全覆盖、SQLite 镜像与 D-3 `note set-flag`** | `--correct`/`--source-check` 原生可用；原生日志去重+写 SQLite+`state_seq`；DB 重建回灌；CRLF/缩进 YAML 安全 | `[x]` | ✅ **GAP-ANNO-03 已闭环**：`memory_log_ops.rs:2681` 原生 Rust 实现 `reading-log --correct/--correction/--reason` 与 `--source-check`（零 Python 回退），并在 `tests/ipc_route_manifest.json:56-58` 补齐探针。<br>✅ **GAP-ANNO-04 已闭环**：`memory_log_ops.rs:1481` `sync_reading_log_row_sqlite` 及 `append_reading_note_native`/`append_project_log_native` 接入 `READ-005` 去重、SQLite `reading_log`/`project_log` 镜像与 `bump_vault_state_seq`；`index_ops.rs:2371` `reingest_sidecars_into_db` 在 `build_memory_db` 时回灌 `ai/memory-card.json`、`reading-log.jsonl` 与 `project-log.jsonl`。<br>✅ **GAP-ANNO-07 已闭环**：`ops_misc.rs` `note set-flag` 补齐 `paperforge.db.write.lock` + `busy_timeout`、symlink/Vault 边界校验、CRLF 保留、EOF `---` 支持与列 0 YAML 键匹配。 |
+| **B1** | **记忆卡片与日志无损读写、并发锁与尾换行保护** | `memory-card.json` 损毁不清空其余维度；写前持锁；DB 忙不跳过 `state_seq` | `[x]` | ✅ **GAP-ANNO-01 / 02 已闭环**：`crates/paperforge-daemon/src/memory_log_ops.rs` 为 `append_jsonl_atomic` 补尾换行守卫；新增 fail-closed `read_card_json_checked` / `read_card_facets_checked` / `read_card_history_checked` + 单篇 `memory-card.json.lock` RMW，并确保每次写入无条件 `bump_vault_state_seq`。 |
+| **B2** | **Zero-Python 研究记录全覆盖、SQLite 镜像与 D-3 `note set-flag`** | `--correct`/`--source-check` 原生可用；原生日志去重+写 SQLite+`state_seq`；DB 重建回灌；CRLF/缩进 YAML 安全 | `[x]` | ✅ **GAP-ANNO-03 已闭环**：`crates/paperforge-daemon/src/memory_log_ops.rs:2681` 原生 Rust 实现 `reading-log --correct/--correction/--reason` 与 `--source-check`（零 Python 回退），并在 `tests/ipc_route_manifest.json:56-58` 补齐探针。<br>✅ **GAP-ANNO-04 已闭环**：`crates/paperforge-daemon/src/memory_log_ops.rs:1481` `sync_reading_log_row_sqlite` 及 `append_reading_note_native`/`append_project_log_native` 接入 `READ-005` 去重、SQLite `reading_log`/`project_log` 镜像与 `bump_vault_state_seq`；`crates/paperforge-daemon/src/index_ops.rs:2371` `reingest_sidecars_into_db` 在 `build_memory_db` 时回灌 `ai/memory-card.json`、`reading-log.jsonl` 与 `project-log.jsonl`。<br>✅ **GAP-ANNO-07 已闭环**：`crates/paperforge-daemon/src/ops_misc.rs` `note set-flag` 补齐 `paperforge.db.write.lock` + `busy_timeout`、symlink/Vault 边界校验、CRLF 保留、EOF `---` 支持与列 0 YAML 键匹配。 |
 
 ### 3.2 前端七维组件完备契约落地
 | # | 前端闭环维度 | 关键核验点 | 状态 | 源码锚点与说明 |
 | :-: | :--- | :--- | :-: | :--- |
-| **F1** | **草稿保护与跨表面同步** | 后台 `state-changed` 绝不冲掉正在输入的记忆草稿；`SidePeek` 响应更新；可见文案不泄漏原始 ID | `[x]` | ✅ **GAP-ANNO-09 已闭环**：`dashboard.ts:4400-4465, 4795-4835` `_loadLivingMemoryInto` 不再冲刷已打开的 `.pf-living-memory-editor` 未保存草稿（改为展示非破坏性外部更新横幅）。<br>✅ **研究记录结果卡隐私/L3 呈现**：`dashboard.ts:8449-8460` 在 `.paperforge-record-result` 上挂载 `data-paper-id` 属性供测试/跳转定位，同时可见文本仅显示论文标题与本地化状态，隐藏原始 `record.id`/`paper_id`（`wave2-search-companion-closed-loop.test.ts` 17/17）。 |
-| **F2** | **IME/A11y/焦点、防连点、表单校验与 ERP 错误恢复** | 遵守 `XC-2026-001`；空页码不送 `0`；记忆清除/撤销不吞错；L3 零技术报错泄漏 | `[x]` | ✅ **GAP-ANNO-09b 已闭环**：`dashboard.ts:4400-4465` Living Memory 内联编辑器补齐 IME 守卫并接入 `LayerStack`（`LAYER_PRIORITY.inline`）。<br>✅ **GAP-ANNO-11 已闭环**：`dashboard.ts:4564-4582, 4923-4932` `clearBtn` 在途禁用，`_showMemoryUndoNotice` 撤销失败经 Notice 诚实提示。<br>✅ **GAP-ANNO-12 已闭环**：`research-record.ts:205-248` `ResearchRecordCaptureModal` 留空/非法时省略 `physical_page`（绝不送 `Number("") === 0`），保存后切换已保存态并将取消按钮升级聚焦为主按钮「关闭 / Close」；`273, 365-505` `ResearchRecordModal` 新增显式 Close 按钮（`data-pf-testid="record-detail-close"`）并在追加更正后聚焦新 `.pf-record-correction-item`（`tabindex="-1"`）。<br>✅ **GAP-ANNO-14b / 15a 已闭环**：`feedback.ts:143-200` 映射锁超时/记忆/研究记录错误；`dashboard.ts:10120-10275` `MemoryFacetHistoryModal` 接入 `installModalA11y` + `LAYER_PRIORITY.modal` + `isConnected` 守卫 + `.cleanup()`（`wave2-annotations-modals-closed-loop.test.ts` 9/9）。 |
+| **F1** | **草稿保护与跨表面同步** | 后台 `state-changed` 绝不冲掉正在输入的记忆草稿；`SidePeek` 响应更新；可见文案不泄漏原始 ID | `[x]` | ✅ **GAP-ANNO-09 已闭环**：`paperforge/plugin/src/views/dashboard.ts` `_loadLivingMemoryInto` 不再冲刷已打开的 `.pf-living-memory-editor` 未保存草稿（改为展示非破坏性外部更新横幅）。<br>✅ **研究记录结果卡隐私/L3 呈现**：`paperforge/plugin/src/views/dashboard.ts` 在 `.paperforge-record-result` 上挂载 `data-paper-id` 属性供测试/跳转定位，同时可见文本仅显示论文标题与本地化状态，隐藏原始 `record.id`/`paper_id`（`wave2-search-companion-closed-loop.test.ts` 17/17）。 |
+| **F2** | **IME/A11y/焦点、防连点、表单校验与 ERP 错误恢复** | 遵守 `XC-2026-001`；空页码不送 `0`；记忆清除/撤销不吞错；L3 零技术报错泄漏 | `[x]` | ✅ **GAP-ANNO-09b 已闭环**：`paperforge/plugin/src/views/dashboard.ts` Living Memory 内联编辑器补齐 IME 守卫并接入 `LayerStack`（`LAYER_PRIORITY.inline`）。<br>✅ **GAP-ANNO-11 + Wave A 持久 Undo 已闭环**：`paperforge/plugin/src/views/dashboard.ts` `clearBtn` 在途禁用，记忆清除撤销统一接入持久 `ToastQueue`（消除 6.5s 自动消失裸 `Notice`），撤销失败诚实提示。<br>✅ **GAP-ANNO-12 已闭环**：`paperforge/plugin/src/views/research-record.ts:205-248` `ResearchRecordCaptureModal` 留空/非法时省略 `physical_page`（绝不送 `Number("") === 0`），保存后切换已保存态并将取消按钮升级聚焦为主按钮「关闭 / Close」；`273, 365-505` `ResearchRecordModal` 新增显式 Close 按钮（`data-pf-testid="record-detail-close"`）并在追加更正后聚焦新 `.pf-record-correction-item`（`tabindex="-1"`）。<br>✅ **GAP-ANNO-14b / 15a 已闭环**：`paperforge/plugin/src/services/feedback.ts:143-200` 映射锁超时/记忆/研究记录错误；`paperforge/plugin/src/views/dashboard.ts` `MemoryFacetHistoryModal` 接入 `installModalA11y` + `LAYER_PRIORITY.modal` + `isConnected` 守卫 + `.cleanup()`（`wave2-annotations-modals-closed-loop.test.ts` 9/9）。 |
 
 ---
 
@@ -152,11 +171,24 @@ sequenceDiagram
 
 - **真机待确认项**（保持 `[ ]` 未在真机完成）：`[ ]` Windows 11 CRLF `.md` 主笔记验证 `note set-flag` 保留 `\r\n` 与正文零改动；`[ ]` Zero-Python 真机包验证 Companion「升格」→ 研究记录详情 → 「打开来源 PDF」→ 追加更正；`[ ]` 真实中文 IME 下在 Living Memory 内联编辑器组合态按 `Esc`/`Enter` 不误关不丢草稿。
 
+### 6 维边缘场景与盲区审查清单
+
+| 审查维度 | 状态 | 实证锚点与审查结论 |
+| :--- | :-: | :--- |
+| **1. 并发 / 竞态 / 重入** | `✅ 已闭环（Loop 2 修复并单测覆盖）` | 后端 `memory-card.json.lock` RMW 与 `paperforge.db.write.lock`、前端草稿免疫后台重绘与 `clearBtn` 在途禁用已闭环；`research-record.ts:190-275` 已补 `canClose: () => !saving` 与 `this.contentEl.isConnected` 守卫。 |
+| **2. 异常 / 坏数据 / 降级回退** | `✅ 已闭环（Loop 2 修复并单测覆盖）` | `read_card_json_checked` 损坏 fail-closed；`ops_misc.rs:2599-2720` 写盘失败严格上抛 `IO_ERROR` 不再谎报成功；`index_ops.rs:2410-2476` 清空全部维度后重建 DB 先删旧 `paper_memory_cards` 根除残留。 |
+| **3. Windows 平台专项风险** | `✅ 已闭环（Loop 2 修复并单测覆盖）` | `note set-flag`（`ops_misc.rs:2599-2720`）已支持保留 LF/CRLF、EOF `---` 与 Windows UTF-8 BOM（`\u{feff}---\r\n`）无损回写；CRLF 实机项待真机验证。 |
+| **4. 规模 / 内存 / 性能边界** | ✅ 已闭环 | 历史上限 `MAX_HISTORY_ENTRIES = 60`、单维度 `<=2000` 字、单条原生 Rust CRUD `<15ms`、SHA-256 去重防日志膨胀。 |
+| **5. UX / CJK / IME / 键盘 / 诚实文案** | 🧪 待真机验 | Living Memory 内联编辑器已接入 `LayerStack`+IME 守卫、持久 `ToastQueue` 撤销、研究记录 `data-paper-id` 隐藏裸 ID；真实中文 IME 组合态需真机验收。 |
+| **6. 安全 / 边界 / 隐私隔离** | ✅ 已闭环 | `note set-flag` 强校验 `is_symlink_or_reparse` 与 `canonical_inside_root`（`ops_misc.rs:2593-2615`），列 0 匹配严守 D-3 正文逐字节零改动。 |
+
 ---
 
 ## 五、迭代与问题溯源日志（Stage 4 · Living Revision & PDCA Log）
 
 | 日期 | Revision / 版本 | 类型 | 现象或变更原因 | 根因与横向清扫范围 | 回归测试与规范反哺 | Commit / PR |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| 2026-12-29 | `v1.0` | 初建活 RFC（拆自 `PF-20261229-fs-annotations-living-memory-versions`） | 按单一原子职责将 6 维 Living Memory Card、永久研究记录与 D-3 `note set-flag` 拆出为独立 `FS-2026-007B` | 完整继承 `8dc0a378` 审计中的对应切片（`GAP-ANNO-01/02/03/04/07/09/09b/11/12/14b/15a`）及全部 `file:line` 锚点 | 待补 Zero-Python `--correct`/`--source-check` IPC 探针与全栈回归 | `pending-closure` |
+| 2026-12-29 | `v1.0` | 初建活 RFC（拆自 2026-12-29 Wave 1 审计归档快照） | 按单一原子职责将 6 维 Living Memory Card、永久研究记录与 D-3 `note set-flag` 拆出为独立 `FS-2026-007B` | 完整继承 `8dc0a378` 审计中的对应切片（`GAP-ANNO-01/02/03/04/07/09/09b/11/12/14b/15a`）及全部 `file:line` 锚点 | 待补 Zero-Python `--correct`/`--source-check` IPC 探针与全栈回归 | `22bea4ea` |
 | 2026-12-29 | `v1.1-wave2` | Wave 2 闭环收口（`in_progress` → `verifying`） | 关闭全部 11 项记忆卡片/研究记录/`note set-flag` 缺口（`GAP-ANNO-01/02/03/04/07/09/09b/11/12/14b/15a`） | 后端补 `memory-card.json` 锁/fail-closed、原生 `reading-log --correct`/`--source-check`、SQLite 镜像与重建回灌、CRLF 安全 `note set-flag`；前端补草稿保护、IME/`LayerStack`、空页码防护、显式 Close/焦点管理、`data-paper-id` 属性与 `MemoryFacetHistoryModal` A11y | `325/325` Rust 单测、`1,467/1,467` Vitest、`4/4` Chromium UI 混沌、`87 CLI / 50 RPC / 2 job` IPC 门禁；真机 Windows/Zero-Python/IME 项保留 `[ ]` | `36ab6249` |
+| 2026-12-30 | `v1.2-loop2` | Loop 2 源码深审与盲区建档 | 逐行核查 `ops_misc.rs`/`memory_log_ops.rs`/`index_ops.rs`/`research-record.ts` 边缘闭环 | 新增 `## 0` 闭环总览与 6 维审查清单；定位 `ops_misc.rs:2613-2676` BOM 跳过与吞写盘错、`research-record.ts:185-256` 保存中可关窗与缺 `isConnected`、`index_ops.rs:2466-2476` 清空回灌残留 | 已全部于 `v1.3-loop2-closed` 修复并单测覆盖 | `36ab6249` |
+| 2026-12-30 | `v1.3-loop2-closed` | Loop 2 盲区修复闭环 | 关闭 `note set-flag` BOM/吞错、捕获弹窗关锁与清空回灌残留 3 项盲区（2 P1 / 1 P2） | `ops_misc.rs:2599-2720`、`research-record.ts:190-275`、`index_ops.rs:2410-2476` 落地修复并补单测 | Rust Daemon **336/336** + Reconstruct **18/18** + Vitest **112 文件 / 1,471** + Preflight **12/12** + IPC **87 CLI / 58 RPC / 2 job** 全绿 | `working-tree` |

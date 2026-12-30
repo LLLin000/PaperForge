@@ -58,7 +58,8 @@ export function diffParagraphs(
   textA: string,
   textB: string
 ): { type: "added" | "removed" | "unchanged"; text: string }[] {
-  const split = (t: string) => t.split(/\n\n+/).filter(Boolean);
+  const split = (t: string) =>
+    t.replace(/\r\n?/g, "\n").split(/\n\n+/).filter(Boolean);
   const pa = split(textA);
   const pb = split(textB);
   const max = Math.max(pa.length, pb.length);
@@ -80,7 +81,7 @@ export function diffParagraphs(
 }
 
 function splitParagraphs(text: string): string[] {
-  const lines = text.split("\n");
+  const lines = text.replace(/\r\n?/g, "\n").split("\n");
   const blocks: string[] = [];
   let current: string[] = [];
 

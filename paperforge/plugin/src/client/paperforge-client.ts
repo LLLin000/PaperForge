@@ -195,7 +195,11 @@ export type AnnotationColor =
   | "gray"
   | "transparent";
 export type AnnotationIntent =
-  "evidence" | "question" | "method" | "quote" | "general";
+  | "evidence"
+  | "question"
+  | "method"
+  | "quote"
+  | "general";
 
 export interface LinkedAnnotationAnchorDto {
   page: number;
@@ -222,7 +226,11 @@ export interface AnnotationStyleDto {
   anchor_kind?: string;
   block_id?: string;
   verification_status?:
-    "exact" | "ambiguous" | "unmatched" | "margin_fallback" | string;
+    | "exact"
+    | "ambiguous"
+    | "unmatched"
+    | "margin_fallback"
+    | string;
 }
 
 export interface PdfAnnotationDto {
@@ -391,7 +399,12 @@ export interface KernelStateDto {
   vault: string | null;
   config_state: {
     status:
-      "ok" | "migration_required" | "missing" | "corrupt" | "no_vault" | string;
+      | "ok"
+      | "migration_required"
+      | "missing"
+      | "corrupt"
+      | "no_vault"
+      | string;
     code?: string;
     legacy_keys?: string[];
     schema_version?: number;
@@ -618,7 +631,12 @@ export interface NativeTransPdfDto {
 }
 
 export type NativeTransPaperStatusState =
-  "none" | "queued" | "translating" | "done" | "failed" | "stale";
+  | "none"
+  | "queued"
+  | "translating"
+  | "done"
+  | "failed"
+  | "stale";
 
 export interface NativeTransPaperStatusDto {
   status: NativeTransPaperStatusState;
@@ -1565,6 +1583,7 @@ export interface VersionShowDTO {
   versions: VersionEntryDTO[];
   current_label: string;
   current_path: string;
+  restored_pinned?: boolean;
 }
 
 export interface VersionPathsDTO {
@@ -2027,7 +2046,13 @@ function ocrRowsFromPayload(payload: unknown): OcrPaperRow[] {
 }
 
 export type OperationLane =
-  "read" | "sync" | "ocr" | "embed" | "storage" | "runtime" | "maintenance";
+  | "read"
+  | "sync"
+  | "ocr"
+  | "embed"
+  | "storage"
+  | "runtime"
+  | "maintenance";
 
 export function resolveOperationLane(
   operationId: string,
@@ -2446,7 +2471,10 @@ export interface LocalEmbedStatusDto {
 }
 
 export type EvidenceLocalizationTier =
-  "L3_exact" | "L2_page" | "L1_section" | "L0_unresolved";
+  | "L3_exact"
+  | "L2_page"
+  | "L1_section"
+  | "L0_unresolved";
 
 export type EvidenceType = "body" | "figure" | "table" | "object";
 
@@ -2844,7 +2872,8 @@ export class PaperForgeClient {
 
     // 2. Check in-flight read
     const inFlight = this._inFlightReads.get(key) as
-      InFlightRead<T> | undefined;
+      | InFlightRead<T>
+      | undefined;
     if (
       inFlight &&
       this._isEntryFresh(inFlight.globalEpoch, inFlight.tagEpochs)
@@ -4071,6 +4100,9 @@ export class PaperForgeClient {
       versions: Array.isArray(data?.versions) ? data.versions : [],
       current_label: data?.current_label ?? "",
       current_path: data?.current_path ?? "",
+      ...(typeof data?.restored_pinned === "boolean"
+        ? { restored_pinned: data.restored_pinned }
+        : {}),
     };
   }
 
@@ -4622,7 +4654,8 @@ export class PaperForgeClient {
         }
         if (!outcome.ok) {
           const errObj = payload?.error as
-            { message?: string; code?: string } | undefined;
+            | { message?: string; code?: string }
+            | undefined;
           throw new Error(
             errObj?.message ||
               outcome.protocolFailure ||
@@ -7772,7 +7805,9 @@ export class PaperForgeClient {
       zotero_key: string;
       title: string;
       conflict_kind:
-        "pdf_selection_conflict" | "fingerprint_drift" | "content_mismatch";
+        | "pdf_selection_conflict"
+        | "fingerprint_drift"
+        | "content_mismatch";
       current_pdf_name: string;
       current_pdf_path: string;
       current_pages: number;

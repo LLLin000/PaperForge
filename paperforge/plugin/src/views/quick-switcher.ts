@@ -151,11 +151,18 @@ export interface QuickSwitcherErrorItem {
   message?: string;
 }
 
+export interface QuickSwitcherEmptyItem {
+  _pfKind: "empty";
+  reason: "empty_vault" | "no_match";
+  query?: string;
+}
+
 export type QuickSwitcherSuggestion =
   | BasePaperRowDto
   | QuickSwitcherCommandItem
   | QuickSwitcherLoadingItem
-  | QuickSwitcherErrorItem;
+  | QuickSwitcherErrorItem
+  | QuickSwitcherEmptyItem;
 
 export function isCommandSuggestion(
   item: QuickSwitcherSuggestion
@@ -187,6 +194,17 @@ export function isErrorSuggestion(
     item !== null &&
     "_pfKind" in item &&
     (item as QuickSwitcherErrorItem)._pfKind === "error"
+  );
+}
+
+export function isEmptySuggestion(
+  item: QuickSwitcherSuggestion
+): item is QuickSwitcherEmptyItem {
+  return (
+    typeof item === "object" &&
+    item !== null &&
+    "_pfKind" in item &&
+    (item as QuickSwitcherEmptyItem)._pfKind === "empty"
   );
 }
 
@@ -363,7 +381,8 @@ function resolveSuggestModalBase(): typeof obsidian.SuggestModal {
 }
 
 function resolveMarkdownViewClass():
-  (new (...args: unknown[]) => obsidian.MarkdownView) | null {
+  | (new (...args: unknown[]) => obsidian.MarkdownView)
+  | null {
   try {
     const mod = (obsidian as unknown as Record<string, unknown>)[
       "MarkdownView"
@@ -519,13 +538,18 @@ export class PaperForgeQuickSwitcherModal extends BaseSuggestModal<QuickSwitcher
       return [];
     }
     const rows = Object.values(snap.rows ?? {});
-    if (rows.length === 0) return [];
+    if (rows.length === 0) {
+      return [{ _pfKind: "empty", reason: "empty_vault" }];
+    }
     const scored: ScoredPaperMatch[] = [];
     for (const row of rows) {
       const score = scorePaperQuickMatch(row, query);
       if (score > 0) {
         scored.push({ row, score });
       }
+    }
+    if (scored.length === 0) {
+      return [{ _pfKind: "empty", reason: "no_match", query: query.trim() }];
     }
     scored.sort((a, b) => {
       if (b.score !== a.score) return b.score - a.score;
@@ -573,6 +597,26 @@ export class PaperForgeQuickSwitcherModal extends BaseSuggestModal<QuickSwitcher
           this.inputEl.dispatchEvent(new Event("input"));
         }
       });
+      return;
+    }
+    if (isEmptySuggestion(item)) {
+      const isZh = getActiveLang(this.app) === "zh";
+      el.classList.add("pf-qs-item", "pf-qs-item-empty");
+      el.setAttribute("role", "status");
+      el.setAttribute(
+        "data-pf-testid",
+        item.reason === "empty_vault"
+          ? "qs-empty-vault-item"
+          : "qs-no-match-item"
+      );
+      el.textContent =
+        item.reason === "empty_vault"
+          ? isZh
+            ? "当前文献库暂无文献，请先同步 Zotero"
+            : "Library is empty — sync Zotero first"
+          : isZh
+            ? `未找到匹配「${item.query || ""}」的文献`
+            : `No papers matching "${item.query || ""}"`;
       return;
     }
     if (isCommandSuggestion(item)) {
@@ -680,11 +724,32 @@ export class PaperForgeQuickSwitcherModal extends BaseSuggestModal<QuickSwitcher
     }
   }
 
+  override selectSuggestion(
+    item: QuickSwitcherSuggestion,
+    evt: MouseEvent | KeyboardEvent
+  ): void {
+    if (isErrorSuggestion(item)) {
+      this._startSnapshotRefresh();
+      if (!this._closed && this.inputEl && this.inputEl.isConnected !== false) {
+        this.inputEl.dispatchEvent(new Event("input"));
+      }
+      return;
+    }
+    if (isLoadingSuggestion(item) || isEmptySuggestion(item)) {
+      return;
+    }
+    if (typeof super.selectSuggestion === "function") {
+      super.selectSuggestion(item, evt);
+    } else {
+      this.onChooseSuggestion(item, evt);
+    }
+  }
+
   onChooseSuggestion(
     item: QuickSwitcherSuggestion,
     evt: MouseEvent | KeyboardEvent
   ): void {
-    if (isLoadingSuggestion(item)) {
+    if (isLoadingSuggestion(item) || isEmptySuggestion(item)) {
       return;
     }
     if (isErrorSuggestion(item)) {

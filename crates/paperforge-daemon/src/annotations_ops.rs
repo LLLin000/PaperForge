@@ -519,17 +519,62 @@ fn resolve_paper_context(
     }
 
     let ws_rel = paper_root.replace('\\', "/").trim_end_matches('/').to_string();
-    let ws_dir = ws_rel
-        .split('/')
-        .filter(|seg| !seg.is_empty())
-        .fold(vault_root.clone(), |acc, seg| acc.join(seg));
+    if ws_rel.is_empty() || ws_rel.starts_with('/') {
+        return Err((
+            "VALIDATION_ERROR",
+            format!("Invalid paper workspace path for '{paper_key}'"),
+        ));
+    }
+    let mut ws_dir = vault_root.clone();
+    let mut comp_count = 0usize;
+    for comp in Path::new(&ws_rel).components() {
+        match comp {
+            std::path::Component::Normal(seg) => {
+                comp_count += 1;
+                ws_dir = ws_dir.join(seg);
+                if ws_dir.exists() && is_symlink_or_reparse(&ws_dir) {
+                    return Err((
+                        "VALIDATION_ERROR",
+                        format!("Paper workspace contains a symlink or reparse point for '{paper_key}'"),
+                    ));
+                }
+            }
+            _ => {
+                return Err((
+                    "VALIDATION_ERROR",
+                    format!("Paper workspace escapes vault boundary for '{paper_key}'"),
+                ));
+            }
+        }
+    }
+    if comp_count == 0 {
+        return Err((
+            "VALIDATION_ERROR",
+            format!("Invalid paper workspace path for '{paper_key}'"),
+        ));
+    }
     if is_symlink_or_reparse(&ws_dir) {
         return Err((
             "VALIDATION_ERROR",
             format!("Paper workspace is a symlink or reparse point for '{paper_key}'"),
         ));
     }
-    if ws_dir.exists() && canonical_inside_root(&ws_dir, &vault_root).is_none() {
+    let mut anc: Option<&Path> = Some(ws_dir.as_path());
+    let mut checked_ancestor = false;
+    while let Some(p) = anc {
+        if fs::symlink_metadata(p).is_ok() {
+            if is_symlink_or_reparse(p) || canonical_inside_root(p, &vault_root).is_none() {
+                return Err((
+                    "VALIDATION_ERROR",
+                    format!("Paper workspace escapes vault boundary for '{paper_key}'"),
+                ));
+            }
+            checked_ancestor = true;
+            break;
+        }
+        anc = p.parent();
+    }
+    if !checked_ancestor {
         return Err((
             "VALIDATION_ERROR",
             format!("Paper workspace escapes vault boundary for '{paper_key}'"),
@@ -2063,6 +2108,38 @@ mod tests {
         let vm: Value = serde_json::from_str(&out_m).unwrap();
         assert_eq!(vm["error"]["code"], "PAPER_NOT_FOUND", "{vm}");
 
+        let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn resolve_paper_context_rejects_traversal_even_when_ws_dir_missing() {
+        let vault = std::env::temp_dir().join(format!("pf-ann-trav-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&vault);
+        let idx_dir = vault.join(".paperforge").join("indexes");
+        fs::create_dir_all(&idx_dir).unwrap();
+        fs::write(
+            vault.join("paperforge.json"),
+            json!({ "schema_version": 2, "vault_config": { "system_dir": ".paperforge" } })
+                .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            idx_dir.join("formal-library.json"),
+            json!({
+                "items": [{
+                    "zotero_key": "EVIL01",
+                    "paper_root": "../../nonexistent_outside_dir",
+                    "pdf_path": ""
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let err = resolve_paper_context(&vault, "EVIL01")
+            .err()
+            .expect("traversal paper_root must be rejected even when dir does not exist");
+        assert_eq!(err.0, "VALIDATION_ERROR");
         let _ = fs::remove_dir_all(&vault);
     }
 }

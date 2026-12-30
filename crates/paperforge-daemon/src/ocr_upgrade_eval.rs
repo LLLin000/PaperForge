@@ -17,10 +17,10 @@ use std::path::Path;
 const EMBEDDED_OCR_ENGINE_LOCK: &str =
     include_str!("../../../paperforge/integrations/pfocr/ocr-engine.lock.json");
 
-/// Current shipped `paperforge-ocr` engine version floor (`PI-07b`).
-/// Ensures `target_engine_version` stays aligned with the current 0.1.6 engine
+/// Current shipped `paperforge-ocr-rs` engine version floor (`PI-07b`).
+/// Ensures `target_engine_version` stays aligned with the current 0.2.2 engine
 /// even if the embedded lock snapshot lags behind a patch release.
-const CURRENT_OCR_ENGINE_VERSION: &str = "0.1.6";
+const CURRENT_OCR_ENGINE_VERSION: &str = "0.2.2";
 
 pub const HAS_SIGNAL_FINGERPRINT: u64 = 1u64 << 52;
 const MAX_HEALTH_JSON_BYTES: u64 = 512 * 1024;
@@ -838,6 +838,10 @@ pub fn handle_ocr_upgrades_native(vault: &Path, key: Option<&str>) -> Value {
 
 pub fn clear_ocr_upgrade_quarantine_native(vault: &Path, keys: Option<&[String]>) -> Value {
     let db_path = resolve_engine_dir(vault).join("indexes/paperforge.db");
+    let lock_path = std::path::PathBuf::from(format!("{}.write.lock", db_path.to_string_lossy()));
+    let Ok(_guard) = crate::platform::acquire_advisory_lock(&lock_path, 5000) else {
+        return json!({ "native_rust": true, "cleared": 0, "error": "lock_timeout" });
+    };
     let Ok(conn) =
         Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
     else {
@@ -852,20 +856,43 @@ pub fn clear_ocr_upgrade_quarantine_native(vault: &Path, keys: Option<&[String]>
         return json!({ "native_rust": true, "cleared": 0 });
     }
     let mut cleared = 0usize;
+    let mut changed_keys: Vec<String> = Vec::new();
     if let Some(target_keys) = keys {
         for k in target_keys {
             if let Ok(n) = conn.execute(
-                "UPDATE ocr_catalog SET upgrade_error_class='', upgrade_error_code='', upgrade_error_msg='', upgrade_failed_sig='', upgrade_retry_count=0 WHERE zotero_key = ?1",
+                "UPDATE ocr_catalog SET upgrade_error_class='', upgrade_error_code='', upgrade_error_msg='', upgrade_failed_sig='', upgrade_retry_count=0 WHERE zotero_key = ?1 AND (upgrade_error_class <> '' OR upgrade_failed_sig <> '')",
                 [k.as_str()],
             ) {
-                cleared += n;
+                if n > 0 {
+                    cleared += n;
+                    changed_keys.push(k.clone());
+                }
             }
         }
-    } else if let Ok(n) = conn.execute(
-        "UPDATE ocr_catalog SET upgrade_error_class='', upgrade_error_code='', upgrade_error_msg='', upgrade_failed_sig='', upgrade_retry_count=0 WHERE upgrade_error_class <> '' OR upgrade_failed_sig <> ''",
-        [],
-    ) {
-        cleared = n;
+    } else {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT zotero_key FROM ocr_catalog WHERE upgrade_error_class <> '' OR upgrade_failed_sig <> ''",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                changed_keys.extend(rows.flatten());
+            }
+        }
+        if let Ok(n) = conn.execute(
+            "UPDATE ocr_catalog SET upgrade_error_class='', upgrade_error_code='', upgrade_error_msg='', upgrade_failed_sig='', upgrade_retry_count=0 WHERE upgrade_error_class <> '' OR upgrade_failed_sig <> ''",
+            [],
+        ) {
+            cleared = n;
+        }
+    }
+    drop(conn);
+    drop(_guard);
+    if cleared > 0 {
+        let changed_refs: Vec<&str> = changed_keys.iter().map(String::as_str).collect();
+        let _ = crate::mcp::bump_vault_state_seq(
+            vault,
+            "ocr.upgrade_clear_quarantine",
+            &changed_refs,
+        );
     }
     json!({ "native_rust": true, "cleared": cleared })
 }
@@ -1413,9 +1440,9 @@ mod tests {
     }
 
     #[test]
-    fn un_ocrd_pdfs_report_needs_ocr_not_catalog_refresh_pending_and_target_version_is_0_1_6() {
+    fn un_ocrd_pdfs_report_needs_ocr_not_catalog_refresh_pending_and_target_version_is_0_2_2() {
         let manifest = load_engine_upgrade_manifest(None);
-        assert_eq!(manifest.version, "0.1.6");
+        assert_eq!(manifest.version, "0.2.2");
 
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(
@@ -1429,7 +1456,7 @@ mod tests {
         .unwrap();
 
         let report = evaluate_vault_ocr_upgrades(Path::new("."), Some(&db), &manifest);
-        assert_eq!(report.target_engine_version, "0.1.6");
+        assert_eq!(report.target_engine_version, "0.2.2");
         assert!(!report.catalog_refresh_needed);
         assert!(report.plan_complete);
         assert_eq!(report.paper_states["UNOCR1"].state, State::NeedsOcr);
@@ -1444,5 +1471,39 @@ mod tests {
                 .unwrap_or(0),
             0
         );
+    }
+
+    #[test]
+    fn clear_ocr_upgrade_quarantine_acquires_lock_and_bumps_vault_state_seq() {
+        let tmp = std::env::temp_dir().join(format!("pf-clear-quar-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let idx = tmp.join(".paperforge").join("indexes");
+        fs::create_dir_all(&idx).unwrap();
+        let db_path = idx.join("paperforge.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE ocr_catalog (
+                    zotero_key TEXT PRIMARY KEY,
+                    upgrade_error_class TEXT DEFAULT '',
+                    upgrade_error_code TEXT DEFAULT '',
+                    upgrade_error_msg TEXT DEFAULT '',
+                    upgrade_failed_sig TEXT DEFAULT '',
+                    upgrade_retry_count INTEGER DEFAULT 0
+                );
+                INSERT INTO ocr_catalog VALUES ('Q1', 'fatal', 'ERR', 'bad pdf', 'sig1', 3);",
+            )
+            .unwrap();
+        }
+        let res = clear_ocr_upgrade_quarantine_native(&tmp, Some(&["Q1".to_string()]));
+        assert_eq!(res["cleared"], 1);
+        let state_seq_path = tmp.join(".paperforge").join("indexes").join(".state-seq.json");
+        assert!(
+            state_seq_path.is_file(),
+            "clearing quarantine must bump .state-seq.json"
+        );
+        let raw = fs::read_to_string(&state_seq_path).unwrap();
+        assert!(raw.contains("ocr.upgrade_clear_quarantine"), "{raw}");
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

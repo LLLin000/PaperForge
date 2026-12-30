@@ -126,7 +126,7 @@ pub struct EasyScholarGuardStats {
 struct CacheState {
     inmem_hits: HashMap<(String, String), (JournalMetric, f64)>,
     inmem_miss_offline: HashSet<(String, String)>,
-    inmem_miss_network: HashSet<(String, String)>,
+    inmem_miss_network: HashMap<(String, String), f64>,
 }
 
 #[derive(Debug, Default)]
@@ -830,27 +830,63 @@ fn lookup_inmem_hit(
     None
 }
 
-fn is_inmem_miss(network: bool, vault_key: &str, cache_key: &str, norm_name: &str) -> bool {
-    let c = cache_lock().lock_recover();
-    let set = if network {
-        &c.inmem_miss_network
+fn is_inmem_miss(
+    network: bool,
+    vault_key: &str,
+    cache_key: &str,
+    norm_name: &str,
+    now_wall: f64,
+) -> bool {
+    let mut c = cache_lock().lock_recover();
+    if network {
+        let k1 = (vault_key.to_string(), cache_key.to_string());
+        if let Some(&ts) = c.inmem_miss_network.get(&k1) {
+            if now_wall - ts <= MISS_CACHE_TTL_SECONDS {
+                return true;
+            }
+            c.inmem_miss_network.remove(&k1);
+        }
+        if !norm_name.is_empty() {
+            let k2 = (vault_key.to_string(), norm_name.to_string());
+            if let Some(&ts) = c.inmem_miss_network.get(&k2) {
+                if now_wall - ts <= MISS_CACHE_TTL_SECONDS {
+                    return true;
+                }
+                c.inmem_miss_network.remove(&k2);
+            }
+        }
+        false
     } else {
-        &c.inmem_miss_offline
-    };
-    set.contains(&(vault_key.to_string(), cache_key.to_string()))
-        || (!norm_name.is_empty() && set.contains(&(vault_key.to_string(), norm_name.to_string())))
+        c.inmem_miss_offline
+            .contains(&(vault_key.to_string(), cache_key.to_string()))
+            || (!norm_name.is_empty()
+                && c.inmem_miss_offline
+                    .contains(&(vault_key.to_string(), norm_name.to_string())))
+    }
 }
 
-fn record_inmem_miss(network: bool, vault_key: &str, cache_key: &str, norm_name: &str) {
+fn record_inmem_miss(
+    network: bool,
+    vault_key: &str,
+    cache_key: &str,
+    norm_name: &str,
+    now_wall: f64,
+) {
     let mut c = cache_lock().lock_recover();
-    let set = if network {
-        &mut c.inmem_miss_network
+    if network {
+        c.inmem_miss_network
+            .insert((vault_key.to_string(), cache_key.to_string()), now_wall);
+        if !norm_name.is_empty() {
+            c.inmem_miss_network
+                .insert((vault_key.to_string(), norm_name.to_string()), now_wall);
+        }
     } else {
-        &mut c.inmem_miss_offline
-    };
-    set.insert((vault_key.to_string(), cache_key.to_string()));
-    if !norm_name.is_empty() {
-        set.insert((vault_key.to_string(), norm_name.to_string()));
+        c.inmem_miss_offline
+            .insert((vault_key.to_string(), cache_key.to_string()));
+        if !norm_name.is_empty() {
+            c.inmem_miss_offline
+                .insert((vault_key.to_string(), norm_name.to_string()));
+        }
     }
 }
 
@@ -1220,7 +1256,7 @@ fn lookup_journal_metric_with(
                 return hit;
             }
         }
-        if !is_inmem_miss(true, &vault_key, &cache_key, &norm_name) {
+        if !is_inmem_miss(true, &vault_key, &cache_key, &norm_name, now_wall) {
             let cached_es = get_sqlite_once();
             if let Some((m, fetched_at)) = cached_es {
                 if m.impact_factor_source == EASYSCHOLAR_MISS_SOURCE {
@@ -1231,7 +1267,7 @@ fn lookup_journal_metric_with(
                 }
             }
             if es_negative_cached {
-                record_inmem_miss(true, &vault_key, &cache_key, &norm_name);
+                record_inmem_miss(true, &vault_key, &cache_key, &norm_name, now_wall);
             } else if allow_network {
                 es_attempted = true;
                 let (es_opt, es_status) =
@@ -1243,7 +1279,7 @@ fn lookup_journal_metric_with(
                 }
                 if es_status == FetchStatus::NotFound {
                     es_negative_cached = true;
-                    record_inmem_miss(true, &vault_key, &cache_key, &norm_name);
+                    record_inmem_miss(true, &vault_key, &cache_key, &norm_name, now_wall);
                     write_sqlite_cache_at(
                         vault,
                         &cache_key,
@@ -1282,8 +1318,9 @@ fn lookup_journal_metric_with(
     }
 
     let effective_network = allow_network && mode != "local_only";
-    if (effective_network && is_inmem_miss(true, &vault_key, &cache_key, &norm_name))
-        || (!effective_network && is_inmem_miss(false, &vault_key, &cache_key, &norm_name))
+    if (effective_network && is_inmem_miss(true, &vault_key, &cache_key, &norm_name, now_wall))
+        || (!effective_network
+            && is_inmem_miss(false, &vault_key, &cache_key, &norm_name, now_wall))
     {
         return empty;
     }
@@ -1291,7 +1328,7 @@ fn lookup_journal_metric_with(
     if let Some((cached, fetched_at)) = get_sqlite_once() {
         if cached.impact_factor_source == EASYSCHOLAR_MISS_SOURCE {
             es_negative_cached = true;
-            record_inmem_miss(true, &vault_key, &cache_key, &norm_name);
+            record_inmem_miss(true, &vault_key, &cache_key, &norm_name, fetched_at);
         } else if cached.is_hit() {
             cache_inmem_hit(
                 &vault_key,
@@ -1308,12 +1345,12 @@ fn lookup_journal_metric_with(
     if mode == "local_only" {
         // Record ONLY local/offline miss — never poison `inmem_miss_network` so switching
         // to `mode == "easyscholar"` later works immediately without a daemon restart.
-        record_inmem_miss(false, &vault_key, &cache_key, &norm_name);
+        record_inmem_miss(false, &vault_key, &cache_key, &norm_name, now_wall);
         return empty;
     }
 
     if !allow_network {
-        record_inmem_miss(false, &vault_key, &cache_key, &norm_name);
+        record_inmem_miss(false, &vault_key, &cache_key, &norm_name, now_wall);
         return empty;
     }
 
@@ -1326,7 +1363,7 @@ fn lookup_journal_metric_with(
             return es;
         }
         if es_status == FetchStatus::NotFound {
-            record_inmem_miss(true, &vault_key, &cache_key, &norm_name);
+            record_inmem_miss(true, &vault_key, &cache_key, &norm_name, now_wall);
             write_sqlite_cache_at(
                 vault,
                 &cache_key,
@@ -2214,5 +2251,26 @@ mod tests {
         assert_eq!(st.capped_journals, 0);
 
         let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn inmem_miss_network_expires_after_miss_cache_ttl() {
+        reset_all();
+        let t0 = 1_800_000_000.0;
+        record_inmem_miss(true, "vault-ttl", "k_journal", "journal norm", t0);
+        assert!(is_inmem_miss(
+            true,
+            "vault-ttl",
+            "k_journal",
+            "journal norm",
+            t0 + MISS_CACHE_TTL_SECONDS - 10.0
+        ));
+        assert!(!is_inmem_miss(
+            true,
+            "vault-ttl",
+            "k_journal",
+            "journal norm",
+            t0 + MISS_CACHE_TTL_SECONDS + 1.0
+        ));
     }
 }

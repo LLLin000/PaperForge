@@ -36,6 +36,7 @@ OLD_COMMAND_PATTERNS = {
 
 # Files/directories to exclude from Check 1
 CHECK1_EXCLUDES = {
+    "docs/archive/",
     "docs/MIGRATION-v1.2.md",
     "docs/ARCHITECTURE.md",  # ADR-010 documents historical command names
     "docs/COMMANDS.md",  # The reference includes explicitly marked compatibility aliases.
@@ -168,6 +169,27 @@ def check_paperforge_lite() -> tuple[int, list[str]]:
     return (0 if passed else 1), violations
 
 
+def _strip_fenced_code_blocks(markdown: str) -> str:
+    """Strip fenced code blocks (``` / ~~~) while preserving non-code markdown lines."""
+    out: list[str] = []
+    fence_char: str | None = None
+    fence_len = 0
+    for line in markdown.splitlines():
+        stripped = line.lstrip()
+        if fence_char is None:
+            m = re.match(r"^(`{3,}|~{3,})", stripped)
+            if m:
+                fence_char = m.group(1)[0]
+                fence_len = len(m.group(1))
+                continue
+            out.append(line)
+        else:
+            if stripped.startswith(fence_char * fence_len) and stripped[fence_len:].strip() == "":
+                fence_char = None
+                fence_len = 0
+    return "\n".join(out)
+
+
 def check_dead_links() -> tuple[int, list[str]]:
     """Check 3: No dead internal links in markdown."""
     violations: list[str] = []
@@ -175,32 +197,49 @@ def check_dead_links() -> tuple[int, list[str]]:
     link_pattern = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
 
     for md_path in find_files("*.md"):
-        content = md_path.read_text(encoding="utf-8")
         rel = md_path.relative_to(REPO_ROOT).as_posix()
+        # Archived historical docs are frozen snapshots and may contain legacy relative links.
+        if rel.startswith("docs/archive/"):
+            continue
+        content = _strip_fenced_code_blocks(md_path.read_text(encoding="utf-8"))
         for match in link_pattern.finditer(content):
             link_text = match.group(1)
-            link_target = match.group(2)
+            link_target = match.group(2).strip()
 
-            # Skip external URLs
-            if link_target.startswith("http://") or link_target.startswith("https://"):
+            # Unwrap angle-bracketed markdown destinations: [text](<path with spaces>)
+            if link_target.startswith("<") and link_target.endswith(">"):
+                link_target = link_target[1:-1].strip()
+            else:
+                # Strip optional markdown link title: [text](path.md "title")
+                link_target = link_target.split(None, 1)[0]
+
+            # Skip external URLs & non-file schemes
+            if (
+                link_target.startswith("http://")
+                or link_target.startswith("https://")
+                or link_target.startswith("mailto:")
+                or link_target.startswith("obsidian://")
+            ):
                 continue
             # Skip anchor-only links
             if link_target.startswith("#"):
                 continue
-            # Skip mailto links
-            if link_target.startswith("mailto:"):
+
+            # Strip #fragment and ?query before resolving filesystem path
+            clean_target = link_target.split("#", 1)[0].split("?", 1)[0]
+            if not clean_target:
                 continue
 
             # Resolve the target relative to the current markdown file
-            if link_target.startswith("/"):
-                target_path = REPO_ROOT / link_target.lstrip("/")
+            if clean_target.startswith("/"):
+                target_path = REPO_ROOT / clean_target.lstrip("/")
             else:
-                target_path = md_path.parent / link_target
+                target_path = md_path.parent / clean_target
 
             # Check if the target exists (file or directory)
             if not target_path.exists():
-                # Try appending .md for implicit markdown links
-                if not (target_path.with_suffix(".md")).exists():
+                # Only try appending .md when the target has no file extension
+                if target_path.suffix != "" or not target_path.with_suffix(".md").exists():
                     violations.append(f"  [{rel}] Dead link to '{link_target}' (text: '{link_text}')")
 
     passed = len(violations) == 0

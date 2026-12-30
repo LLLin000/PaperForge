@@ -6,15 +6,20 @@ tier: T3
 status: verifying
 owner: "PaperForge Core"
 created: 2026-12-29
-updated: 2026-12-29
+updated: 2026-12-30
 target_version: "2.1.14"
 pr_or_commit: "36ab6249"
 related_rfcs:
   - XC-2026-001-layerstack-focus-lightbox
   - XC-2026-002-cross-surface-state-ssot
   - XC-2026-003-storage-locks-atomic-io-recovery
+  - XC-2026-004-daemon-dispatch-cancel-lifecycle
   - XC-2026-006-reader-viewport-vs-annotations-arbitration
+  - XC-2026-008-uikit-primitives-theme-and-vault-store
+  - BE-2026-004C-zotero-readonly-sync-and-easyscholar
+  - BE-2026-009A-daemon-ipc-transport-and-route-coverage
   - FS-2026-007B-living-memory-card-and-research-records
+  - FS-2026-007C-ocr-version-history-and-restore
 contracts:
   - "PDF-005"
   - "PDF-006"
@@ -27,12 +32,29 @@ contracts:
   - "PDF-016"
   - "PDF-017"
   - "PDF-018"
+  - "PDF-012"
+  - "AGT-004"
 ---
 
 # [FS] 无损 PDF 批注（Sidecar JSONL × 三级 Grounding × 旁注栏）活 RFC 与闭环设计文档
 
 > **文档角色**：PaperForge 单篇级无损批注事件日志（`<ws>/annotations.jsonl`）、三级 PDF Grounding、SQLite 查询镜像与重建回灌、旁注栏（Margin Rail）、PDF ↔ Reconstruct ↔ Companion 批注同步及高保真撤销栈的唯一权威原子 RFC。
-> 流程规范见 [docs/DEVELOPMENT-WORKFLOW.md](../DEVELOPMENT-WORKFLOW.md)；源审计快照见 `PF-20261229-fs-annotations-living-memory-versions.md`（基线 `8dc0a378`）。
+> 流程规范见 [docs/DEVELOPMENT-WORKFLOW.md](../DEVELOPMENT-WORKFLOW.md)；源审计快照见 2026-12-29 Wave 1 审计归档快照（基线 `8dc0a378`）。
+
+---
+
+## 0. 闭环状态总览（一眼可读）
+
+- **✅ 已完成并有自动化验证**：
+  - `<ws>/annotations.jsonl` 单篇级无损 Sidecar CRUD + 批量 AI Grounding（`annotations_ops.rs` / `annotations_batch_ops.rs`）：持 `annotations.jsonl.lock` 锁内去重、字节保真 + `from_utf8_lossy` 坏行保护（禁清空与禁压缩）、条件自动压缩、SQLite `Result` 重试同步、重建 DB 回灌及全字段 `normalize_style`；
+  - PDF ↔ Reconstruct ↔ Companion ↔ SidePeek/Base 跨表面同步（双校验 `paperKey && _loadVersion`）、高保真撤销栈（持久 `ToastQueue` + `_undoInFlight` + 元数据完整保留）、旁注栏容器查询避让与按页卸载 Markdown 子组件、L3 零枚举泄漏；自动化门禁：Rust Daemon **336/336** + Reconstruct **18/18**、Vitest **112 文件 / 1,471**（含 `tests/pdf-rich-render.test.ts` 新增 DOM/实体 XSS 单测）、Chromium UI chaos `4/4`、Preflight **12/12 PASS** 全绿。
+- **✅ Loop 2 源码深审发现与修复闭环（1 P0 + 2 P1 已 100% 闭环）**：
+  - `✅ 已闭环（Loop 2 修复并单测覆盖）` **[P0]** `paperforge/plugin/src/views/pdf-rich-render.ts:20-217`：`sanitizeInlineSvg` 已彻底替换为基于 `DOMParser.parseFromString(..., "image/svg+xml")` 的严格 DOM 树白名单遍历（遇 `parsererror`/XXE fail-closed），移除 `script`/`foreignObject`/`iframe`/`object`/`embed`/`link`/`meta`/`base`/`form`/`style`/`animate*`/`set`/`handler`/`feImage` 与不安全 `<a>`/`<use>`，剥离全部 `on*` 属性、将 `href`/`xlink:href`/`src` 严限于安全 `#local-id` 并净化危险 `style` 表达式（`tests/pdf-rich-render.test.ts:34-70` 回归锁定）。
+  - `✅ 已闭环（Loop 2 修复并单测覆盖）` **[P1]** `crates/paperforge-daemon/src/annotations_ops.rs:521-570` & `crates/paperforge-daemon/src/annotations_batch_ops.rs:343-378`：即使 `ws_dir` 尚未创建，也强制校验仅含 `Component::Normal`、最近已存在祖先在 `vault_root` 内且 `!is_symlink_or_reparse`，彻底封堵库外建目录逃逸。
+  - `✅ 已闭环（Loop 2 修复并单测覆盖）` **[P1]** `crates/paperforge-daemon/src/index_ops.rs:2410-2476`：`reingest_sidecars_into_db` 只要 sidecar 存在即先执行 `DELETE FROM paper_annotations WHERE paper_id = ?1`，根除全删批注后增量重建残留幽灵行。
+- **🔲 尚未完成 / 待真机验收与有意边界**：
+  - `[ ] 真机物理验收项`：Windows 11 + 防病毒实时扫描下连续快速创建/编辑/删除/撤销 10 条批注并并发运行后台 OCR，确认 `annotations.jsonl` 零丢失且 SQLite 计数一致。
+  - **有意不做（Non-Goals / 延后边界）**：绝不向原始 PDF 字节流内嵌写回批注；Living Memory 与研究记录归属 `FS-2026-007B`，OCR 版本历史归属 `FS-2026-007C`。
 
 ---
 
@@ -47,8 +69,8 @@ contracts:
 
 ### 1.2 范围、非目标与引用的 XC 契约
 - **In Scope（前端 / 后端）**：
-  - 后端（`crates/paperforge-daemon/src/`）：`annotations_ops.rs`、`annotations_batch_ops.rs`、`query_ops.rs`（`annotations list/pdf-info` 与 `replay_active_annotations`）、`index_ops.rs`（重建 DB 时回灌 `annotations.jsonl` 至 `paper_annotations`）、`kernel_router.rs`。
-  - 前端（`paperforge/plugin/src/`）：`views/pdf-annotator.ts`（批注 CRUD、颜色、编辑弹层、旁注栏、撤销栈、跨表面重载）、`views/reconstruct-reader.ts`（内联选段批注、高亮同步、热键撤销）、`views/dashboard.ts`（Companion `annotations` 镜头列表、删改/撤销/升格触发按钮、`state-changed` 刷新）、`uikit/side-peek.ts`、`views/paperforge-base-view.ts`（批注计数与 `SidePeek`）、`services/feedback.ts`（批注与锁超时错误映射）、`styles.css`（旁注栏布局）。
+  - 后端（`crates/paperforge-daemon/src/`）：`crates/paperforge-daemon/src/annotations_ops.rs`、`crates/paperforge-daemon/src/annotations_batch_ops.rs`、`crates/paperforge-daemon/src/query_ops.rs`（`annotations list/pdf-info` 与 `replay_active_annotations`）、`crates/paperforge-daemon/src/index_ops.rs`（重建 DB 时回灌 `annotations.jsonl` 至 `paper_annotations`）、`crates/paperforge-daemon/src/kernel_router.rs`。
+  - 前端（`paperforge/plugin/src/`）：`views/pdf-annotator.ts`（批注 CRUD、颜色、编辑弹层、旁注栏、撤销栈、跨表面重载）、`views/pdf-rich-render.ts`（富文本/Mermaid/SVG 批注渲染器，`sanitizeInlineSvg`、`hasRichVisualSyntax`、`renderRichAnnotationContent`，含紧凑卡解锁灯箱放大按钮）、`views/reconstruct-reader.ts`（内联选段批注、高亮同步、热键撤销）、`views/dashboard.ts`（Companion `annotations` 镜头列表、删改/撤销/升格触发按钮、`state-changed` 刷新）、`services/next-actions-{types,orchestrator,bridge}.ts`（读后下一步动作编排 `parseNextActions`/`orchestrateNextActions`/`orchestrateFromSync`）、`paperforge/plugin/src/uikit/side-peek.ts`、`paperforge/plugin/src/views/paperforge-base-view.ts`（批注计数与 `SidePeek`）、`services/feedback.ts`（批注与锁超时错误映射）、`paperforge/plugin/styles.css`（旁注栏布局）。
   - 伴随仓：只读消费 OCR `derived/blocks.structured.jsonl`、`figure_inventory.json`、`table_inventory.json`，零协议修改。
 - **Non-Goals**：
   - 不修改原始 PDF 字节流（零 PDF 内嵌写回）。
@@ -95,7 +117,7 @@ sequenceDiagram
 | `persisting` | `annotations add/update/delete/adopt` 写盘中（禁用重复提交） | 保存中… / Saving… | 等待回执（锁定弹层防误关） | `active_user` / `active_agent` / `deleted_undoable` / `error_retryable` |
 | `active_user` | 活跃用户批注（`author="user"`），`provenance_status` ∈ `verified \| changed \| unknown` | 我的批注 / My Note | 编辑颜色与内容、跳页、升格为研究记录、复制引用、删除 | `persisting` → `deleted_undoable` |
 | `active_agent` | 活跃 AI 批注（`author="agent"`，含 `lens` 与三级 `grounding_tier`） | AI 导读批注 / AI Guide | 采纳为我的批注(`adopt`)、编辑、跳页、按镜头清空(`clear-agent`)、删除 | `active_user` / `deleted_undoable` |
-| `deleted_undoable` | 已写入 `{"op":"delete"}` 且快照保存在会话 Undo 栈（6s Toast + `Ctrl/Cmd+Z`） | 已删除（可撤销） / Deleted (Undo) | 点击「撤销」或 `Ctrl/Cmd+Z`（完整保真恢复原 `kind`/`author`/`lens`/`style`/`rects`） | `active_user` / `active_agent` / `tombstoned` |
+| `deleted_undoable` | 已写入 `{"op":"delete"}` 且快照保存在会话 Undo 栈（通过持久 `ToastQueue` 撤销 + `Ctrl/Cmd+Z`，严禁自动消失，遵守 `DESIGN-SYSTEM.md` §6.1 与 [XC-2026-008](XC-2026-008-uikit-primitives-theme-and-vault-store.md)） | 已删除（可撤销） / Deleted (Undo) | 点击「撤销」或 `Ctrl/Cmd+Z`（完整保真恢复原 `kind`/`author`/`lens`/`style`/`rects`） | `active_user` / `active_agent` / `tombstoned` |
 | `error_retryable` | 校验失败、文件锁超时或 Daemon 离线 | 保存失败 / Save Failed | 「重试」CTA / 保留草稿重新编辑 | `persisting` / `idle` |
 
 - **三级 PDF Grounding 枚举与 L3 映射（严禁向 UI 直接渲染内部枚举原词）**：
@@ -127,7 +149,7 @@ sequenceDiagram
   - **内存**：80 页 / 240 批注（`PDF-004`）下旁注栏每次重绘**必须卸载上一批子 `Component`**，禁止向长生命周期 `_mdComponent` 无限挂载子渲染组件。
   - **耗时**：单条批注 CRUD `< 15ms` P95（Native Rust 零 Python）；`annotations list` `< 5ms`。
   - **兼容与灾备**：兼容无 `style` 字段的老版 `annotations.jsonl`；删除 `paperforge.db` 后执行 `memory build` 必须从全部单篇 `annotations.jsonl` 100% 无损重建 `paper_annotations`。
-  - **横向兄弟约束**：`annotations_ops.rs` ↔ `annotations_batch_ops.rs` ↔ `query_ops.rs` 应抽共享 JSONL 扫描/写盘/SQLite 同步模块消除分叉；`pdf-annotator.ts` ↔ `reconstruct-reader.ts` ↔ `dashboard.ts` 统一批注渲染与撤销契约。
+  - **横向兄弟约束**：`crates/paperforge-daemon/src/annotations_ops.rs` ↔ `crates/paperforge-daemon/src/annotations_batch_ops.rs` ↔ `crates/paperforge-daemon/src/query_ops.rs` 应抽共享 JSONL 扫描/写盘/SQLite 同步模块消除分叉；`paperforge/plugin/src/views/pdf-annotator.ts` ↔ `paperforge/plugin/src/views/reconstruct-reader.ts` ↔ `paperforge/plugin/src/views/dashboard.ts` 统一批注渲染与撤销契约。
 
 ---
 
@@ -138,14 +160,14 @@ sequenceDiagram
 ### 3.1 后端与跨端契约落地
 | # | 后端/契约维度 | 关键核验点 | 状态 | 源码锚点与说明 |
 | :-: | :--- | :--- | :-: | :--- |
-| **B1** | **JSONL 无损读写、锁内去重与自动压缩** | 非 UTF-8/瞬时读错绝不清空旧数据；写前持锁防 TOCTOU；`add` 触发条件压缩 | `[x]` | ✅ **GAP-ANNO-01 已闭环**：`annotations_ops.rs` / `annotations_batch_ops.rs` `scan_jsonl_state` 与 `write_jsonl_events_atomic` 改为字节保真、`from_utf8_lossy` 解码并标记 `has_corrupt=true`（禁用自动压缩），非 `NotFound` I/O 错误 fail-closed；`query_ops.rs` `replay_active_annotations` 改为字节读 + `from_utf8_lossy`。<br>✅ **GAP-ANNO-02 已闭环**：`annotations_batch_ops.rs` 去重扫描前获取 `annotations.jsonl.lock` 消除 TOCTOU；`annotations_ops.rs` `handle_add` 触发条件压缩（`325/325` Rust 单测通过）。 |
-| **B2** | **SQLite 镜像一致性、DB 重建回灌与三级 Grounding 保真** | SQLite 同步失败不静默吞错；重建 DB 回灌 `annotations.jsonl`；`normalize_style` 保留全部合法字段 | `[x]` | ✅ **GAP-ANNO-04 已闭环**：`annotations_ops.rs` / `annotations_batch_ops.rs` `sync_sqlite_annotation` 返回 `Result` 并重试、暴露 `sqlite_sync_warning`；`index_ops.rs:2371` `reingest_sidecars_into_db` 在 `build_memory_db` 时回灌 `annotations.jsonl`。<br>✅ **GAP-ANNO-05 已闭环**：`annotations_ops.rs` `normalize_style` 保留 `linked_anchors`、`verification_status`、`visual_placement`、`visual_rect`；`annotations_batch_ops.rs` `MarginFallback` 改为优先有效 `gr.page`（`if gr.page >= 1 { gr.page } else { page_hint.unwrap_or(1).max(1) }`）。 |
+| **B1** | **JSONL 无损读写、锁内去重与自动压缩** | 非 UTF-8/瞬时读错绝不清空旧数据；写前持锁防 TOCTOU；`add` 触发条件压缩 | `[x]` | ✅ **GAP-ANNO-01 已闭环**：`crates/paperforge-daemon/src/annotations_ops.rs` / `crates/paperforge-daemon/src/annotations_batch_ops.rs` `scan_jsonl_state` 与 `write_jsonl_events_atomic` 改为字节保真、`from_utf8_lossy` 解码并标记 `has_corrupt=true`（禁用自动压缩），非 `NotFound` I/O 错误 fail-closed；`crates/paperforge-daemon/src/query_ops.rs` `replay_active_annotations` 改为字节读 + `from_utf8_lossy`。<br>✅ **GAP-ANNO-02 已闭环**：`crates/paperforge-daemon/src/annotations_batch_ops.rs` 去重扫描前获取 `annotations.jsonl.lock` 消除 TOCTOU；`crates/paperforge-daemon/src/annotations_ops.rs` `handle_add` 触发条件压缩（`325/325` Rust 单测通过）。 |
+| **B2** | **SQLite 镜像一致性、DB 重建回灌与三级 Grounding 保真** | SQLite 同步失败不静默吞错；重建 DB 回灌 `annotations.jsonl`；`normalize_style` 保留全部合法字段 | `[x]` | ✅ **GAP-ANNO-04 已闭环**：`crates/paperforge-daemon/src/annotations_ops.rs` / `crates/paperforge-daemon/src/annotations_batch_ops.rs` `sync_sqlite_annotation` 返回 `Result` 并重试、暴露 `sqlite_sync_warning`；`crates/paperforge-daemon/src/index_ops.rs:2371` `reingest_sidecars_into_db` 在 `build_memory_db` 时回灌 `annotations.jsonl`。<br>✅ **GAP-ANNO-05 已闭环**：`crates/paperforge-daemon/src/annotations_ops.rs` `normalize_style` 保留 `linked_anchors`、`verification_status`、`visual_placement`、`visual_rect`；`crates/paperforge-daemon/src/annotations_batch_ops.rs` `MarginFallback` 改为优先有效 `gr.page`（`if gr.page >= 1 { gr.page } else { page_hint.unwrap_or(1).max(1) }`）。 |
 
 ### 3.2 前端七维组件完备契约落地
 | # | 前端闭环维度 | 关键核验点 | 状态 | 源码锚点与说明 |
 | :-: | :--- | :--- | :-: | :--- |
-| **F1** | **跨表面同步与 `paperKey` 竞态守卫** | PDF ↔ Reconstruct ↔ Companion ↔ Base/SidePeek 全链路收敛，快切论文不串批注 | `[x]` | ✅ **GAP-ANNO-08 / 08b 已闭环**：`pdf-annotator.ts:2401-2408` `_subscribeStateChanges` 兼容无 `_doc` 仅开 Reconstruct 场景；`2499-2532` `_reloadAnnotationsOnly` 在两次 `await` 后双校验 `this._state.paperKey === key && this._loadVersion === loadVersion` 并调用 `_syncReconstructHighlights()` (`2454-2460`) + `_emitReaderStateToCompanion()`；弹层编辑/创建/采纳 (`8298-8465`)、hover-card 采纳 (`8878-8896`)、clear-agent (`10832-10839`) 与侧栏采纳 (`10990-11007`) 全量同步 Reconstruct + Companion；`dashboard.ts:9855-9857` `state-changed` 立即刷新 `_refreshCompanionAnnotationsLens`（`wave2-annotations-modals-closed-loop.test.ts` 9/9、`wave2-search-companion-closed-loop.test.ts` 17/17）。 |
-| **F2** | **高保真撤销、防连点、IME/A11y、窄屏旁注栏、L3 文案与内存清理** | 撤销不丢元数据；无连点重复提交；遵守 `XC-2026-001`；旁注栏窄屏避让；无原始枚举泄漏；卸载子 `Component` | `[x]` | ✅ **GAP-ANNO-10 / 10b 已闭环**：`pdf-annotator.ts:235-250, 729, 2731, 10567-10582, 10595-10746` 覆盖 `delete`/`create`/`update`/`adopt`、`_undoInFlight` 防重入锁、深拷贝快照、AI 元数据保留、`_remapUndoAnnId`、失败保留栈项重试与 Companion 广播（`adopt` 撤销优先调 `unadoptAnnotation`）；`dashboard.ts:3568-3715` Companion 删除撤销保留完整 `kind`/`intent`/`tags`/`style`/`author`/`lens`/`grounding_tier`/有效 `rects`。<br>✅ **GAP-ANNO-11 已闭环**：`dashboard.ts:3568-3715` Companion「升格」与「删除」并发禁用、带成功/错误 Notice 并在升格后刷新 Reading Records。<br>✅ **GAP-ANNO-14a / 14b 已闭环**：`pdf-annotator.ts:10502-10539, 8204-8216` `_formatGroundingTierLabel` 清洗内部枚举为 L3 文案；`i18n.ts:803` 对齐 EN `pdf_margin_grounding` 为 `"Margin note"`；`feedback.ts:143-200` 新增锁超时/批注/记忆/版本错误 L3 ZH/EN 映射（位于通用 `timeout` 分支之前）。<br>✅ **GAP-ANNO-15b / 15c 已闭环**：`pdf-annotator.ts:8143-8465` 弹层加 `role="dialog"`、Tab 焦点陷阱、IME 守卫与 `mutating` 关锁；`8950-9025` 旁注卡加 `role="button"`/`tabindex="0"`/`aria-label`/键盘交互；`730, 2462-2488, 8974` `_marginMdComponents` 按页卸载旧 Markdown 子组件；`styles.css:15631-15686` 旁注栏 `width: min(264px, 32cqi)` 并在 `@container pf-pdf (max-width: 920px)` 与双栏翻译下改为纵向 `position: static`。 |
+| **F1** | **跨表面同步与 `paperKey` 竞态守卫** | PDF ↔ Reconstruct ↔ Companion ↔ Base/SidePeek 全链路收敛，快切论文不串批注 | `[x]` | ✅ **GAP-ANNO-08 / 08b 已闭环**：`paperforge/plugin/src/views/pdf-annotator.ts` `_subscribeStateChanges` 兼容无 `_doc` 仅开 Reconstruct 场景；`2499-2532` `_reloadAnnotationsOnly` 在两次 `await` 后双校验 `this._state.paperKey === key && this._loadVersion === loadVersion` 并调用 `_syncReconstructHighlights()` (`2454-2460`) + `_emitReaderStateToCompanion()`；弹层编辑/创建/采纳 (`8298-8465`)、hover-card 采纳 (`8878-8896`)、clear-agent (`10832-10839`) 与侧栏采纳 (`10990-11007`) 全量同步 Reconstruct + Companion；`paperforge/plugin/src/views/dashboard.ts` `state-changed` 立即刷新 `_refreshCompanionAnnotationsLens`（`wave2-annotations-modals-closed-loop.test.ts` 9/9、`wave2-search-companion-closed-loop.test.ts` 17/17）。 |
+| **F2** | **高保真撤销、富文本渲染、防连点、IME/A11y、窄屏旁注栏、L3 文案与内存清理** | 持久 `ToastQueue` 撤销不丢元数据；紧凑批注卡保留灯箱放大；无连点重复提交；遵守 `XC-2026-001`/`XC-2026-008`；旁注栏窄屏避让；无原始枚举泄漏；卸载子 `Component` | `[x]` | ✅ **GAP-ANNO-10 / 10b + Wave A 持久 Undo 已闭环**：`paperforge/plugin/src/views/pdf-annotator.ts`（覆盖 `delete`/`create`/`update`/`adopt`、`_undoInFlight` 防重入锁、深拷贝快照、AI 元数据保留、`_remapUndoAnnId`、失败保留栈项重试与 Companion 广播；Wave A 将删除撤销统一迁入持久 `ToastQueue` 消除 6s 裸 `Notice`）；`paperforge/plugin/src/views/dashboard.ts`（Companion 删除撤销保留完整 `kind`/`intent`/`tags`/`style`/`author`/`lens`/`grounding_tier`/有效 `rects`）。<br>✅ **富文本批注与下一步编排**：`paperforge/plugin/src/views/pdf-rich-render.ts#sanitizeInlineSvg` / `#hasRichVisualSyntax` / `#renderRichAnnotationContent`（`compact: true` 传入 `onOpenLightbox` 仍渲染放大按钮并遍历全部 `.mermaid` 节点）；`paperforge/plugin/src/services/next-actions-types.ts` / `next-actions-orchestrator.ts` / `next-actions-bridge.ts`。<br>✅ **GAP-ANNO-11 / 14a / 14b / 15b / 15c 已闭环**：Companion「升格」与「删除」并发禁用；`_formatGroundingTierLabel` 清洗内部枚举为 L3 文案；`paperforge/plugin/src/i18n.ts` 对齐 EN `pdf_margin_grounding` 为 `"Margin note"`；`paperforge/plugin/src/services/feedback.ts#formatHumanError` 映射锁超时/批注/记忆/版本错误；批注弹层加 `role="dialog"`、Tab 焦点陷阱、IME 守卫与 `mutating` 关锁；旁注卡键盘可达且 `_marginMdComponents` 按页卸载旧 Markdown 子组件；`paperforge/plugin/styles.css` 旁注栏 `width: min(264px, 32cqi)` 并在 `@container pf-pdf (max-width: 920px)` 与双栏翻译下流式排布。 |
 
 ---
 
@@ -161,11 +183,24 @@ sequenceDiagram
 
 - **真机待确认项**（保持 `[ ]` 未在真机完成）：`[ ]` Windows 11 + 防病毒实时扫描下连续快速创建/编辑/删除/撤销 10 条批注并并发运行后台 OCR，确认 `annotations.jsonl` 零丢失且 SQLite 计数一致。
 
+### 6 维边缘场景与盲区审查清单
+
+| 审查维度 | 状态 | 实证锚点与审查结论 |
+| :--- | :-: | :--- |
+| **1. 并发 / 竞态 / 重入** | ✅ 已闭环 | 后端单篇 `annotations.jsonl.lock` 锁内去重（`annotations_batch_ops.rs:584`）+ 全局升级屏障（`main.rs:1532`）；前端 `_loadVersion`+`paperKey` 双校验（`pdf-annotator.ts:2499-2532`）与 `_undoInFlight` 防重入。 |
+| **2. 异常 / 坏数据 / 降级回退** | `✅ 已闭环（Loop 2 修复并单测覆盖）` | 非 UTF-8/损坏 JSONL 行字节保真且禁压缩（`annotations_ops.rs:531-670`），SQLite 镜像返回 `Result`+重试；`index_ops.rs:2410-2476` 只要 sidecar 存在即先清旧 `paper_annotations` 根除全删幽灵行。 |
+| **3. Windows 平台专项风险** | 🧪 待真机验 | `strip_verbatim_prefix` + `is_symlink_or_reparse` + `atomic_write_bytes` + 顾问锁已就位；Defender 实时扫描下并发读写 10 连击待真机实测。 |
+| **4. 规模 / 内存 / 性能边界** | ✅ 已闭环 | 行数 `>=100` 且 `>2×` 活跃数自动压缩；旁注栏按页卸载 `_marginMdComponents` 防长生命周期泄漏；单次批注上限 `max_items.clamp(1, 25)`。 |
+| **5. UX / CJK / IME / 键盘 / 诚实文案** | ✅ 已闭环 | 批注弹层 `role="dialog"` + Tab 焦点陷阱 + IME 守卫 + `mutating` 关锁；持久 `ToastQueue` 撤销不自动消失；`_formatGroundingTierLabel` 零内部枚举泄漏；窄屏容器查询流式退避。 |
+| **6. 安全 / 边界 / 隐私隔离** | `✅ 已闭环（Loop 2 修复并单测覆盖）` | `pdf-rich-render.ts:20-217` 已重构为严格 `DOMParser` SVG 树白名单净化（`tests/pdf-rich-render.test.ts:34-70` 覆盖无引号/实体/动画/XSS 向量）；`annotations_ops.rs:521-570` & `annotations_batch_ops.rs:343-378` 对未创建 `ws_dir` 强制执行 `Component::Normal` + 最近祖先归属 + 防 symlink 校验。 |
+
 ---
 
 ## 五、迭代与问题溯源日志（Stage 4 · Living Revision & PDCA Log）
 
 | 日期 | Revision / 版本 | 类型 | 现象或变更原因 | 根因与横向清扫范围 | 回归测试与规范反哺 | Commit / PR |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| 2026-12-29 | `v1.0` | 初建活 RFC（拆自 `PF-20261229-fs-annotations-living-memory-versions`） | 按单一原子职责将批注 Sidecar、三级 Grounding 与旁注栏拆出为独立 `FS-2026-007A` | 完整继承 `8dc0a378` 审计中的批注切片缺口（`GAP-ANNO-01/02/04/05/08/10/11/14a/14b/15`）及全部 `file:line` 锚点 | 待实现切片认领并补齐 Rust / Vitest / Chromium 回归 | `pending-closure` |
-| 2026-12-29 | `v1.1-wave2` | Wave 2 闭环收口（`in_progress` → `verifying`） | 关闭全部 10 项批注切片缺口（`GAP-ANNO-01/02/04/05/08/08b/10/10b/11/14a/14b/15b/15c`） | 后端补字节保真 JSONL、锁内去重、SQLite `Result` 重试与重建回灌、`normalize_style` 全字段；前端补 Reconstruct 竞态守卫、高保真撤销栈、Companion 防连点、L3 `grounding_tier`、`feedback.ts` 映射、旁注栏容器查询与子组件卸载 | `325/325` Rust 单测、`1,467/1,467` Vitest（含 `wave2-annotations-modals-closed-loop.test.ts` 9/9、`wave2-search-companion-closed-loop.test.ts` 17/17）、`4/4` Chromium UI 混沌、`87 CLI / 50 RPC / 2 job` IPC 门禁；真机 Windows 项保留 `[ ]` | `36ab6249` |
+| 2026-12-29 | `v1.0` | 初建活 RFC（拆自 2026-12-29 Wave 1 审计归档快照） | 按单一原子职责将批注 Sidecar、三级 Grounding 与旁注栏拆出为独立 `FS-2026-007A` | 完整继承 `8dc0a378` 审计中的批注切片缺口（`GAP-ANNO-01/02/04/05/08/10/11/14a/14b/15`）及全部 `file:line` 锚点 | 待实现切片认领并补齐 Rust / Vitest / Chromium 回归 | `22bea4ea` |
+| 2026-12-29 | `v1.1-wave2` | Wave 2 闭环收口（`in_progress` → `verifying`） | 关闭全部 10 项批注切片缺口（`GAP-ANNO-01/02/04/05/08/08b/10/10b/11/14a/14b/15b/15c`） | 后端补字节保真 JSONL、锁内去重、SQLite `Result` 重试与重建回灌、`normalize_style` 全字段；前端补 Reconstruct 竞态守卫、高保真撤销栈、Companion 防连点、L3 `grounding_tier`、`paperforge/plugin/src/services/feedback.ts` 映射、旁注栏容器查询与子组件卸载 | `325/325` Rust 单测、`1,467/1,467` Vitest（含 `wave2-annotations-modals-closed-loop.test.ts` 9/9、`wave2-search-companion-closed-loop.test.ts` 17/17）、`4/4` Chromium UI 混沌、`87 CLI / 50 RPC / 2 job` IPC 门禁；真机 Windows 项保留 `[ ]` | `36ab6249` |
+| 2026-12-30 | `v1.2-loop2` | Loop 2 源码深审与盲区建档 | 逐行安全与边界审查 `pdf-rich-render.ts`/`annotations_ops.rs`/`annotations_batch_ops.rs`/`index_ops.rs` | 新增 `## 0` 闭环总览与 6 维审查清单；定位 P0 SVG XSS 绕过（`pdf-rich-render.ts:19-59`）、P1 未创建 `ws_dir` 路径逃逸（`annotations_ops.rs:514-529`/`annotations_batch_ops.rs:334-345`）及 P1 全删后重建幽灵行（`index_ops.rs:2410-2413`） | 已全部于 `v1.3-loop2-closed` 修复并单测覆盖 | `36ab6249` |
+| 2026-12-30 | `v1.3-loop2-closed` | Loop 2 盲区修复闭环 | 关闭 SVG XSS（P0）、未建 `ws_dir` 逃逸（P1）与全删幽灵行（P1）3 项盲区 | `pdf-rich-render.ts:20-217` + `tests/pdf-rich-render.test.ts:34-70`、`annotations_ops.rs:521-570`、`annotations_batch_ops.rs:343-378`、`index_ops.rs:2410-2476` 落地修复并补单测 | Rust Daemon **336/336** + Reconstruct **18/18** + Vitest **112 文件 / 1,471** + Preflight **12/12** + IPC **87 CLI / 58 RPC / 2 job** 全绿 | `working-tree` |

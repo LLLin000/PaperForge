@@ -873,7 +873,7 @@ pub fn build_agent_brief(vault: &Path, paper_key: Option<&str>) -> Value {
                             &os,
                             bu_cnt,
                             vec_cnt,
-                            true,
+                            false,
                         );
                         *idx_tallies.entry(ist).or_insert(0) += 1;
                     }
@@ -1687,12 +1687,20 @@ mod tests {
         crate::index_ops::refresh_papers_in_db_full(&dir, &items, true, "2026-01-01T00:00:00Z")
             .unwrap();
 
-        // Check agent-brief index_counts + per-paper brief
+        // Check agent-brief index_counts + per-paper brief:
+        // - Full-vault `index_counts` uses `check_pdf_sha256 = false` (avoids O(N) full PDF hashing),
+        //   so CORR01/STAL01/MISS01 tally as `needs_repair` (3) while REPL01 stays `indexed_text_only` (1).
+        // - Single-paper `query_paper_brief` keeps `check_pdf_sha256 = true`, so REPL01 reports
+        //   `needs_repair` / `pdf_replaced` accurately.
         let brief_repl = build_agent_brief(&dir, Some("REPL01"));
         assert_eq!(brief_repl["ok"], true, "{brief_repl}");
         assert_eq!(
-            brief_repl["data"]["library"]["index_counts"]["needs_repair"], 4,
-            "REPL01/CORR01/STAL01/MISS01 must all tally as needs_repair: {brief_repl}"
+            brief_repl["data"]["library"]["index_counts"]["needs_repair"], 3,
+            "CORR01/STAL01/MISS01 must tally as needs_repair in fast vault scan: {brief_repl}"
+        );
+        assert_eq!(
+            brief_repl["data"]["library"]["index_counts"]["indexed_text_only"], 1,
+            "REPL01 must not trigger full-vault PDF SHA-256 hashing in index_counts: {brief_repl}"
         );
         assert_eq!(
             brief_repl["data"]["library"]["index_counts"]["no_pdf"], 1,

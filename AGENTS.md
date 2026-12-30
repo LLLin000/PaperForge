@@ -2,7 +2,7 @@
 
 > Principles and execution rules for this project. Detailed how-tos live in `docs/` and project skills.
 >
-> **Architecture (ADR-024)**: Zero-Python Rust Core (`crates/paperforge-daemon/`, `crates/paperforge-reconstruct/`) + Obsidian Plugin (`paperforge/plugin/`) + pinned Rust companion binaries (`paperforge-ocr-rs v0.2.1`, `paperforge-embed v0.2.0`, `paperforge-trans v0.4.3`, `paperforge-fetch v0.1.5`) + zero-dependency skills (`paperforge/skills/`).
+> **Architecture (ADR-024)**: Zero-Python Rust Core (`crates/paperforge-daemon/`, `crates/paperforge-reconstruct/`) + Obsidian Plugin (`paperforge/plugin/`) + pinned Rust companion binaries (`paperforge-ocr-rs v0.2.2`, `paperforge-embed v0.2.0`, `paperforge-trans v0.4.4`, `paperforge-fetch v0.1.7`) + zero-dependency skills (`paperforge/skills/`).
 
 Stable native daemon entry points: `search` (SQLite FTS5 + metadata/memory search), `status` (pipeline health), `sync` (Zotero sync + EasyScholar `.cc` metrics + Day-1 `:meta_abstract` ONNX embed), `ocr` (`OCR -> build_memory_db -> maybe_trigger_auto_embed`, plus `ocr --dry-run` for Base `建立索引` plans), `related` (Title+Abstract TF-IDF + ONNX vector scoring). Full reference: `docs/COMMANDS.md` & `docs/HANDOFF.md`.
 
@@ -13,13 +13,13 @@ Stable native daemon entry points: `search` (SQLite FTS5 + metadata/memory searc
 ### 1. Zero-Python Rust Core & Companion Boundary (ADR-024)
 
 - **Single Native Engine (`crates/paperforge-daemon/`)**: All runtime control, Zotero sync, EasyScholar `.cc` 4-layer anti-ban metrics, SQLite `paperforge.db` management, Day-1 `:meta_abstract` local ONNX embedding, TF-IDF `related`, MCP, and `ocr` orchestration run natively in Rust. Do **not** re-introduce Python runtime dependencies, `uv`/virtualenv installers, `local_query_worker`, or `index` / `index.run` (retired in favor of native `ocr` + `ocr --dry-run`).
-- **Standalone Rust OCR Engine (`LLLin000/PaperForge-ocr`, `paperforge-ocr-rs v0.2.1`)**: Passed the R0–R4 shadow parity gate (`1.7x–2.75x` faster, `20/20` byte-deterministic) and replaces the legacy 42.7K-line Python V3 OCR in this repo.
+- **Standalone Rust OCR Engine (`LLLin000/PaperForge-ocr`, `paperforge-ocr-rs v0.2.2`)**: Passed the R0–R4 shadow parity gate (`1.7x–2.75x` faster, `20/20` byte-deterministic) and replaces the legacy 42.7K-line Python V3 OCR in this repo.
 - **Version SSOT**: `paperforge/plugin/manifest.json` is the canonical version source of truth, synced across root `manifest.json`, `versions.json`, `paperforge/plugin/versions.json`, `crates/paperforge-daemon/Cargo.toml`, `paperforge/plugin/package.json`, and root `package.json` (`python3 -I scripts/check_version_sync.py`).
 - **Zero-Dependency Skill Helpers**: Scripts in `paperforge/skills/paperforge/scripts/` (`pf_deep.py`, `pf_bootstrap.py`) must use Python stdlib only and run cleanly under `python3 -I` with zero `import paperforge`.
 
 ### 2. OCR Stage Ordering & Figure `inner_text` Contract
 
-The OCR pipeline (executed by companion `paperforge-ocr-rs v0.2.1`) has a fixed stage ordering because each stage depends on fields stamped by earlier stages:
+The OCR pipeline (executed by companion `paperforge-ocr-rs v0.2.2`) has a fixed stage ordering because each stage depends on fields stamped by earlier stages:
 
 raw blocks → seed roles → pre_match_normalize → figure/table matching → post_match_normalize → apply_object_writebacks → write inventory → extract objects → render
 
@@ -107,15 +107,13 @@ The packaged `paperforge/skills/` directory is the source of the PaperForge skil
 | -------------------------------- | ----------------------------------------- |
 | Closed-loop dev workflow (SSOT)  | `docs/DEVELOPMENT-WORKFLOW.md`            |
 | Living RFCs & XC contracts hub   | `docs/rfcs/README.md`                     |
-| Cloud dev handoff & decision log | `docs/HANDOFF.md`                         |
-| Technical reference (compiled)   | `docs/PAPERFORGE-TECHNICAL-REFERENCE.md`  |
-| Subsystem handbook (14 chapters) | `docs/handbook/`                          |
+| Dev handoff & decision log       | `docs/HANDOFF.md`                         |
 | Documentation index              | `docs/README.md`                          |
 | Architecture                     | `docs/ARCHITECTURE.md`                    |
 | Getting started                  | `docs/getting-started.md`                 |
-| Command docs                     | `docs/COMMANDS.md`                        |
+| Command & MCP reference          | `docs/COMMANDS.md`                        |
 | User manual                      | `docs/user-manual.md`                     |
 | UI & UX Design System (SSOT)     | `docs/DESIGN-SYSTEM.md`                   |
 | Component UX Audit Matrix        | `docs/DESIGN-AUDIT-MATRIX.md`             |
-| Install & Update                 | `docs/INSTALL-AND-UPDATE-ARCHITECTURE.md` |
-| Migration guide                  | `docs/MIGRATION-v1.2.md`                  |
+| Install & Update Architecture    | `docs/INSTALL-AND-UPDATE-ARCHITECTURE.md` |
+| Historical archive (Python v2.0) | `docs/archive/README.md`                  |

@@ -2025,9 +2025,7 @@ fn parse_html_figure(fig_el: &HtmlElem, ctx: &mut HtmlBuildCtx) -> FigureNode {
     let image_path = fig_el
         .find_first_tag("img")
         .and_then(|img| img.attr("src").or_else(|| img.attr("data-src")))
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.starts_with("data:image/svg"))
-        .map(String::from);
+        .and_then(sanitize_html_asset_url);
 
     FigureNode {
         id: id.clone(),
@@ -2039,6 +2037,34 @@ fn parse_html_figure(fig_el: &HtmlElem, ctx: &mut HtmlBuildCtx) -> FigureNode {
             block_ids: vec![id],
             bbox: [0.0; 4],
         },
+    }
+}
+
+fn sanitize_html_asset_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let scheme_probe: String = trimmed
+        .chars()
+        .filter(|c| !c.is_ascii_control() && !c.is_ascii_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if scheme_probe.starts_with("javascript:")
+        || scheme_probe.starts_with("vbscript:")
+        || scheme_probe.starts_with("data:text/html")
+        || scheme_probe.starts_with("data:image/svg")
+    {
+        return None;
+    }
+    if scheme_probe.starts_with("http://")
+        || scheme_probe.starts_with("https://")
+        || scheme_probe.starts_with("data:")
+        || scheme_probe.starts_with("mailto:")
+    {
+        Some(trimmed.to_string())
+    } else {
+        Some(trimmed.replace('\\', "/"))
     }
 }
 
@@ -2321,5 +2347,22 @@ mod tests {
         assert_eq!(doc.meta.title.source, "Foundation Models in MRI");
         assert_eq!(doc.abstract_sections.len(), 1);
         assert_eq!(doc.sections.len(), 2);
+    }
+
+    #[test]
+    fn sanitize_html_asset_url_rejects_unsafe_schemes_and_normalizes_backslashes() {
+        assert_eq!(sanitize_html_asset_url("javascript:alert(1)"), None);
+        assert_eq!(sanitize_html_asset_url("  JaVa\tScRiPt:void(0)"), None);
+        assert_eq!(sanitize_html_asset_url("vbscript:msgbox(1)"), None);
+        assert_eq!(sanitize_html_asset_url("data:text/html,<script>x</script>"), None);
+        assert_eq!(sanitize_html_asset_url("data:image/svg+xml,<svg/>"), None);
+        assert_eq!(
+            sanitize_html_asset_url(r"figures\sub\roc_curve.png"),
+            Some("figures/sub/roc_curve.png".to_string())
+        );
+        assert_eq!(
+            sanitize_html_asset_url("https://example.org/fig1.png"),
+            Some("https://example.org/fig1.png".to_string())
+        );
     }
 }

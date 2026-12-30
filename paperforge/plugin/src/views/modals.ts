@@ -6,6 +6,9 @@ import { getActiveLang, t } from "../i18n";
 import { formatHumanError } from "../services/feedback";
 import { PaperForgeSettings } from "../constants";
 import type { PythonResult } from "../services/python-bridge";
+import { getVisibleFocusable, trapModalFocus } from "../uikit/focus-trap";
+
+export { getVisibleFocusable, trapModalFocus };
 
 // ── Shared Modal A11y Lifecycle ──
 
@@ -22,7 +25,12 @@ export interface ModalLayerStackLike {
       | number
       | {
           priority?:
-            "inline" | "popover" | "drawer" | "lightbox" | "modal" | number;
+            | "inline"
+            | "popover"
+            | "drawer"
+            | "lightbox"
+            | "modal"
+            | number;
           element?: HTMLElement;
         }
   ) => void;
@@ -46,35 +54,6 @@ export interface ModalA11yOptions {
 export interface ModalA11yHandle {
   focusInitial: (el?: HTMLElement | null) => void;
   cleanup: () => void;
-}
-
-const FOCUSABLE_SELECTOR =
-  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"]):not([disabled])';
-
-export function getVisibleFocusable(container: HTMLElement): HTMLElement[] {
-  return Array.from(
-    container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)
-  ).filter((el) => !el.closest("[hidden]") && !el.closest(".pf-is-hidden"));
-}
-
-export function trapModalFocus(container: HTMLElement, e: KeyboardEvent): void {
-  if (e.key !== "Tab") return;
-  const focusable = getVisibleFocusable(container);
-  if (focusable.length === 0) return;
-  const first = focusable[0];
-  const last = focusable[focusable.length - 1];
-  const active = (container.ownerDocument || document).activeElement;
-  if (e.shiftKey) {
-    if (active === first || !container.contains(active)) {
-      e.preventDefault();
-      last.focus();
-    }
-  } else {
-    if (active === last || !container.contains(active)) {
-      e.preventDefault();
-      first.focus();
-    }
-  }
 }
 
 export function installModalA11y(
@@ -164,15 +143,16 @@ export function installModalA11y(
     const ls = opts.layerStack;
     const lid = opts.layerId;
     const prio = opts.layerPriority ?? 50;
+    const layerOpts = { priority: prio, element: modalContainer ?? contentEl };
     const onDismiss = (): void => {
       if (opts.canClose && !opts.canClose()) {
         opts.onBlockedClose?.();
-        ls.register?.(lid, onDismiss, prio);
+        ls.register?.(lid, onDismiss, layerOpts);
         return;
       }
       opts.onLayerDismiss?.();
     };
-    ls.register?.(lid, onDismiss, prio);
+    ls.register?.(lid, onDismiss, layerOpts);
   }
 
   const focusInitial = (target?: HTMLElement | null) => {
@@ -1252,13 +1232,20 @@ export class PaperForgeSetupWizardModal extends PaperForgeModal {
     const origDisplay = this._origDisplay;
     const tabAny = this._settingTab as unknown as {
       _setupJourneyDismissedForSession?: boolean;
+      _setupJourneyExplicitlyOpened?: boolean;
+      _expressAiDraftKeys?: {
+        ocr: string;
+        embed: string;
+        easyscholar: string;
+      };
     };
     this._settingTab.display = () => {
       if (this._closing) return;
       const currentSettings =
         this._settingTab.plugin?.settings ?? this._settingTab.settings;
       if (
-        currentSettings?._setup_complete === true ||
+        (currentSettings?._setup_complete === true &&
+          !tabAny._setupJourneyExplicitlyOpened) ||
         tabAny._setupJourneyDismissedForSession === true
       ) {
         this.close();
@@ -1269,7 +1256,8 @@ export class PaperForgeSetupWizardModal extends PaperForgeModal {
     };
     this._renderBody(true);
     const pluginAny = this._settingTab.plugin as unknown as
-      { layerStack?: ModalLayerStackLike } | undefined;
+      | { layerStack?: ModalLayerStackLike }
+      | undefined;
     const appPlugin = ((
       this.app as unknown as {
         plugins?: {
@@ -1291,6 +1279,18 @@ export class PaperForgeSetupWizardModal extends PaperForgeModal {
 
   onClose(): void {
     this._closing = true;
+    const tabAny = this._settingTab as unknown as {
+      _setupJourneyExplicitlyOpened?: boolean;
+      _expressAiDraftKeys?: {
+        ocr: string;
+        embed: string;
+        easyscholar: string;
+      };
+    };
+    tabAny._setupJourneyExplicitlyOpened = false;
+    if (tabAny._expressAiDraftKeys) {
+      tabAny._expressAiDraftKeys = { ocr: "", embed: "", easyscholar: "" };
+    }
     this.cleanupA11y();
     if (this._origDisplay) {
       this._settingTab.display = this._origDisplay;

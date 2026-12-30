@@ -243,7 +243,7 @@ export function mountStorageExplorer(
     text: "—",
   });
   const livePill = titleRow.createSpan({
-    cls: "pf-storage-live-pill is-hidden",
+    cls: "pf-storage-live-pill pf-is-hidden",
     text: "",
   });
 
@@ -251,7 +251,7 @@ export function mountStorageExplorer(
     cls: "pf-storage-header-actions",
   });
   const diskPill = headerActions.createSpan({
-    cls: "pf-storage-disk-pill pf-tnum is-hidden",
+    cls: "pf-storage-disk-pill pf-tnum pf-is-hidden",
     text: "",
     attr: { "data-pf-testid": "storage-disk-gauge" },
   });
@@ -329,7 +329,7 @@ export function mountStorageExplorer(
   }
 
   const statusLine = root.createEl("p", {
-    cls: "setting-item-description pf-storage-status-line is-hidden",
+    cls: "setting-item-description pf-storage-status-line pf-is-hidden",
   });
 
   // Tab Panes
@@ -583,7 +583,8 @@ export function mountStorageExplorer(
   const startNativeOrLegacyOp = async (
     label: string,
     nativeParams:
-      Parameters<NonNullable<StorageApiClient["storageOpStart"]>>[0] | null,
+      | Parameters<NonNullable<StorageApiClient["storageOpStart"]>>[0]
+      | null,
     legacyFn: () => Promise<Record<string, unknown>>
   ): Promise<Record<string, unknown> | null> => {
     if (opBusy) {
@@ -1805,19 +1806,19 @@ export function mountStorageExplorer(
     currentRep = rep;
     store.applySnapshot(rep);
     root.setAttribute("data-pf-storage-ready", "1");
-    const barrierActive = rep.barrier_active === true;
+    const barrierActive = Boolean(rep.barrier_active);
     root.setAttribute("data-pf-barrier-active", barrierActive ? "1" : "0");
     if (barrierActive) {
       setWriteControlsDisabled(true);
-      statusLine.classList.remove("is-hidden");
       statusLine.className = "setting-item-description pf-storage-status-line";
+      statusLine.classList.remove("pf-is-hidden");
       statusLine.textContent = L(
         "正在进行库结构迁移，存储维护已暂时锁定为只读。",
         "Vault migration is in progress; storage maintenance is temporarily read-only."
       );
     } else {
       if (!opBusy) setWriteControlsDisabled(false);
-      statusLine.classList.add("is-hidden");
+      statusLine.classList.add("pf-is-hidden");
       statusLine.textContent = "";
     }
 
@@ -1825,13 +1826,13 @@ export function mountStorageExplorer(
     totalBadge.textContent = fmtBytes(totalBytes);
 
     if (rep.watcher_active || rep.watching) {
-      livePill.classList.remove("is-hidden");
+      livePill.classList.remove("pf-is-hidden");
       livePill.textContent = rep.scanning
         ? `● ${t("storage_scanning")}`
         : `● ${t("storage_live_watching")}`;
       livePill.classList.toggle("is-watching", !rep.scanning);
     } else {
-      livePill.classList.add("is-hidden");
+      livePill.classList.add("pf-is-hidden");
     }
 
     const diskObj =
@@ -1842,10 +1843,10 @@ export function mountStorageExplorer(
     const diskTotal = Number(rep.disk_total_bytes ?? diskObj?.total_bytes ?? 0);
     const diskMount = String(rep.vault_path ?? diskObj?.mount ?? "");
     if (diskTotal > 0) {
-      diskPill.classList.remove("is-hidden");
+      diskPill.classList.remove("pf-is-hidden");
       diskPill.textContent = formatDiskLabel(diskMount, diskFree, diskTotal);
     } else {
-      diskPill.classList.add("is-hidden");
+      diskPill.classList.add("pf-is-hidden");
     }
 
     const components = Array.isArray(rep.components)
@@ -2423,7 +2424,9 @@ export function mountStorageExplorer(
 
     // Sync active dock ONLY if an op is currently running (never re-fire terminal Notices here!)
     const activeOp = rep.active_op as
-      Record<string, unknown> | null | undefined;
+      | Record<string, unknown>
+      | null
+      | undefined;
     if (
       activeOp &&
       typeof activeOp === "object" &&
@@ -2443,13 +2446,13 @@ export function mountStorageExplorer(
   async function loadAndRender(refresh = false): Promise<void> {
     if (destroyed) return;
     if (!currentRep) {
-      statusLine.classList.remove("is-hidden");
+      statusLine.classList.remove("pf-is-hidden");
       statusLine.className = "setting-item-description pf-storage-status-line";
       statusLine.textContent = refresh
         ? L("正在重新计算存储空间…", "Recalculating storage usage…")
         : L("正在读取存储概况…", "Loading storage overview…");
     } else if (refresh) {
-      livePill.classList.remove("is-hidden");
+      livePill.classList.remove("pf-is-hidden");
       livePill.textContent = `● ${t("storage_scanning")}`;
       livePill.classList.remove("is-watching");
     }
@@ -2462,7 +2465,7 @@ export function mountStorageExplorer(
       applySnapshot(rep);
     } catch (err) {
       if (destroyed) return;
-      statusLine.classList.remove("is-hidden");
+      statusLine.classList.remove("pf-is-hidden");
       statusLine.className =
         "pf-status-err pf-storage-status-line pf-storage-inline-state is-error";
       statusLine.setAttribute("role", "alert");

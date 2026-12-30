@@ -181,6 +181,18 @@ export class SidePeekController {
       } catch {
         // Ignore unfocusable previous targets
       }
+    } else if (
+      this._hostEl?.isConnected &&
+      typeof this._hostEl.focus === "function"
+    ) {
+      if (this._hostEl.tabIndex < 0 && !this._hostEl.hasAttribute("tabindex")) {
+        this._hostEl.tabIndex = -1;
+      }
+      try {
+        this._hostEl.focus();
+      } catch {
+        // Ignore unfocusable host fallback
+      }
     }
     this._opts.onClose?.();
   }

@@ -968,6 +968,16 @@ pub fn try_dispatch_native_cli(
     if let Some(res) = try_handle_retrieve_cli(daemon, vault, argv) {
         return Some(res);
     }
+    if argv.first().map(String::as_str) == Some("retrieve") {
+        let out = pf_err(
+            "retrieve",
+            "PATH_NOT_FOUND",
+            "Retrieval index not initialized yet. Run sync/OCR to populate the local index.",
+            serde_json::json!({ "degraded_reason": "index_not_initialized" }),
+            &["Run sync or OCR in PaperForge to build the local search index."],
+        );
+        return Some((1, format!("{out}\n"), String::new()));
+    }
     if let Some(res) = try_handle_search_cli(vault, argv, false) {
         return Some(res);
     }

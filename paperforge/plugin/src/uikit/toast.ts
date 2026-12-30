@@ -130,7 +130,9 @@ export class ToastQueue {
       this._items.push(item);
     }
     while (this._items.length > 6) {
-      const evicted = this._items.shift();
+      const nonPersistentIdx = this._items.findIndex((it) => !it.persistent);
+      const evictIdx = nonPersistentIdx >= 0 ? nonPersistentIdx : 0;
+      const [evicted] = this._items.splice(evictIdx, 1);
       if (evicted) {
         this._clearTimer(evicted.id);
         this._hoveredCards.delete(evicted.id);

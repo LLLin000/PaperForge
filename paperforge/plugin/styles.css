@@ -10225,6 +10225,8 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
   background: var(--pf-surface);
   border-radius: var(--pf-radius-dialog);
   color: var(--pf-text);
+  container-type: inline-size;
+  container-name: pf-upgrade-modal;
 }
 
 .pf-upgrade-modal-head {
@@ -10263,6 +10265,18 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 8px;
+}
+
+@container pf-upgrade-modal (max-width: 540px) {
+  .pf-upgrade-metrics {
+    grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  }
+}
+
+@media (max-width: 540px) {
+  .pf-upgrade-metrics {
+    grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  }
 }
 
 .pf-upgrade-metric-cell {

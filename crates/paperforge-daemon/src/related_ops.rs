@@ -1066,7 +1066,19 @@ fn score_related_internal(
     }
 
     let mut bounded: Vec<String> = candidate_keys.iter().cloned().collect();
-    bounded.sort();
+    bounded.sort_by(|a, b| {
+        let sa = sem_map
+            .get(a)
+            .copied()
+            .unwrap_or(0.0)
+            .max(lex_map.get(a).copied().unwrap_or(0.0));
+        let sb = sem_map
+            .get(b)
+            .copied()
+            .unwrap_or(0.0)
+            .max(lex_map.get(b).copied().unwrap_or(0.0));
+        sb.total_cmp(&sa).then_with(|| a.cmp(b))
+    });
     // Batch-load metadata once to eliminate N+1 SQLite queries in discover_citations & scoring.
     let mut meta_map = load_paper_meta_batch(conn, &bounded);
 

@@ -1,162 +1,94 @@
-# PaperForge-ocr 独立引擎与伴随打包说明
+# PaperForge-ocr 纯 Rust 独立引擎说明（`paperforge-ocr-rs v0.2.2`）
 
-> 独立仓库：`LLLin000/PaperForge-ocr`（Apache-2.0） | 宿主适配入口：`paperforge/integrations/pfocr/` | 引擎锁文件：`paperforge/integrations/pfocr/ocr-engine.lock.json`
+> **独立仓库**：`LLLin000/PaperForge-ocr`（`Apache-2.0`）  
+> **锁定版本**：`v0.2.2`（`paperforge/plugin/src/services/companion-bins.ts` & `paperforge/integrations/pfocr/ocr-engine.lock.json`）  
+> **宿主集成入口**：`crates/paperforge-daemon/src/{sdk_bridge.rs,ocr_artifact.rs,ocr_upgrade_eval.rs}`
 
-`PaperForge-ocr` 是从 PaperForge 宿主中抽离重构的**独立、无宿主耦合、ML-First** 学术文献 OCR 后处理、版面排序、图文归属与 Markdown 投影引擎。PaperForge 通过伴随 Wheel（Companion Wheel）机制将其作为标准可插拔引擎引入，所有后续 OCR 算法、模型权重与性能优化均在 `PaperForge-ocr` 仓库中独立迭代。
+`PaperForge-ocr` 是完全独立、零 Python 依赖的**纯 Rust 学术文献 OCR 后处理、版面排序、图文归属与 Markdown 投影引擎**（二进制名 `paperforge-ocr-rs`）。自 **PaperForge v2.1.11（ADR-024）** 起，`paperforge-ocr-rs` 正式取代历史 42.7K 行 Python V3 OCR 与旧版 `paperforge_ocr` Python Wheel，成为全栈唯一 OCR 引擎。
 
 ---
 
-## 1. 定位与核心设计原则
+## 1. 核心定位与设计原则
 
 | 原则 | 说明 |
-| --- | --- |
-| **独立与零宿主硬编码** | `paperforge_ocr` 包内部不导入 `paperforge`、不依赖 Zotero Key、Obsidian Vault 布局或宿主数据库，仅通过标准 `DocumentBundle` 目录与通用 `project_bundle()` 接口对外交互。 |
-| **Apache-2.0 纯 `pypdfium2` 主路径** | 默认 PDF 后端为纯 `pypdfium2` + `pypdfium2.raw` C 绑定（`PdfiumBackend`），具备 TeX 字体矩阵缩放、文本对象指针缓存与递归 Form XObject 矢量线提取能力；核心依赖零 `PyMuPDF`（AGPL）与零 `pdfplumber`。 |
-| **ML-First 仲裁原则** | 剥离易互相冲突和污染特征的传统启发式规则库，规则层仅作为 ML 模型的结构边界护栏与显式降级保障，不再反向限制或覆盖高置信度 ML 判定。 |
-| **4 宏观区 + 强锚定 `REFERENCES`** | 取消独立的 `BACKMATTER` 宏观区，宏观区简化为 `FRONTMATTER`、`ABSTRACT`、`BODY`、`REFERENCES` 4 个状态；参考文献区作为强锚定岛识别，尾部致谢/附录可干净退出回 `BODY` 按正常标题层级渲染。 |
-| **宿主侧显式隔离与一键回退** | PaperForge 仅在 `paperforge/integrations/pfocr/` 维护薄适配层，旧版内置管线完整隔离于 `*_legacy`；随时可通过环境变量 `PAPERFORGE_OCR_ENGINE=legacy` 零风险回退。 |
+| :--- | :--- |
+| **100% Zero-Python 纯 Rust 单二进制** | 彻底移除 Python 运行时、`pypdfium2` 桥接、PyInstaller 打包与旧版宿主适配层；通过 6 平台预编译二进制随 `companion-bins.ts` 自动安装至 `~/.paperforge/bin/paperforge-ocr-rs(.exe)`。 |
+| **R0–R4 影子等价性验证** | 在真实学术论文语料上通过 R0–R4 影子等价门禁：较旧版 Python V3 提速 **`1.7×–2.75×`**，重跑实现 **`20/20` 字节级完全确定性**。 |
+| **内置 ML 仲裁模型束（零外挂配置）** | `v0.2.2` 内嵌轻量化仲裁权重并正式退役旧版 `geom_only` 规则开关；修复 IMRaD 章节判定与 `seam1_role` 特征，规则层仅作为结构边界护栏而非反向覆盖高置信度 ML 判定。 |
+| **离线 `native_pdf` + 可选云端 OCR** | 原生数字 PDF 支持纯本地零 API 费 `native_pdf` 提取；扫描版 PDF、复杂多栏公式与高精度配图裁剪支持接入云端 `paddleocr` / `mineru`（BYOK）。 |
+| **Tier-0 真值缓存与零费本地升级** | 原始识别块永久保存在 `<vault>/.paperforge/ocr/<KEY>/`，未来 `paperforge-ocr-rs` 算法升级后可本地零 API 费用重建目录、Markdown 与图表裁剪。 |
 
 ---
 
-## 2. 系统架构与 5 层冻结 IR 管线
+## 2. 5 层冻结 IR 与固定阶段顺序
 
-`PaperForge-ocr` 内部以 5 层不可变冻结 IR（`paperforge_ocr.ir`）与 4 种显式坐标空间（`PROVIDER`、`PDF_USER`、`PAGE_NORMALIZED`、`RASTER`）严格串联，杜绝隐式坐标混用与跨阶段脏写：
+`paperforge-ocr-rs` 内部执行严格的 5 层冻结中间表示（`L1 → L5`）与 4 种显式坐标空间（`PROVIDER`、`PDF_USER`、`PAGE_NORMALIZED`、`RASTER`），并维持固定阶段顺序（下游严格依赖上游写入的候选角色与归属字段）：
 
 ```text
-L1 Observation (RawDocument / RawBlock)
-  │  providers/: preparsed / paddleocr / mineru
+L1 Observation  (RawDocument / RawBlock — preparsed / native_pdf / paddleocr / mineru)
   ▼
-L2 Evidence (DocumentBlueprint / PdfNativeHints)
-  │  pdf/: PdfiumBackend + evidence/pdf_spans.py + evidence/blueprint.py
+L2 Evidence     (DocumentBlueprint + PDF 原生字块/矢量线 + L2 evidence_cache.json)
   ▼
-L3 Candidate (BlockCandidate / MediaCandidate)
-  │  layout/: xy_cut_plus_order + semantics/seed_roles.py
+L3 Candidate    (XY-Cut++ 多栏重排 → seed_roles → pre_match_normalize)
   ▼
-L4 Decision (ResolvedDocument / FigureInventory / TableInventory / DecisionRecord)
-  │  arbiter/hybrid.py (ONNX+NPZ) + association/ + materialization/
+L4 Decision     (figure/table 匹配与冲突消解 → post_match_normalize → apply_object_writebacks)
   ▼
-L5 Projection (DocumentBundle -> exports/ + quality/ + result-hash.txt)
-     export/: GFM / Obsidian 投影，由宿主适配器映射至 PaperForge 契约
+L5 Projection   (write inventory → extract bbox-expanded crops → render fulltext.md + result-hash.txt)
 ```
 
-### 核心子模块速查
-
-| 包路径 | 核心职责 |
-| --- | --- |
-| `paperforge_ocr.ir` | 5 层冻结数据模型（`L1`–`L5`）、4 种显式坐标空间变换与 JSON Schema 导出 |
-| `paperforge_ocr.pdf` | `PdfBackend` 抽象与 `PdfiumBackend`（默认），支持 TeX 字体缩放、C 级缓存、位图裁剪 |
-| `paperforge_ocr.evidence` | PDF 原生字块/矢量线提取、`xy_cut_plus_order`、4 状态 Viterbi 宏观分区 |
-| `paperforge_ocr.providers` | 可插拔 Provider 契约（`preparsed`、`paddleocr`、`mineru`），内置 `urllib` 零外依传输回退 |
-| `paperforge_ocr.layout` | 多栏与嵌套容器阅读顺序重排（`merge_box_content` → `order_document_blocks`）与冲突诊断 |
-| `paperforge_ocr.semantics` | 种子角色标注、非破坏性门控与规范化（无 `BACKMATTER` 污染） |
-| `paperforge_ocr.arbiter` | `HybridArbiter` 与内置 `2026.12.05-v2-depolluted` 轻量化 ONNX+NPZ 权重束 |
-| `paperforge_ocr.association` | 图表盘点、跨页图表配对、资产冲突消解、`apply_object_writebacks` 与 `figure_inner_text` 归属 |
-| `paperforge_ocr.materialization` | 图表裁剪（随 `_object_owner_id` 自动扩展边界合图）、表格 GFM/HTML 规范化与公式清理 |
-| `paperforge_ocr.export` | 纯净 GFM Markdown 渲染、结构索引及通用 `project_bundle()` 投影器 |
-| `paperforge_ocr.quality` | `HealthSummary`、6 项就绪度门禁、IR 级一致性审计与哈希绑定人工反馈 sidecar |
-| `paperforge_ocr.storage` | 不可变 `raw/` 仓、Windows 原子提交重试、L2 `evidence_cache.json` 二级证据缓存 |
+### 核心不变量
+1. **`writeback before write_inventory`**：`apply_object_writebacks` 必须在落盘前将 `associated_text_block_ids` 写入内存图表清单。
+2. **基于候选角色匹配**：图文匹配读取 `role_candidate → role → seed_role`，确保在最终角色固化前看见图注候选。
+3. **`figure_inner_text` 归属图片而非正文**：坐标轴标签、子图编号、列线图变量名等图内文字通过 `_object_owner_id` 驱动裁剪框自动扩展并合并进裁出图片，绝不作为散乱正文输出在图片下方。
+4. **4 宏观区 + 强锚定 `REFERENCES`**：仅保留 `FRONTMATTER`、`ABSTRACT`、`BODY`、`REFERENCES` 四态，致谢/附录可干净退出参考文献岛恢复正常标题层级。
 
 ---
 
-## 3. 关键解析与模型机制
+## 3. 与 `paperforge-daemon` 及伴生生态的集成
 
-1. **多栏与复杂版面排序（`xy_cut_plus_order`）**：
-   - 先过滤页眉页脚等装饰性 `chrome` 块，避免横跨页边的噪声污染 X 轴投影切分；
-   - 结合居中跨栏标题、窄栏沟槽检测与 PDF 原生垂直分隔线（`PageVectorLayout.v_rules`）确定栏序；
-   - 在阅读顺序排序前先执行 `merge_box_content`，保持图文容器原子性。
-2. **去污染 ML 仲裁模型束（`2026.12.05-v2-depolluted`）**：
-   - 随 wheel 内置 `manifest.json`、`mobilenetv3_small_s16.onnx` 与 `ocr_arbiter_heads.npz`；
-   - 包含 `seam1_role`（51 维特征，去除了生物信息正则噪声污染）、`same_figure`、`inner_text`、`asset_real_fig`（14 维）等仲裁头；
-   - 对无法触发局部裁剪或缺少 PDF 的场景自动退化并显式记录在 `quality/health.json`。
-3. **图表合图与归属防冲突**：
-   - `figure_inner_text`（坐标轴标签、子图编号、列线图变量名等）不再作为正文散落输出，而是通过 `_object_owner_id` 驱动裁剪边界自动扩展，直接合并进裁出的图片；
-   - 通过 `resolve_media_asset_conflicts` 与确定性排序 `table_id` 消除同一图像资产被图/表双重认领的问题。
+### 3.1 `paperforge-daemon` 调度链
+- **二进制探测**：`crates/paperforge-daemon/src/sdk_bridge.rs` 优先读取 `PAPERFORGE_OCR_BIN`，其次探测同级 `~/.paperforge/bin/paperforge-ocr-rs(.exe)`。
+- **端到端流水线**：原生 Rust `ocr` 任务按 **`paperforge-ocr-rs` 解析 → `build_memory_db`（写入 `paperforge.db`）→ `maybe_trigger_auto_embed`（`paperforge-embed` 增量向量）** 自动闭环。
+- **结构升级与冲突处理**：
+  - `ocr.upgrades` / `paperforge-daemon ocr-upgrades` 扫描受新引擎版本影响的论文（基于 `ocr_upgrade_eval.rs`）；
+  - `ocr.rebuild_structure` 复用本地 Tier-0 真值零费用重建派生结构；
+  - `sdk.ocr.capability` / `sdk.ocr.doctor` / `sdk.ocr.providers` 提供实时只读诊断，供 Obsidian Settings Tab 3 与 OCR 诊断弹窗消费。
+- **同级复用**：`PaperForge-trans v0.4.4` 直接复用同级 `paperforge-ocr-rs` 执行翻译前版面解析，消除重复维护。
 
 ---
 
-## 4. 实测质量与性能基准
+## 4. `paperforge-ocr-rs` 独立 CLI 速查
 
-以下数据来自 `PaperForge-ocr` 的 **187 篇双轨评测**（Track A：对比 Legacy v1；Track B：对比 Raw OCR）及 **300 篇极端语料压测**（均在禁用 `PyMuPDF`/`fitz` 的纯 `PdfiumBackend` 下测得）：
-
-| 指标维度 | 实测结果 |
-| --- | --- |
-| **角色分类精度（E1 Role Macro-F1）** | `0.7451`（Raw OCR）→ **`0.9768`**（+23.17 pt） |
-| **页眉页脚抑制率（Chrome Suppression）** | **`100.00%`**（Blind-100 与 Track B） |
-| **`inner_text` 泄漏率 / 正文召回** | 泄漏 `68.94% -> 19.70%`，正文召回 **`98.27%`** |
-| **完整配图率 / 表格配对（SoM）** | `complete_figure`：`0.0274 -> 0.6381`；`table_pairing`：**`0.6341`** |
-| **多栏逆序跳变（R→L Jumps）** | Blind-100 均值 **`0.55`** 次/篇，E1-30 **`0.00`** 次/篇 |
-| **冷启动后处理速度（`v2_postprocess_only`）** | P50 **`215.76 ms/pg`**、Mean **`239.47 ms/pg`**、P95 **`398.51 ms/pg`**（5.55x 提速） |
-| **热重建速度（`v2_rebuild_cached`）** | P50 **`106.12 ms/pg`**（11.29x 提速，命中 L2 `evidence_cache.json`） |
-| **内存峰值（Peak RSS）** | **`210.2 MB`**（较旧版 `PyMuPDF` v1 降低 42%） |
-| **稳定性与确定性** | 300 篇极端压测 **0 崩溃 / 0 慢拖尾**；Blind-100 一致性 **100/100**；重跑字节确定性 **20/20** |
-
----
-
-## 5. PaperForge 宿主适配层与下游契约
-
-> [!NOTE]
-> 自 `PaperForge v2.1.11`（ADR-024）起，历史 Python 宿主与 `paperforge/integrations/pfocr/` 适配层已彻底退役；当前由原生 Rust `paperforge-daemon` 直接调度伴生二进制 `paperforge-ocr-rs`（`LLLin000/PaperForge-ocr`）。以下保留原 Python 过渡期契约说明供历史架构对照。
-
-历史 Python 宿主侧曾通过 `paperforge/integrations/pfocr/` 对接 `paperforge_ocr`：
-
-- **引擎路由接缝（历史参考）**：
-  - `paperforge/integrations/pfocr/engine.py`：`resolve_ocr_engine()`、`is_pfocr_available()`、`load_ocr_engine_lock()`。
-  - `paperforge/worker/ocr.py` 的 `postprocess_ocr_result()` 与 `paperforge/worker/ocr_rebuild.py` 的 `rebuild_derived_for_key()`。
-- **8 大下游契约兼容（已由原生 Rust `paperforge-daemon` + `paperforge-ocr-rs` 完整承接）**：
-  - `paperforge/integrations/pfocr/adapter.py`（现由 `crates/paperforge-daemon/src/ocr_artifact.rs` 与 `tool_bridges.rs` 承接）生成标准 `DocumentBundle` 并投影输出，完整满足 PaperForge 既有契约：
-    1. `ocr_hash`（`result-hash.txt` 与 pending 清理）
-    2. `ocr_versions`（`raw_version` / `derived_version` 与 `ocr_engine_version` 记录）
-    3. `materialization.ocr`（`materialization.provenance.json`）
-    4. `validate_ocr_meta`
-    5. `render_audit`（`CLEAN` 状态校验）
-    6. `fulltext_reconciliation` & `ocr_fulltext_state`（重建前防漂移自动备份）
-    7. `retrieval.units`（Body + Figure/Table 检索单元构建）
-    8. `pdf_grounding`（精确 PDF 坐标回跳）
-
----
-
-## 6. 启用、切换、回滚与独立 CLI 使用
-
-### 6.1 在 PaperForge 中控制引擎开关
-
-通过环境变量 `PAPERFORGE_OCR_ENGINE` 控制（大小写不敏感）：
-
-| 取值 | 行为 |
-| --- | --- |
-| `auto` 或未设置（**默认**） | 若当前运行时已安装 `paperforge_ocr`，自动使用新版 **`pfocr`** 引擎；否则静默回退至 `legacy`。 |
-| `pfocr` | 强制使用 `paperforge_ocr`；若未安装则 Fail-Closed 抛出 `RuntimeError`。 |
-| `legacy` | 强制切回 PaperForge 原生旧版 OCR 管线（应急回滚或对照基准时使用）。 |
-
-在激活的 PaperForge 运行时中检查当前引擎状态：
+`paperforge-ocr-rs` 完全脱离 Obsidian 与 Zotero，可在任何终端或流水线中独立调用：
 
 ```bash
+# 自检引擎版本、PDF 后端与内置仲裁模型完整性
 paperforge-ocr-rs doctor --json
+
+# 列出可用 OCR Provider（preparsed / native_pdf / paddleocr / mineru）
+paperforge-ocr-rs providers --json
+
+# 解析单个 PDF / 原始结果并生成标准 DocumentBundle
+paperforge-ocr-rs parse <source> --bundle <bundle_dir> [--pdf <pdf_path>]
+
+# 基于已有 Tier-0 raw/ 与 L2 缓存零费用本地重建结构与图表
+paperforge-ocr-rs rebuild <bundle_dir> [--pdf <pdf_path>]
+
+# 导出纯净 GFM 或 Obsidian Markdown 投影
+paperforge-ocr-rs export <bundle_dir> --output <out_dir> [--format gfm|obsidian]
+
+# 检视产物健康状态与冻结 IR Schema
+paperforge-ocr-rs inspect <bundle_dir>
+paperforge-ocr-rs schema
 ```
-
-### 6.2 `paperforge-ocr-rs` 独立 CLI
-
-安装伴生二进制后可直接独立使用 `paperforge-ocr-rs` 命令行工具：
-
-- `paperforge-ocr-rs doctor --json`：自检 `PdfiumBackend`、内置仲裁模型完整性（`manifest.json` 校验）。
-- `paperforge-ocr-rs providers --json`：查看可用 OCR Provider（`preparsed`、`native_pdf`、`paddleocr`、`mineru`）。
-- `paperforge-ocr-rs parse <source> --bundle <bundle_dir> [--pdf <pdf_path>]`：从原始输入解析并构建完整 `DocumentBundle`。
-- `paperforge-ocr-rs rebuild <bundle_dir> [--pdf <pdf_path>]`：基于不可变 `raw/` 与 L2 缓存毫秒级重跑派生产物。
-- `paperforge-ocr-rs export <bundle_dir> --output <out_dir> [--format gfm|obsidian] [--mirror-root-markdown]`：将 `DocumentBundle` 投影为独立交付目录。
-- `paperforge-ocr-rs inspect <bundle_dir>` / `paperforge-ocr-rs schema`：检视产物健康状态与冻结 IR JSON Schema。
 
 ---
 
-## 7. 伴生二进制分发与日常更新流程
+## 5. 下游契约与相关文档
 
-### 7.1 伴生打包与安装机制
+`paperforge-ocr-rs` 输出的 `DocumentBundle` 经 `crates/paperforge-daemon/src/ocr_artifact.rs` 投影后，完整满足 PaperForge 的 8 项下游契约（`result-hash.txt` 发布门禁、版本记录、`materialization.provenance.json`、`render audit`、防漂移备份、`body_units`/`object_units` 检索单元以及精确 PDF 坐标回跳）：
 
-- **版本锚定**：插件在 [`companion-bins.ts`](../../paperforge/plugin/src/services/companion-bins.ts) 中锁定 `paperforge-ocr-rs` 的默认 Release Tag（`vX.Y.Z`），下载后校验 `.sha256` 并写入 `~/.paperforge/bin/.ocr-rs-meta.json`（历史 Python 期的 `ocr-engine.lock.json`、`versioning.py`、`runtime_uv.py` 与 `runtime_installer.py` 已随 ADR-024 退役）。
-- **CI 发布流（[`.github/workflows/publish.yml`](../../.github/workflows/publish.yml)）**：
-  - `LLLin000/PaperForge-ocr` 在打 `vX.Y.Z` tag 时通过 `release.yml` 自动构建 6 平台 `paperforge-ocr-rs` 单文件二进制（内置仲裁模型权重，零外置 Python/ONNX 依赖）并附带 `.sha256` 校验；
-  - `PaperForge` 插件按需从 GitHub Release（国内自动回退镜像）拉取并校验哈希，缓存于 `~/.paperforge/bin/` 复用。
-
-### 7.2 以后更新 OCR 的 3 步标准 SOP
-
-1. **在 `PaperForge-ocr` 独立仓库开发与发版**：修改 Rust 代码/模型、更新 `rust/Cargo.toml` 版本号、运行 `cargo test --locked`，提交并打 `vX.Y.Z` tag 推送触发 `Release` 工作流。
-2. **在 PaperForge 仓库更新伴生标签**：上游 Release 发布后，更新 [`companion-bins.ts`](../../paperforge/plugin/src/services/companion-bins.ts) 中的 `paperforge-ocr-rs` `defaultTag`。
-3. **提交并发布 PaperForge**：运行 `scripts/bump.py` 与 `scripts/preflight.py`，提 PR 合并后按既有流程发布 PaperForge，客户端将自动完成校验与无感升级。
+- OCR 对象生命周期契约：[docs/OBJECT-LIFECYCLE-CONTRACT.md](../OBJECT-LIFECYCLE-CONTRACT.md)
+- Reconcile 扩展契约：[docs/RECONCILE-EXTENSION-CONTRACT.md](../RECONCILE-EXTENSION-CONTRACT.md)
+- 活 RFC：[FS-2026-001A（OCR 执行与自动向量）](../rfcs/FS-2026-001A-ocr-execution-and-auto-embed.md)、[FS-2026-007C（OCR 版本历史与回滚）](../rfcs/FS-2026-007C-ocr-version-history-and-restore.md)
+- 历史 v1/Python 时代 OCR 审计留档：[docs/archive/README.md](../archive/README.md)
