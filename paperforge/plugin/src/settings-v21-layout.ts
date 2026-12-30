@@ -299,7 +299,8 @@ export interface V21SettingsHost {
   getCachedCollections: () => V21ZoteroCollectionItem[];
   /** Read unified org_ops managed inbox state (pf-inbox / escalated PF-INBOX). */
   getInboxState?: () =>
-    import("./client/paperforge-client").InboxEngineStateDto | null;
+    | import("./client/paperforge-client").InboxEngineStateDto
+    | null;
   /** Trigger Zotero directory auto-detect / rescan. */
   rescanZotero: () => void;
   /** Pick folder path via native dialog if supported. */
@@ -325,6 +326,8 @@ export interface V21SettingsHost {
   renderAppearanceBody: (el: HTMLElement) => void;
   /** Render existing Storage Explorer body (`.pf-storage-tab`). */
   renderStorageBody: (el: HTMLElement) => void;
+  /** Optional unified state-driven Vault Health panel (`FS-2026-008C`). */
+  renderVaultHealthBody?: (el: HTMLElement) => void;
   /** Render optional Help / Release Notes / Support diagnostics body. */
   renderHelpBody: (el: HTMLElement) => void;
   /** Copy redacted diagnostic bundle. */
@@ -2198,7 +2201,8 @@ export function renderV21ZoteroTab(
   }) as HTMLInputElement;
   dirInput.value = s.zotero_data_dir || "";
   let triggerCollectionsReload:
-    ((hint?: string, force?: boolean) => Promise<number>) | null = null;
+    | ((hint?: string, force?: boolean) => Promise<number>)
+    | null = null;
   const commitDir = (next: string) => {
     const prev = s.zotero_data_dir || "";
     const trimmed = next.trim();
@@ -4971,6 +4975,12 @@ export function renderV21KernelStorageTab(
     },
   });
 
+  // ── Primary Section: Unified State-Driven Vault Health (`FS-2026-008C`) ──
+  if (host.renderVaultHealthBody) {
+    const vhWrap = el(panel, "div", { cls: "pf-vh-mount" });
+    host.renderVaultHealthBody(vhWrap);
+  }
+
   // ── Primary Section: Startup boost + Storage Explorer (single source for DB optimization & Trash) ──
   const stSec = createSection(
     panel,
@@ -5191,7 +5201,8 @@ export function renderV21KernelStorageTab(
           );
         } else {
           const firstErr = results.find((r) => r.status === "rejected") as
-            PromiseRejectedResult | undefined;
+            | PromiseRejectedResult
+            | undefined;
           applyReactionToSlot(
             mcpStatus,
             {

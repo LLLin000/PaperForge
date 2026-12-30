@@ -586,6 +586,9 @@ export default class PaperForgePlugin extends Plugin {
   private _bgAssetRefreshHasRun = false;
   private _postUpgradeSyncAttempted = false;
   private _upgradeBannerDismissedForSession = false;
+  private _vaultHealthCache:
+    | import("./client/paperforge-client").VaultHealthScanDto
+    | null = null;
   private _quarantinedBinDir: string | null = null;
   private _upgradeModalOpen = false;
   private _lastAutoSyncError: { message: string; at: number } | null = null;
@@ -984,6 +987,7 @@ export default class PaperForgePlugin extends Plugin {
                 .catch((err) =>
                   logBackgroundError(this, "refreshUpgradePlan", err)
                 );
+              void this.refreshVaultHealth?.({ mode: "fast" }).catch(() => {});
               const vb = (
                 this.app?.vault?.adapter as unknown as
                   | { basePath?: string }
@@ -1216,6 +1220,30 @@ export default class PaperForgePlugin extends Plugin {
       return process.platform === "win32" ? resolved.toLowerCase() : resolved;
     };
     return norm(a) === norm(b);
+  }
+
+  getVaultHealth():
+    | import("./client/paperforge-client").VaultHealthScanDto
+    | null {
+    return this._vaultHealthCache;
+  }
+
+  async refreshVaultHealth(opts?: {
+    mode?: "fast" | "deep";
+  }): Promise<import("./client/paperforge-client").VaultHealthScanDto | null> {
+    if (this._unloaded) return this._vaultHealthCache;
+    try {
+      const report = await this.getClient().vaultHealthScan({
+        mode: opts?.mode ?? "fast",
+      });
+      if (report) {
+        this._vaultHealthCache = report;
+        this._emitStateChanged();
+      }
+      return report;
+    } catch {
+      return this._vaultHealthCache;
+    }
   }
 
   async refreshUpgradePlan(opts?: {

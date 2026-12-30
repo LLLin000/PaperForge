@@ -43,6 +43,7 @@ mod supervisor;
 mod sync_ops;
 mod tool_bridges;
 mod trash_engine;
+mod vault_health;
 mod vault_world;
 mod versions_ops;
 
@@ -1486,6 +1487,86 @@ fn dispatch_request_inner(
                 );
             };
             let payload = org_ops::handle_org_assign(vp, req);
+            return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
+        }
+        "health.scan" => {
+            let Some(vp) = vault_path.as_deref() else {
+                return DispatchOutcome::Immediate(
+                    json_err_resp(id, "health.scan requires 'vault'", 2),
+                    false,
+                );
+            };
+            let mode = req
+                .get("mode")
+                .and_then(Value::as_str)
+                .unwrap_or("fast")
+                .to_string();
+            let cats: Option<std::collections::HashSet<String>> = req
+                .get("categories")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(ToOwned::to_owned))
+                        .collect()
+                })
+                .filter(|s: &std::collections::HashSet<String>| !s.is_empty());
+            if mode.eq_ignore_ascii_case("deep") {
+                if let Some(sink) = frame_sink {
+                    let vp_owned = vp.to_path_buf();
+                    let id_clone = id.clone();
+                    return spawn_deferred_guarded(sink, id_clone, move || {
+                        let payload = vault_health::scan_vault_health(&vp_owned, &mode, cats.as_ref());
+                        native_rpc_resp(id, payload)
+                    });
+                }
+            }
+            let payload = vault_health::scan_vault_health(vp, &mode, cats.as_ref());
+            return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
+        }
+        "health.apply" => {
+            let Some(vp) = vault_path.as_deref() else {
+                return DispatchOutcome::Immediate(
+                    json_err_resp(id, "health.apply requires 'vault'", 2),
+                    false,
+                );
+            };
+            if let Some(sink) = frame_sink {
+                let d_clone = daemon.clone();
+                let vp_owned = vp.to_path_buf();
+                let req_owned = req.clone();
+                let id_clone = id.clone();
+                return spawn_deferred_guarded(sink, id_clone, move || {
+                    let payload = vault_health::apply_vault_health(&d_clone, &vp_owned, &req_owned);
+                    native_rpc_resp(id, payload)
+                });
+            }
+            let payload = vault_health::apply_vault_health(daemon, vp, req);
+            return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
+        }
+        "health.dismiss" => {
+            let Some(vp) = vault_path.as_deref() else {
+                return DispatchOutcome::Immediate(
+                    json_err_resp(id, "health.dismiss requires 'vault'", 2),
+                    false,
+                );
+            };
+            let payload = vault_health::dismiss_vault_health_finding(vp, req);
+            return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
+        }
+        "health.history" => {
+            let Some(vp) = vault_path.as_deref() else {
+                return DispatchOutcome::Immediate(
+                    json_err_resp(id, "health.history requires 'vault'", 2),
+                    false,
+                );
+            };
+            let limit = req
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+                .unwrap_or(50);
+            let events = vault_health::read_health_history(vp, limit);
+            let payload = pf_ok("health.history", json!({ "events": events }));
             return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
         }
         "kernel.state" => {

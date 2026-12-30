@@ -18,6 +18,7 @@ related_rfcs:
   - BE-2026-009A-daemon-ipc-transport-and-route-coverage
   - FS-2026-005A-settings-v21-tabs-and-config-mirror
   - FS-2026-008B-storage-explorer-trash-orphans-and-repair
+  - FS-2026-008C-state-driven-vault-health-and-healing
 contracts:
   - "RT-002"
   - "RT-009"

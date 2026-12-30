@@ -16,6 +16,7 @@ related_rfcs:
   - XC-2026-007-human-sovereign-notes-and-zotero-boundary
   - BE-2026-009A-daemon-ipc-transport-and-route-coverage
   - FS-2026-008A-vault-migration-barrier-and-rollback
+  - FS-2026-008C-state-driven-vault-health-and-healing
 contracts:
   - "MEM-018"
   - "STO-001"

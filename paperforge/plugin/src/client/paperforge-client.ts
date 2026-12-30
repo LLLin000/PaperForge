@@ -1356,6 +1356,69 @@ export interface VaultReconcileResultDto {
   [key: string]: unknown;
 }
 
+export interface VaultHealthFindingDto {
+  finding_id: string;
+  check_id: string;
+  category: string;
+  tier: 0 | 1 | 2 | 3;
+  title_zh: string;
+  title_en: string;
+  summary_zh: string;
+  summary_en: string;
+  affected_count: number;
+  reclaimable_bytes: number;
+  safety_evidence: Record<string, unknown>;
+  samples: string[];
+  action_kind: string;
+  reversible: boolean;
+  barrier_required: boolean;
+  dismissed: boolean;
+  blocker?: string | null;
+}
+
+export interface VaultHealthScanDto {
+  scan_id: string;
+  mode: "fast" | "deep";
+  scanned_at: string;
+  elapsed_ms: number;
+  counts: {
+    tier0: number;
+    tier1: number;
+    tier2: number;
+    tier3: number;
+    total: number;
+    actionable: number;
+  };
+  findings: VaultHealthFindingDto[];
+  blocked_reason: string | null;
+  vault_state_seq: number;
+}
+
+export interface VaultHealthApplyDto {
+  ok: boolean;
+  dry_run: boolean;
+  applied: Array<Record<string, unknown>>;
+  skipped: Array<Record<string, unknown>>;
+  failed: Array<Record<string, unknown>>;
+  trash_batch_ids: string[];
+  audit_event_ids: string[];
+  rescan_summary: Record<string, unknown>;
+}
+
+export interface VaultHealthAuditEventDto {
+  event_id: string;
+  timestamp: string;
+  action: string;
+  check_id: string;
+  finding_id: string;
+  tier: number;
+  affected_count: number;
+  status: string;
+  summary: string;
+  trash_batch_id?: string | null;
+  rollback_kind?: string | null;
+}
+
 export interface VaultUpgradePlanDto {
   fast_summary?: boolean;
   vault: string;
@@ -3818,6 +3881,104 @@ export class PaperForgeClient {
       }
     }
     return this.storageReport(refresh);
+  }
+
+  async vaultHealthScan(
+    opts: { mode?: "fast" | "deep"; categories?: string[] } = {}
+  ): Promise<VaultHealthScanDto | null> {
+    if (typeof this._transport.rpc !== "function") return null;
+    try {
+      const mode = opts.mode === "deep" ? "deep" : "fast";
+      const raw = await this._transport.rpc(
+        {
+          op: "health.scan",
+          mode,
+          ...(opts.categories?.length ? { categories: opts.categories } : {}),
+        },
+        mode === "deep" ? 120000 : 15000
+      );
+      const parsed = JSON.parse(raw) as {
+        ok?: boolean;
+        data?: VaultHealthScanDto;
+      } | null;
+      if (parsed?.ok && parsed.data && Array.isArray(parsed.data.findings)) {
+        return parsed.data;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  async vaultHealthApply(
+    opts: {
+      findingIds?: string[];
+      checkIds?: string[];
+      dryRun?: boolean;
+      confirmTier2?: boolean;
+    } = {}
+  ): Promise<VaultHealthApplyDto | null> {
+    if (typeof this._transport.rpc !== "function") return null;
+    try {
+      const raw = await this._transport.rpc(
+        {
+          op: "health.apply",
+          dry_run: Boolean(opts.dryRun),
+          confirm_tier2: Boolean(opts.confirmTier2),
+          ...(opts.findingIds?.length ? { finding_ids: opts.findingIds } : {}),
+          ...(opts.checkIds?.length ? { check_ids: opts.checkIds } : {}),
+        },
+        180000
+      );
+      const parsed = JSON.parse(raw) as {
+        ok?: boolean;
+        data?: Omit<VaultHealthApplyDto, "ok">;
+      } | null;
+      if (parsed?.ok && parsed.data) {
+        if (!opts.dryRun) {
+          this.invalidateTags(["storage", "library", "ocr"]);
+        }
+        return { ok: true, ...parsed.data };
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  async vaultHealthDismiss(
+    findingId: string,
+    scope: "session" | "until_changed" = "until_changed",
+    reason = ""
+  ): Promise<boolean> {
+    if (typeof this._transport.rpc !== "function") return false;
+    try {
+      const raw = await this._transport.rpc(
+        { op: "health.dismiss", finding_id: findingId, scope, reason },
+        10000
+      );
+      const parsed = JSON.parse(raw) as { ok?: boolean } | null;
+      return Boolean(parsed?.ok);
+    } catch {
+      return false;
+    }
+  }
+
+  async vaultHealthHistory(limit = 30): Promise<VaultHealthAuditEventDto[]> {
+    if (typeof this._transport.rpc !== "function") return [];
+    try {
+      const raw = await this._transport.rpc(
+        { op: "health.history", limit },
+        15000
+      );
+      const parsed = JSON.parse(raw) as {
+        ok?: boolean;
+        data?: { events?: VaultHealthAuditEventDto[] };
+      } | null;
+      return Array.isArray(parsed?.data?.events) ? parsed!.data!.events! : [];
+    } catch {
+      return [];
+    }
   }
 
   async storageBrowse(

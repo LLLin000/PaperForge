@@ -209,6 +209,10 @@ import type {
   ZoteroDetectDto,
 } from "./client/paperforge-client";
 import {
+  renderVaultHealthBar,
+  renderVaultHealthPanel,
+} from "./views/vault-health-panel";
+import {
   invalidateV21ClientCaches,
   mapLegacyTabToV21Tab,
   renderKernelDegradedBanner,
@@ -1165,6 +1169,48 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       renderOverviewBody: (el) => this._renderOverviewTab(el),
       renderAppearanceBody: (el) => this._renderAppearanceTab(el),
       renderStorageBody: (el) => this._renderStorageTab(el, true),
+      renderVaultHealthBody: (el) => {
+        const pluginAny = this.plugin as unknown as {
+          getVaultHealth?: () =>
+            | import("./client/paperforge-client").VaultHealthScanDto
+            | null;
+          refreshVaultHealth?: (opts?: {
+            mode?: "fast" | "deep";
+          }) => Promise<
+            import("./client/paperforge-client").VaultHealthScanDto | null
+          >;
+          getClient?: () => import("./client/paperforge-client").PaperForgeClient;
+        };
+        const panel = renderVaultHealthPanel(el, {
+          isZh: v21Host.isZh,
+          getCachedHealth: () => pluginAny.getVaultHealth?.() ?? null,
+          scanHealth: (mode) =>
+            pluginAny.refreshVaultHealth?.({ mode }) ?? Promise.resolve(null),
+          applyHealth: (opts) =>
+            pluginAny.getClient?.()?.vaultHealthApply(opts) ??
+            Promise.resolve(null),
+          dismissFinding: (fid, scope) =>
+            pluginAny.getClient?.()?.vaultHealthDismiss(fid, scope) ??
+            Promise.resolve(false),
+          getHistory: (limit) =>
+            pluginAny.getClient?.()?.vaultHealthHistory(limit) ??
+            Promise.resolve([]),
+          onAfterApply: () => {
+            this.display();
+          },
+          onOpenConflicts: () => {
+            this.activeTab = "ocr_embed";
+            this.display();
+          },
+          onOpenUpgrade: () => {
+            v21Host.openUpgradeModal?.();
+          },
+          notify: (msg) => new Notice(msg),
+        });
+        if (!pluginAny.getVaultHealth?.()) {
+          void panel.refresh("fast");
+        }
+      },
       renderHelpBody: (el) => this._renderHelpTab(el),
       copyDiagnostic: () => {
         this._buildAndCopyDiagnostic(this.containerEl);
@@ -1411,6 +1457,41 @@ export class PaperForgeSettingTab extends PluginSettingTab {
 
     // --- Calm degraded-only kernel alert (healthy telemetry lives in Tab 6 diagnostics) ---
     renderKernelDegradedBanner(containerEl, v21Host);
+    if (!v21Host.hasPendingUpgrade?.()) {
+      const pluginAny = this.plugin as unknown as {
+        getVaultHealth?: () =>
+          | import("./client/paperforge-client").VaultHealthScanDto
+          | null;
+        refreshVaultHealth?: (opts?: {
+          mode?: "fast" | "deep";
+        }) => Promise<
+          import("./client/paperforge-client").VaultHealthScanDto | null
+        >;
+        getClient?: () => import("./client/paperforge-client").PaperForgeClient;
+      };
+      renderVaultHealthBar(
+        containerEl,
+        {
+          isZh: v21Host.isZh,
+          getCachedHealth: () => pluginAny.getVaultHealth?.() ?? null,
+          scanHealth: (mode) =>
+            pluginAny.refreshVaultHealth?.({ mode }) ?? Promise.resolve(null),
+          applyHealth: (opts) =>
+            pluginAny.getClient?.()?.vaultHealthApply(opts) ??
+            Promise.resolve(null),
+          dismissFinding: (fid, scope) =>
+            pluginAny.getClient?.()?.vaultHealthDismiss(fid, scope) ??
+            Promise.resolve(false),
+          getHistory: (limit) =>
+            pluginAny.getClient?.()?.vaultHealthHistory(limit) ??
+            Promise.resolve([]),
+        },
+        () => {
+          this.activeTab = "kernel_storage";
+          this.display();
+        }
+      );
+    }
 
     // --- Active Tab Content Container ---
     const contentEl = containerEl.createDiv({

@@ -30,6 +30,7 @@ related_rfcs:
   - FS-2026-007B-living-memory-card-and-research-records
   - FS-2026-007C-ocr-version-history-and-restore
   - FS-2026-008A-vault-migration-barrier-and-rollback
+  - FS-2026-008C-state-driven-vault-health-and-healing
 contracts:
   - "PBC-SINGLE-STATUS-TRUTH"
   - "PBC-BASE-ORGANIZER-SSOT"

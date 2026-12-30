@@ -1817,6 +1817,14 @@ pub fn try_handle_repair_cli(vault: &Path, argv: &[String]) -> Option<(i32, Stri
         let _ = bump_vault_state_seq(vault, "repair", &[]);
     }
 
+    let (healed_bases, normalized_notes) = if fix {
+        let pair = crate::vault_health::heal_safe_workspace_issues(vault);
+        fixed += pair.0 + pair.1;
+        pair
+    } else {
+        (0, 0)
+    };
+
     let path_error_total = path_error_records.len();
     let divergent_count = divergent.len();
     let remaining_divergent = divergent_count.saturating_sub(fixed_divergent);
@@ -1827,6 +1835,8 @@ pub fn try_handle_repair_cli(vault: &Path, argv: &[String]) -> Option<(i32, Stri
         "scanned": scanned,
         "divergent": divergent,
         "fixed": fixed,
+        "healed_bases": healed_bases,
+        "normalized_notes": normalized_notes,
         "remaining_divergent": remaining_divergent,
         "remaining_path_errors": remaining_path_errors,
         "errors": errors,

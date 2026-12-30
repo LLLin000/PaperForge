@@ -33,6 +33,7 @@ related_rfcs:
   - FS-2026-006C-related-papers-and-evidence-comparison
   - FS-2026-008A-vault-migration-barrier-and-rollback
   - FS-2026-008B-storage-explorer-trash-orphans-and-repair
+  - FS-2026-008C-state-driven-vault-health-and-healing
 contracts:
   - "PBC-FETCH-RECOVERY"
   - "PBC-SINGLE-STATUS-TRUTH"

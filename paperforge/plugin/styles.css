@@ -29846,6 +29846,191 @@ body.pf-reduce-motion .pf-pdf-visual-lightbox-img {
   }
 }
 
+/* Unified State-Driven Vault Health Bar & Tab 6 Panel (FS-2026-008C) */
+.pf-vh-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  margin: 0 0 10px;
+  border-radius: var(--pf-radius-card, 10px);
+  border: 1px solid var(--pf-border, var(--background-modifier-border));
+  background: var(--background-secondary);
+  color: var(--text-normal);
+  font-size: 13px;
+}
+
+.pf-vh-bar.is-warn {
+  border-color: var(--color-orange, var(--text-warning));
+}
+
+.pf-vh-bar-text {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.pf-vh-bar-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.pf-vh-panel {
+  border: 1px solid var(--pf-border, var(--background-modifier-border));
+  border-radius: var(--pf-radius-card, 10px);
+  background: var(--pf-surface, var(--background-primary));
+  padding: 12px 14px;
+  margin: 0 0 12px;
+}
+
+.pf-vh-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.pf-vh-title-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.pf-vh-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.pf-vh-subtitle {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.pf-vh-group {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pf-vh-group-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.pf-vh-card {
+  border: 1px solid var(--pf-border, var(--background-modifier-border));
+  border-radius: var(--pf-radius-control, 6px);
+  padding: 10px 12px;
+  background: var(--background-secondary);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.pf-vh-card-tier-3 {
+  border-left: 3px solid var(--color-orange, var(--text-warning));
+}
+
+.pf-vh-card-tier-2 {
+  border-left: 3px solid var(--interactive-accent);
+}
+
+.pf-vh-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.pf-vh-card-title {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.pf-vh-badges {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.pf-vh-badge {
+  font-size: 12px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--background-modifier-border);
+  color: var(--text-muted);
+}
+
+.pf-vh-card-desc {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+
+.pf-vh-samples {
+  font-size: 12px;
+  color: var(--text-faint);
+  word-break: break-word;
+}
+
+.pf-vh-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.pf-vh-confirm-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border-radius: var(--pf-radius-control, 6px);
+  background: var(--background-primary);
+  border: 1px solid var(--background-modifier-border);
+  font-size: 12px;
+}
+
+.pf-vh-btn-primary {
+  background: var(--interactive-accent);
+  color: var(--text-on-accent);
+  border-color: var(--interactive-accent);
+}
+
+.pf-vh-protected-note,
+.pf-vh-empty,
+.pf-vh-clean {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.pf-vh-history {
+  margin-top: 10px;
+}
+
+.pf-vh-hist-row {
+  display: flex;
+  gap: 10px;
+  font-size: 12px;
+  padding: 4px 0;
+  border-bottom: 1px solid var(--background-modifier-border);
+}
+
+.pf-vh-hist-time {
+  color: var(--text-faint);
+  white-space: nowrap;
+}
+
 /* Canonical global hidden utility — kept at stylesheet tail so component display rules never override .pf-is-hidden */
 .pf-is-hidden.pf-is-hidden.pf-is-hidden.pf-is-hidden,
 [class*="pf-"].pf-is-hidden.pf-is-hidden.pf-is-hidden.pf-is-hidden {

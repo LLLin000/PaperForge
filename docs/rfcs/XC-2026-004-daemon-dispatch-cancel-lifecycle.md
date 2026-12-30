@@ -32,6 +32,7 @@ related_rfcs:
   - FS-2026-007C-ocr-version-history-and-restore
   - FS-2026-008A-vault-migration-barrier-and-rollback
   - FS-2026-008B-storage-explorer-trash-orphans-and-repair
+  - FS-2026-008C-state-driven-vault-health-and-healing
 contracts:
   - "RT-005"
   - "RT-006"

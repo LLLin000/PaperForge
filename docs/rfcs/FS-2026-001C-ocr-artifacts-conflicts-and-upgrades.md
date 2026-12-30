@@ -19,6 +19,7 @@ related_rfcs:
   - FS-2026-005A-settings-v21-tabs-and-config-mirror
   - FS-2026-005C-credentials-keyring-and-companion-updater
   - FS-2026-007C-ocr-version-history-and-restore
+  - FS-2026-008C-state-driven-vault-health-and-healing
 contracts:
   - "LIB-004"
   - "READ-007"

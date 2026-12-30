@@ -28,6 +28,7 @@ related_rfcs:
   - FS-2026-007A-lossless-sidecar-annotations-and-margin-rail
   - FS-2026-008A-vault-migration-barrier-and-rollback
   - FS-2026-008B-storage-explorer-trash-orphans-and-repair
+  - FS-2026-008C-state-driven-vault-health-and-healing
 contracts:
   - "STATE-001"
   - "STATE-002"

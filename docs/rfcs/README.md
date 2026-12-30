@@ -1,8 +1,8 @@
 # PaperForge 活 RFC 总台账与跨切面契约中心（Living RFCs Registry）
 
-> **`rfc-status` 结构化状态卡（`home` `standards v1.0.3`）**：本目录 **`34/34`** 份活 RFC 均已接入由 Agent 实时维护的 ```` ```yaml rfc-status ```` 状态卡——当前 **`34` 份全部已就绪（待 L2 真机验）**、**`0` 份待补 `SCH-001`–`SCH-005` 学术保真深审**（`0` 份缺卡、`0` 处代码漂移；已完成 Pilot `SCH-002`/`003` + Batch 1 `SCH-001` 4 份 + Batch 2 `SCH-002`/`005` 3 份 + Batch 3 `SCH-004`/`005` 5 份）。
+> **`rfc-status` 结构化状态卡（`home` `standards v1.0.3`）**：本目录 **`35/35`** 份活 RFC 均已接入由 Agent 实时维护的 ```` ```yaml rfc-status ```` 状态卡——当前 **`35` 份全部已就绪（待 L2 真机验）**、**`0` 份待补 `SCH-001`–`SCH-005` 学术保真深审**（`0` 份缺卡、`0` 处代码漂移；已完成 Pilot `SCH-002`/`003` + Batch 1 `SCH-001` 4 份 + Batch 2 `SCH-002`/`005` 3 份 + Batch 3 `SCH-004`/`005` 5 份）。
 >
-> **Loop 2 源码级 6 维盲区深审与全量修复总览**：本目录 `34/34` 活 RFC（8 份 `XC-` 跨切面契约 + 26 份 `FE/BE/FS` 原子功能 RFC · `226/226` PBC 契约 100% 覆盖）均已完成 Loop 2 源码级 6 维盲区深审，发现的全部 **38 项（5 P0 / 31 P1 / 2 P2）真实代码/安全/Windows/门禁盲区已 100% 修复并单测闭环**（Rust Daemon **`336/336`** + Reconstruct **`18/18`** + Plugin Vitest **`112 文件 / 1,471`** + Preflight **`12/12`** + IPC 路由覆盖 **`87 CLI / 58 RPC / 2 job`** 全绿）；当前唯一剩余 `shipped` 门槛为各 RFC `## 0. 闭环状态总览` 中诚实列出的真机物理验收项。
+> **Loop 2 源码级 6 维盲区深审与全量修复总览**：本目录原有 `34/34` 活 RFC（8 份 `XC-` 跨切面契约 + 26 份 `FE/BE/FS` 原子功能 RFC · `226/226` PBC 契约 100% 覆盖）均已完成 Loop 2 源码级 6 维盲区深审，发现的全部 **38 项（5 P0 / 31 P1 / 2 P2）真实代码/安全/Windows/门禁盲区已 100% 修复并单测闭环**（Rust Daemon **`336/336`** + Reconstruct **`18/18`** + Plugin Vitest **`112 文件 / 1,471`** + Preflight **`12/12`** + IPC 路由覆盖 **`87 CLI / 58 RPC / 2 job`** 全绿）；新增 `FS-2026-008C`（状态驱动自动体检与分级自愈统一框架）处于 `review` 待拍板。
 >
 > 本目录（`docs/rfcs/`）受 [docs/DEVELOPMENT-WORKFLOW.md](../DEVELOPMENT-WORKFLOW.md) 与 `scripts/check_closed_loop_hygiene.py` 自动化门禁约束（强制校验元数据、状态闸门、`## 0. 闭环状态总览`、`6 维边缘场景与盲区审查清单` 与 `related_rfcs` **严格双向互链**）。
 
@@ -45,7 +45,7 @@
 
 ---
 
-## 4. 表 B：全系统原子功能活 RFC 台账（26 份 `FE / BE / FS` · 34 份总计 · 226/226 PBC 契约 100% 覆盖）
+## 4. 表 B：全系统原子功能活 RFC 台账（27 份 `FE / BE / FS` · 35 份总计 · 226/226 PBC 契约 100% 覆盖）
 
 | RFC ID | 产品域 | 类型 | 级别 | 当前状态 | 已闭环与本轮修复盲区（Loop 2 100% 修复） | 剩余待真机项 / 边界 | 文档链接 |
 | :--- | :--- | :---: | :---: | :---: | :--- | :--- | :--- |
@@ -72,6 +72,7 @@
 | `FS-2026-007C-ocr-version-history-and-restore` | 007 批注与记忆 | `fullstack` | `T3` | `verifying` | L4b 展示层版本锁/旧备份兼容/异步预览/容器查询已闭环；**Loop 2 修复 2 P1**：`version-diff` 先归一 `\r\n` 再分段、`renderDiffView` 200 行初始上限 + 展开全部 | Zero-Python 真机包版本历史恢复/重置往返与重开 `current_label` 验 | [查看](FS-2026-007C-ocr-version-history-and-restore.md) |
 | `FS-2026-008A-vault-migration-barrier-and-rollback` | 008 升级与存储 | `fullstack` | `T3` | `verifying` | 老库归属/fail-closed 阻断/RAII 屏障/Heavy 失败重拉 Obsidian 已闭环；**Loop 2 修复 3 P1**：`rollback` `src_rel` 校验 + 遇错中止防脑裂、heavy cutover 补记 `moved_dirs`、失败 `apply` 不写 v2 | Win Defender 下 `>2000` 文件大库切分、失败注入重拉与老库一键回滚验 | [查看](FS-2026-008A-vault-migration-barrier-and-rollback.md) |
 | `FS-2026-008B-storage-explorer-trash-orphans-and-repair` | 008 升级与存储 | `fullstack` | `T3` | `verifying` | 孤儿剪枝/TrashBatch/影子压缩/`repair` 诚实码与 Tab 6 UI 已闭环；**Loop 2 修复 2 P0 + 3 P1**：`trash_move` NTFS/symlink/`embed.db`、`Boolean(barrier_active)` + `.pf-is-hidden`、`backups_quarantine` 屏障、checkpoint 态扫描、`library.prune` FK + 原子清单 | 500+ 篇真实库缓存入回收站 → 重扫 → CLI/UI 对齐 → 整批还原实机验 | [查看](FS-2026-008B-storage-explorer-trash-orphans-and-repair.md) |
+| `FS-2026-008C-state-driven-vault-health-and-healing` | 008 升级与存储 | `fullstack` | `T3` | `verifying` | 废除版本门控提示，统一 6 大类 16 项物理不变量检查器、`vault_health.rs`、`health.*` 4 路由、顶部健康条 + Tab 6 体检面板；`fast` 优化至 `279.8ms`，实库 `deep` 精准护住 3 篇标题差异笔记 | Obsidian 桌面端 Tab 6 真机点击与归档/还原验收 | [查看](FS-2026-008C-state-driven-vault-health-and-healing.md) |
 | `BE-2026-009A-daemon-ipc-transport-and-route-coverage` | 009 协议与扩展 | `backend` | `T2` | `verifying` | `--stdio` 线程池/回收/87 CLI+58 RPC+2 job 覆盖已闭环；**Loop 2 修复 2 P1**：TS `session.buffer` 64 MiB 硬顶 + 断连重启、`stripCredentialEnv` 全量现代密钥剥离 | `ci_real_e2e.py`、慢请求并发 `ping` P99、三平台强退 3s 孤儿回收验 | [查看](BE-2026-009A-daemon-ipc-transport-and-route-coverage.md) |
 | `BE-2026-009B-rust-mcp-server-and-probe` | 009 协议与扩展 | `backend` | `T2` | `verifying` | 16 MCP 工具/诚实探针/Codex TOML 转义已闭环；**Loop 2 修复 2 P1**：`Content-Length` `-32700` 按 `last_mode` 回发 + 超限干净断开、Win 探针 `configure_worker_command` 消黑框 | 四大宿主（Claude/Cursor/OpenCode/Codex TOML）真实联调与 64 MiB 混沌验 | [查看](BE-2026-009B-rust-mcp-server-and-probe.md) |
 | `BE-2026-009C-zero-dependency-skills-hub-and-distribution` | 009 协议与扩展 | `backend` | `T2` | `verifying` | tarball 校验/`python3 -I` 8/8/退出码已闭环；**Loop 2 修复 3 P1**：升级始终校验下载新版 tarball、`atomic_replace_dir` 原子 nonce + 4× 重试 + 坏 `agent-installs.json` Fail-Closed、单飞锁与 `proxyUrl` | 全新零源码机（无 git/无 Python 包/自定义 `PAPERFORGE_HOME`）实网演练 | [查看](BE-2026-009C-zero-dependency-skills-hub-and-distribution.md) |

@@ -45,6 +45,7 @@ use crate::storage_ops::try_handle_storage_cli;
 use crate::supervisor::NativeControlDaemon;
 use crate::sync_ops::try_handle_sync_cli;
 use crate::tool_bridges::{FetchBridge, TransBridge};
+use crate::vault_health::try_handle_health_engine_cli;
 use crate::versions_ops::try_handle_versions_cli;
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
@@ -1009,6 +1010,9 @@ pub fn try_dispatch_native_cli(
         return Some(res);
     }
     if let Some(res) = try_handle_storage_cli(daemon, vault, argv) {
+        return Some(res);
+    }
+    if let Some(res) = try_handle_health_engine_cli(daemon, vault, argv) {
         return Some(res);
     }
     if let Some(res) = try_handle_versions_cli(vault, argv) {

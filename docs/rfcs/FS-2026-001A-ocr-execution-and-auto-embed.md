@@ -17,6 +17,7 @@ related_rfcs:
   - BE-2026-009A-daemon-ipc-transport-and-route-coverage
   - FS-2026-001B-five-surface-status-and-activity-queue
   - FS-2026-001C-ocr-artifacts-conflicts-and-upgrades
+  - FS-2026-008C-state-driven-vault-health-and-healing
 contracts:
   - "PBC-OCR-PIPELINE"
   - "PBC-EMBED-CONVERGENCE"
