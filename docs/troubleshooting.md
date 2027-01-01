@@ -1,82 +1,147 @@
 # PaperForge 故障排除指南（`v2.1.14`）
 
-> 适用版本：**`v2.1.14`（Zero-Python Rust Core — ADR-024）**。如仍遇到未覆盖问题，请在 **设置 → PaperForge → Tab 6（存储与维护）** 复制脱敏诊断报告并提交 Issue。
+> 按 **12 类真实高频报错**整理。每条方案均对应当前 `v2.1.14` 的真实行为；不会影响你的 Zotero 数据库、原始 PDF 或手写笔记。
 
 ---
 
-## 1. 插件无法加载或状态栏持续红点
+## 1. OCR Token 未填（`ocr_token_missing`）
 
-1. 确认 `<vault>/.obsidian/plugins/paperforge/` 内存在 `main.js`、`manifest.json` 与 `styles.css`。
-2. 打开 **设置 → PaperForge → Tab 1（概览）** 查看顶部状态卡片，按引导重试拉起 `paperforge-daemon`。
-3. 检查本机 `~/.paperforge/bin/` 下是否存在 `paperforge-daemon`（Windows 为 `paperforge-daemon.exe`）且未被杀毒软件/Windows Defender 隔离：
+**现象**：点击 **「建立索引」** 提示未配置 OCR 密钥。
+
+**解决**：
+- **如果你只想免费解析电子版 PDF**：打开 **设置 → PaperForge → 解析与检索**，将引擎切换为本地 **`native_pdf`**（免密钥、零费用）。
+- **如果是扫描件或复杂排版**：在同一页面选择 **`PaddleOCR`**（百度 AI Studio 有每日免费额度）或 **`MinerU`**，粘贴对应 Token 后点测试连接。复制时多带了 `Bearer`、引号或换行也没关系，快速填 Key 弹窗会自动清洗。
+
+---
+
+## 2. OCR Token 无效或过期（HTTP `401` / `403`）
+
+**现象**：测试连接或解析时返回 `401` / `403` / `invalid_api_key`。
+
+**解决**：
+1. 登录对应平台（PaddleOCR：`aistudio.baidu.com/account/accessToken`；MinerU：`mineru.net/apiManage/token`）重新生成或复制完整 Token。
+2. 在 **设置 → 解析与检索** 重新粘贴保存（会覆盖系统钥匙串中的旧值），再点一次测试连接。
+3. 放心：鉴权失败**不会**把论文误标成 `待修复`，修正 Token 后重新点 **「建立索引」** 即可继续。
+
+---
+
+## 3. OCR 额度耗尽或触发限流（HTTP `429`）
+
+**现象**：提示 `429`、`quota`、`rate limit` 或余额不足。
+
+**解决**：
+1. `PaddleOCR` 免费额度按日刷新，可次日再跑剩余批次，或检查平台账户余额。
+2. 急需阅读电子版 PDF 时，可先临时切到 **`native_pdf`**（本地免费）提取正文与大纲。
+3. 避免同时对数百篇大 PDF 并发建索引，建议分批勾选 10–30 篇处理。
+
+---
+
+## 4. WebVPN 会话已过期（`webvpn_expired`）
+
+**现象**：抓取状态显示 **「WebVPN 已过期」** 或 **`needs_login`**。
+
+**解决**：
+1. 打开 **设置 → PaperForge → 抓取**，确认所选学校与模式（`WebVPN` 或 `自动`）正确。
+2. 点击 **「Chrome 登录」**，在弹出的 Chrome 中重新完成校园网统一身份认证。
+3. 返回 Obsidian 后，运行 **「实测通道是否真生效」** 确认三层校验通过（不要只看本地有 Cookie），再点单篇重试抓取。
+
+---
+
+## 5. 出版商反爬风控（`403` / `429` / CAPTCHA 人机验证）
+
+**现象**：抓取单个出版社（如 Elsevier、Wiley、Springer 等）时提示 `403`、`429` 或弹出验证码。
+
+**说明**：这是学术网站的客观反爬风控，属于正常现象，并非插件损坏。
+
+**解决**：
+1. 暂缓高频批量抓取，间隔几分钟后再试。
+2. 若出现人机验证提示，点击在 Chrome 中打开并**手动完成验证**（插件不会也不能绕过验证码），完成后返回 Obsidian 重试该单篇。
+3. 若经常抓取特定出版社，可在 **设置 → 抓取** 的高级区填入官方合规的 OpenAlex / Elsevier / Wiley / Springer API 密钥，优先走 TDM 接口。
+
+---
+
+## 6. 学校未订购 / 无访问权限（付费墙拦截）
+
+**现象**：WebVPN 实测已生效，但某篇特定论文仍无法下载 PDF。
+
+**解决**：
+1. 在浏览器中直接用校园网 / WebVPN 打开该论文 DOI，确认学校是否真的订购了该期刊及对应年份。
+2. 如确无权限，可通过文献传递、PubMed Central / 作者预印本等渠道手动下载 PDF，拖入 Zotero 对应条目后重新同步。
+3. 如果本来就是 OA 论文却没拉到，检查 **设置 → 抓取** 中是否填写了 Unpaywall 邮箱以启用补充 OA 解析。
+
+---
+
+## 7. 后台服务缺失或被杀毒软件 / Windows Defender 隔离
+
+**现象**：状态栏持续红点、提示找不到 `paperforge-daemon`，或 `~/.paperforge/bin/` 下文件被无故删除。
+
+**排查与解决**：
+1. 打开终端检查可执行文件是否存在并可运行：
    ```bash
    ~/.paperforge/bin/paperforge-daemon --version
    ```
+2. **检查杀毒软件隔离区**：Windows Defender 或第三方安全软件偶尔会误杀新下载的 Rust 可执行文件。在安全中心恢复文件后，将 `~/.paperforge/bin/` 加入白名单，然后回到 **设置 → 概览** 重试。
+3. **离线导入回退方案**：如果本机网络无法从 GitHub Releases 自动下载后台服务，请在其他有网设备从 [GitHub Releases](https://github.com/LLLin000/PaperForge/releases) 下载对应系统的压缩包/二进制文件，使用插件的离线导入入口安装（导入时会校验真实二进制文件头，误选文本文件或错误网页会被直接拒绝）。
 
 ---
 
-## 2. Windows 伴生二进制更新报 `EPERM` / `EBUSY` 或退出后进程残留
+## 8. 后台服务版本不匹配，或 Windows 更新报 `EPERM` / `EBUSY`
 
-- **文件锁保护**：`v2.1.14` 已在 `native-daemon.ts` 与 `companion-bins.ts` 中全面启用 **`replaceFileAtomicWithRetry`**，并在下载失败时等待文件流关闭后清理 `.tmp`。若仍因安全软件实时扫描导致写入受阻，可将 `~/.paperforge/bin/` 加入防病毒白名单后在 **设置 → Tab 1** 点击重试。
-- **零孤儿进程退出**：守护进程已通过 Windows OS Job Object（Linux 为主线程 `PR_SET_PDEATHSIG`，macOS 为 `kqueue` reaper）绑定 Obsidian 父进程。正常或强制结束 Obsidian 后，所有子进程（`daemon`/`ocr-rs`/`trans`/`fetch`/`embed`）会在 **3 秒内自动退出**。若发现旧版本残留进程，手动结束旧 `paperforge-daemon.exe` 后重启 Obsidian 即可。
+**现象**：提示后台服务版本过旧（例如某新功能不可用）、升级失败报文件被占用 `EPERM` / `EBUSY`。
 
----
-
-## 3. Zotero 同步未生成笔记或提示范围未选
-
-1. **无需 Better BibTeX**：确认 **设置 → Tab 2（文献库与 Zotero）** 中指向包含 `zotero.sqlite` 与 `storage/` 的 Zotero 数据目录。PaperForge 使用只读在线快照，即使 Zotero 正在运行/WAL 写入也不会锁库。
-2. **集合导入范围门禁**：首次同步需在设置中勾选至少一个 Zotero 集合（或显式勾选全库导入），以防大型文库意外全量导入。
-3. **EasyScholar 指标暂缺**：`www.easyscholar.cc` 内置 4 层防封禁保护（单次同步最多查 `25` 个未缓存期刊，命中 `429`/`403` 自动冷却 `15 分钟`），未查完的期刊会在后续同步自动渐进补全。
+**解决**：
+1. 完全退出 Obsidian，确认任务管理器中没有残留的 `paperforge-daemon.exe`（如有则手动结束，新版本已通过 OS Job Object 绑死父进程，正常退出 3 秒内会自动清理）。
+2. 若杀软实时扫描锁住了旧文件，先将 `~/.paperforge/bin/` 加入白名单。
+3. 重新打开 Obsidian，进入 **设置 → 概览** 触发更新；或重载 PaperForge 插件让新服务生效。
 
 ---
 
-## 4. OCR 卡在 `仅 PDF` / `待修复` 或未自动建立向量
+## 9. 网络超时 / 代理配置异常
 
-1. **核对密钥与服务商**：在 **设置 → Tab 3（解析与语义检索）** 检查 OCR Provider（原生数字 PDF 可选零 API 费的本地 `native_pdf`；扫描版 PDF 需在系统钥匙串保存有效的 PaddleOCR / MinerU Token）并点击 **测试连接**。
-   - 注意：HTTP `401`/`403` 鉴权失败不会把论文误标为 `待修复`，修正密钥后重新点击 **建立索引** 即可。
-2. **零费用本地结构重建**：若 `.paperforge/ocr/<KEY>/` 中已缓存 Tier-0 原始 OCR 块但目录/图表缺失，可在 PDF 左侧目录栏点击 **「重新解析结构」**（0 云端费用）或在命令行查看待升级清单：
-   ```bash
-   paperforge-daemon ocr-upgrades --vault "<VAULT_DIR>"
-   ```
-3. **自动向量未完成**：OCR 完成后守护进程会自动触发 `paperforge-embed` 增量建向量；若论文停留在 `已 OCR`，请检查右下角悬浮球队列是否暂停，或确认 **Settings → Tab 3** 中本地 ONNX 模型（`potion-multilingual-128M`）已下载就绪。
+**现象**：测试 OCR、翻译、抓取或下载引擎时提示 `timeout`、`ECONNREFUSED`、`ENOTFOUND` 或连接失败。
 
----
-
-## 5. 文献抓取（Fetch）提示 `needs_login` 或校园网 WebVPN 失效
-
-1. 在 **设置 → Tab 5（检索抓取与 WebVPN）** 核对所选高校 WebVPN 地址或系统代理设置（`HTTP_PROXY`/`HTTPS_PROXY` 均已自动透传）。
-2. 当抓取卡片显示 **`needs_login`** 或付费墙拦截时，点击 **「在 Chrome 中解锁」**，在弹出的 Chrome 窗口完成校园网统一身份认证或人机验证后返回 Obsidian，PaperForge 会自动刷新会话状态；随后点击该条目的单篇重试按钮即可。
-3. 若未配置 WebVPN，状态会诚实显示为 `direct` / `oa_only`（仅使用开源 OA 与 TDM 源），属于正常状态而非报错。
+**解决**：
+1. 确认本机代理软件正在运行且端口正确；若使用代理，检查 **设置 → 抓取** 中的代理 URL 是否与实际端口一致（`HTTP_PROXY` / `HTTPS_PROXY` 会自动透传）。
+2. **排查国内/海外接口分流**：使用 `PaddleOCR`、硅基流动、阿里云百炼、智谱 GLM 等国内服务时，如被全局代理绕到海外导致超时，请切换为规则分流或直连。
+3. **本地 Ollama 用户**：确认 Ollama 服务已启动，地址格式类似 `http://127.0.0.1:11434/v1`，且目标模型已提前 `ollama pull`。
 
 ---
 
-## 6. 实时双语翻译（`paperforge-trans`）或流式重构（`Reconstruct`）异常
+## 10. Zotero 未运行、目录未找到或同步为空
 
-1. 在 **设置 → Tab 4（阅读与实时翻译）** 点击测试翻译模型连接：
-   - 云端 OpenAI 兼容网关：确认 API Key 已保存至系统钥匙串且 Base URL 与模型名正确；
-   - 本地 Ollama：确认 Ollama 正在运行且目标模型已 `ollama pull`（缺失模型会诚实提示 `model_found: false`，绝不假绿）。
-2. 确认 `~/.paperforge/bin/` 中同时存在 `paperforge-trans` 与 `paperforge-ocr-rs`（`v0.4.4` 复用同级 `paperforge-ocr-rs` 进行版面分析）。
+**现象**：同步后一篇文献也没有生成，或提示找不到 `zotero.sqlite`。
 
----
-
-## 7. AI Agent MCP 连接失败或 `/pf-deep` 无响应
-
-1. 执行真实 JSON-RPC 握手探活（替换 `<platform>` 为 `claude` / `codex` / `cursor` / `windsurf`）：
-   ```bash
-   paperforge-daemon mcp-check --vault "<VAULT_DIR>" --platform <platform> --probe-mcp
-   ```
-2. **Codex 用户**：确认已将 `paperforge-daemon mcp-config --vault "<VAULT_DIR>" --platform codex` 输出的 `[mcp_servers.paperforge]` TOML 片段正确写入 `~/.codex/config.toml`。
-3. **无源码机器缺少 Skills**：在 **设置 → Tab 6 → Agent 集成** 重新同步技能包，或执行：
-   ```bash
-   paperforge-daemon skill sync-hub
-   paperforge-daemon skill-sync-all
-   ```
+**解决**：
+1. 打开 **设置 → PaperForge → Zotero**，确认目录直接指向包含 `zotero.sqlite` 和 `storage/` 的那一层文件夹（不是上层用户目录）。
+2. PaperForge 使用只读在线快照，Zotero 开着或关着都能读取，**也不需要 Better BibTeX**。
+3. **检查集合导入范围**：首次同步必须勾选至少一个 Zotero 集合（或明确开启全库同步），未勾选任何范围时为防止误导大库会跳过写入。
+4. **EasyScholar 指标暂缺属正常现象**：为防止被限流，单次同步最多查询 25 个未缓存期刊（命中 `429`/`403` 自动冷却 15 分钟），后续同步会自动补全。
 
 ---
 
-## 8. 老库迁移中断或需要回滚
+## 11. `文献库体检` 提示重复 / 冲突 PDF 或嵌套 / 重复笔记
 
-若从旧版 `System/PaperForge/` 升级中断（例如 Windows 杀软阻塞大目录搬迁）：
-- 重启 Obsidian（`finalize_on_parent_exit` 遇异常也会自动重拉宿主），打开 **设置 → Tab 6（存储与维护）** 选择 **继续自愈** 或点击 **一键无损回滚**，所有备份与软删文件均安全保留在 `.paperforge/trash/` 中。
+**现象**：顶部出现体检提示条，或在 **设置 → 存储与维护 → 文献库体检** 中看到告警项。
 
-更多命令与参数见 [命令参考](COMMANDS.md)。
+**解决**：
+1. **重复/冲突主稿 PDF**：点击 **「去选择主稿」**，按页数和文件名选定正确的主稿 PDF（补充材料不会被误删）。
+2. **冗余缓存或重复衍生文件**：点击安全清理后，文件会先移入 `.paperforge/trash/` 回收站；如果发现清理了不该删的条目，在维护历史中点击 **「放回原处」** 即可无损恢复。
+3. **旧目录 `System/PaperForge/` 或迁移中断**：点击 **「打开迁移向导」** 选择继续自愈或一键无损回滚。
+4. **嵌套/重复笔记检查**：切勿手动批量拖拽机器目录，统一通过 `文献库体检` 扫描确认，避免破坏笔记与 PDF 的关联索引。
+
+---
+
+## 12. 导出脱敏诊断 `.zip` 并提交应用内反馈
+
+如果上述 11 条仍未解决你的问题，请导出脱敏诊断包后反馈，这样我们能一次定位而无需反复来回截图：
+
+1. 点击应用内的 **`反馈问题`**（或进入 **设置 → 存储与维护 → 版本与诊断** 点击 **「复制诊断」**）。
+2. 诊断包会自动打包运行状态摘要与近期日志：
+   - 后台服务日志：`~/.paperforge/logs/daemon.jsonl`
+   - 插件前端日志：`<vault>/.paperforge/logs/plugin.jsonl`
+3. **隐私保护说明**：打包前会自动脱敏，剔除 API Key、Bearer Token、邮箱、包含本机用户名的绝对路径以及长篇论文/笔记正文。你可以在提交前亲眼预览脱敏结果，再决定是否附加界面截图。
+4. 将生成的脱敏诊断 `.zip` 压缩包连同简要复现步骤（做了什么操作、期望什么结果、实际发生了什么）提交到 [GitHub Issues](https://github.com/LLLin000/PaperForge/issues)。
+
+---
+
+更多命令行排查与 MCP 探活参数见 [命令参考（COMMANDS.md）](COMMANDS.md)。

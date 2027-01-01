@@ -52,6 +52,7 @@ import {
   traceConsoleError,
   traceRecord,
 } from "./trace";
+import { runtimeLogger } from "../services/runtime-logger";
 
 export interface PaperForgeClientOptions {
   transport: Transport;
@@ -2861,6 +2862,8 @@ export class PaperForgeClient {
 
   private _epoch = 0;
   private _globalEpoch = 0;
+  private _daemonSeq = 0;
+  private _daemonEventUnsub?: () => void;
   private readonly _tagEpochs = new Map<string, number>();
   private readonly _cache = new Map<string, CacheEntry<unknown>>();
   private readonly _inFlightReads = new Map<string, InFlightRead<unknown>>();
@@ -2877,6 +2880,106 @@ export class PaperForgeClient {
     this._vaultPath = options.vaultPath?.trim() || "";
     this._syncBlockReason = options.syncBlockReason;
     this._clock = options.clock ?? Date.now;
+    if (typeof this._transport.onDaemonEvent === "function") {
+      const unsub = this._transport.onDaemonEvent((ev) => {
+        this._handleDaemonPushEvent(ev);
+      });
+      if (typeof unsub === "function") {
+        this._daemonEventUnsub = unsub;
+      }
+    }
+  }
+
+  /** Cleanly detach daemon push listeners owned by this client instance. */
+  dispose(): void {
+    if (this._daemonEventUnsub) {
+      this._daemonEventUnsub();
+      this._daemonEventUnsub = undefined;
+    }
+  }
+
+  /** Last observed daemon push sequence number (0 if none received yet). */
+  getDaemonSeq(): number {
+    return this._daemonSeq;
+  }
+
+  /** Explicitly invalidate read caches on host `paperforge:state-changed` events. */
+  notifyStateChanged(tags?: readonly string[]): void {
+    if (tags && tags.length > 0) {
+      this.invalidateTags(tags);
+      return;
+    }
+    this.invalidateTags([
+      "library",
+      "org",
+      "storage",
+      "health",
+      "memory",
+      "ocr",
+      "config",
+    ]);
+  }
+
+  private _handleDaemonPushEvent(ev: DaemonPushEvent): void {
+    if (!ev || typeof ev !== "object") return;
+    if (typeof ev.seq === "number" && ev.seq > this._daemonSeq) {
+      this._daemonSeq = ev.seq;
+    }
+    const name = ev.event;
+    if (name === "daemon.disconnected") {
+      this.invalidateCache();
+      return;
+    }
+    if (name === "daemon.connected") {
+      this.invalidateTags(["daemon"]);
+      return;
+    }
+    if (name === "config.changed") {
+      this.invalidateTags(["config", "library", "storage", "health"]);
+      return;
+    }
+    if (name === "org.changed") {
+      this.invalidateTags(["org", "library"]);
+      return;
+    }
+    if (
+      name === "library.changed" ||
+      name === "vault.changed" ||
+      name === "state.changed" ||
+      name === "paperforge:state-changed"
+    ) {
+      this.invalidateTags([
+        "library",
+        "org",
+        "storage",
+        "health",
+        "memory",
+        "ocr",
+      ]);
+      return;
+    }
+    if (name === "index.changed" || name === "embed.changed") {
+      this.invalidateTags(["library", "embed", "memory", "retrieve"]);
+      return;
+    }
+    if (name === "task.updated") {
+      const status = typeof ev.data?.status === "string" ? ev.data.status : "";
+      if (
+        status === "succeeded" ||
+        status === "failed" ||
+        status === "cancelled"
+      ) {
+        this.invalidateTags([
+          "daemon",
+          "library",
+          "storage",
+          "health",
+          "ocr",
+          "org",
+          "memory",
+        ]);
+      }
+    }
   }
 
   // ── Cache & Epoch Management ──────────────────────────────────────────────
@@ -2990,7 +3093,8 @@ export class PaperForgeClient {
     key: string,
     ttlMs: number,
     fetcher: () => Promise<T>,
-    tags: readonly string[] = []
+    tags: readonly string[] = [],
+    shouldCache?: (data: T) => boolean
   ): Promise<T> {
     const now = this._clock();
 
@@ -3033,7 +3137,10 @@ export class PaperForgeClient {
       try {
         const data = await fetcher();
         // Anti-resurrection guard: only cache if neither global nor any matching tag mutated during fetch
-        if (this._isEntryFresh(reqGlobalEpoch, reqTagEpochs)) {
+        if (
+          this._isEntryFresh(reqGlobalEpoch, reqTagEpochs) &&
+          (!shouldCache || shouldCache(data))
+        ) {
           if (this._cache.size >= MAX_CACHE_ENTRIES && !this._cache.has(key)) {
             const oldestKey = this._cache.keys().next().value;
             if (oldestKey !== undefined) this._cache.delete(oldestKey);
@@ -3082,6 +3189,13 @@ export class PaperForgeClient {
    * failure diagnostics. Null until the first streamed operation finishes.
    * The CLI's job files are the durable record; this is the process view. */
   lastStreamDiagnostics: StreamDiagnostics | null = null;
+
+  private _rpcSeq = 0;
+
+  private _nextRpcReqId(): string {
+    this._rpcSeq += 1;
+    return `rpc_${Date.now().toString(36)}_${this._rpcSeq}`;
+  }
 
   /** Operation ID of the most recently started active long task, or null if idle. */
   get activeOperationId(): string | null {
@@ -3671,15 +3785,26 @@ export class PaperForgeClient {
   // class; every read/mutation routes through the Python authority.
 
   async configList(): Promise<ConfigListData> {
-    return this._executePfResult<ConfigListData>(["config", "list", "--json"]);
+    return this._cachedRead(
+      "config:list",
+      30_000,
+      () => this._executePfResult<ConfigListData>(["config", "list", "--json"]),
+      ["config"]
+    );
   }
 
   async configValidate(): Promise<ConfigValidateData> {
-    return this._executePfResult<ConfigValidateData>([
-      "config",
-      "validate",
-      "--json",
-    ]);
+    return this._cachedRead(
+      "config:validate",
+      30_000,
+      () =>
+        this._executePfResult<ConfigValidateData>([
+          "config",
+          "validate",
+          "--json",
+        ]),
+      ["config"]
+    );
   }
 
   async configMigrate(dryRun = false): Promise<ConfigMigrateData> {
@@ -3856,33 +3981,41 @@ export class PaperForgeClient {
   }
 
   async storageSnapshot(refresh = false): Promise<Record<string, unknown>> {
-    if (typeof this._transport.rpc === "function") {
-      try {
-        const raw = await this._transport.rpc(
-          { op: "storage.snapshot", refresh },
-          120000
-        );
-        const parsed = JSON.parse(raw) as Record<string, unknown> | null;
-        const hasBuckets =
-          Boolean(parsed) &&
-          typeof parsed === "object" &&
-          parsed!.buckets !== null &&
-          typeof parsed!.buckets === "object";
-        if (
-          parsed &&
-          typeof parsed === "object" &&
-          (parsed.engine === "rust_native" ||
-            parsed.native_engine === true ||
-            parsed.native_engine_v2 === true ||
-            hasBuckets)
-        ) {
-          return parsed;
+    if (refresh) this.invalidateTags(["storage"]);
+    return this._cachedRead(
+      "storage:snapshot",
+      15_000,
+      async () => {
+        if (typeof this._transport.rpc === "function") {
+          try {
+            const raw = await this._transport.rpc(
+              { op: "storage.snapshot", refresh },
+              120000
+            );
+            const parsed = JSON.parse(raw) as Record<string, unknown> | null;
+            const hasBuckets =
+              Boolean(parsed) &&
+              typeof parsed === "object" &&
+              parsed!.buckets !== null &&
+              typeof parsed!.buckets === "object";
+            if (
+              parsed &&
+              typeof parsed === "object" &&
+              (parsed.engine === "rust_native" ||
+                parsed.native_engine === true ||
+                parsed.native_engine_v2 === true ||
+                hasBuckets)
+            ) {
+              return parsed;
+            }
+          } catch {
+            // Fall through to legacy Python storage.report if older daemon
+          }
         }
-      } catch {
-        // Fall through to legacy Python storage.report if older daemon
-      }
-    }
-    return this.storageReport(refresh);
+        return this.storageReport(refresh);
+      },
+      ["storage"]
+    );
   }
 
   getLastVaultHealthError(): { code?: string; message: string } | null {
@@ -3890,7 +4023,11 @@ export class PaperForgeClient {
   }
 
   async vaultHealthScan(
-    opts: { mode?: "fast" | "deep"; categories?: string[] } = {}
+    opts: {
+      mode?: "fast" | "deep";
+      categories?: string[];
+      refresh?: boolean;
+    } = {}
   ): Promise<VaultHealthScanDto | null> {
     if (typeof this._transport.rpc !== "function") {
       this._lastVaultHealthError = {
@@ -3899,54 +4036,71 @@ export class PaperForgeClient {
       };
       return null;
     }
-    try {
-      const mode = opts.mode === "deep" ? "deep" : "fast";
-      const raw = await this._transport.rpc(
-        {
-          op: "health.scan",
-          mode,
-          ...(opts.categories?.length ? { categories: opts.categories } : {}),
-        },
-        mode === "deep" ? 120000 : 15000
-      );
-      const parsed = JSON.parse(raw) as {
-        ok?: boolean;
-        data?: VaultHealthScanDto;
-        error?: { code?: string; message?: string } | string;
-      } | null;
-      if (parsed?.ok && parsed.data && Array.isArray(parsed.data.findings)) {
-        this._lastVaultHealthError = null;
-        return parsed.data;
-      }
-      const errObj =
-        parsed?.error && typeof parsed.error === "object"
-          ? parsed.error
-          : undefined;
-      const errMsg =
-        errObj?.message ??
-        (typeof parsed?.error === "string"
-          ? parsed.error
-          : "Unexpected response from daemon");
-      this._lastVaultHealthError = {
-        ...(errObj?.code ? { code: errObj.code } : {}),
-        message: errMsg,
-      };
-      return null;
-    } catch (err) {
-      const rawMsg = err instanceof Error ? err.message : String(err ?? "");
-      const code = /UNKNOWN_OP|METHOD_NOT_FOUND|unsupported/i.test(rawMsg)
-        ? "UNKNOWN_OP"
-        : /timeout|timed out/i.test(rawMsg)
-          ? "TIMEOUT"
-          : /offline|not running|unavailable|ENOENT|ECONNREFUSED/i.test(rawMsg)
-            ? "DAEMON_OFFLINE"
+    const mode = opts.mode === "deep" ? "deep" : "fast";
+    const runScan = async (): Promise<VaultHealthScanDto | null> => {
+      try {
+        const raw = await this._transport.rpc!(
+          {
+            op: "health.scan",
+            mode,
+            ...(opts.categories?.length ? { categories: opts.categories } : {}),
+          },
+          mode === "deep" ? 120000 : 15000
+        );
+        const parsed = JSON.parse(raw) as {
+          ok?: boolean;
+          data?: VaultHealthScanDto;
+          error?: { code?: string; message?: string } | string;
+        } | null;
+        if (parsed?.ok && parsed.data && Array.isArray(parsed.data.findings)) {
+          this._lastVaultHealthError = null;
+          return parsed.data;
+        }
+        const errObj =
+          parsed?.error && typeof parsed.error === "object"
+            ? parsed.error
             : undefined;
-      this._lastVaultHealthError = {
-        ...(code ? { code } : {}),
-        message: rawMsg || "Health check request failed",
-      };
-      return null;
+        const errMsg =
+          errObj?.message ??
+          (typeof parsed?.error === "string"
+            ? parsed.error
+            : "Unexpected response from daemon");
+        this._lastVaultHealthError = {
+          ...(errObj?.code ? { code: errObj.code } : {}),
+          message: errMsg,
+        };
+        return null;
+      } catch (err) {
+        const rawMsg = err instanceof Error ? err.message : String(err ?? "");
+        const code = /UNKNOWN_OP|METHOD_NOT_FOUND|unsupported/i.test(rawMsg)
+          ? "UNKNOWN_OP"
+          : /timeout|timed out/i.test(rawMsg)
+            ? "TIMEOUT"
+            : /offline|not running|unavailable|ENOENT|ECONNREFUSED/i.test(
+                  rawMsg
+                )
+              ? "DAEMON_OFFLINE"
+              : undefined;
+        this._lastVaultHealthError = {
+          ...(code ? { code } : {}),
+          message: rawMsg || "Health check request failed",
+        };
+        return null;
+      }
+    };
+    if (mode === "deep" || opts.refresh) {
+      return runScan();
     }
+    const catsKey = opts.categories?.length
+      ? opts.categories.slice().sort().join(",")
+      : "";
+    return this._cachedRead(
+      `health:scan:fast:${catsKey}`,
+      5_000,
+      runScan,
+      ["storage", "health", "library"],
+      (res) => res !== null
+    );
   }
 
   async vaultHealthApply(
@@ -3983,7 +4137,7 @@ export class PaperForgeClient {
       if (parsed?.ok && parsed.data) {
         this._lastVaultHealthError = null;
         if (!opts.dryRun) {
-          this.invalidateTags(["storage", "library", "ocr"]);
+          this.invalidateTags(["storage", "health", "library", "ocr"]);
         }
         return { ok: true, ...parsed.data };
       }
@@ -4025,6 +4179,9 @@ export class PaperForgeClient {
         10000
       );
       const parsed = JSON.parse(raw) as { ok?: boolean } | null;
+      if (parsed?.ok) {
+        this.invalidateTags(["storage", "health"]);
+      }
       return Boolean(parsed?.ok);
     } catch {
       return false;
@@ -4109,6 +4266,7 @@ export class PaperForgeClient {
       all: params.all,
       force: params.force,
     });
+    this.invalidateTags(["storage", "health", "library", "ocr"]);
     return JSON.parse(raw) as Record<string, unknown>;
   }
 
@@ -4372,9 +4530,15 @@ export class PaperForgeClient {
 
   /** Fast read-only Rust paper-board projection (<5ms). */
   async paperBoard(key: string): Promise<PaperBoardDto> {
-    return this._executePfResult<PaperBoardDto>(
-      ["paper-board", "--key", key, "--json"],
-      { timeoutMs: 10000 }
+    return this._cachedRead(
+      `paper-board:${key}`,
+      10_000,
+      () =>
+        this._executePfResult<PaperBoardDto>(
+          ["paper-board", "--key", key, "--json"],
+          { timeoutMs: 10000 }
+        ),
+      [`paper:${key}`, "library", "ocr"]
     );
   }
 
@@ -5708,11 +5872,17 @@ export class PaperForgeClient {
   }
 
   async getBaseTableSnapshot(): Promise<BaseTableSnapshotDto> {
-    return this._executePfResult<BaseTableSnapshotDto>([
-      "memory-card",
+    return this._cachedRead(
       "base-snapshot",
-      "--json",
-    ]);
+      10_000,
+      () =>
+        this._executePfResult<BaseTableSnapshotDto>([
+          "memory-card",
+          "base-snapshot",
+          "--json",
+        ]),
+      ["library", "memory", "org"]
+    );
   }
 
   // ── 9. Unified Vault Upgrade & Low-Memory ControlDaemon (ADR-018) ────────
@@ -5932,8 +6102,16 @@ export class PaperForgeClient {
 
   async daemonHealth(): Promise<DaemonHealthDto | null> {
     if (typeof this._transport.rpc !== "function") return null;
-    const raw = await this._transport.rpc({ op: "daemon.health" });
-    return JSON.parse(raw) as DaemonHealthDto;
+    return this._cachedRead(
+      "daemon:health",
+      2_000,
+      async () => {
+        const raw = await this._transport.rpc!({ op: "daemon.health" });
+        return JSON.parse(raw) as DaemonHealthDto;
+      },
+      ["daemon"],
+      (res) => res !== null
+    );
   }
 
   async daemonSubmitJob(
@@ -5955,6 +6133,7 @@ export class PaperForgeClient {
       backfill_ocr: opts?.backfillOcr ?? false,
       argv: opts?.argv ?? null,
     });
+    this.invalidateTags(["daemon"]);
     return JSON.parse(raw);
   }
 
@@ -5982,6 +6161,7 @@ export class PaperForgeClient {
       op: "job.cancel",
       job_id: jobId,
     });
+    this.invalidateTags(["daemon"]);
     return JSON.parse(raw);
   }
 
@@ -7445,15 +7625,41 @@ export class PaperForgeClient {
     timeoutMs = 10000
   ): Promise<Record<string, unknown> | null> {
     if (typeof this._transport.rpc !== "function") return null;
+    const reqId = this._nextRpcReqId();
+    const startedAt = Date.now();
+    runtimeLogger.debug("rpc", "start", `RPC ${op} started`, {
+      req_id: reqId,
+      meta: { op, timeout_ms: timeoutMs },
+    });
     try {
       const payload: Record<string, unknown> = { op };
       for (const [k, v] of Object.entries(extra)) {
         if (v !== undefined) payload[k] = v;
       }
-      return unwrapNativeRpcObject(
+      const res = unwrapNativeRpcObject(
         await this._transport.rpc(payload, timeoutMs)
       );
-    } catch {
+      runtimeLogger.debug("rpc", "finish", `RPC ${op} finished`, {
+        req_id: reqId,
+        duration_ms: Date.now() - startedAt,
+        meta: { op, ok: res !== null },
+      });
+      return res;
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : String(err || "RPC error");
+      const rawCode = rejectionCode(err);
+      const code = rawCode
+        ? rawCode.toUpperCase()
+        : /timed?\s*out|timeout/i.test(msg)
+          ? "TIMEOUT"
+          : "RPC_ERROR";
+      runtimeLogger.warn("rpc", "error", `RPC ${op} failed: ${msg}`, {
+        req_id: reqId,
+        duration_ms: Date.now() - startedAt,
+        code,
+        meta: { op },
+      });
       return null;
     }
   }
@@ -7464,13 +7670,39 @@ export class PaperForgeClient {
     timeoutMs = 10000
   ): Promise<UnwrappedNativeRpcResult | null> {
     if (typeof this._transport.rpc !== "function") return null;
+    const reqId = this._nextRpcReqId();
+    const startedAt = Date.now();
+    runtimeLogger.debug("rpc", "start", `RPC ${op} started`, {
+      req_id: reqId,
+      meta: { op, timeout_ms: timeoutMs },
+    });
     const payload: Record<string, unknown> = { op };
     for (const [k, v] of Object.entries(extra)) {
       if (v !== undefined) payload[k] = v;
     }
     try {
       const raw = await this._transport.rpc(payload, timeoutMs);
-      return unwrapNativeRpcWithError(raw);
+      const res = unwrapNativeRpcWithError(raw);
+      if (res && !res.ok) {
+        runtimeLogger.warn(
+          "rpc",
+          "error",
+          `RPC ${op} returned error: ${res.error_message || res.error_code || "error"}`,
+          {
+            req_id: reqId,
+            duration_ms: Date.now() - startedAt,
+            code: res.error_code || "RPC_ERROR",
+            meta: { op },
+          }
+        );
+      } else {
+        runtimeLogger.debug("rpc", "finish", `RPC ${op} finished`, {
+          req_id: reqId,
+          duration_ms: Date.now() - startedAt,
+          meta: { op, ok: Boolean(res?.ok) },
+        });
+      }
+      return res;
     } catch (err) {
       const msg =
         err instanceof Error ? err.message : String(err || "RPC error");
@@ -7480,6 +7712,12 @@ export class PaperForgeClient {
         : /timed?\s*out|timeout/i.test(msg)
           ? "TIMEOUT"
           : "RPC_ERROR";
+      runtimeLogger.warn("rpc", "error", `RPC ${op} failed: ${msg}`, {
+        req_id: reqId,
+        duration_ms: Date.now() - startedAt,
+        code,
+        meta: { op },
+      });
       return { ok: false, error_code: code, error_message: msg };
     }
   }
@@ -7577,6 +7815,66 @@ export class PaperForgeClient {
     const d = await this._rpcData("native.fetch.diagnostics", {}, 12000);
     if (!d || typeof d.available !== "boolean") return null;
     return d as unknown as NativeFetchDiagnosticsDto;
+  }
+
+  /** Tail redacted daemon runtime logs (`logs.tail`). */
+  async logsTail(params?: {
+    limit?: number;
+    level?: string;
+    component?: string;
+    since_ms?: number;
+    req_id?: string;
+  }): Promise<Record<string, unknown> | null> {
+    return this._rpcData(
+      "logs.tail",
+      {
+        limit: params?.limit,
+        level: params?.level,
+        component: params?.component,
+        since_ms: params?.since_ms,
+        req_id: params?.req_id,
+      },
+      10000
+    );
+  }
+
+  /** Collect a redacted daemon diagnostics bundle (`diagnostics.bundle`). */
+  async diagnosticsBundle(params?: {
+    include_vault_stats?: boolean;
+    limit?: number;
+  }): Promise<Record<string, unknown> | null> {
+    return this._rpcData(
+      "diagnostics.bundle",
+      {
+        include_vault_stats: params?.include_vault_stats,
+        limit: params?.limit,
+      },
+      15000
+    );
+  }
+
+  /** Detect institution/WebVPN/publisher settings from a pasted URL (`native.fetch.detect_url`). */
+  async fetchDetectUrl(url: string): Promise<Record<string, unknown> | null> {
+    return this._rpcData(
+      "native.fetch.detect_url",
+      { url: String(url ?? "").trim() },
+      10000
+    );
+  }
+
+  /** Extended fetch diagnostics with optional live WebVPN verification (`native.fetch.diagnostics`). */
+  async fetchDiagnostics(params?: {
+    live_verify?: boolean;
+    probe_url?: string;
+  }): Promise<Record<string, unknown> | null> {
+    return this._rpcData(
+      "native.fetch.diagnostics",
+      {
+        live_verify: params?.live_verify,
+        probe_url: params?.probe_url?.trim() || undefined,
+      },
+      15000
+    );
   }
 
   /** Persist institutional & publisher fetch settings (`native.fetch.configure`). */
@@ -7793,12 +8091,17 @@ export class PaperForgeClient {
 
   /** Fetch Literature Organizer folder hierarchy, memberships & smart counts (`org.tree`). */
   async orgTree(vault?: string): Promise<OrgTreeDto | null> {
-    const d = await this._rpcData(
-      "org.tree",
-      { vault: this._orgVaultParam(vault) },
-      10000
+    const v = this._orgVaultParam(vault);
+    return this._cachedRead(
+      `org:tree:${v ?? ""}`,
+      10_000,
+      async () => {
+        const d = await this._rpcData("org.tree", { vault: v }, 10000);
+        return this._parseOrgTree(d);
+      },
+      ["org", "library"],
+      (res) => res !== null
     );
-    return this._parseOrgTree(d);
   }
 
   /** Create a project folder or subfolder in `paperforge.db` (`org.folder.create`). */
@@ -7823,6 +8126,7 @@ export class PaperForgeClient {
       d.folder && typeof d.folder === "object" ? d.folder : d
     ) as OrgFolderDto;
     if (!folder || typeof folder.id !== "string") return null;
+    this.invalidateTags(["org", "library"]);
     return {
       folder,
       tree: this._parseOrgTree(d.tree) ?? undefined,
@@ -7851,6 +8155,7 @@ export class PaperForgeClient {
       d.folder && typeof d.folder === "object" ? d.folder : d
     ) as OrgFolderDto;
     if (!folder || typeof folder.id !== "string") return null;
+    this.invalidateTags(["org", "library"]);
     return {
       folder,
       updated_notes:
@@ -7870,6 +8175,7 @@ export class PaperForgeClient {
       10000
     );
     if (!d) return null;
+    this.invalidateTags(["org", "library"]);
     return {
       deleted_ids: Array.isArray(d.deleted_ids)
         ? d.deleted_ids.map(String)
@@ -7898,6 +8204,7 @@ export class PaperForgeClient {
       15000
     );
     if (!d) return null;
+    this.invalidateTags(["org", "library"]);
     return {
       folder_id: typeof d.folder_id === "string" ? d.folder_id : opts.folder_id,
       added: Number(d.added ?? 0),

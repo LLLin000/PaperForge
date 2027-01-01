@@ -3582,6 +3582,12 @@ impl FetchBridge {
     /// Handle `native.fetch.diagnostics`:
     /// Unified institutional/network/Chrome/session/configured-key snapshot.
     pub fn handle_diagnostics() -> Value {
+        Self::handle_diagnostics_with_params(&Value::Null)
+    }
+
+    /// Handle `native.fetch.diagnostics` with optional `{ live_verify?: bool, probe_url?: string }`.
+    /// Always emits `verification_proof` while keeping every legacy field backwards-compatible.
+    pub fn handle_diagnostics_with_params(params: &Value) -> Value {
         let data_dir = resolve_fetch_data_dir();
         let cfg_map = data_dir
             .as_deref()
@@ -3813,6 +3819,32 @@ impl FetchBridge {
             "oa_only"
         };
 
+        let live_verify = params
+            .get("live_verify")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let explicit_probe_url = params
+            .get("probe_url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let gateway_probe = if live_verify {
+            let candidate = explicit_probe_url.or(webvpn_base.as_deref());
+            candidate.map(probe_gateway_live)
+        } else {
+            None
+        };
+
+        let publisher_signal = extract_publisher_signal(doc, ses, gateway_probe.as_ref());
+        let verification_proof = build_verification_proof(
+            webvpn_ticket_present,
+            webvpn_unconfigured,
+            gateway_probe.as_ref(),
+            publisher_signal.as_ref(),
+            live_verify,
+        );
+
         let details = json!({
             "version": doc.get("version").cloned().unwrap_or(Value::Null),
             "program": bin.map(|p| p.to_string_lossy().into_owned()),
@@ -3847,7 +3879,222 @@ impl FetchBridge {
                 "proxy_url": proxy_url,
                 "unpaywall_email": unpaywall_email,
                 "configured_keys": configured_keys,
+                "verification_proof": verification_proof,
                 "details": details,
+            }),
+        )
+    }
+
+    /// Handle `native.fetch.detect_url`:
+    /// Detect institutional proxy/auth mode (`webvpn` | `ezproxy` | `carsi` | `custom` | `unknown`)
+    /// from a pasted URL and match known Chinese university presets when available.
+    pub fn handle_detect_url(params: &Value) -> Value {
+        let raw_url = params
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if raw_url.is_empty() {
+            return pf_err(
+                "native.fetch.detect_url",
+                "VALIDATION_ERROR",
+                "native.fetch.detect_url requires non-empty 'url'",
+                json!({ "field": "url" }),
+                &["Provide a university WebVPN, EZproxy, or CARSI login URL."],
+            );
+        }
+        let Some(parts) = parse_detect_url_parts(raw_url) else {
+            return pf_err(
+                "native.fetch.detect_url",
+                "VALIDATION_ERROR",
+                "invalid http(s) URL",
+                json!({ "field": "url" }),
+                &["Provide a valid URL such as https://webvpn.zju.edu.cn"],
+            );
+        };
+
+        let normalized_base_url = if let Some(port) = parts.port {
+            format!("{}://{}:{}", parts.scheme, parts.host, port)
+        } else {
+            format!("{}://{}", parts.scheme, parts.host)
+        };
+        let host_lc = parts.host.to_ascii_lowercase();
+        let path_lc = parts.path.to_ascii_lowercase();
+        let query_lc = parts.query.to_ascii_lowercase();
+
+        let matched_school = match_school_preset_by_host(&host_lc);
+
+        let is_carsi = host_lc == "ds.carsi.edu.cn"
+            || host_lc.contains("carsi")
+            || host_lc.starts_with("idp.")
+            || host_lc.starts_with("idpfudan.")
+            || host_lc.contains(".idp.")
+            || path_lc.contains("/idp/")
+            || path_lc.contains("shibboleth")
+            || query_lc.contains("shibboleth");
+
+        let is_ezproxy = host_lc.contains("ezproxy")
+            || (path_lc.ends_with("/login") && query_lc.contains("url="))
+            || query_lc.contains("qurl=")
+            || (host_lc.contains("proxy.")
+                && (host_lc.contains(".edu")
+                    || host_lc.contains("lib.")
+                    || path_lc.contains("login")));
+
+        let is_webvpn = host_lc.starts_with("webvpn.")
+            || host_lc.starts_with("wvpn.")
+            || host_lc.starts_with("wpn.")
+            || host_lc.starts_with("vpn.")
+            || host_lc.starts_with("vpncas.")
+            || host_lc.starts_with("sslvpn.")
+            || host_lc.contains("webvpn")
+            || host_lc.contains("wengine")
+            || path_lc.contains("wengine")
+            || query_lc.contains("wengine_vpn_ticket")
+            || path_lc.contains("/https/")
+            || path_lc.contains("/http/");
+
+        let is_institutional_hint = host_lc.ends_with(".edu.cn")
+            || host_lc.ends_with(".edu")
+            || host_lc.ends_with(".ac.cn")
+            || host_lc.starts_with("lib.")
+            || host_lc.starts_with("cas.")
+            || host_lc.starts_with("sso.")
+            || host_lc.starts_with("auth.")
+            || host_lc.contains("proxy");
+
+        let (detected_mode, confidence, explanation_zh, suggested_config) = if is_carsi {
+            let school_id = matched_school
+                .as_ref()
+                .and_then(|s| s.get("id"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            let school_name = matched_school
+                .as_ref()
+                .and_then(|s| s.get("name"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            let conf = if host_lc == "ds.carsi.edu.cn"
+                || host_lc.starts_with("idp.")
+                || path_lc.contains("shibboleth")
+            {
+                "high"
+            } else {
+                "medium"
+            };
+            let expl = if let Some(cn) = matched_school
+                .as_ref()
+                .and_then(|s| s.get("chinese_name"))
+                .and_then(Value::as_str)
+            {
+                format!("识别为 {cn} 的 CARSI/Shibboleth 联邦认证入口，可通过机构登录跳转访问。")
+            } else {
+                "识别为 CARSI/Shibboleth 联邦认证入口，建议使用机构统一身份认证登录。".to_string()
+            };
+            (
+                "carsi",
+                conf,
+                expl,
+                json!({
+                    "institution_mode": "auto",
+                    "webvpn_kind": "carsi",
+                    "webvpn_base": normalized_base_url,
+                    "school_id": school_id,
+                    "school_name": school_name,
+                }),
+            )
+        } else if is_ezproxy {
+            let conf = if host_lc.contains("ezproxy")
+                || (path_lc.ends_with("/login") && query_lc.contains("url="))
+            {
+                "high"
+            } else {
+                "medium"
+            };
+            (
+                "ezproxy",
+                conf,
+                "识别为 EZproxy 校园代理入口，建议以代理模式保存网关地址。".to_string(),
+                json!({
+                    "institution_mode": "webvpn",
+                    "webvpn_kind": "ezproxy",
+                    "webvpn_base": normalized_base_url,
+                    "school_id": matched_school.as_ref().and_then(|s| s.get("id")).cloned().unwrap_or(Value::Null),
+                    "school_name": matched_school.as_ref().and_then(|s| s.get("name")).cloned().unwrap_or(Value::Null),
+                }),
+            )
+        } else if is_webvpn {
+            let conf = if host_lc.starts_with("webvpn.")
+                || host_lc.starts_with("wvpn.")
+                || host_lc.starts_with("wpn.")
+                || host_lc.contains("wengine")
+                || path_lc.contains("/https/")
+            {
+                "high"
+            } else {
+                "medium"
+            };
+            let expl = if let Some(cn) = matched_school
+                .as_ref()
+                .and_then(|s| s.get("chinese_name"))
+                .and_then(Value::as_str)
+            {
+                format!("识别为 {cn} 的 WRD/WebVPN 校外访问网关，可直接配置并完成浏览器登录。")
+            } else {
+                "识别为 WRD/WebVPN 校外访问网关，建议按 WebVPN 模式保存网关根地址。".to_string()
+            };
+            (
+                "webvpn",
+                conf,
+                expl,
+                json!({
+                    "institution_mode": "webvpn",
+                    "webvpn_kind": "wrd",
+                    "webvpn_base": normalized_base_url,
+                    "school_id": matched_school.as_ref().and_then(|s| s.get("id")).cloned().unwrap_or(Value::Null),
+                    "school_name": matched_school.as_ref().and_then(|s| s.get("name")).cloned().unwrap_or(Value::Null),
+                }),
+            )
+        } else if matched_school.is_some() || is_institutional_hint {
+            let expl = if let Some(cn) = matched_school
+                .as_ref()
+                .and_then(|s| s.get("chinese_name"))
+                .and_then(Value::as_str)
+            {
+                format!("匹配到 {cn} 域名，但未见典型 WebVPN/EZproxy/CARSI 特征，建议按自定义网关核对。")
+            } else {
+                "识别为疑似高校或机构自定义代理地址，未匹配到标准 WebVPN/EZproxy/CARSI 特征，请手动确认模式。".to_string()
+            };
+            (
+                "custom",
+                "low",
+                expl,
+                json!({
+                    "institution_mode": "auto",
+                    "webvpn_base": normalized_base_url,
+                    "school_id": matched_school.as_ref().and_then(|s| s.get("id")).cloned().unwrap_or(Value::Null),
+                    "school_name": matched_school.as_ref().and_then(|s| s.get("name")).cloned().unwrap_or(Value::Null),
+                }),
+            )
+        } else {
+            (
+                "unknown",
+                "low",
+                "未识别为常见高校 WebVPN、EZproxy 或 CARSI 入口，请粘贴学校校外访问登录页地址。".to_string(),
+                Value::Null,
+            )
+        };
+
+        pf_ok(
+            "native.fetch.detect_url",
+            json!({
+                "ok": true,
+                "detected_mode": detected_mode,
+                "confidence": confidence,
+                "matched_school": matched_school,
+                "normalized_base_url": normalized_base_url,
+                "suggested_config": suggested_config,
+                "explanation_zh": explanation_zh,
             }),
         )
     }
@@ -4740,6 +4987,723 @@ fn fetch_models_http(
             }
         }
     }
+}
+
+// ============================================================================
+// URL Detection & Honest Multi-Layer Verification Proof
+// ============================================================================
+
+struct DetectUrlParts {
+    scheme: String,
+    host: String,
+    port: Option<u16>,
+    path: String,
+    query: String,
+}
+
+fn parse_detect_url_parts(raw: &str) -> Option<DetectUrlParts> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\r')
+        || trimmed.contains('\n')
+        || trimmed.contains('\0')
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+
+    let with_scheme = if let Some((scheme, _)) = trimmed.split_once("://") {
+        let s_lc = scheme.to_ascii_lowercase();
+        if s_lc != "http" && s_lc != "https" {
+            return None;
+        }
+        trimmed.to_string()
+    } else if trimmed.contains(':') && !trimmed.split(':').nth(1).is_some_and(|p| p.chars().next().is_some_and(|c| c.is_ascii_digit())) {
+        // Reject non-http schemes like javascript:foo or ftp:bar
+        return None;
+    } else if !trimmed.contains('.') {
+        return None;
+    } else {
+        format!("https://{trimmed}")
+    };
+
+    let (scheme_raw, rest) = with_scheme.split_once("://")?;
+    let scheme = scheme_raw.to_ascii_lowercase();
+    let rest_no_frag = rest.split('#').next().unwrap_or(rest);
+    let (authority, path_and_query) = match rest_no_frag.find('/') {
+        Some(idx) => (&rest_no_frag[..idx], &rest_no_frag[idx..]),
+        None => match rest_no_frag.find('?') {
+            Some(idx) => (&rest_no_frag[..idx], &rest_no_frag[idx..]),
+            None => (rest_no_frag, "/"),
+        },
+    };
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let (host, port) = if authority.starts_with('[') {
+        let close = authority.find(']')?;
+        let h = &authority[..=close];
+        let tail = &authority[close + 1..];
+        let p = if tail.is_empty() {
+            None
+        } else {
+            let p_str = tail.strip_prefix(':')?;
+            Some(p_str.parse::<u16>().ok()?)
+        };
+        (h.to_ascii_lowercase(), p)
+    } else if let Some((h, p_str)) = authority.rsplit_once(':') {
+        if h.is_empty() || p_str.is_empty() {
+            return None;
+        }
+        (h.to_ascii_lowercase(), Some(p_str.parse::<u16>().ok()?))
+    } else {
+        (authority.to_ascii_lowercase(), None)
+    };
+
+    if host.is_empty()
+        || (!host.contains('.') && host != "localhost" && !host.starts_with('['))
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'[' | b']' | b':'))
+    {
+        return None;
+    }
+
+    let (path, query) = match path_and_query.split_once('?') {
+        Some((p, q)) => (
+            if p.is_empty() { "/" } else { p }.to_string(),
+            q.to_string(),
+        ),
+        None => (path_and_query.to_string(), String::new()),
+    };
+
+    Some(DetectUrlParts {
+        scheme,
+        host,
+        port,
+        path,
+        query,
+    })
+}
+
+fn extract_host_from_url_str(url: &str) -> Option<String> {
+    parse_detect_url_parts(url).map(|p| p.host)
+}
+
+fn builtin_school_presets() -> &'static [(&'static str, &'static str, &'static str, &'static str, &'static str, &'static str)] {
+    // (id, name, chinese_name, kind, webvpn_base, carsi_idp)
+    &[
+        ("zju", "Zhejiang University (ZJU WebVPN)", "浙江大学", "wrd", "https://webvpn.zju.edu.cn", "https://idp.zju.edu.cn/idp/shibboleth"),
+        ("zju-carsi", "Zhejiang University (CARSI Shibboleth)", "浙江大学", "carsi", "https://idp.zju.edu.cn", "https://idp.zju.edu.cn/idp/shibboleth"),
+        ("thu-wrd", "Tsinghua University (WRD WebVPN)", "清华大学", "wrd", "https://webvpn.tsinghua.edu.cn", "https://idp.tsinghua.edu.cn/idp/shibboleth"),
+        ("thu-carsi", "Tsinghua University (CARSI)", "清华大学", "carsi", "https://idp.tsinghua.edu.cn", "https://idp.tsinghua.edu.cn/idp/shibboleth"),
+        ("pku-wrd", "Peking University (WRD WebVPN)", "北京大学", "wrd", "https://wpn.pku.edu.cn", "https://idp.pku.edu.cn/idp/shibboleth"),
+        ("pku-carsi", "Peking University (CARSI)", "北京大学", "carsi", "https://idp.pku.edu.cn", "https://idp.pku.edu.cn/idp/shibboleth"),
+        ("sjtu-wrd", "Shanghai Jiao Tong University (WRD WebVPN)", "上海交通大学", "wrd", "https://wvpn.sjtu.edu.cn", "https://jaccount.sjtu.edu.cn/idp/shibboleth"),
+        ("sjtu-carsi", "Shanghai Jiao Tong University (CARSI)", "上海交通大学", "carsi", "https://jaccount.sjtu.edu.cn", "https://jaccount.sjtu.edu.cn/idp/shibboleth"),
+        ("fdu-wrd", "Fudan University (WRD WebVPN)", "复旦大学", "wrd", "https://webvpn.fudan.edu.cn", "https://idpfudan.fudan.edu.cn/idp/shibboleth"),
+        ("fdu-carsi", "Fudan University (CARSI)", "复旦大学", "carsi", "https://idpfudan.fudan.edu.cn", "https://idpfudan.fudan.edu.cn/idp/shibboleth"),
+        ("pumc-wrd", "Peking Union Medical College / CAMS (WRD WebVPN)", "北京协和医学院", "wrd", "https://webvpn.cams.cn", ""),
+        ("scu-wrd", "Sichuan University (WRD WebVPN)", "四川大学", "wrd", "https://webvpn.scu.edu.cn", "https://idp.scu.edu.cn/idp/shibboleth"),
+        ("ucas-wrd", "University of Chinese Academy of Sciences (WRD WebVPN)", "中国科学院大学", "wrd", "https://webvpn.las.ac.cn", ""),
+        ("ustc-wrd", "University of Science and Technology of China (WRD WebVPN)", "中国科学技术大学", "wrd", "https://wvpn.ustc.edu.cn", "https://idp.ustc.edu.cn/idp/shibboleth"),
+        ("wnmc-wrd", "Wannan Medical College (WRD WebVPN)", "皖南医学院", "wrd", "https://webvpn.wnmc.edu.cn", ""),
+        ("hfut-wrd", "Hefei University of Technology (WRD WebVPN)", "合肥工业大学", "wrd", "https://webvpn.hfut.edu.cn", ""),
+        ("ahmu-wrd", "Anhui Medical University (WRD WebVPN)", "安徽医科大学", "wrd", "https://webvpn.ahmu.edu.cn", ""),
+        ("ahu-wrd", "Anhui University (WRD WebVPN)", "安徽大学", "wrd", "https://wvpn.ahu.edu.cn", ""),
+        ("ahut-wrd", "Anhui University of Technology (WRD WebVPN)", "安徽工业大学", "wrd", "https://vpncas.ahut.edu.cn", ""),
+    ]
+}
+
+fn match_school_preset_by_host(host_lc: &str) -> Option<Value> {
+    let candidates: Vec<Value> = {
+        let cached = SCHOOLS_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(list) = cached {
+            list
+        } else if resolve_fetch_binary().is_some() {
+            load_raw_school_presets(false)
+                .map(|(list, _)| list)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        }
+    };
+
+    // Pass 1: exact host match on primary `webvpn_base` first, then `carsi_idp`
+    for entry in &candidates {
+        if entry
+            .get("webvpn_base")
+            .and_then(Value::as_str)
+            .and_then(extract_host_from_url_str)
+            .is_some_and(|h| h == host_lc)
+        {
+            return Some(project_school_entry(entry));
+        }
+    }
+    for entry in &candidates {
+        if entry
+            .get("carsi_idp")
+            .and_then(Value::as_str)
+            .and_then(extract_host_from_url_str)
+            .is_some_and(|h| h == host_lc)
+        {
+            return Some(project_school_entry(entry));
+        }
+    }
+
+    // Pass 2: exact host match on built-in presets (`webvpn_base` first, then `carsi_idp`)
+    for &(id, name, cn, kind, webvpn_base, _) in builtin_school_presets() {
+        if extract_host_from_url_str(webvpn_base).is_some_and(|h| h == host_lc) {
+            return Some(json!({
+                "id": id,
+                "name": name,
+                "chinese_name": cn,
+                "kind": kind,
+                "webvpn_base": webvpn_base,
+                "aliases": [],
+            }));
+        }
+    }
+    for &(id, name, cn, kind, webvpn_base, carsi_idp) in builtin_school_presets() {
+        if !carsi_idp.is_empty()
+            && extract_host_from_url_str(carsi_idp).is_some_and(|h| h == host_lc)
+        {
+            return Some(json!({
+                "id": id,
+                "name": name,
+                "chinese_name": cn,
+                "kind": kind,
+                "webvpn_base": webvpn_base,
+                "aliases": [],
+            }));
+        }
+    }
+
+    // Pass 3: institution domain suffix match (prefer WRD/WebVPN entry)
+    let domain_suffix_match = |base_url: &str| -> bool {
+        let Some(base_host) = extract_host_from_url_str(base_url) else {
+            return false;
+        };
+        let parts: Vec<&str> = base_host.split('.').collect();
+        if parts.len() >= 3 {
+            let suffix = parts[1..].join(".");
+            return suffix.len() >= 5 && (host_lc == suffix || host_lc.ends_with(&format!(".{suffix}")));
+        }
+        false
+    };
+
+    for entry in &candidates {
+        if let Some(wb) = entry.get("webvpn_base").and_then(Value::as_str) {
+            if domain_suffix_match(wb) {
+                return Some(project_school_entry(entry));
+            }
+        }
+    }
+    for &(id, name, cn, kind, webvpn_base, _) in builtin_school_presets() {
+        if domain_suffix_match(webvpn_base) {
+            return Some(json!({
+                "id": id,
+                "name": name,
+                "chinese_name": cn,
+                "kind": kind,
+                "webvpn_base": webvpn_base,
+                "aliases": [],
+            }));
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct GatewayProbeResult {
+    pub(crate) http_status: Option<u16>,
+    pub(crate) redirected_to_login: bool,
+    pub(crate) latency_ms: Option<u64>,
+    pub(crate) checked_at: Option<String>,
+    pub(crate) reachable: bool,
+    pub(crate) anti_bot_detected: bool,
+    pub(crate) detail_zh: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PublisherSignal {
+    pub(crate) sample_outcome: Option<String>,
+    pub(crate) anti_bot_detected: bool,
+    pub(crate) detail_zh: String,
+}
+
+fn looks_like_login_url(location: &str) -> bool {
+    let lc = location.to_ascii_lowercase();
+    [
+        "/login",
+        "/signin",
+        "/auth",
+        "/cas/",
+        "cas/login",
+        "sso.",
+        "/sso/",
+        "idp/",
+        "saml",
+        "shibboleth",
+        "wengine_vpn_ticket",
+        "webvpn/login",
+        "ticket=",
+    ]
+    .iter()
+    .any(|m| lc.contains(m))
+}
+
+fn looks_like_login_html(body: &str) -> bool {
+    let lc = body.to_ascii_lowercase();
+    [
+        "type=\"password\"",
+        "type='password'",
+        "name=\"password\"",
+        "name='password'",
+        "cas/login",
+        "webvpn/login",
+        "统一身份认证",
+        "扫码登录",
+        "请登录",
+        "account login",
+    ]
+    .iter()
+    .any(|m| lc.contains(m))
+}
+
+fn looks_like_anti_bot(status: Option<u16>, body: &str) -> bool {
+    if status == Some(429) {
+        return true;
+    }
+    let lc = body.to_ascii_lowercase();
+    [
+        "cloudflare",
+        "cf-ray",
+        "cf_chl",
+        "just a moment",
+        "attention required",
+        "captcha",
+        "turnstile",
+        "recaptcha",
+        "hcaptcha",
+        "verify you are human",
+        "bot protection",
+    ]
+    .iter()
+    .any(|m| lc.contains(m))
+}
+
+fn read_bounded_body(resp: ureq::Response, max_bytes: u64) -> String {
+    let mut buf = Vec::new();
+    let _ = resp.into_reader().take(max_bytes).read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+fn probe_gateway_live(target_url: &str) -> GatewayProbeResult {
+    let checked_at = Some(crate::mcp::format_unix_iso_utc(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+    ));
+    if !validate_http_url_basic(target_url) {
+        return GatewayProbeResult {
+            http_status: None,
+            redirected_to_login: false,
+            latency_ms: None,
+            checked_at,
+            reachable: false,
+            anti_bot_detected: false,
+            detail_zh: "探测 URL 格式无效，无法发起网关校验".to_string(),
+        };
+    }
+
+    let started = Instant::now();
+    let agent = crate::platform::http_agent_builder(Duration::from_secs(5), Some(target_url))
+        .redirects(0)
+        .build();
+    let req = agent
+        .get(target_url)
+        .set("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")
+        .set("User-Agent", "PaperForge-Diagnostics/1.0");
+
+    match req.call() {
+        Ok(resp) => {
+            let status = resp.status();
+            let location = resp.header("location").map(ToOwned::to_owned);
+            let latency_ms = Some(started.elapsed().as_millis() as u64);
+            let body = if (200..300).contains(&status) {
+                read_bounded_body(resp, 16 * 1024)
+            } else {
+                String::new()
+            };
+            if (300..400).contains(&status) {
+                let is_login = location.as_deref().is_some_and(looks_like_login_url);
+                let detail = if is_login {
+                    format!("网关返回 HTTP {status}，重定向至登录/认证页面，说明当前会话未登录或已过期")
+                } else {
+                    format!("网关返回 HTTP {status} 重定向")
+                };
+                GatewayProbeResult {
+                    http_status: Some(status),
+                    redirected_to_login: is_login,
+                    latency_ms,
+                    checked_at,
+                    reachable: true,
+                    anti_bot_detected: false,
+                    detail_zh: detail,
+                }
+            } else if looks_like_anti_bot(Some(status), &body) {
+                GatewayProbeResult {
+                    http_status: Some(status),
+                    redirected_to_login: false,
+                    latency_ms,
+                    checked_at,
+                    reachable: true,
+                    anti_bot_detected: true,
+                    detail_zh: format!("网关返回 HTTP {status}，检测到反爬/人机验证挑战"),
+                }
+            } else if looks_like_login_html(&body) {
+                GatewayProbeResult {
+                    http_status: Some(status),
+                    redirected_to_login: true,
+                    latency_ms,
+                    checked_at,
+                    reachable: true,
+                    anti_bot_detected: false,
+                    detail_zh: format!("网关返回 HTTP {status}，页面内容为登录表单，说明会话未登录或已过期"),
+                }
+            } else {
+                GatewayProbeResult {
+                    http_status: Some(status),
+                    redirected_to_login: false,
+                    latency_ms,
+                    checked_at,
+                    reachable: true,
+                    anti_bot_detected: false,
+                    detail_zh: format!("在线探测成功，网关响应 HTTP {status}（耗时 {} ms）", latency_ms.unwrap_or(0)),
+                }
+            }
+        }
+        Err(ureq::Error::Status(code, resp)) => {
+            let latency_ms = Some(started.elapsed().as_millis() as u64);
+            let location = resp.header("location").map(ToOwned::to_owned);
+            let body = read_bounded_body(resp, 16 * 1024);
+            let is_login = ((300..400).contains(&code)
+                && location.as_deref().is_some_and(looks_like_login_url))
+                || code == 401;
+            let anti_bot = looks_like_anti_bot(Some(code), &body);
+            let detail = if anti_bot {
+                format!("网关返回 HTTP {code}，检测到反爬/限流挑战（Cloudflare/CAPTCHA/429）")
+            } else if is_login {
+                format!("网关返回 HTTP {code}，需要重新登录认证")
+            } else {
+                format!("网关返回 HTTP {code}，当前无法正常通过校验")
+            };
+            GatewayProbeResult {
+                http_status: Some(code),
+                redirected_to_login: is_login,
+                latency_ms,
+                checked_at,
+                reachable: true,
+                anti_bot_detected: anti_bot,
+                detail_zh: detail,
+            }
+        }
+        Err(ureq::Error::Transport(t)) => {
+            let latency_ms = Some(started.elapsed().as_millis() as u64);
+            let msg = sanitize_sensitive_tokens(&t.to_string());
+            GatewayProbeResult {
+                http_status: None,
+                redirected_to_login: false,
+                latency_ms,
+                checked_at,
+                reachable: false,
+                anti_bot_detected: false,
+                detail_zh: format!("在线探测失败，网络不可达或超时：{msg}"),
+            }
+        }
+    }
+}
+
+fn extract_publisher_signal(
+    doc: &Value,
+    ses: &Value,
+    gw: Option<&GatewayProbeResult>,
+) -> Option<PublisherSignal> {
+    if let Some(probe) = gw {
+        if probe.anti_bot_detected {
+            let code_str = probe
+                .http_status
+                .map(|c| format!("HTTP {c}"))
+                .unwrap_or_else(|| "anti_bot".to_string());
+            return Some(PublisherSignal {
+                sample_outcome: Some(format!("{code_str} anti-bot/challenge")),
+                anti_bot_detected: true,
+                detail_zh: "在线探测遇到反爬/限流或人机验证，可能需要在浏览器中手动解锁".to_string(),
+            });
+        }
+    }
+    let sample_outcome = doc
+        .get("sample_outcome")
+        .or_else(|| ses.get("sample_outcome"))
+        .or_else(|| doc.get("last_fetch_outcome"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let last_status = doc
+        .get("last_fetch_status")
+        .or_else(|| ses.get("last_fetch_status"))
+        .and_then(Value::as_u64)
+        .map(|n| n as u16);
+    let anti_bot_flag = doc
+        .get("anti_bot_detected")
+        .or_else(|| ses.get("anti_bot_detected"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || sample_outcome
+            .as_deref()
+            .is_some_and(|s| looks_like_anti_bot(last_status, s))
+        || last_status == Some(429);
+    if sample_outcome.is_none() && !anti_bot_flag {
+        return None;
+    }
+    let detail_zh = if anti_bot_flag {
+        "最近出版社访问触发反爬/人机验证或限流（403/429/CAPTCHA）".to_string()
+    } else {
+        format!(
+            "最近样本访问结果：{}",
+            sample_outcome.as_deref().unwrap_or("unknown")
+        )
+    };
+    Some(PublisherSignal {
+        sample_outcome,
+        anti_bot_detected: anti_bot_flag,
+        detail_zh,
+    })
+}
+
+pub(crate) fn build_verification_proof(
+    ticket_present: bool,
+    webvpn_unconfigured: bool,
+    gateway_probe: Option<&GatewayProbeResult>,
+    publisher_signal: Option<&PublisherSignal>,
+    live_verify_requested: bool,
+) -> Value {
+    // Layer 1: local ticket existence (never claims live validity by itself)
+    let (l1_status, l1_label, l1_detail) = if ticket_present {
+        (
+            "pass",
+            "本地票据存在",
+            "本地存在登录票据（仅代表曾经登录，不代表现在仍有效）",
+        )
+    } else if webvpn_unconfigured {
+        (
+            "unknown",
+            "未配置机构登录",
+            "尚未配置高校 WebVPN 或机构代理，当前仅使用开放获取通道",
+        )
+    } else {
+        (
+            "fail",
+            "缺少本地票据",
+            "未检测到本地登录票据，请先完成机构登录",
+        )
+    };
+
+    // Layer 2: live gateway probe
+    let (l2_status, l2_label, l2_detail, l2_http, l2_redirect, l2_latency, l2_checked_at) =
+        if let Some(p) = gateway_probe {
+            let status = if !p.reachable {
+                "unknown"
+            } else if p.redirected_to_login {
+                "fail"
+            } else if p.anti_bot_detected {
+                "fail"
+            } else if let Some(code) = p.http_status {
+                if (200..300).contains(&code) {
+                    "pass"
+                } else {
+                    "fail"
+                }
+            } else {
+                "unknown"
+            };
+            let label = match status {
+                "pass" => "网关在线校验通过",
+                "fail" => "网关在线校验未通过",
+                _ => "网关在线校验无法完成",
+            };
+            (
+                status,
+                label,
+                p.detail_zh.clone(),
+                p.http_status.map(Value::from).unwrap_or(Value::Null),
+                p.redirected_to_login,
+                p.latency_ms.map(Value::from).unwrap_or(Value::Null),
+                p.checked_at
+                    .as_deref()
+                    .map(Value::from)
+                    .unwrap_or(Value::Null),
+            )
+        } else {
+            let detail = if live_verify_requested {
+                "未配置可探测的机构网关地址，已跳过在线网关校验"
+            } else {
+                "未开启实时联网校验（live_verify=false），无法确认票据是否仍然有效"
+            };
+            (
+                "skipped",
+                "未执行在线网关探测",
+                detail.to_string(),
+                Value::Null,
+                false,
+                Value::Null,
+                Value::Null,
+            )
+        };
+
+    // Layer 3: publisher / anti-bot signal
+    let (l3_status, l3_label, l3_detail, l3_outcome, l3_anti_bot) =
+        if let Some(sig) = publisher_signal {
+            let st = if sig.anti_bot_detected {
+                "fail"
+            } else if sig
+                .sample_outcome
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case("ok") || s.eq_ignore_ascii_case("pdf_ok"))
+            {
+                "pass"
+            } else {
+                "unknown"
+            };
+            let lbl = if sig.anti_bot_detected {
+                "出版社触发反爬/限流"
+            } else if st == "pass" {
+                "出版社样本访问通过"
+            } else {
+                "出版社状态未知"
+            };
+            (
+                st,
+                lbl,
+                sig.detail_zh.clone(),
+                sig.sample_outcome
+                    .as_deref()
+                    .map(Value::from)
+                    .unwrap_or(Value::Null),
+                sig.anti_bot_detected,
+            )
+        } else {
+            (
+                "skipped",
+                "未执行出版社样本校验",
+                "尚未进行出版社 PDF 下载样本验证".to_string(),
+                Value::Null,
+                false,
+            )
+        };
+
+    // Honest overall verdict (NEVER fake `verified` from local ticket alone!)
+    let (verdict_level, headline_zh, explanation_zh, next_action_zh) = if l2_status == "pass"
+        && l1_status == "pass"
+        && l3_status != "fail"
+    {
+        (
+            "verified",
+            "网关在线校验已通过",
+            "本地存在登录票据且实时网关探测返回正常响应，未重定向到登录页。",
+            if l3_status == "pass" {
+                "当前机构访问通道已验证可用，可直接检索与获取论文。"
+            } else {
+                "可直接尝试获取一篇论文以完成出版社端到端验证。"
+            },
+        )
+    } else if l2_status == "pass" && l3_status == "fail" {
+        (
+            "partial",
+            "网关可达，但出版社触发反爬/限制",
+            "机构网关本身响应正常，但出版社返回了 Cloudflare/CAPTCHA/429 等反爬挑战。",
+            "请使用浏览器解锁（unlock）完成人机验证后再重试下载。",
+        )
+    } else if l2_status == "fail" {
+        (
+            "not_working",
+            if l3_anti_bot {
+                "被反爬或限流拦截"
+            } else {
+                "网关校验未通过，会话可能已失效"
+            },
+            if l2_redirect {
+                "实时探测被重定向至登录页或检测到登录表单，本地票据已过期或无效。"
+            } else if l3_anti_bot {
+                "实时探测遇到 403/429/CAPTCHA 反爬验证。"
+            } else {
+                "实时网关探测返回非 2xx 错误状态。"
+            },
+            if l3_anti_bot {
+                "请在内置浏览器中打开出版社页面完成验证，或稍后重试。"
+            } else {
+                "请重新点击“登录学校账号”刷新 WebVPN 票据。"
+            },
+        )
+    } else if l1_status == "fail" {
+        (
+            "not_working",
+            "未检测到有效的机构登录票据",
+            "已启用机构访问配置，但本地不存在可用登录票据。",
+            "请先完成学校 WebVPN / 统一身份认证登录。",
+        )
+    } else if l1_status == "pass" {
+        (
+            "partial",
+            "仅检测到本地票据，尚未在线验证",
+            "本地存在登录票据（仅代表曾经登录，不代表现在仍有效），当前未完成在线网关校验。",
+            "点击“立即在线验证”或发起带 live_verify=true 的诊断以确认票据有效性。",
+        )
+    } else {
+        (
+            "untested",
+            "尚未配置或验证机构通道",
+            "当前未配置高校 WebVPN/代理，也未执行在线网关探测；仍可正常使用开放获取来源。",
+            "如需下载校园订阅论文，请粘贴学校 WebVPN 网址完成识别与登录。",
+        )
+    };
+
+    json!({
+        "layer1_ticket": {
+            "status": l1_status,
+            "label_zh": l1_label,
+            "detail_zh": l1_detail,
+            "ticket_present": ticket_present,
+        },
+        "layer2_gateway": {
+            "status": l2_status,
+            "label_zh": l2_label,
+            "detail_zh": l2_detail,
+            "http_status": l2_http,
+            "redirected_to_login": l2_redirect,
+            "latency_ms": l2_latency,
+            "checked_at": l2_checked_at,
+        },
+        "layer3_publisher": {
+            "status": l3_status,
+            "label_zh": l3_label,
+            "detail_zh": l3_detail,
+            "sample_outcome": l3_outcome,
+            "anti_bot_detected": l3_anti_bot,
+        },
+        "honest_verdict": {
+            "level": verdict_level,
+            "headline_zh": headline_zh,
+            "explanation_zh": explanation_zh,
+            "next_action_zh": next_action_zh,
+        },
+    })
 }
 
 /// Unified provider bridge for live model discovery and connectivity testing.
@@ -7961,6 +8925,140 @@ mod tests {
         let s2 = summarize_stderr(b"error: auth failed Authorization: Bearer tok_abc123\n", 1);
         assert!(!s2.contains("tok_abc123"), "leaked bearer token: {s2}");
         assert!(s2.contains("[REDACTED]"), "missing redaction marker: {s2}");
+    }
+
+    #[test]
+    fn detect_url_classifies_webvpn_ezproxy_carsi_custom_unknown_and_invalid() {
+        // WRD WebVPN with built-in school match
+        let r_wrd = FetchBridge::handle_detect_url(&json!({
+            "url": "https://webvpn.zju.edu.cn/https/77726476706e69737468656265737421/"
+        }));
+        assert_eq!(r_wrd["ok"], true, "{r_wrd}");
+        assert_eq!(r_wrd["data"]["detected_mode"], "webvpn");
+        assert_eq!(r_wrd["data"]["confidence"], "high");
+        assert_eq!(
+            r_wrd["data"]["normalized_base_url"],
+            "https://webvpn.zju.edu.cn"
+        );
+        assert_eq!(r_wrd["data"]["matched_school"]["id"], "zju");
+
+        // EZproxy
+        let r_ez = FetchBridge::handle_detect_url(&json!({
+            "url": "https://ezproxy.example.edu/login?url=https://nature.com"
+        }));
+        assert_eq!(r_ez["ok"], true, "{r_ez}");
+        assert_eq!(r_ez["data"]["detected_mode"], "ezproxy");
+        assert_eq!(r_ez["data"]["confidence"], "high");
+        assert_eq!(
+            r_ez["data"]["normalized_base_url"],
+            "https://ezproxy.example.edu"
+        );
+
+        // CARSI
+        let r_carsi = FetchBridge::handle_detect_url(&json!({
+            "url": "https://ds.carsi.edu.cn/discovery/idp"
+        }));
+        assert_eq!(r_carsi["ok"], true, "{r_carsi}");
+        assert_eq!(r_carsi["data"]["detected_mode"], "carsi");
+        assert_eq!(r_carsi["data"]["confidence"], "high");
+
+        // CARSI school IdP match
+        let r_idp = FetchBridge::handle_detect_url(&json!({
+            "url": "https://idp.tsinghua.edu.cn/idp/shibboleth"
+        }));
+        assert_eq!(r_idp["ok"], true, "{r_idp}");
+        assert_eq!(r_idp["data"]["detected_mode"], "carsi");
+        assert_eq!(r_idp["data"]["matched_school"]["id"], "thu-carsi");
+
+        // Custom university domain
+        let r_custom = FetchBridge::handle_detect_url(&json!({
+            "url": "https://portal.someuniv.edu.cn/entry"
+        }));
+        assert_eq!(r_custom["ok"], true, "{r_custom}");
+        assert_eq!(r_custom["data"]["detected_mode"], "custom");
+        assert_eq!(r_custom["data"]["confidence"], "low");
+
+        // Unknown non-institutional URL
+        let r_unknown = FetchBridge::handle_detect_url(&json!({
+            "url": "https://example.com/about"
+        }));
+        assert_eq!(r_unknown["ok"], true, "{r_unknown}");
+        assert_eq!(r_unknown["data"]["detected_mode"], "unknown");
+
+        // Invalid URLs
+        let r_empty = FetchBridge::handle_detect_url(&json!({ "url": "   " }));
+        assert_eq!(r_empty["ok"], false);
+        assert_eq!(r_empty["error"]["code"], "VALIDATION_ERROR");
+
+        let r_bad = FetchBridge::handle_detect_url(&json!({ "url": "ftp://invalid host/foo" }));
+        assert_eq!(r_bad["ok"], false);
+        assert_eq!(r_bad["error"]["code"], "VALIDATION_ERROR");
+    }
+
+    #[test]
+    fn verification_proof_is_honest_about_unverified_tickets_missing_and_anti_bot() {
+        // 1. Ticket present, live_verify skipped -> MUST be partial, never verified!
+        let p_partial = build_verification_proof(true, false, None, None, false);
+        assert_eq!(p_partial["layer1_ticket"]["status"], "pass");
+        assert_eq!(p_partial["layer1_ticket"]["ticket_present"], true);
+        assert!(p_partial["layer1_ticket"]["detail_zh"]
+            .as_str()
+            .unwrap()
+            .contains("仅代表曾经登录"));
+        assert_eq!(p_partial["layer2_gateway"]["status"], "skipped");
+        assert_eq!(p_partial["honest_verdict"]["level"], "partial");
+
+        // 2. Ticket missing and configured -> not_working
+        let p_missing = build_verification_proof(false, false, None, None, false);
+        assert_eq!(p_missing["layer1_ticket"]["status"], "fail");
+        assert_eq!(p_missing["honest_verdict"]["level"], "not_working");
+
+        // 3. Unconfigured, no probe -> untested
+        let p_untested = build_verification_proof(false, true, None, None, false);
+        assert_eq!(p_untested["layer1_ticket"]["status"], "unknown");
+        assert_eq!(p_untested["honest_verdict"]["level"], "untested");
+
+        // 4. Gateway redirected to login -> not_working
+        let gw_login = GatewayProbeResult {
+            http_status: Some(302),
+            redirected_to_login: true,
+            latency_ms: Some(120),
+            checked_at: Some("2027-01-01T00:00:00Z".to_string()),
+            reachable: true,
+            anti_bot_detected: false,
+            detail_zh: "被重定向至登录页".to_string(),
+        };
+        let p_login = build_verification_proof(true, false, Some(&gw_login), None, true);
+        assert_eq!(p_login["layer2_gateway"]["status"], "fail");
+        assert_eq!(p_login["layer2_gateway"]["redirected_to_login"], true);
+        assert_eq!(p_login["honest_verdict"]["level"], "not_working");
+
+        // 5. Gateway ok, anti-bot detected -> partial with anti_bot flag
+        let gw_ok = GatewayProbeResult {
+            http_status: Some(200),
+            redirected_to_login: false,
+            latency_ms: Some(85),
+            checked_at: Some("2027-01-01T00:00:00Z".to_string()),
+            reachable: true,
+            anti_bot_detected: false,
+            detail_zh: "网关响应 HTTP 200".to_string(),
+        };
+        let pub_bot = PublisherSignal {
+            sample_outcome: Some("HTTP 403 Cloudflare challenge".to_string()),
+            anti_bot_detected: true,
+            detail_zh: "出版社触发 Cloudflare 人机验证".to_string(),
+        };
+        let p_bot = build_verification_proof(true, false, Some(&gw_ok), Some(&pub_bot), true);
+        assert_eq!(p_bot["layer2_gateway"]["status"], "pass");
+        assert_eq!(p_bot["layer3_publisher"]["status"], "fail");
+        assert_eq!(p_bot["layer3_publisher"]["anti_bot_detected"], true);
+        assert_eq!(p_bot["honest_verdict"]["level"], "partial");
+
+        // 6. Ticket pass + gateway pass + no anti-bot -> verified
+        let p_ok = build_verification_proof(true, false, Some(&gw_ok), None, true);
+        assert_eq!(p_ok["layer1_ticket"]["status"], "pass");
+        assert_eq!(p_ok["layer2_gateway"]["status"], "pass");
+        assert_eq!(p_ok["honest_verdict"]["level"], "verified");
     }
 }
 

@@ -83,6 +83,13 @@ await esbuild.build({
     "process.env.PF_MIN_ENGINE_VERSION": JSON.stringify(minEngineVersion),
     "process.env.PF_INCLUDE_GALLERY": JSON.stringify(prod ? "0" : "1"),
     "process.env.PF_ENABLE_LEGACY_MIGRATION": JSON.stringify("1"),
+    "process.env.PF_DEFAULT_FEEDBACK_URL": JSON.stringify(
+      process.env.PAPERFORGE_FEEDBACK_ENDPOINT ||
+        "https://dev.asterlab.party/api/paperforge-feedback"
+    ),
+    "process.env.PF_DEFAULT_FEEDBACK_KEY": JSON.stringify(
+      process.env.PAPERFORGE_FEEDBACK_KEY || ""
+    ),
   },
   external: [
     "obsidian",

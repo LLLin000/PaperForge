@@ -12,7 +12,10 @@ import {
 } from "./paper-interactions";
 
 export type OcrDiagnosticPrimaryAction =
-  "local_upgrade" | "local_repair" | "rerun_ocr" | "healthy";
+  | "local_upgrade"
+  | "local_repair"
+  | "rerun_ocr"
+  | "healthy";
 
 export function resolveOcrDiagnosticAction(
   row: OcrPaperRow | null
@@ -158,8 +161,8 @@ const OCR_HEALTH_LABELS: Record<string, [string, string]> = {
   conflict: ["源文件待核对", "Source conflict"],
   source_conflict: ["源文件待核对", "Source conflict"],
   quarantined: ["已异常隔离", "Quarantined"],
-  missing: ["缺少 PDF 文件", "PDF missing"],
-  pdf_missing: ["缺少 PDF 文件", "PDF missing"],
+  missing: ["无 PDF", "PDF missing"],
+  pdf_missing: ["无 PDF", "PDF missing"],
 };
 
 const OCR_REC_COPY: Record<string, [string, string]> = {
@@ -168,7 +171,7 @@ const OCR_REC_COPY: Record<string, [string, string]> = {
     "OCR artifacts are healthy — no action needed.",
   ],
   add_pdf: [
-    "当前条目缺少 PDF 文件，请先在 Zotero 中补充附件。",
+    "当前条目无 PDF 文件，请先在 Zotero 中补充附件。",
     "No PDF attached — add the PDF in Zotero first.",
   ],
   review_source: [

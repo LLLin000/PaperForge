@@ -1,4 +1,5 @@
-import { Modal, App, Notice } from "obsidian";
+import { Modal, App } from "obsidian";
+import { pfNotify } from "../services/notify";
 import * as fs from "fs";
 import * as path from "path";
 import * as https from "https";
@@ -401,7 +402,7 @@ export class PaperForgeOrphanModal extends PaperForgeModal {
       const msg = t("orphan_client_unavailable");
       this._pruning = false;
       this._setInlineError(msg);
-      new Notice(msg, 6000);
+      pfNotify({ app: this.app }, msg, 6000);
       this._updateUI();
       return;
     }
@@ -428,7 +429,8 @@ export class PaperForgeOrphanModal extends PaperForgeModal {
         ? data.failed_keys.map(String)
         : [];
       if (res?.ok && failed.length === 0) {
-        new Notice(
+        pfNotify(
+          { app: this.app },
           t("orphan_deleted_notice").replace("{count}", String(deleted.length))
         );
         try {
@@ -467,7 +469,7 @@ export class PaperForgeOrphanModal extends PaperForgeModal {
               .replace("{keys}", failed.join(", "))
           : t("orphan_prune_failed");
       this._setInlineError(errMsg);
-      new Notice(errMsg, 8000);
+      pfNotify({ app: this.app }, errMsg, 8000);
     } catch (err: unknown) {
       if (this._closed) return;
       const errMsg = t("orphan_prune_failed_detail").replace(
@@ -475,7 +477,7 @@ export class PaperForgeOrphanModal extends PaperForgeModal {
         formatHumanError(err)
       );
       this._setInlineError(errMsg);
-      new Notice(errMsg, 6000);
+      pfNotify({ app: this.app }, errMsg, 6000);
     } finally {
       this._pruning = false;
       if (!this._closed) this._updateUI();
@@ -612,7 +614,7 @@ export class PaperForgeOrphanModal extends PaperForgeModal {
     this._countEl.addEventListener("click", () => {
       const selected = this.orphans.filter((o) => o._selected);
       if (selected.length === 0) {
-        new Notice(t("orphan_none_selected"));
+        pfNotify({ app: this.app }, t("orphan_none_selected"));
         return;
       }
       this._showConfirmBar(selected);
@@ -631,7 +633,7 @@ export class PaperForgeOrphanModal extends PaperForgeModal {
 export function checkOrphanState(app: App, plugin: IPluginRef, vp: string) {
   const client = plugin?.getClient?.();
   if (!client) {
-    new Notice(t("orphan_client_unavailable"), 5000);
+    pfNotify({ app, plugin }, t("orphan_client_unavailable"), 5000);
     return;
   }
 
@@ -678,7 +680,7 @@ export function checkOrphanState(app: App, plugin: IPluginRef, vp: string) {
             : isZh
               ? "当前无孤儿文献，文献库很干净。"
               : "No orphan papers found. Your library is clean.";
-        new Notice(msg, 4000);
+        pfNotify({ app, plugin }, msg, 4000);
         return;
       }
       if (document.querySelector(".paperforge-orphan-modal")) return;
@@ -694,7 +696,7 @@ export function checkOrphanState(app: App, plugin: IPluginRef, vp: string) {
       new PaperForgeOrphanModal(app, orphans, vp, null).open();
     })
     .catch(() => {
-      new Notice(t("orphan_detect_failed"), 6000);
+      pfNotify({ app, plugin }, t("orphan_detect_failed"), 6000);
     });
 }
 
@@ -757,7 +759,7 @@ export class PaperForgeConfirmModal extends PaperForgeModal {
       try {
         if (this._onConfirm) this._onConfirm();
       } catch (err: unknown) {
-        new Notice(formatHumanError(err), 6000);
+        pfNotify({ app: this.app }, formatHumanError(err), 6000);
       } finally {
         this.close();
       }
@@ -1101,7 +1103,8 @@ export class PaperForgeIssueDraftModal extends PaperForgeModal {
       );
       const labels = encodeURIComponent(this._draft.labels.join(","));
       if (!/^https:\/\/github\.com\//i.test(this._githubUrl)) {
-        new Notice(
+        pfNotify(
+          { app: this.app },
           isZhDraft ? "无效的 GitHub 问题链接。" : "Invalid GitHub issue URL.",
           5000
         );

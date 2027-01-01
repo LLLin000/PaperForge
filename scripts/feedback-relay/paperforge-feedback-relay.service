@@ -1,0 +1,19 @@
+[Unit]
+Description=PaperForge Feedback Intake Relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/kandev-ready-feeder.env
+EnvironmentFile=/etc/paperforge-feedback-relay.env
+ExecStart=/usr/local/bin/paperforge-feedback-relay
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/srv/paperforge-feedback-repo
+
+[Install]
+WantedBy=multi-user.target

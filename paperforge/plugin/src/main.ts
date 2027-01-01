@@ -6,7 +6,6 @@ import * as path from "path";
 import { createHash } from "crypto";
 import {
   Plugin,
-  Notice,
   Scope,
   Setting,
   App,
@@ -48,6 +47,14 @@ import {
   formatHumanError,
   formatLiveTaskPhase,
 } from "./services/feedback";
+import { runtimeLogger } from "./services/runtime-logger";
+import { FeedbackModal, type FeedbackCategory } from "./views/feedback-modal";
+import {
+  QuickGuideModal,
+  type QuickGuideTabId,
+} from "./views/quick-guide-modal";
+import { QuickKeyModal } from "./views/quick-key-modal";
+import { pfNotify } from "./services/notify";
 import {
   MAX_CHECKSUMS_BYTES,
   createObsidianRequestFetcher,
@@ -473,6 +480,52 @@ function refreshBaseSnapshotLogged(
   }
 }
 
+export const QUIET_BUTLER_SAFE_CHECKS: readonly string[] = [
+  "bases.broken_indentation",
+  "agent.skill_or_mcp_drift",
+];
+
+export function selectQuietButlerCheckIds(
+  report:
+    | {
+        findings?: Array<{
+          check_id?: string;
+          tier?: number;
+          action_kind?: string;
+          dismissed?: boolean;
+          blocker?: unknown;
+        }>;
+      }
+    | null
+    | undefined
+): string[] {
+  const findings = report?.findings;
+  if (!Array.isArray(findings) || findings.length === 0) return [];
+  const safeSet = new Set<string>(QUIET_BUTLER_SAFE_CHECKS);
+  const selected = new Set<string>();
+  for (const f of findings) {
+    if (!f || typeof f !== "object") continue;
+    const checkId = typeof f.check_id === "string" ? f.check_id.trim() : "";
+    if (!checkId || !safeSet.has(checkId)) continue;
+    if (
+      typeof f.tier !== "number" ||
+      !Number.isFinite(f.tier) ||
+      f.tier < 0 ||
+      f.tier > 1
+    ) {
+      continue;
+    }
+    if (f.dismissed) continue;
+    const isBlocked =
+      f.blocker != null &&
+      f.blocker !== false &&
+      (typeof f.blocker !== "string" || f.blocker.trim().length > 0);
+    if (isBlocked) continue;
+    selected.add(checkId);
+  }
+  return Array.from(selected);
+}
+
 export default class PaperForgePlugin extends Plugin {
   /** agent_platform choices from Python's config list (#142) — empty until hydrated. */
   agentPlatformChoices: string[] = [];
@@ -657,6 +710,7 @@ export default class PaperForgePlugin extends Plugin {
   readonly commandRegistry = new CommandRegistry();
   public readonly layerStack = new LayerStack();
   public readonly toastQueue = new ToastQueue();
+  private _quietButlerAutoHealDone = false;
   private readonly _onLayerStackKeyDown = (ev: KeyboardEvent): void => {
     if (ev.isComposing || ev.keyCode === 229) return;
     if (ev.key !== "Escape") return;
@@ -1072,7 +1126,8 @@ export default class PaperForgePlugin extends Plugin {
               if (job.status === "failed") {
                 const errDetail = String(job.error ?? "").trim();
                 const isZh = getActiveLang() === "zh";
-                new Notice(
+                pfNotify(
+                  this,
                   `${isZh ? "语义向量索引失败" : "Vector indexing failed"}: ${
                     errDetail
                       ? formatHumanError(errDetail)
@@ -1134,7 +1189,7 @@ export default class PaperForgePlugin extends Plugin {
           formatted.message
         );
         if (rawLevel === "error" || code === "runtime.install.done") {
-          new Notice(formatted.message, formatted.durationMs);
+          pfNotify(this, formatted.message, formatted.durationMs);
         }
       }
       if (nid) {
@@ -1256,6 +1311,9 @@ export default class PaperForgePlugin extends Plugin {
         this._vaultHealthCache = report;
         this._vaultHealthError = null;
         this._emitStateChanged();
+        if ((opts?.mode ?? "fast") === "fast") {
+          void this._maybeRunQuietButlerAutoHeal(report);
+        }
         return report;
       }
       this._vaultHealthError = cli.getLastVaultHealthError?.() ?? {
@@ -1269,6 +1327,50 @@ export default class PaperForgePlugin extends Plugin {
       };
       this._emitStateChanged();
       return null;
+    }
+  }
+
+  private _hasQuietButlerBarrier(): boolean {
+    const planProv = this._upgradePlanCache?.provenance;
+    const planManifest = this._upgradePlanCache?.manifest_state;
+    return Boolean(
+      this._daemonUpdating ||
+      this.isRuntimeUpdating() ||
+      this.isHealing() ||
+      this.isSyncing() ||
+      this._hasForegroundDaemonJob() ||
+      this._hasActiveBackgroundWork() ||
+      this._upgradeModalOpen ||
+      planProv?.needs_upgrade === true ||
+      planManifest?.heavy_cutover_pending === true ||
+      planManifest?.heal_pending === true
+    );
+  }
+
+  private async _maybeRunQuietButlerAutoHeal(
+    report: import("./client/paperforge-client").VaultHealthScanDto | null
+  ): Promise<void> {
+    if (this._quietButlerAutoHealDone || this._unloaded || !report) return;
+    if (report.blocked_reason || this._hasQuietButlerBarrier()) return;
+    const safeIds = selectQuietButlerCheckIds(report);
+    if (safeIds.length === 0) {
+      this._quietButlerAutoHealDone = true;
+      return;
+    }
+    const cli = this.getClient();
+    if (typeof cli?.vaultHealthApply !== "function") return;
+    this._quietButlerAutoHealDone = true;
+    try {
+      const res = await cli.vaultHealthApply({
+        checkIds: safeIds,
+        confirmTier2: false,
+      });
+      if (this._unloaded) return;
+      if (res?.ok && Array.isArray(res.applied) && res.applied.length > 0) {
+        await this.refreshVaultHealth({ mode: "fast" });
+      }
+    } catch (err) {
+      console.debug("[PaperForge] Quiet Butler auto-heal skipped:", err);
     }
   }
 
@@ -1720,16 +1822,21 @@ export default class PaperForgePlugin extends Plugin {
           cachedWorkspaces === 0 &&
           cachedCleanupCount === 0))
     ) {
-      const loading = new Notice(t("main_upgrade_plan_loading"), 0);
+      const loadingToastId = "pf-upgrade-plan-loading";
+      pfNotify(this, {
+        id: loadingToastId,
+        message: t("main_upgrade_plan_loading"),
+        durationMs: 0,
+      });
       try {
         plan = await this.refreshUpgradePlan({ full: true });
       } finally {
-        loading.hide();
+        this.toastQueue?.dismiss?.(loadingToastId);
       }
     }
     if (!plan) {
       this._upgradeModalOpen = false;
-      new Notice(t("main_upgrade_plan_unavailable"));
+      pfNotify(this, t("main_upgrade_plan_unavailable"));
       return;
     }
     const vaultBase = (
@@ -1828,7 +1935,7 @@ export default class PaperForgePlugin extends Plugin {
       !openSettings ||
       !openTab
     ) {
-      new Notice(t("main_settings_nav_unavailable"), 6000);
+      pfNotify(this, t("main_settings_nav_unavailable"), 6000);
       return false;
     }
     const found = openTab("paperforge");
@@ -1947,7 +2054,7 @@ export default class PaperForgePlugin extends Plugin {
     }
   ): Promise<void> {
     if (this.getClient().isOperationActive()) {
-      new Notice(t("ocr_already_running"));
+      pfNotify(this, t("ocr_already_running"));
       return;
     }
     const skipConfirm =
@@ -1960,7 +2067,7 @@ export default class PaperForgePlugin extends Plugin {
       rawScope.kind === "papers" &&
       rawScope.keys?.some((key) => !key.trim())
     ) {
-      new Notice(t("ocr_scope_empty"));
+      pfNotify(this, t("ocr_scope_empty"));
       return;
     }
     let snapshot: ActionScope;
@@ -2022,7 +2129,8 @@ export default class PaperForgePlugin extends Plugin {
       if (pendingKeys.length > 0) {
         snapshot = { kind: "papers", keys: pendingKeys };
       } else if (inspected) {
-        new Notice(
+        pfNotify(
+          this,
           getActiveLang() === "zh"
             ? "当前没有待解析的 PDF 论文。"
             : "No pending PDF papers to parse.",
@@ -2048,7 +2156,7 @@ export default class PaperForgePlugin extends Plugin {
       snapshot.kind !== "all" &&
       (snapshot.kind !== "papers" || !snapshot.keys?.length)
     ) {
-      new Notice(t("ocr_scope_empty"));
+      pfNotify(this, t("ocr_scope_empty"));
       return;
     }
     let scopeLabel =
@@ -2069,14 +2177,14 @@ export default class PaperForgePlugin extends Plugin {
             ? `${t("ocr_scope_all")} (${data.items.length}, ${checkedCount} do_ocr)`
             : `${t("ocr_scope_all")} (${data.items.length}) — ${t("ocr_scope_all_unselected_warn")}`;
       } catch {
-        new Notice(t("ocr_scope_unavailable"));
+        pfNotify(this, t("ocr_scope_unavailable"));
         return;
       }
     }
 
     const start = () => {
       if (this.getClient().isOperationActive()) {
-        new Notice(t("ocr_already_running"));
+        pfNotify(this, t("ocr_already_running"));
         return;
       }
       this._ocrRunning = true;
@@ -2191,10 +2299,10 @@ export default class PaperForgePlugin extends Plugin {
         );
         if (result.ok) {
           if (embedTargets.length === 0) {
-            new Notice(t("ocr_run_complete"));
+            pfNotify(this, t("ocr_run_complete"));
           }
         } else if (result.cancelled || sawCancelled) {
-          new Notice(t("ocr_stopped_notice"));
+          pfNotify(this, t("ocr_stopped_notice"));
         } else {
           const payload = result.payload as Record<string, unknown> | null;
           const payloadError = payload?.error as
@@ -2222,7 +2330,7 @@ export default class PaperForgePlugin extends Plugin {
               `exit code ${result.exitCode}`,
               "ocr_error_notice"
             );
-          new Notice(t("ocr_failed_notice") + ": " + detail, 8000);
+          pfNotify(this, t("ocr_failed_notice") + ": " + detail, 8000);
         }
         this._ocrRunning = false;
         this._indexRunLocal = false;
@@ -2248,7 +2356,8 @@ export default class PaperForgePlugin extends Plugin {
         this._ocrBatch = null;
         (this._activeIndexBatchKeys ??= new Set()).clear();
         this._emitStateChanged();
-        new Notice(
+        pfNotify(
+          this,
           t("ocr_failed_notice") +
             ": " +
             formatHumanError(error, "ocr_error_notice"),
@@ -2317,7 +2426,8 @@ export default class PaperForgePlugin extends Plugin {
     if (opts?.alreadyTriggeredByDaemon || daemonEmbedActive) {
       this._emitStateChanged(clean);
       if (!opts?.suppressCompleteNotice) {
-        new Notice(
+        pfNotify(
+          this,
           isZh
             ? `全文解析已完成，后台正在为 ${clean.length} 篇文献建立语义向量索引…`
             : `Fulltext parsed — semantic vector indexing is running for ${clean.length} paper(s)…`,
@@ -2328,7 +2438,7 @@ export default class PaperForgePlugin extends Plugin {
     }
     if (typeof client.daemonSubmitJob !== "function") {
       if (!opts?.suppressCompleteNotice) {
-        new Notice(t("ocr_run_complete"));
+        pfNotify(this, t("ocr_run_complete"));
       }
       void client.daemonTriggerAutoEmbed?.().catch(() => false);
       return false;
@@ -2347,7 +2457,8 @@ export default class PaperForgePlugin extends Plugin {
           this._daemonJobs.set(res.job.job_id, res.job);
         }
         this._emitStateChanged(clean);
-        new Notice(
+        pfNotify(
+          this,
           isZh
             ? `全文解析已完成，正在为 ${clean.length} 篇文献建立语义向量索引…`
             : `Fulltext parsed — building semantic vectors for ${clean.length} paper(s)…`,
@@ -2371,7 +2482,8 @@ export default class PaperForgePlugin extends Plugin {
         this._isBenignEmbedConflictReason(resRec?.code)
       ) {
         this._emitStateChanged(clean);
-        new Notice(
+        pfNotify(
+          this,
           isZh
             ? `全文解析已完成，语义向量任务已在后台合并运行`
             : `Fulltext parsed — semantic vector indexing is already running in the background`,
@@ -2379,7 +2491,8 @@ export default class PaperForgePlugin extends Plugin {
         );
         return true;
       }
-      new Notice(
+      pfNotify(
+        this,
         isZh
           ? `全文解析已完成，但语义向量索引未自动启动${reason ? `（${formatHumanError(reason)}）` : ""}，可点击「补全向量」重试`
           : `Fulltext parsed, but vector indexing did not start${reason ? ` (${formatHumanError(reason)})` : ""} — click Build Vectors to retry`,
@@ -2390,7 +2503,8 @@ export default class PaperForgePlugin extends Plugin {
       const errMsg = err instanceof Error ? err.message : String(err ?? "");
       if (this._isBenignEmbedConflictReason(errMsg)) {
         this._emitStateChanged(clean);
-        new Notice(
+        pfNotify(
+          this,
           isZh
             ? `全文解析已完成，语义向量任务已在后台合并运行`
             : `Fulltext parsed — semantic vector indexing is already running in the background`,
@@ -2398,7 +2512,8 @@ export default class PaperForgePlugin extends Plugin {
         );
         return true;
       }
-      new Notice(
+      pfNotify(
+        this,
         isZh
           ? `全文解析已完成，但语义向量索引提交失败：${formatHumanError(err)}`
           : `Fulltext parsed, but vector indexing failed to queue: ${formatHumanError(err)}`,
@@ -2421,7 +2536,7 @@ export default class PaperForgePlugin extends Plugin {
     }
   ): Promise<void> {
     if (this.getClient().isOperationActive()) {
-      new Notice(t("ocr_already_running"));
+      pfNotify(this, t("ocr_already_running"));
       return;
     }
     const force = Boolean(scope?.force);
@@ -2436,7 +2551,7 @@ export default class PaperForgePlugin extends Plugin {
         ]
       : [];
     if (isPapersScope && cleanKeys.length === 0) {
-      new Notice(t("ocr_scope_empty"));
+      pfNotify(this, t("ocr_scope_empty"));
       return;
     }
     const snapshot: ActionScope = isPapersScope
@@ -2462,7 +2577,8 @@ export default class PaperForgePlugin extends Plugin {
         force ? { force: true } : undefined
       );
     } catch (err) {
-      new Notice(
+      pfNotify(
+        this,
         `${t("base_run_selected_index") || "建立索引"}预检失败，已中止：${formatHumanError(err)}`,
         7000
       );
@@ -2477,7 +2593,8 @@ export default class PaperForgePlugin extends Plugin {
           : [];
 
     if (planInfo && plannedNeedsOcr.length > 0 && !planInfo.ocr_configured) {
-      new Notice(
+      pfNotify(
+        this,
         t("index_need_ocr_service") ||
           "请先在设置 → 解析与检索 中配置文献解析服务 (OCR)",
         7000
@@ -2488,7 +2605,7 @@ export default class PaperForgePlugin extends Plugin {
 
     const startIndex = () => {
       if (this.getClient().isOperationActive()) {
-        new Notice(t("ocr_already_running"));
+        pfNotify(this, t("ocr_already_running"));
         return;
       }
       const targetKeys =
@@ -2507,21 +2624,24 @@ export default class PaperForgePlugin extends Plugin {
           const alreadyIndexedCount =
             planInfo.already_indexed_keys?.length ?? 0;
           if (noPdfCount > 0 && alreadyIndexedCount === 0) {
-            new Notice(
+            pfNotify(
+              this,
               isZh
-                ? "所选文献缺少 PDF，请先抓取原文 PDF 后再建立索引"
+                ? "所选文献无 PDF，请先抓取原文 PDF 后再建立索引"
                 : "Selected paper(s) have no PDF — fetch the PDF before indexing",
               5000
             );
           } else if (alreadyIndexedCount > 0) {
-            new Notice(
+            pfNotify(
+              this,
               isZh
                 ? "所选文献均已完成全文解析与语义向量索引，无需重复处理"
                 : "Selected paper(s) are already indexed — nothing to run",
               4000
             );
           } else {
-            new Notice(
+            pfNotify(
+              this,
               isZh
                 ? "当前没有待解析或待建向量的文献"
                 : "No papers currently need OCR or vector indexing",
@@ -2588,7 +2708,8 @@ export default class PaperForgePlugin extends Plugin {
           this._refreshSettingTabIfOpen();
           if (benignConflict) {
             const isZh = getActiveLang() === "zh";
-            new Notice(
+            pfNotify(
+              this,
               isZh
                 ? "语义向量任务已在后台运行中"
                 : "Semantic vector indexing is already running in the background",
@@ -2596,7 +2717,8 @@ export default class PaperForgePlugin extends Plugin {
             );
           } else if (!submitted) {
             const isZh = getActiveLang() === "zh";
-            new Notice(
+            pfNotify(
+              this,
               `${isZh ? "语义向量索引启动失败" : "Failed to start vector indexing"}${
                 submitErr ? `: ${submitErr}` : ""
               }`,
@@ -2726,10 +2848,10 @@ export default class PaperForgePlugin extends Plugin {
         );
         if (result.ok) {
           if (embedTargets.length === 0) {
-            new Notice(t("ocr_run_complete"));
+            pfNotify(this, t("ocr_run_complete"));
           }
         } else if (result.cancelled) {
-          new Notice(t("ocr_stopped_notice"));
+          pfNotify(this, t("ocr_stopped_notice"));
         } else {
           const payload = result.payload as Record<string, unknown> | null;
           const payloadErr = payload?.error as
@@ -2743,7 +2865,7 @@ export default class PaperForgePlugin extends Plugin {
               `exit code ${result.exitCode}`,
               "ocr_error_notice"
             );
-          new Notice(`${t("ocr_failed_notice")}: ${detail}`, 8000);
+          pfNotify(this, `${t("ocr_failed_notice")}: ${detail}`, 8000);
         }
         this._ocrRunning = false;
         this._indexRunLocal = false;
@@ -2770,7 +2892,8 @@ export default class PaperForgePlugin extends Plugin {
         this._ocrBatch = null;
         (this._activeIndexBatchKeys ??= new Set()).clear();
         this._emitStateChanged();
-        new Notice(
+        pfNotify(
+          this,
           `${t("ocr_failed_notice")}: ${formatHumanError(error, "ocr_error_notice")}`,
           8000
         );
@@ -2791,6 +2914,25 @@ export default class PaperForgePlugin extends Plugin {
       window.addEventListener("beforeunload", this._onBeforeUnload);
     }
     await this.loadSettings();
+    const adapterAny = this.app?.vault?.adapter as
+      | { getBasePath?: () => string; basePath?: string }
+      | undefined;
+    const loggerVaultPath =
+      typeof adapterAny?.getBasePath === "function"
+        ? adapterAny.getBasePath()
+        : typeof adapterAny?.basePath === "string"
+          ? adapterAny.basePath
+          : "";
+    if (loggerVaultPath) {
+      try {
+        runtimeLogger.configure({ vaultPath: loggerVaultPath });
+      } catch {
+        // Ignore logger configure errors in restricted/mock environments
+      }
+    }
+    runtimeLogger.info("plugin", "plugin.load", "PaperForge plugin loaded", {
+      meta: { version: this.manifest?.version ?? "unknown" },
+    });
     this.applyUiThemeMode();
     const cssWs = (
       this.app as unknown as {
@@ -2933,6 +3075,16 @@ export default class PaperForgePlugin extends Plugin {
       id: "paperforge-status-panel",
       name: t("guide_open"),
       callback: () => PaperForgeStatusView.open(this as any),
+    });
+    this.addCommand({
+      id: "paperforge:open-quick-guide",
+      name: "打开使用指南",
+      callback: () => this.openQuickGuideModal("start"),
+    });
+    this.addCommand({
+      id: "paperforge:send-feedback",
+      name: "发送反馈与脱敏诊断包",
+      callback: () => this.openFeedbackModal("bug", true),
     });
     this.addCommand({
       id: "paperforge-open-literature-base",
@@ -3083,12 +3235,14 @@ export default class PaperForgePlugin extends Plugin {
                     activeFile.path
                   );
                 }
-                new Notice(
+                pfNotify(
+                  this,
                   t("paper_note_missing") || "No active paper selected."
                 );
               })
               .catch(() => {
-                new Notice(
+                pfNotify(
+                  this,
                   t("paper_note_missing") || "No active paper selected."
                 );
               });
@@ -3150,7 +3304,7 @@ export default class PaperForgePlugin extends Plugin {
             return;
           }
           if (a.disabled) {
-            new Notice(a.disabledMsg || t("main_action_unavailable"), 6000);
+            pfNotify(this, a.disabledMsg || t("main_action_unavailable"), 6000);
             return;
           }
           // Ticket 07 step 5: command palette routes through the shared
@@ -3163,10 +3317,11 @@ export default class PaperForgePlugin extends Plugin {
               return;
             }
             if (a.id === "paperforge-doctor") {
-              new Notice(t("dash_checking") || `Running ${a.commandId}...`);
+              pfNotify(this, t("dash_checking") || `Running ${a.commandId}...`);
               const report = await client.doctor();
               const ok = (report as { ok?: boolean })?.ok !== false;
-              new Notice(
+              pfNotify(
+                this,
                 ok
                   ? a.okMsg || t("dash_doctor_ok")
                   : t("dash_doctor_issues") || "Doctor reported issues",
@@ -3175,19 +3330,21 @@ export default class PaperForgePlugin extends Plugin {
               return;
             }
             if (a.id === "paperforge-repair") {
-              new Notice(t("dash_checking") || `Running ${a.commandId}...`);
+              pfNotify(this, t("dash_checking") || `Running ${a.commandId}...`);
               await client.repair();
-              new Notice(a.okMsg || t("dash_repair_ok"));
+              pfNotify(this, a.okMsg || t("dash_repair_ok"));
               this._settingTab?._refreshAllReadModels();
               return;
             }
             // Unknown tool identity — fail closed, never substitute.
-            new Notice(
+            pfNotify(
+              this,
               t("main_unsupported_tool").replace("{id}", String(a.id)),
               8000
             );
           } catch (err: any) {
-            new Notice(
+            pfNotify(
+              this,
               t("main_tool_failed")
                 .replace("{cmd}", String(a.commandId || a.id))
                 .replace("{detail}", formatHumanError(err)),
@@ -3242,6 +3399,7 @@ export default class PaperForgePlugin extends Plugin {
     this._setupEcosystemHooks();
 
     this._checkReleaseNotes();
+    this._schedulePostUpdateGuide();
 
     const vaultBase = (
       this.app.vault.adapter as unknown as { basePath?: string }
@@ -3548,7 +3706,7 @@ export default class PaperForgePlugin extends Plugin {
             this._quarantinedBinDir = binDir;
             this._emitStateChanged();
             this._refreshSettingTabIfOpen();
-            new Notice(t("main_defender_notice_short"), 8000);
+            pfNotify(this, t("main_defender_notice_short"), 8000);
           },
         })
           .then((downloadedBin) => {
@@ -3701,7 +3859,8 @@ export default class PaperForgePlugin extends Plugin {
       if (dryError) {
         // The dry run is the authority's verdict: a legacy file it cannot
         // migrate must not be offered as "No conflicts".
-        new Notice(
+        pfNotify(
+          this,
           t("main_config_migrate_failed").replace(
             "{detail}",
             formatHumanError(dryError)
@@ -3723,7 +3882,8 @@ export default class PaperForgePlugin extends Plugin {
           } catch (e) {
             // A failed migrate must not fall through to the success path
             // (re-hydrate, clear the flag, "configuration migrated").
-            new Notice(
+            pfNotify(
+              this,
               t("main_config_migrate_failed").replace(
                 "{detail}",
                 formatHumanError(e)
@@ -3757,7 +3917,7 @@ export default class PaperForgePlugin extends Plugin {
           }
           this._needsConfigMigration = false;
           await this.saveSettings();
-          new Notice(t("main_config_migrated"));
+          pfNotify(this, t("main_config_migrated"));
         },
         this.layerStack
       ).open();
@@ -3933,6 +4093,7 @@ export default class PaperForgePlugin extends Plugin {
           void orchestrateFromSync(JSON.stringify(result), {
             runAction: (req) => client.runAction(req),
             silentPending: true,
+            notifyHost: this,
           });
           this._settingTab?._refreshAllReadModels({ background: true });
           if (vaultPath) this._startStateSeqWatcher(vaultPath);
@@ -4558,17 +4719,18 @@ export default class PaperForgePlugin extends Plugin {
       !Array.from(this._daemonJobs.values()).some((j) => j.kind === "embed")
     ) {
       client.cancelActiveOperation();
-      new Notice(t("activity_pause_pending"));
+      pfNotify(this, t("activity_pause_pending"));
       return;
     }
     const result = await client.pauseAutoEmbed();
     if (result.ok === false || !result.paused) {
-      new Notice(t("activity_pause_failed"));
+      pfNotify(this, t("activity_pause_failed"));
       return;
     }
     // The daemon owns the terminal event. Removing a cancelling job here
     // would transiently claim the queue was idle.
-    new Notice(
+    pfNotify(
+      this,
       t(
         result.cancelled
           ? "activity_pause_pending"
@@ -4581,7 +4743,7 @@ export default class PaperForgePlugin extends Plugin {
 
   async resumeEmbedBuild(): Promise<void> {
     const { started, ok } = await this.getClient().resumeAutoEmbed();
-    if (!started || ok === false) new Notice(t("activity_resume_failed"));
+    if (!started || ok === false) pfNotify(this, t("activity_resume_failed"));
     this._settingTab?.refreshLocalEmbedStatus?.();
     this._refreshLocalActivity();
   }
@@ -4637,7 +4799,7 @@ export default class PaperForgePlugin extends Plugin {
       const tracked = this._daemonJobs?.get(task.jobId);
       if (tracked) {
         if (tracked.status === "cancelling") {
-          new Notice(t("activity_pause_pending"));
+          pfNotify(this, t("activity_pause_pending"));
           return true;
         }
         const terminal = ["succeeded", "failed", "cancelled"].includes(
@@ -4647,14 +4809,14 @@ export default class PaperForgePlugin extends Plugin {
           try {
             const res = await this.getClient().daemonCancelJob(task.jobId);
             if (!res?.ok) {
-              new Notice(t("activity_pause_failed"));
+              pfNotify(this, t("activity_pause_failed"));
               return false;
             }
-            new Notice(t("activity_pause_pending"));
+            pfNotify(this, t("activity_pause_pending"));
             return true;
           } catch (e) {
             console.warn("PaperForge daemonCancelJob failed:", e);
-            new Notice(t("activity_pause_failed"));
+            pfNotify(this, t("activity_pause_failed"));
             return false;
           }
         }
@@ -4663,10 +4825,10 @@ export default class PaperForgePlugin extends Plugin {
       // ownership check instead of cancelling a job we do not own.
     }
     if (this._cancelOwnedLocalStream(task)) {
-      new Notice(t("activity_pause_pending"));
+      pfNotify(this, t("activity_pause_pending"));
       return true;
     }
-    new Notice(t("activity_pause_failed"));
+    pfNotify(this, t("activity_pause_failed"));
     return false;
   }
 
@@ -4683,16 +4845,16 @@ export default class PaperForgePlugin extends Plugin {
         if (task.jobId) {
           try {
             const res = await this.getClient().daemonCancelJob(task.jobId);
-            if (!res?.ok) new Notice(t("activity_pause_failed"));
-            else new Notice(t("activity_pause_pending"));
+            if (!res?.ok) pfNotify(this, t("activity_pause_failed"));
+            else pfNotify(this, t("activity_pause_pending"));
           } catch (e) {
             console.warn("PaperForge daemonCancelJob failed:", e);
-            new Notice(t("activity_pause_failed"));
+            pfNotify(this, t("activity_pause_failed"));
           }
         } else if (this._cancelOwnedLocalStream(task)) {
-          new Notice(t("activity_pause_pending"));
+          pfNotify(this, t("activity_pause_pending"));
         } else {
-          new Notice(t("activity_pause_failed"));
+          pfNotify(this, t("activity_pause_failed"));
         }
       }
     }
@@ -4704,7 +4866,8 @@ export default class PaperForgePlugin extends Plugin {
     if (client.isOperationActive()) {
       const isZh = getActiveLang() === "zh";
       const activeId = client.activeOperationId || "";
-      new Notice(
+      pfNotify(
+        this,
         isZh
           ? `后台任务（${activeId || "运行中"}）正在占用，请稍候或暂停后再试。`
           : `Background operation (${activeId || "active"}) is running. Wait or pause it first.`
@@ -5461,7 +5624,7 @@ export default class PaperForgePlugin extends Plugin {
         try {
           const res = await this.getClient().daemonCancelJob(task.jobId);
           if (res?.ok) {
-            new Notice(t("activity_pause_pending"));
+            pfNotify(this, t("activity_pause_pending"));
             return true;
           }
         } catch (e) {
@@ -5475,22 +5638,22 @@ export default class PaperForgePlugin extends Plugin {
       try {
         const res = await this.getClient().daemonCancelJob(task.jobId);
         if (res?.ok) {
-          new Notice(t("activity_pause_pending"));
+          pfNotify(this, t("activity_pause_pending"));
           return true;
         }
-        new Notice(t("activity_pause_failed"));
+        pfNotify(this, t("activity_pause_failed"));
         return false;
       } catch (e) {
         console.warn("PaperForge daemonCancelJob failed:", e);
-        new Notice(t("activity_pause_failed"));
+        pfNotify(this, t("activity_pause_failed"));
         return false;
       }
     }
     if (this._cancelOwnedLocalStream(task)) {
-      new Notice(t("activity_pause_pending"));
+      pfNotify(this, t("activity_pause_pending"));
       return true;
     }
-    new Notice(t("activity_pause_failed"));
+    pfNotify(this, t("activity_pause_failed"));
     return false;
   }
 
@@ -6096,7 +6259,7 @@ export default class PaperForgePlugin extends Plugin {
       onResumeOcr: () => {
         this.resumeAutoOcrUpgrade().catch((e) => {
           console.warn("PaperForge OCR resume failed:", e);
-          new Notice(t("activity_resume_failed"));
+          pfNotify(this, t("activity_resume_failed"));
         });
       },
       onPauseOcr: (jid) => {
@@ -6108,13 +6271,13 @@ export default class PaperForgePlugin extends Plugin {
           jobId: jid || undefined,
         }).catch((e) => {
           console.warn("PaperForge OCR cancel failed:", e);
-          new Notice(t("activity_pause_failed"));
+          pfNotify(this, t("activity_pause_failed"));
         });
       },
       onCancelTask: (task) => {
         this._cancelBackgroundTask(task).catch((e) => {
           console.warn("PaperForge task cancel failed:", e);
-          new Notice(t("activity_pause_failed"));
+          pfNotify(this, t("activity_pause_failed"));
         });
       },
       onRepairOcr: () => {
@@ -6527,7 +6690,8 @@ export default class PaperForgePlugin extends Plugin {
           typeof navigator.clipboard?.writeText === "function"
         ) {
           await navigator.clipboard.writeText(text);
-          new Notice(
+          pfNotify(
+            this,
             getActiveLang() === "zh" ? "已复制到剪贴板" : "Copied to clipboard",
             2200
           );
@@ -6809,7 +6973,8 @@ export default class PaperForgePlugin extends Plugin {
         if (match?.key && String(match.key).trim()) {
           resolvedKey = String(match.key).trim();
         } else if (!/^[A-Z0-9]{8}$/i.test(clean)) {
-          new Notice(
+          pfNotify(
+            this,
             isZh
               ? `未能解析 Zotero 集合「${clean}」的 Key，未修改同步范围`
               : `Could not resolve Zotero key for "${clean}" — sync scope unchanged`,
@@ -6884,7 +7049,8 @@ export default class PaperForgePlugin extends Plugin {
       }
       await this.refreshBaseSnapshot().catch(() => undefined);
       this._emitStateChanged();
-      new Notice(
+      pfNotify(
+        this,
         isZh
           ? `已将「${clean}」加入同步范围并完成同步`
           : `Added "${clean}" to sync scope and synced`,
@@ -6900,7 +7066,8 @@ export default class PaperForgePlugin extends Plugin {
             .catch(() => undefined);
         }
       }
-      new Notice(
+      pfNotify(
+        this,
         isZh
           ? `加入同步范围失败：${formatHumanError(err)}`
           : `Failed to add collection to sync scope: ${formatHumanError(err)}`,
@@ -7027,13 +7194,13 @@ export default class PaperForgePlugin extends Plugin {
           jobId: jid || undefined,
         }).catch((e) => {
           console.warn("PaperForge OCR cancel failed:", e);
-          new Notice(t("activity_pause_failed"));
+          pfNotify(this, t("activity_pause_failed"));
         });
       },
       onCancelTask: (task) => {
         this._cancelBackgroundTask(task).catch((e) => {
           console.warn("PaperForge task cancel failed:", e);
-          new Notice(t("activity_pause_failed"));
+          pfNotify(this, t("activity_pause_failed"));
         });
       },
       onResumeEmbed: () => {
@@ -7080,7 +7247,8 @@ export default class PaperForgePlugin extends Plugin {
         if (cli && typeof cli.nativeFetchLogin === "function") {
           void cli.nativeFetchLogin("webvpn").then((res) => {
             if (res?.launched !== true) {
-              new Notice(
+              pfNotify(
+                this,
                 this.settings.language === "en"
                   ? res?.error ||
                       "Could not launch Chrome — check Fetch settings"
@@ -7206,7 +7374,8 @@ export default class PaperForgePlugin extends Plugin {
                 targetFolderId,
                 addKeys,
               });
-              new Notice(
+              pfNotify(
+                this,
                 this.settings.language === "en"
                   ? "Papers synced, but project assignment failed"
                   : "文献已同步，但归入项目失败"
@@ -7217,7 +7386,8 @@ export default class PaperForgePlugin extends Plugin {
             }
           } catch (err) {
             logBackgroundError(this, "fetch.orgAssign", err);
-            new Notice(
+            pfNotify(
+              this,
               this.settings.language === "en"
                 ? "Papers synced, but project assignment failed"
                 : "文献已同步，但归入项目失败"
@@ -7337,7 +7507,7 @@ export default class PaperForgePlugin extends Plugin {
             "protocol.invalid-action",
             new Error(`unknown protocol action: ${act || "<empty>"}`)
           );
-          new Notice(msg, 5000);
+          pfNotify(this, msg, 5000);
           return;
         }
         if (issues.length > 0) {
@@ -7347,7 +7517,8 @@ export default class PaperForgePlugin extends Plugin {
             "protocol.invalid-params",
             new Error(`invalid protocol parameters: ${detail}`)
           );
-          new Notice(
+          pfNotify(
+            this,
             t("protocol_invalid_param").replace("{param}", detail),
             5000
           );
@@ -7357,7 +7528,8 @@ export default class PaperForgePlugin extends Plugin {
         >[0];
         const reportActionError = (scope: string, err: unknown) => {
           logBackgroundError(this, scope, err);
-          new Notice(
+          pfNotify(
+            this,
             t("protocol_internal_error").replace(
               "{detail}",
               err instanceof Error ? err.message : String(err ?? "unknown")
@@ -7372,7 +7544,7 @@ export default class PaperForgePlugin extends Plugin {
               "protocol.missing-key",
               new Error("open-pdf requires key")
             );
-            new Notice(t("protocol_missing_key"), 5000);
+            pfNotify(this, t("protocol_missing_key"), 5000);
             return;
           }
           void (async () => {
@@ -7386,7 +7558,7 @@ export default class PaperForgePlugin extends Plugin {
               "protocol.missing-key",
               new Error("open-split requires key")
             );
-            new Notice(t("protocol_missing_key"), 5000);
+            pfNotify(this, t("protocol_missing_key"), 5000);
             return;
           }
           void (async () => {
@@ -7980,11 +8152,11 @@ export default class PaperForgePlugin extends Plugin {
 
   triggerManualSync(): void {
     if (this._settingTab?.hasUnappliedLibraryChanges) {
-      new Notice(t("library_apply_before_sync"));
+      pfNotify(this, t("library_apply_before_sync"));
       return;
     }
     if (this._autoSyncRunning) {
-      new Notice(t("activity_syncing") || "正在同步文献库，请稍候…", 3000);
+      pfNotify(this, t("activity_syncing") || "正在同步文献库，请稍候…", 3000);
       this._updateStatusBar();
       return;
     }
@@ -8024,7 +8196,10 @@ export default class PaperForgePlugin extends Plugin {
   async requestOcrRebuildDerived(paperKey: string): Promise<void> {
     const client = this.getClient();
     if (client.isOperationActive("ocr")) {
-      new Notice(t("ocr_already_running") || "OCR operation already running");
+      pfNotify(
+        this,
+        t("ocr_already_running") || "OCR operation already running"
+      );
       return;
     }
     try {
@@ -8035,16 +8210,16 @@ export default class PaperForgePlugin extends Plugin {
       });
       client.invalidateCache([`paper:${paperKey}`, "ocr", "library"]);
       if (result.ok) {
-        new Notice(t("action_ocr_rebuild_derived") || "Rebuilt OCR output");
+        pfNotify(this, t("action_ocr_rebuild_derived") || "Rebuilt OCR output");
       } else {
         const msg =
           (result.payload as { error?: { message?: string } } | undefined)
             ?.error?.message ?? `exit code ${result.exitCode}`;
-        new Notice(`${t("ocr_error_notice") || "OCR error"}: ${msg}`, 6000);
+        pfNotify(this, `${t("ocr_error_notice") || "OCR error"}: ${msg}`, 6000);
       }
       this._emitStateChanged();
     } catch (err: unknown) {
-      new Notice(err instanceof Error ? err.message : String(err), 6000);
+      pfNotify(this, err instanceof Error ? err.message : String(err), 6000);
     }
   }
 
@@ -8087,12 +8262,13 @@ export default class PaperForgePlugin extends Plugin {
           modalOpts
         ).open();
       } else {
-        new Notice(
+        pfNotify(
+          this,
           t("ocr_ws_restore_unavailable") || "No backup versions available"
         );
       }
     } catch (err: unknown) {
-      new Notice(formatHumanError(err), 4000);
+      pfNotify(this, formatHumanError(err), 4000);
     }
   }
 
@@ -8452,7 +8628,7 @@ export default class PaperForgePlugin extends Plugin {
         ? (setting.openTabById as (id: string) => void).bind(setting)
         : undefined;
     if (!tab || !openSettings || !openTab) {
-      new Notice(t("main_settings_nav_unavailable"), 6000);
+      pfNotify(this, t("main_settings_nav_unavailable"), 6000);
       return false;
     }
     const destTab = targetTab?.trim() || "overview";
@@ -8515,7 +8691,8 @@ export default class PaperForgePlugin extends Plugin {
   async triggerBuildEmbeddings(skipConfirm = false): Promise<void> {
     const client = this.getClient();
     if (client.isOperationActive?.()) {
-      new Notice(
+      pfNotify(
+        this,
         t("embed_already_running") || "Vector build is already in progress."
       );
       return;
@@ -8523,7 +8700,8 @@ export default class PaperForgePlugin extends Plugin {
 
     const executeBuild = async (): Promise<void> => {
       try {
-        new Notice(
+        pfNotify(
+          this,
           t("embed_activity_building") ||
             t("activity_embed") ||
             "Building vector retrieval index..."
@@ -8549,13 +8727,15 @@ export default class PaperForgePlugin extends Plugin {
           }
         );
         if (result.ok) {
-          new Notice(
+          pfNotify(
+            this,
             t("embed_build_complete") ||
               t("feat_build_complete") ||
               "Vector index build complete."
           );
         } else if (result.cancelled || sawCancelled) {
-          new Notice(
+          pfNotify(
+            this,
             t("embed_build_stopped") || "Build stopped. Run again to resume.",
             8000
           );
@@ -8571,7 +8751,8 @@ export default class PaperForgePlugin extends Plugin {
                 ? payloadError.message
                 : `exit code ${result.exitCode}`;
           const formatted = formatHumanError(reason) || reason;
-          new Notice(
+          pfNotify(
+            this,
             (
               t("sr_build_failed_notice") ||
               "Vector index build failed: {detail}"
@@ -8583,7 +8764,8 @@ export default class PaperForgePlugin extends Plugin {
         const msg =
           formatHumanError(err) ||
           (err instanceof Error ? err.message : String(err));
-        new Notice(
+        pfNotify(
+          this,
           (
             t("sr_build_failed_notice") || "Vector index build failed: {detail}"
           ).replace("{detail}", msg),
@@ -8981,6 +9163,8 @@ export default class PaperForgePlugin extends Plugin {
 
   onunload() {
     this._unloaded = true;
+    runtimeLogger.info("plugin", "plugin.unload", "PaperForge plugin unloaded");
+    void runtimeLogger.flush().catch(() => undefined);
     this.vaultStore?.reset();
     if (this._cssChangeRef) {
       const cssWs = (
@@ -9436,6 +9620,150 @@ export default class PaperForgePlugin extends Plugin {
     this._pendingReleaseNotesVersion = currentVersion;
   }
 
+  openQuickGuideModal(initialTab: QuickGuideTabId = "start"): void {
+    const version = this.manifest?.version ?? "";
+    const settingsRec = this.settings as unknown as Record<string, unknown>;
+    new QuickGuideModal(this.app, {
+      initialTab,
+      version,
+      dismissedForVersion: settingsRec._last_seen_guide_version === version,
+      ocrConfigured: Boolean(
+        settingsRec.paddleocr_configured || settingsRec.mineru_configured
+      ),
+      onDismissVersionChange: (dismissed, ver) => {
+        settingsRec._last_seen_guide_version = dismissed ? ver : "";
+        void this.saveSettings();
+      },
+      onOpenQuickKey: (onSaved) => this.openQuickKeyModal(onSaved),
+      onOpenSettingsTab: (tabId: string) => {
+        const appAny = this.app as unknown as {
+          setting?: { open?: () => void; openTabById?: (id: string) => void };
+        };
+        appAny.setting?.open?.();
+        appAny.setting?.openTabById?.(this.manifest?.id ?? "paperforge");
+        const tabObj = (
+          this as unknown as {
+            _settingTab?: { activeTab?: string; display?: () => void };
+          }
+        )._settingTab;
+        if (tabObj) {
+          tabObj.activeTab = tabId;
+          tabObj.display?.();
+        }
+      },
+      onOpenFeedback: () => this.openFeedbackModal("bug", true),
+    }).open();
+  }
+
+  openQuickKeyModal(onSaved?: () => void): void {
+    const settingsRec = this.settings as unknown as Record<string, unknown>;
+    new QuickKeyModal(this.app, {
+      hasExistingToken: Boolean(settingsRec.paddleocr_configured),
+      notifyHost: this,
+      onSaved,
+      onSaveToken: async (sanitizedToken: string) => {
+        const cli = this.getClient?.();
+        if (cli && typeof cli.configSet === "function") {
+          await cli.configSet("paddleocr_token", sanitizedToken);
+        }
+        this.settings.ocr_provider = "paddleocr";
+        settingsRec.paddleocr_configured = true;
+        await this.saveSettings();
+      },
+    }).open();
+  }
+
+  openFeedbackModal(
+    defaultCategory: FeedbackCategory = "bug",
+    defaultIncludeDiagnostics = true
+  ): void {
+    const settingsRec = this.settings as unknown as Record<string, unknown>;
+    const snap = this._baseSnapshotCache;
+    const vaultNoteCount = snap?.rows
+      ? Object.keys(snap.rows).length
+      : undefined;
+    const customRelayUrl = String(settingsRec.feedback_relay_url ?? "").trim();
+    const defaultRelayKey = String(
+      process.env.PF_DEFAULT_FEEDBACK_KEY ?? ""
+    ).trim();
+    const defaultRelayUrl = String(
+      process.env.PF_DEFAULT_FEEDBACK_URL ||
+        "https://dev.asterlab.party/api/paperforge-feedback"
+    ).trim();
+    const resolvedRelayUrl = customRelayUrl
+      ? customRelayUrl
+      : defaultRelayKey
+        ? defaultRelayUrl
+        : "";
+    const resolvedRelayKey = customRelayUrl
+      ? String(settingsRec.feedback_relay_key ?? "").trim()
+      : defaultRelayKey;
+    new FeedbackModal(this.app, {
+      pluginVersion: this.manifest?.version ?? "unknown",
+      ocrConfigured: Boolean(
+        settingsRec.paddleocr_configured || settingsRec.mineru_configured
+      ),
+      ocrEngine: String(this.settings.ocr_provider ?? "native_pdf"),
+      fetchMode: String(settingsRec.fetch_identity ?? "auto"),
+      vaultNoteCount,
+      relayUrl: resolvedRelayUrl,
+      relayKey: resolvedRelayKey,
+      defaultCategory,
+      defaultIncludeDiagnostics,
+      getClient: () => this.getClient?.() ?? null,
+      notifyHost: this,
+      saveBundleToVault: async (filename, zipBytes) => {
+        const adapterAny = this.app?.vault?.adapter as
+          | { getBasePath?: () => string; basePath?: string }
+          | undefined;
+        const vp =
+          typeof adapterAny?.getBasePath === "function"
+            ? adapterAny.getBasePath()
+            : typeof adapterAny?.basePath === "string"
+              ? adapterAny.basePath
+              : "";
+        if (!vp) return null;
+        try {
+          const outDir = path.join(vp, ".paperforge", "diagnostics");
+          fs.mkdirSync(outDir, { recursive: true });
+          const outPath = path.join(outDir, filename);
+          fs.writeFileSync(outPath, Buffer.from(zipBytes));
+          return outPath;
+        } catch {
+          return null;
+        }
+      },
+    }).open();
+  }
+
+  private _schedulePostUpdateGuide(): void {
+    const currentVersion = this.manifest?.version ?? "";
+    if (!currentVersion) return;
+    const settingsRec = this.settings as unknown as Record<string, unknown>;
+    if (settingsRec._last_seen_guide_version === currentVersion) return;
+    // Never interrupt fresh first-run setup (welcome modal handles that)
+    if (this.settings._setup_complete === false) return;
+    // Never interrupt mock/test environments where workspace layout isn't ready
+    const ws = this.app?.workspace as
+      | { onLayoutReady?: (cb: () => void) => void }
+      | undefined;
+    if (typeof ws?.onLayoutReady !== "function") return;
+    ws.onLayoutReady(() => {
+      const timer = setTimeout(() => {
+        if (this._unloaded) return;
+        if (settingsRec._last_seen_guide_version === currentVersion) return;
+        this.openQuickGuideModal("start");
+      }, 2500);
+      if (
+        typeof timer === "object" &&
+        timer !== null &&
+        typeof (timer as { unref?: () => void }).unref === "function"
+      ) {
+        (timer as { unref: () => void }).unref();
+      }
+    });
+  }
+
   openReleaseNotesModal(): void {
     const currentVersion =
       this._pendingReleaseNotesVersion || this.manifest.version;
@@ -9671,6 +9999,9 @@ export function tryHandleExternalPdfLinkClick(
       // Non-Electron environment fallback
     }
   }
-  new Notice(t("paper_note_missing") || "PDF link cannot be opened directly.");
+  pfNotify(
+    ctx,
+    t("paper_note_missing") || "PDF link cannot be opened directly."
+  );
   return true;
 }

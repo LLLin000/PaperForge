@@ -565,6 +565,12 @@ export class PdfLiveTranslationController {
   >();
   private _cancellingTasks = new Map<number, Promise<unknown>>();
   private _sbsLayoutRaf: number | null = null;
+  private _scrollSbsRaf: number | null = null;
+  private _scrollSbsTimer: ReturnType<typeof setTimeout> | null = null;
+  private _pendingScrollSbsDoc: TransPdfDocumentLike | null = null;
+  private _pendingScrollSbsPage = 1;
+  private _lastSrcAnchorPage = 1;
+  private _lastSbsAnchorPage = 1;
   private _lastSbsScaleKey = "";
   private _sbsBurstOrigin: { x: number; y: number } | null = null;
   private _ovS = new Map<number, number>();
@@ -892,6 +898,8 @@ export class PdfLiveTranslationController {
     this._key = nextKey;
     this._lang = nextLang;
     this._alt = false;
+    this._lastSrcAnchorPage = 1;
+    this._lastSbsAnchorPage = 1;
     this._ep += 1;
     this._cAll();
     this._cOv();
@@ -983,6 +991,7 @@ export class PdfLiveTranslationController {
     if (this._srcS !== (sourceScrollEl ?? null)) {
       this._sOff();
       this._srcS = sourceScrollEl ?? null;
+      this._lastSrcAnchorPage = 1;
     }
     this._rootEl = rootEl;
     this._pageEls = pageEls;
@@ -1827,25 +1836,61 @@ export class PdfLiveTranslationController {
       const viewTop = scroller.scrollTop;
       const viewBottom = viewTop + scroller.clientHeight + 200;
       const sRect = scroller.getBoundingClientRect();
-      let cursorTop = 12;
-      for (let p = 1; p <= maxP; p++) {
+      const hasRect = sRect.height > 0;
+      const readWrap = (p: number): { top: number; h: number } | null => {
         const wrap = this._sbW.get(p);
-        if (!wrap) continue;
-        const wRect = wrap.getBoundingClientRect();
+        if (!wrap) return null;
+        const wRect = hasRect ? wrap.getBoundingClientRect() : null;
         const h =
           wrap.offsetHeight ||
-          wRect.height ||
+          (wRect ? wRect.height : 0) ||
           parseFloat(wrap.style.height) ||
           0;
         const top =
-          sRect.height > 0 && wRect.height > 0
+          hasRect && wRect && wRect.height > 0
             ? wRect.top - sRect.top + viewTop
-            : wrap.offsetTop > 0 || p === 1
-              ? wrap.offsetTop
-              : cursorTop;
-        cursorTop = top + h + 16;
-        if (h > 0 && top + h >= viewTop - 40 && top <= viewBottom) {
-          push(p);
+            : wrap.offsetTop;
+        return h > 0 ? { top, h } : null;
+      };
+      const seedP = Math.max(
+        1,
+        Math.min(maxP, ordered[0] ?? this._lastSbsAnchorPage)
+      );
+      const seedGeom = readWrap(seedP);
+      if (seedGeom) {
+        let startP = seedP;
+        while (startP > 1) {
+          const prev = readWrap(startP - 1);
+          if (!prev || prev.top + prev.h < viewTop - 40) break;
+          startP -= 1;
+        }
+        let foundAny = false;
+        for (let p = startP; p <= maxP; p++) {
+          const g = p === seedP ? seedGeom : readWrap(p);
+          if (!g) continue;
+          if (g.top > viewBottom && foundAny) break;
+          if (g.top + g.h >= viewTop - 40 && g.top <= viewBottom) {
+            push(p);
+            foundAny = true;
+          } else if (g.top > viewBottom) {
+            break;
+          }
+        }
+        this._lastSbsAnchorPage = ordered[0] ?? seedP;
+      } else {
+        let cursorTop = 12;
+        for (let p = 1; p <= maxP; p++) {
+          const wrap = this._sbW.get(p);
+          if (!wrap) continue;
+          const h = wrap.offsetHeight || parseFloat(wrap.style.height) || 0;
+          const top =
+            wrap.offsetTop > 0 || p === 1 ? wrap.offsetTop : cursorTop;
+          cursorTop = top + h + 16;
+          if (h > 0 && top + h >= viewTop - 40 && top <= viewBottom) {
+            push(p);
+          } else if (top > viewBottom) {
+            break;
+          }
         }
       }
     } else if (
@@ -1856,18 +1901,45 @@ export class PdfLiveTranslationController {
       const viewTop = this._srcS.scrollTop;
       const viewBottom = viewTop + this._srcS.clientHeight + 200;
       const sRect = this._srcS.getBoundingClientRect();
-      for (let p = 1; p <= maxP; p++) {
+      const hasRect = sRect.height > 0;
+      const readSrc = (p: number): { top: number; h: number } | null => {
         const el = this._pageEls.get(p);
-        if (!el) continue;
-        const eRect = el.getBoundingClientRect();
+        if (!el) return null;
+        const eRect = hasRect ? el.getBoundingClientRect() : null;
         const h =
-          el.offsetHeight || eRect.height || parseFloat(el.style.height) || 0;
+          el.offsetHeight ||
+          (eRect ? eRect.height : 0) ||
+          parseFloat(el.style.height) ||
+          0;
         const top =
-          sRect.height > 0 && eRect.height > 0
+          hasRect && eRect && eRect.height > 0
             ? eRect.top - sRect.top + viewTop
             : el.offsetTop;
-        if (h > 0 && top + h >= viewTop - 40 && top <= viewBottom) {
-          push(p);
+        return h > 0 ? { top, h } : null;
+      };
+      const seedP = Math.max(
+        1,
+        Math.min(maxP, ordered[0] ?? this._lastSrcAnchorPage)
+      );
+      const seedGeom = readSrc(seedP);
+      if (seedGeom) {
+        let startP = seedP;
+        while (startP > 1) {
+          const prev = readSrc(startP - 1);
+          if (!prev || prev.top + prev.h < viewTop - 40) break;
+          startP -= 1;
+        }
+        let foundAny = false;
+        for (let p = startP; p <= maxP; p++) {
+          const g = p === seedP ? seedGeom : readSrc(p);
+          if (!g) continue;
+          if (g.top > viewBottom && foundAny) break;
+          if (g.top + g.h >= viewTop - 40 && g.top <= viewBottom) {
+            push(p);
+            foundAny = true;
+          } else if (g.top > viewBottom) {
+            break;
+          }
         }
       }
     }
@@ -2272,27 +2344,82 @@ export class PdfLiveTranslationController {
             firstTo.getBoundingClientRect().height > 0)
         );
       if (hasLayout) {
-        let anchorPage = 1;
-        let anchorFrac = 0;
-        let found = false;
-        for (const [p, el] of fromPages.entries()) {
+        const totalFrom = fromPages.size;
+        const readFrom = (p: number): { top: number; h: number } | null => {
+          const el = fromPages.get(p);
+          if (!el) return null;
           const elTop =
             fromRect.height > 0
               ? el.getBoundingClientRect().top - fromRect.top + fromTop
               : el.offsetTop;
           const elH = el.offsetHeight || el.getBoundingClientRect().height || 1;
-          if (elTop + elH > fromTop + 4) {
-            anchorPage = p;
-            anchorFrac = Math.max(
-              0,
-              Math.min(1, (fromTop - elTop) / Math.max(1, elH))
-            );
-            found = true;
-            break;
+          return { top: elTop, h: elH };
+        };
+        let anchorPage = Math.max(
+          1,
+          Math.min(
+            totalFrom,
+            fromIsSrc ? this._lastSrcAnchorPage : this._lastSbsAnchorPage
+          )
+        );
+        let anchorFrac = 0;
+        let found = false;
+        const hintGeom = readFrom(anchorPage);
+        if (hintGeom) {
+          if (hintGeom.top + hintGeom.h > fromTop + 4) {
+            while (anchorPage > 1) {
+              const prev = readFrom(anchorPage - 1);
+              if (!prev || prev.top + prev.h <= fromTop + 4) break;
+              anchorPage -= 1;
+            }
+            const cur = readFrom(anchorPage);
+            if (cur) {
+              anchorFrac = Math.max(
+                0,
+                Math.min(1, (fromTop - cur.top) / Math.max(1, cur.h))
+              );
+              found = true;
+            }
+          } else {
+            for (let p = anchorPage + 1; p <= totalFrom; p++) {
+              const g = readFrom(p);
+              if (!g) continue;
+              anchorPage = p;
+              if (g.top + g.h > fromTop + 4) {
+                anchorFrac = Math.max(
+                  0,
+                  Math.min(1, (fromTop - g.top) / Math.max(1, g.h))
+                );
+                found = true;
+                break;
+              }
+              anchorFrac = 1;
+            }
           }
-          anchorPage = p;
-          anchorFrac = 1;
         }
+        if (!found && anchorPage === 1 && !hintGeom) {
+          for (const [p, el] of fromPages.entries()) {
+            const elTop =
+              fromRect.height > 0
+                ? el.getBoundingClientRect().top - fromRect.top + fromTop
+                : el.offsetTop;
+            const elH =
+              el.offsetHeight || el.getBoundingClientRect().height || 1;
+            if (elTop + elH > fromTop + 4) {
+              anchorPage = p;
+              anchorFrac = Math.max(
+                0,
+                Math.min(1, (fromTop - elTop) / Math.max(1, elH))
+              );
+              found = true;
+              break;
+            }
+            anchorPage = p;
+            anchorFrac = 1;
+          }
+        }
+        if (fromIsSrc) this._lastSrcAnchorPage = anchorPage;
+        else this._lastSbsAnchorPage = anchorPage;
         if (found || anchorPage >= 1) {
           const clampedPage = Math.min(anchorPage, maxToPage);
           const clampedFrac = anchorPage > maxToPage ? 1 : anchorFrac;
@@ -2330,6 +2457,49 @@ export class PdfLiveTranslationController {
     return resolvedSrcPage;
   }
 
+  private _cancelScrollSbsRender(): void {
+    const win =
+      this._sbH?.ownerDocument?.defaultView ??
+      this._srcS?.ownerDocument?.defaultView ??
+      (typeof window !== "undefined" ? window : null);
+    if (this._scrollSbsRaf !== null) {
+      win?.cancelAnimationFrame?.(this._scrollSbsRaf);
+      this._scrollSbsRaf = null;
+    }
+    if (this._scrollSbsTimer !== null) {
+      clearTimeout(this._scrollSbsTimer);
+      this._scrollSbsTimer = null;
+    }
+    this._pendingScrollSbsDoc = null;
+  }
+
+  private _scheduleScrollSbsRender(
+    pdfDoc: TransPdfDocumentLike,
+    page: number
+  ): void {
+    this._pendingScrollSbsDoc = pdfDoc;
+    this._pendingScrollSbsPage = page;
+    if (this._scrollSbsRaf !== null || this._scrollSbsTimer !== null) return;
+    const epoch = this._ep;
+    const flush = () => {
+      this._scrollSbsRaf = null;
+      this._scrollSbsTimer = null;
+      const doc = this._pendingScrollSbsDoc;
+      const p = this._pendingScrollSbsPage;
+      this._pendingScrollSbsDoc = null;
+      if (!doc || epoch !== this._ep || this._mode !== "side_by_side") return;
+      void this._sbP(doc, [p]);
+    };
+    const win =
+      this._sbH?.ownerDocument?.defaultView ??
+      this._srcS?.ownerDocument?.defaultView;
+    if (typeof win?.requestAnimationFrame === "function") {
+      this._scrollSbsRaf = win.requestAnimationFrame(flush);
+    } else {
+      this._scrollSbsTimer = setTimeout(flush, 16);
+    }
+  }
+
   private _sOn(): void {
     this._sOff();
     const src = this._srcS;
@@ -2345,8 +2515,12 @@ export class PdfLiveTranslationController {
       const srcPage = this._sRat(src, this._sbS);
       this._onSp?.(srcPage);
       const entry = this._dc.get(this._cacheKey());
-      if (entry)
-        void this._sbP(entry.doc, [this._est(this._sbS, entry.doc.numPages)]);
+      if (entry) {
+        this._scheduleScrollSbsRender(
+          entry.doc,
+          this._est(this._sbS, entry.doc.numPages)
+        );
+      }
     };
     src.addEventListener("scroll", this._sH, { passive: true });
   }
@@ -2372,7 +2546,7 @@ export class PdfLiveTranslationController {
         const srcPage = this._sRat(dst, this._srcS);
         this._onSp?.(srcPage);
       }
-      void this._sbP(pdfDoc, [this._est(dst, pdfDoc.numPages)]);
+      this._scheduleScrollSbsRender(pdfDoc, this._est(dst, pdfDoc.numPages));
     };
     dst.addEventListener("scroll", this._bH, { passive: true });
   }
@@ -2399,6 +2573,7 @@ export class PdfLiveTranslationController {
 
   private _cAll(): void {
     this._cancelSbsLayoutRaf();
+    this._cancelScrollSbsRender();
     if (this._nbT) {
       clearTimeout(this._nbT);
       this._nbT = null;
@@ -2441,6 +2616,7 @@ export class PdfLiveTranslationController {
     this._sb.clear();
     this._sbInFlight.clear();
     this._lastSbsScaleKey = "";
+    this._lastSbsAnchorPage = 1;
   }
 
   destroy(): void {

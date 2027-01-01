@@ -128,3 +128,55 @@ Options:
 4. **Synchronous 900-Span DOM TextLayer & 2-Column Range Contamination (`196,470` DOM nodes, `47.4%` column leak)**:
    - Creating 900 `<span>` nodes per page synchronously with `measureCtx.measureText` bloats DOM node count to `65k–196k` nodes across an 80-page session.
    - Stream-interleaved 2-column items cause browser DOM `Range` selection on the left column to pull in `47.4%` of right-column tokens (`maxX = 0.912`).
+
+---
+
+## 5. Wave 2027-01 Full-Stack Performance Turbo: Before vs. After
+
+> Branch: `perf/1000x-engine-and-ui-turbo` (base: `fba8c947`). Zero external Rust crates added; all cache layers validate exact mtime/WAL/epoch/OS-watcher signals and pass post-mutation invalidation checks.
+
+### 5A. Full-Stack Rust Daemon (`scripts/dev/bench_full_stack.py`, 1,000-paper dirty vault, `db=14.1 MB`)
+
+- **Binary**: `opt-level = "z"` (`14.28 MB` / `13.62 MiB`) → `opt-level = 2`, `lto = true`, `codegen-units = 1`, `strip = true` (`21.05 MB` / `20.08 MiB`, `+47.4%`; faster than `opt-level = 3` at `22.43 MB` due to smaller instruction cache footprint).
+- **End-to-end suite wall time**: `55.35 s` → **`5.68 s`** (**`9.7×`**).
+- **Peak RSS**: `37.7 MB` → **`16.4 MB`** (**`-56.5%`**).
+
+| Metric | Cold (Before → After) | Cold Speedup | Warm P50 (Before → After) | P50 Speedup | Warm P95 (Before → After) | P95 Speedup | Invalidation |
+| --- | --- | ---: | --- | ---: | --- | ---: | --- |
+| `health.scan(deep)` | `837.5 ms → 448.9 ms` | `1.87×` | `848.9 ms → 1.06 ms` | **`797×`** | `1088.4 ms → 1.23 ms` | **`888×`** | PASS |
+| `health.scan(fast)` | `49.4 ms → 42.2 ms` | `1.17×` | `50.2 ms → 0.918 ms` | **`54.7×`** | `54.8 ms → 1.24 ms` | **`44.1×`** | PASS |
+| `paper.board` | `4.37 ms → 3.94 ms` | `1.11×` | `3.93 ms → 0.762 ms` | **`5.16×`** | `4.51 ms → 1.01 ms` | **`4.44×`** | - |
+| `org.tree` | `3.00 ms → 3.23 ms` | `0.93×` | `2.93 ms → 0.748 ms` | **`3.92×`** | `4.27 ms → 0.988 ms` | **`4.32×`** | PASS |
+| `search` (FTS5) | `2.74 ms → 2.02 ms` | `1.36×` | `1.95 ms → 0.612 ms` | **`3.19×`** | `2.31 ms → 0.809 ms` | **`2.86×`** | PASS |
+| `base-snapshot` | `257.1 ms → 147.8 ms` | **`1.74×`** | `9.24 ms → 7.75 ms` | `1.19×` | `10.0 ms → 8.13 ms` | `1.23×` | PASS |
+| `paper-lookup` | `-` | `-` | `1.44 ms → 0.955 ms` | `1.51×` | `1.89 ms → 1.32 ms` | `1.43×` | - |
+| `paper-status` | `-` | `-` | `1.83 ms → 1.23 ms` | `1.49×` | `2.61 ms → 1.65 ms` | `1.59×` | - |
+| `config.list` | `0.664 ms → 0.588 ms` | `1.13×` | `0.639 ms → 0.433 ms` | `1.48×` | `0.854 ms → 0.619 ms` | `1.38×` | PASS |
+| `config.paths` | `1.12 ms → 0.975 ms` | `1.15×` | `0.445 ms → 0.315 ms` | `1.41×` | `0.645 ms → 0.484 ms` | `1.33×` | - |
+| `storage.snapshot` | `31.0 ms → 27.5 ms` | `1.13×` | `0.789 ms → 0.697 ms` | `1.13×` | `1.15 ms → 0.939 ms` | `1.22×` | - |
+| `daemon.health` (stdio floor) | `-` | `-` | `0.144 ms → 0.128 ms` | `1.12×` | `0.342 ms → 0.248 ms` | `1.38×` | - |
+
+### 5B. Plugin UI, PDF Reader & Client IPC (`perf-benchmark.test.ts` + micro-probes)
+
+- **Bundle size (`main.js`)**: `1715.7 KB` → `1732.8 KB` (`+17.1 KB`, `+1.0%`).
+- **`styles.css`**: `665.5 KB` (unchanged; `0` bare `*`, `0` `transition:all`).
+
+| Metric | Before | After | Speedup |
+| --- | ---: | ---: | ---: |
+| `PaperForgeClient` warm memoized reads (7 methods) | `0.315–7.75 ms` IPC | **`0.00080 ms/read`** (`0` RPCs) | **`>390×–9,600×`** |
+| Bases surgical checkbox toggle (5,000 papers) | `6.10 ms` | **`0.15–0.18 ms`** | **`34×–41×`** |
+| Bases surgical checkbox toggle (2,000 papers) | `8.12 ms` | **`0.64 ms`** | **`12.7×`** |
+| PDF overlays full rebuild (100p / 200 anns) | `18.07 ms` | **`1.72 ms`** | **`10.5×`** |
+| Bases filter update (5,000 papers) | `5.59 ms` | **`1.81 ms`** | **`3.1×`** |
+| Bases filter update (2,000 papers) | `3.31 ms` | **`1.41 ms`** | **`2.3×`** |
+| Bases initial render (2,000 papers, virtualized 34 rows) | `167.93 ms` | **`79.83 ms`** | **`2.1×`** |
+| Bases initial render (5,000 papers, virtualized 34 rows) | `94.69 ms` | **`49.72 ms`** | **`1.9×`** |
+| PDF overlays surgical single page | `0.36 ms` | **`0.27 ms`** | **`1.3×`** |
+| Dense 2-col 5-page render+text mount (900 items/p) | `23.29 ms` | **`17.26 ms`** | **`1.35×`** |
+| Raw 100-page substring search (in-memory scan) | `1.46 ms` (full test w/ DOM) | **`0.0049 ms`** (scan only) | **`~298×`** |
+| `NdjsonStreamParser.feed()` 5.0 MB multi-chunk (80×64 KB) | O(N²) concat+split | **`4.55 ms`** (O(N) `indexOf`) | linear |
+
+### 5C. Honest Physical Floors
+
+- Windows `--stdio` pipe + JSON framing floor (`daemon.health`) is **`~0.13 ms`** per RPC round-trip; `base-snapshot` warm (`7.75 ms`) is dominated by serializing/escaping ~1 MB of JSON across stdio. Client-side memoization (`PaperForgeClient`) bypasses this round-trip completely (`0.00080 ms/read`) for repeated UI reads while still invalidating synchronously on every mutating RPC or `paperforge:state-changed` push event.
+- Cold disk scans (`health.scan(deep)` cold `448.9 ms`, `storage.snapshot(refresh=true)` `27.5 ms`), first-time SQLite builds, and external OCR/network calls remain bounded by SSD/OS/network latency and are therefore accelerated by `1.1×–1.9×` via multi-core `std::thread::scope` and `prepare_cached` transactions rather than artificial shortcuts.

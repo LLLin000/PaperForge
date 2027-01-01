@@ -1,6 +1,6 @@
-import { Notice } from "obsidian";
 import * as obsidian from "obsidian";
 import { getActiveLang, t } from "../i18n";
+import { pfNotify } from "../services/notify";
 
 export interface SafeOpenVaultFileOptions {
   filePath?: string | null;
@@ -117,18 +117,24 @@ export async function openVaultFileSafely(
       return true;
     }
 
-    new Notice(
-      opts.missingNotice ||
+    pfNotify(appObj, {
+      message:
+        opts.missingNotice ||
         t("paper_note_missing") ||
-        "Note not found in vault."
-    );
+        "Note not found in vault.",
+      tone: "warning",
+    });
     return false;
   }
 
   if (!normPath) {
-    new Notice(
-      opts.missingNotice || t("paper_note_missing") || "Note path unavailable."
-    );
+    pfNotify(appObj, {
+      message:
+        opts.missingNotice ||
+        t("paper_note_missing") ||
+        "Note path unavailable.",
+      tone: "warning",
+    });
     return false;
   }
   await callOpenLink(rawPath);
@@ -260,6 +266,7 @@ export function isCanonicalFetchLoginWall(
 }
 
 export interface UnifiedPaperMenuOptions {
+  host?: unknown;
   key: string;
   title?: string;
   notePath?: string | null;
@@ -428,13 +435,22 @@ export function openUnifiedPaperContextMenu(
         void navigator.clipboard
           .writeText(opts.key)
           .then(() => {
-            new Notice(t("ctx_copied_key").replace("{key}", opts.key));
+            pfNotify(opts.host ?? null, {
+              message: t("ctx_copied_key").replace("{key}", opts.key),
+              tone: "success",
+            });
           })
           .catch(() => {
-            new Notice(failMsg);
+            pfNotify(opts.host ?? null, {
+              message: failMsg,
+              tone: "danger",
+            });
           });
       } else {
-        new Notice(failMsg);
+        pfNotify(opts.host ?? null, {
+          message: failMsg,
+          tone: "danger",
+        });
       }
     });
   }

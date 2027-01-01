@@ -2,7 +2,6 @@ import {
   PluginSettingTab,
   App,
   Setting,
-  Notice,
   setTooltip,
   MarkdownRenderer,
   Component,
@@ -12,10 +11,12 @@ import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
 import { migrateLegacySecret } from "./services/secret-storage";
+import { pfNotify } from "./services/notify";
 import {
   MAX_CHECKSUMS_BYTES,
   createObsidianRequestFetcher,
   getLastNativeDaemonError,
+  importOfflineDaemonBinary,
   managedNativeDaemonPath,
   resolveNativeDaemonBinary,
   syncStableDaemonEntry,
@@ -34,7 +35,16 @@ import {
   classifyVaultUpgradeSyncError,
   formatElapsedDuration,
   formatHumanError,
+  resolveActionableError,
+  sanitizeApiKeyInput,
+  type ActionableError,
 } from "./services/feedback";
+import { FeedbackModal, type FeedbackCategory } from "./views/feedback-modal";
+import {
+  QuickGuideModal,
+  type QuickGuideTabId,
+} from "./views/quick-guide-modal";
+import { QuickKeyModal } from "./views/quick-key-modal";
 import { resolveSetupDecision } from "./services/setup-decision-tree";
 import {
   EMBEDDING_PRESETS,
@@ -320,6 +330,212 @@ import {
   resolveVaultPaths,
 } from "./services/runtime-paths";
 
+export function renderActionableErrorCard(
+  parent: HTMLElement,
+  info: ActionableError,
+  handlers?: {
+    onAction?: (kind: string, targetTab?: string) => void;
+  }
+): HTMLElement {
+  const card = parent.createDiv({
+    cls: "pf-actionable-error-card",
+    attr: { "data-pf-error-id": info.id },
+  });
+  const head = card.createDiv({ cls: "pf-actionable-error-head" });
+  head.createEl("strong", { text: info.title });
+  head.createEl("p", { text: info.summary });
+
+  if (info.dataSafetyNote) {
+    card.createDiv({
+      cls: "pf-actionable-error-safety",
+      text: info.dataSafetyNote,
+    });
+  }
+
+  if (Array.isArray(info.actions) && info.actions.length > 0) {
+    const actionsEl = card.createDiv({ cls: "pf-actionable-error-actions" });
+    for (const act of info.actions) {
+      const btn = actionsEl.createEl("button", {
+        cls: `pf-set-btn${act.primary ? " mod-cta" : " is-ghost"}`,
+        text: act.label,
+        attr: { type: "button", "data-pf-action-kind": act.kind },
+      });
+      btn.addEventListener("click", () => {
+        handlers?.onAction?.(act.kind, act.targetTab);
+      });
+    }
+  }
+
+  if (info.rawDetail) {
+    const details = card.createEl("details", {
+      cls: "pf-actionable-error-raw",
+    });
+    details.createEl("summary", { text: "查看脱敏技术详情" });
+    details.createEl("pre", { text: info.rawDetail });
+  }
+  return card;
+}
+
+type ProofBadgeStatus = "pass" | "fail" | "unknown" | "skipped";
+
+function normalizeProofBadgeStatus(raw: unknown): ProofBadgeStatus {
+  const v = String(raw ?? "").toLowerCase();
+  if (v === "pass" || v === "ok" || v === "verified") return "pass";
+  if (v === "fail" || v === "error" || v === "not_working") return "fail";
+  if (v === "skipped") return "skipped";
+  return "unknown";
+}
+
+function proofBadgeLabel(status: ProofBadgeStatus): string {
+  switch (status) {
+    case "pass":
+      return "通过";
+    case "fail":
+      return "未通过";
+    case "skipped":
+      return "未实测";
+    default:
+      return "未知";
+  }
+}
+
+export function renderWebVpnProofCard(
+  parent: HTMLElement,
+  rawProof: unknown
+): HTMLElement {
+  const card = parent.createDiv({
+    cls: "pf-webvpn-proof-card",
+    attr: { "data-pf-testid": "webvpn-proof-card" },
+  });
+  const root =
+    rawProof && typeof rawProof === "object"
+      ? (rawProof as Record<string, unknown>)
+      : {};
+  const proof =
+    root.verification_proof && typeof root.verification_proof === "object"
+      ? (root.verification_proof as Record<string, unknown>)
+      : root;
+
+  const l1 = (proof.layer1_ticket ?? {}) as Record<string, unknown>;
+  const l2 = (proof.layer2_gateway ?? {}) as Record<string, unknown>;
+  const l3 = (proof.layer3_publisher ?? {}) as Record<string, unknown>;
+  const verdict = (proof.honest_verdict ?? {}) as Record<string, unknown>;
+
+  const layersEl = card.createDiv({ cls: "pf-webvpn-proof-layers" });
+  const layerDefs: Array<{
+    key: string;
+    title: string;
+    data: Record<string, unknown>;
+    fallback: string;
+  }> = [
+    {
+      key: "layer1",
+      title: "第 1 层 · 本地票据",
+      data: l1,
+      fallback: "尚未检测本地登录态票据。",
+    },
+    {
+      key: "layer2",
+      title: "第 2 层 · 网关实测",
+      data: l2,
+      fallback: "未执行网关实时连通检查。",
+    },
+    {
+      key: "layer3",
+      title: "第 3 层 · 出版商与风控",
+      data: l3,
+      fallback: "暂无近期出版商拦截或风控记录。",
+    },
+  ];
+
+  for (const def of layerDefs) {
+    const status = normalizeProofBadgeStatus(def.data.status);
+    const layerEl = layersEl.createDiv({
+      cls: "pf-webvpn-proof-layer",
+      attr: { "data-pf-proof-layer": def.key, "data-pf-proof-status": status },
+    });
+    const head = layerEl.createDiv();
+    head.createEl("strong", { text: def.title });
+    head.createEl("span", {
+      cls: `pf-webvpn-proof-badge is-${status}`,
+      text: proofBadgeLabel(status),
+    });
+    layerEl.createEl("p", {
+      text: String(def.data.detail_zh ?? def.data.detail ?? def.fallback),
+    });
+  }
+
+  const level = String(verdict.level ?? "untested").toLowerCase();
+  const verdictBadgeStatus: ProofBadgeStatus =
+    level === "verified"
+      ? "pass"
+      : level === "not_working"
+        ? "fail"
+        : "unknown";
+  const levelTextMap: Record<string, string> = {
+    verified: "通道已实测生效",
+    partial: "部分验证（需留意未完成层）",
+    not_working: "当前通道未生效",
+    untested: "尚未完成实测",
+  };
+  const verdictEl = card.createDiv({
+    cls: "pf-webvpn-proof-verdict",
+    attr: { "data-pf-verdict-level": level },
+  });
+  const verdictHead = verdictEl.createDiv();
+  verdictHead.createEl("span", {
+    cls: `pf-webvpn-proof-badge is-${verdictBadgeStatus}`,
+    text: levelTextMap[level] ?? "待核验",
+  });
+  const headline = String(
+    verdict.headline_zh ?? verdict.headline ?? levelTextMap[level] ?? ""
+  ).trim();
+  if (headline) {
+    verdictHead.createEl("strong", { text: ` ${headline}` });
+  }
+  const explanation = String(
+    verdict.explanation_zh ?? verdict.summary_zh ?? verdict.explanation ?? ""
+  ).trim();
+  if (explanation) {
+    verdictEl.createEl("p", { text: explanation });
+  }
+  const nextAction = String(
+    verdict.next_action_zh ?? verdict.next_action ?? ""
+  ).trim();
+  if (nextAction) {
+    verdictEl.createEl("p", { text: `建议下一步：${nextAction}` });
+  }
+
+  return card;
+}
+
+const FETCH_IDENTITIES: ReadonlyArray<{
+  id: "campus_direct" | "webvpn" | "oa_only" | "manual";
+  label: string;
+  desc: string;
+}> = [
+  {
+    id: "campus_direct",
+    label: "在校校园网直连",
+    desc: "直连学校订阅权限与开放获取资源",
+  },
+  {
+    id: "webvpn",
+    label: "校外走学校 WebVPN",
+    desc: "登录后通过学校网关尝试拉取订阅全文",
+  },
+  {
+    id: "oa_only",
+    label: "海外 / 无校内权限（仅开放获取）",
+    desc: "仅自动下载合法开放获取 (OA) 版本",
+  },
+  {
+    id: "manual",
+    label: "暂不自动下载，手动拖 PDF",
+    desc: "状态为「无 PDF」的文献由你自行拖入",
+  },
+];
+
 // ── Interface ──
 
 /** Display names for the agent platforms Python offers. */
@@ -542,6 +758,21 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   private _lastPersistedCapJson: string | null = null;
   private _quickFilterQuery: string = "";
   private _lastRenderedTab: string = "overview";
+  private _shellCache: {
+    containerEl: HTMLElement;
+    lang: string;
+    version: string;
+    topbarHost: HTMLElement;
+    bannersHost: HTMLElement;
+    contentHost: HTMLElement;
+    tabButtons: HTMLButtonElement[];
+    quickInput: HTMLInputElement | null;
+    bannerSig: string;
+    tabPanels: Map<string, { el: HTMLElement; sig: string }>;
+  } | null = null;
+  private _invalidateSettingsCache(): void {
+    this._shellCache = null;
+  }
   _detailReturn: { tab: string; selector: string } | null = null;
   private _agentPresenceCache: AgentPresenceSnapshotDto | null = null;
   private _agentPresenceProbedThisSession = false;
@@ -974,9 +1205,10 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       : 0;
     this._lastRenderedTab = this.activeTab;
     this._runV21Cleanups();
-    containerEl.empty();
     containerEl.classList?.add("pf-settings-shell", "pf-settings-scope");
     if (!this.plugin?.settings) {
+      this._invalidateSettingsCache();
+      containerEl.empty();
       const isZhBoot = getActiveLang(this.app) === "zh";
       const bootBar = containerEl.createDiv({
         cls: "pf-set-topbar pf-cc-topbar",
@@ -1028,37 +1260,18 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       !this._setupJourneyDismissedForSession &&
       !legacyVaultBypass
     ) {
+      this._invalidateSettingsCache();
+      containerEl.empty();
       this._renderSetupJourney(containerEl);
       return;
     }
-    this._renderConfigMigrationBanner(containerEl);
     if (this.activeTab === "help" && !this._attemptedProbes.has("help")) {
       this._attemptedProbes.add("help");
       this._probeModule("help");
     }
 
-    // Issue #79: render persisted migration warnings (visible after restart)
     const warnings = this.plugin.settings._migration_warnings;
-    if (Array.isArray(warnings) && warnings.length > 0) {
-      const banner = containerEl.createDiv({
-        cls: "paperforge-migration-warning",
-      });
-      const keyNames = warnings
-        .map((k: string) =>
-          k === "paddleocr_api_key" ? "OCR" : "Smart Retrieval"
-        )
-        .join(", ");
-      banner.createEl("strong", {
-        text: t("migration_banner_title"),
-      });
-      banner.createEl("p", {
-        text: t("migration_banner_body").replace("{modules}", keyNames),
-      });
-      banner.createEl("p", {
-        text: t("migration_banner_next"),
-        cls: "paperforge-manual-links",
-      });
-    }
+    const warningsSig = Array.isArray(warnings) ? warnings.join(",") : "";
 
     const pfHost = this.plugin as unknown as {
       getPendingReleaseNotesVersion?: () => string | null;
@@ -1081,6 +1294,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         }
       },
       saveSettings: async () => {
+        this._invalidateSettingsCache();
         await this.plugin.saveSettings();
         const ws = this.app?.workspace as unknown as {
           trigger?: (name: string, payload?: unknown) => void;
@@ -1091,7 +1305,10 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           // Non-fatal
         }
       },
-      refresh: () => this.display(),
+      refresh: () => {
+        this._invalidateSettingsCache();
+        this.display();
+      },
       setActiveTab: (tabId: V21SettingsTabId) => {
         this._detailReturn = null;
         this.activeTab = tabId;
@@ -1257,7 +1474,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           onOpenUpgrade: () => {
             v21Host.openUpgradeModal?.();
           },
-          notify: (msg) => new Notice(msg),
+          notify: (msg) => pfNotify(this, msg),
         });
         if (!pluginAny.getVaultHealth?.()) {
           void panel.refresh("fast");
@@ -1470,120 +1687,293 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       },
     };
 
-    // --- v2.1.0 Topbar: 6 flat segmented tabs (no redundant activity button) ---
-    const topbar = renderV21TopBar(containerEl, v21Host, activeV21Tab);
-    const pendingRelVer = pfHost.getPendingReleaseNotesVersion?.();
-    if (pendingRelVer) {
-      const brandLeft = topbar.querySelector<HTMLElement>(".pf-set-brand");
-      if (brandLeft) {
-        const relPill = brandLeft.createEl("button", {
-          cls: "pf-cc-topbar-whatsnew",
-          type: "button",
-          text: t("topbar_whats_new"),
-          attr: { "data-pf-testid": "release-notes-banner-open" },
-        });
-        relPill.addEventListener("click", () => {
-          pfHost.openReleaseNotesModal?.();
-        });
-      }
-    }
-    const row1 =
-      topbar.querySelector<HTMLElement>(".pf-set-topbar-row1") ?? topbar;
-    const quickWrap = row1.createDiv({
-      cls: "pf-set-topbar-right pf-cc-topbar-right",
-    });
-    const quickInput = quickWrap.createEl("input", {
-      cls: "pf-cc-quick-filter",
-      type: "search",
-      placeholder: t("cc_quick_filter_placeholder") || "Quick filter…",
-      attr: {
-        "aria-label": t("cc_quick_filter_aria") || "Quick filter modules",
-        "data-pf-testid": "cc-quick-filter",
-      },
-    }) as HTMLInputElement;
-    quickInput.value = this._quickFilterQuery;
-    quickInput.addEventListener("input", () => {
-      this._quickFilterQuery = quickInput.value.trim().toLowerCase();
-      this._applyControlCenterQuickFilter(containerEl);
-    });
+    // --- Persistent Topbar + Banners + Content Shell (avoids full containerEl.empty() on tab switch) ---
+    const curLang = isZh ? "zh" : "en";
+    const curVer = this.plugin.manifest?.version ?? "2.1.14";
+    const pendingRelVer = pfHost.getPendingReleaseNotesVersion?.() ?? "";
+    const shellValid =
+      this._shellCache !== null &&
+      this._shellCache.containerEl === containerEl &&
+      this._shellCache.lang === curLang &&
+      this._shellCache.version === curVer &&
+      this._shellCache.topbarHost.parentElement === containerEl &&
+      this._shellCache.bannersHost.parentElement === containerEl &&
+      this._shellCache.contentHost.parentElement === containerEl;
 
-    // --- Calm degraded-only kernel alert (healthy telemetry lives in Tab 6 diagnostics) ---
-    renderKernelDegradedBanner(containerEl, v21Host);
-    if (!v21Host.hasPendingUpgrade?.()) {
-      const pluginAny = this.plugin as unknown as {
-        getVaultHealth?: () =>
-          | import("./client/paperforge-client").VaultHealthScanDto
-          | null;
-        refreshVaultHealth?: (opts?: {
-          mode?: "fast" | "deep";
-        }) => Promise<
-          import("./client/paperforge-client").VaultHealthScanDto | null
-        >;
-        getClient?: () => import("./client/paperforge-client").PaperForgeClient;
-      };
-      renderVaultHealthBar(
-        containerEl,
-        {
-          isZh: v21Host.isZh,
-          getCachedHealth: () => pluginAny.getVaultHealth?.() ?? null,
-          scanHealth: (mode) =>
-            pluginAny.refreshVaultHealth?.({ mode }) ?? Promise.resolve(null),
-          applyHealth: (opts) =>
-            pluginAny.getClient?.()?.vaultHealthApply(opts) ??
-            Promise.resolve(null),
-          dismissFinding: (fid, scope) =>
-            pluginAny.getClient?.()?.vaultHealthDismiss(fid, scope) ??
-            Promise.resolve(false),
-          getHistory: (limit) =>
-            pluginAny.getClient?.()?.vaultHealthHistory(limit) ??
-            Promise.resolve([]),
-        },
-        () => {
-          this.activeTab = "kernel_storage";
-          this.display();
+    if (!shellValid) {
+      containerEl.empty();
+      const topbarHost = containerEl.createDiv({ cls: "pf-set-topbar-host" });
+      const bannersHost = containerEl.createDiv({ cls: "pf-set-banners-host" });
+      const contentHost = containerEl.createDiv({ cls: "pf-set-content-host" });
+
+      const topbar = renderV21TopBar(topbarHost, v21Host, activeV21Tab);
+      if (pendingRelVer) {
+        const brandLeft = topbar.querySelector<HTMLElement>(".pf-set-brand");
+        if (brandLeft) {
+          const relPill = brandLeft.createEl("button", {
+            cls: "pf-cc-topbar-whatsnew",
+            type: "button",
+            text: t("topbar_whats_new"),
+            attr: { "data-pf-testid": "release-notes-banner-open" },
+          });
+          relPill.addEventListener("click", () => {
+            pfHost.openReleaseNotesModal?.();
+          });
         }
+      }
+      const row1 =
+        topbar.querySelector<HTMLElement>(".pf-set-topbar-row1") ?? topbar;
+      const quickWrap = row1.createDiv({
+        cls: "pf-set-topbar-right pf-cc-topbar-right",
+      });
+      const helpGroup = quickWrap.createDiv({
+        cls: "pf-settings-topbar-help",
+        attr: { "data-pf-testid": "settings-topbar-help" },
+      });
+      const guideBtn = helpGroup.createEl("button", {
+        cls: "pf-help-link",
+        text: "? 使用指南",
+        attr: {
+          type: "button",
+          "data-pf-testid": "settings-open-quick-guide",
+        },
+      });
+      guideBtn.addEventListener("click", () => {
+        const tabHint: QuickGuideTabId =
+          this.activeTab === "ocr_embed"
+            ? "ocr"
+            : this.activeTab === "fetch"
+              ? "fetch"
+              : this.activeTab === "kernel_storage"
+                ? "troubleshoot"
+                : "start";
+        this._openQuickGuide(tabHint);
+      });
+      const feedbackBtn = helpGroup.createEl("button", {
+        cls: "pf-help-link",
+        text: "反馈问题",
+        attr: {
+          type: "button",
+          "data-pf-testid": "settings-open-feedback",
+        },
+      });
+      feedbackBtn.addEventListener("click", () => {
+        this._openFeedbackModal(
+          this.activeTab === "fetch" || this.activeTab === "ocr_embed"
+            ? "fetch_ocr"
+            : "bug"
+        );
+      });
+      const quickInput = quickWrap.createEl("input", {
+        cls: "pf-cc-quick-filter",
+        type: "search",
+        placeholder: t("cc_quick_filter_placeholder") || "Quick filter…",
+        attr: {
+          "aria-label": t("cc_quick_filter_aria") || "Quick filter modules",
+          "data-pf-testid": "cc-quick-filter",
+        },
+      }) as HTMLInputElement;
+      quickInput.value = this._quickFilterQuery;
+      quickInput.addEventListener("input", () => {
+        this._quickFilterQuery = quickInput.value.trim().toLowerCase();
+        this._applyControlCenterQuickFilter(containerEl);
+      });
+
+      const tabButtons = Array.from(
+        topbarHost.querySelectorAll<HTMLButtonElement>("button[data-pf-tab]")
       );
+      this._shellCache = {
+        containerEl,
+        lang: curLang,
+        version: curVer,
+        topbarHost,
+        bannersHost,
+        contentHost,
+        tabButtons,
+        quickInput,
+        bannerSig: "",
+        tabPanels: new Map(),
+      };
+    } else {
+      // Update active tab indicator in place without rebuilding topbar DOM
+      for (const btn of this._shellCache!.tabButtons) {
+        const isActive = btn.getAttribute("data-pf-tab") === activeV21Tab;
+        btn.classList.toggle("pf-cc-topbar-tab--active", isActive);
+        btn.setAttribute("aria-selected", String(isActive));
+        btn.setAttribute("tabindex", isActive ? "0" : "-1");
+      }
+      if (
+        this._shellCache!.quickInput &&
+        this._shellCache!.quickInput.value !== this._quickFilterQuery
+      ) {
+        this._shellCache!.quickInput.value = this._quickFilterQuery;
+      }
     }
 
-    // --- Active Tab Content Container ---
-    const contentEl = containerEl.createDiv({
-      cls: "paperforge-tab-content paperforge-tab-content--active",
-    });
+    const shell = this._shellCache!;
 
-    try {
-      if (this.activeTab === "overview") {
-        renderV21OverviewTab(contentEl, v21Host);
-      } else if (this.activeTab === "zotero") {
-        renderV21ZoteroTab(contentEl, v21Host);
-      } else if (this.activeTab === "ocr_embed") {
-        renderV21OcrEmbedTab(contentEl, v21Host);
-      } else if (this.activeTab === "reading_trans") {
-        renderV21ReadingTransTab(contentEl, v21Host);
-      } else if (this.activeTab === "fetch") {
-        renderV21FetchTab(contentEl, v21Host);
-      } else if (this.activeTab === "kernel_storage") {
-        renderV21KernelStorageTab(contentEl, v21Host);
-      } else if (
-        process.env.PF_INCLUDE_GALLERY !== "0" &&
-        this.activeTab === "module-detail"
-      ) {
-        this._renderModuleDetailTab(contentEl);
-      } else if (this.activeTab === "storage") {
-        this._renderStorageTab(contentEl);
-      } else if (this.activeTab === "appearance") {
-        this._renderAppearanceTab(contentEl);
-      } else if (this.activeTab === "help") {
-        this._renderHelpTab(contentEl);
-      } else {
-        renderV21OverviewTab(contentEl, v21Host);
+    // --- Banners host (re-rendered only when banner visibility/content changes) ---
+    // Confirmed fix: do NOT render the Vault Health top bar when already inside Tab 6 (`kernel_storage`).
+    const pluginHealthAny = this.plugin as unknown as {
+      getVaultHealth?: () =>
+        | import("./client/paperforge-client").VaultHealthScanDto
+        | null;
+      refreshVaultHealth?: (opts?: {
+        mode?: "fast" | "deep";
+      }) => Promise<
+        import("./client/paperforge-client").VaultHealthScanDto | null
+      >;
+      getClient?: () => import("./client/paperforge-client").PaperForgeClient;
+    };
+    const showHealthBar =
+      this.activeTab !== "kernel_storage" && !v21Host.hasPendingUpgrade?.();
+    const cachedHealth = showHealthBar
+      ? (pluginHealthAny.getVaultHealth?.() ?? null)
+      : null;
+    const activeHealthItems = cachedHealth?.findings
+      ? cachedHealth.findings.filter((f) => f.tier >= 1 && !f.dismissed)
+      : [];
+    const activeHealthCount = activeHealthItems.length;
+    const leadHealthSig =
+      activeHealthItems.length > 0
+        ? `${activeHealthItems[0].finding_id}:${activeHealthItems[0].tier}`
+        : "";
+    const kernelAvailable =
+      this._kernelStateCache?.engine_capabilities?.daemon?.available === true;
+    const bannerSig = [
+      this._configMigrationRequired || this._pluginNeedsConfigMigration()
+        ? "m1"
+        : "m0",
+      warningsSig,
+      kernelAvailable ? "k1" : "k0",
+      showHealthBar ? `vh:${activeHealthCount}:${leadHealthSig}` : "vh:off",
+    ].join("|");
+
+    if (shell.bannerSig !== bannerSig) {
+      shell.bannerSig = bannerSig;
+      shell.bannersHost.empty();
+      this._renderConfigMigrationBanner(shell.bannersHost);
+      if (Array.isArray(warnings) && warnings.length > 0) {
+        const banner = shell.bannersHost.createDiv({
+          cls: "paperforge-migration-warning",
+        });
+        const keyNames = warnings
+          .map((k: string) =>
+            k === "paddleocr_api_key" ? "OCR" : "Smart Retrieval"
+          )
+          .join(", ");
+        banner.createEl("strong", {
+          text: t("migration_banner_title"),
+        });
+        banner.createEl("p", {
+          text: t("migration_banner_body").replace("{modules}", keyNames),
+        });
+        banner.createEl("p", {
+          text: t("migration_banner_next"),
+          cls: "paperforge-manual-links",
+        });
       }
-    } catch (err) {
-      contentEl.createEl("p", {
-        cls: "pf-set-note",
-        text: isZh
-          ? `渲染失败：${formatHumanError(err)}`
-          : `Render failed: ${formatHumanError(err)}`,
-      });
+      renderKernelDegradedBanner(shell.bannersHost, v21Host);
+      if (showHealthBar) {
+        renderVaultHealthBar(
+          shell.bannersHost,
+          {
+            isZh: v21Host.isZh,
+            getCachedHealth: () => pluginHealthAny.getVaultHealth?.() ?? null,
+            scanHealth: (mode) =>
+              pluginHealthAny.refreshVaultHealth?.({ mode }) ??
+              Promise.resolve(null),
+            applyHealth: (opts) =>
+              pluginHealthAny.getClient?.()?.vaultHealthApply(opts) ??
+              Promise.resolve(null),
+            dismissFinding: (fid, scope) =>
+              pluginHealthAny.getClient?.()?.vaultHealthDismiss(fid, scope) ??
+              Promise.resolve(false),
+            getHistory: (limit) =>
+              pluginHealthAny.getClient?.()?.vaultHealthHistory(limit) ??
+              Promise.resolve([]),
+          },
+          () => {
+            this.activeTab = "kernel_storage";
+            this.display();
+          }
+        );
+      }
+    }
+
+    // --- Active Tab Content Container (reuses detached subtree when state is unchanged) ---
+    const tabKey = `${this.activeTab}:${this._selectedDetailModule || ""}`;
+    let settingsSig = "";
+    try {
+      settingsSig = JSON.stringify(this.plugin.settings);
+    } catch {
+      settingsSig = String(Date.now());
+    }
+    const tabStateSig = [
+      curLang,
+      this.activeTab,
+      this._selectedDetailModule || "",
+      this._setupOperation,
+      this._setupPhase,
+      this._configMigrationRequired ? "1" : "0",
+      kernelAvailable ? "1" : "0",
+      this._kernelStateCache?.engine_capabilities?.daemon?.version || "",
+      activeHealthCount,
+      this._agentPresenceCache ? "ap1" : "ap0",
+      settingsSig,
+    ].join("|");
+
+    const cachedPanel = shell.tabPanels.get(tabKey);
+    let contentEl: HTMLElement;
+    if (cachedPanel && cachedPanel.sig === tabStateSig) {
+      contentEl = cachedPanel.el;
+      if (shell.contentHost.firstChild !== contentEl) {
+        shell.contentHost.replaceChildren(contentEl);
+      }
+    } else {
+      contentEl = document.createElement("div");
+      contentEl.className =
+        "paperforge-tab-content paperforge-tab-content--active";
+      try {
+        if (this.activeTab === "overview") {
+          renderV21OverviewTab(contentEl, v21Host);
+        } else if (this.activeTab === "zotero") {
+          renderV21ZoteroTab(contentEl, v21Host);
+        } else if (this.activeTab === "ocr_embed") {
+          renderV21OcrEmbedTab(contentEl, v21Host);
+          this._augmentOcrEmbedTab(contentEl);
+        } else if (this.activeTab === "reading_trans") {
+          renderV21ReadingTransTab(contentEl, v21Host);
+        } else if (this.activeTab === "fetch") {
+          renderV21FetchTab(contentEl, v21Host);
+          this._augmentFetchTab(contentEl);
+        } else if (this.activeTab === "kernel_storage") {
+          renderV21KernelStorageTab(contentEl, v21Host);
+          this._augmentKernelStorageTab(contentEl);
+        } else if (
+          process.env.PF_INCLUDE_GALLERY !== "0" &&
+          this.activeTab === "module-detail"
+        ) {
+          this._renderModuleDetailTab(contentEl);
+        } else if (this.activeTab === "storage") {
+          this._renderStorageTab(contentEl);
+        } else if (this.activeTab === "appearance") {
+          this._renderAppearanceTab(contentEl);
+        } else if (this.activeTab === "help") {
+          this._renderHelpTab(contentEl);
+        } else {
+          renderV21OverviewTab(contentEl, v21Host);
+        }
+      } catch (err) {
+        const actionable = resolveActionableError(err, {
+          action: this.activeTab,
+        });
+        renderActionableErrorCard(contentEl, actionable, {
+          onAction: (kind) => this._handleActionableErrorAction(kind),
+        });
+      }
+      shell.tabPanels.set(tabKey, { el: contentEl, sig: tabStateSig });
+      shell.contentHost.replaceChildren(contentEl);
     }
 
     // Focus restoration after render (Issue #77)
@@ -1613,6 +2003,508 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         containerEl.parentElement.scrollTop = prevScrollTop;
       }
     }
+  }
+
+  private _openQuickGuide(initialTab: QuickGuideTabId = "start"): void {
+    const version = this.plugin.manifest?.version ?? "";
+    const settingsRec = this.plugin.settings as unknown as Record<
+      string,
+      unknown
+    >;
+    new QuickGuideModal(this.app, {
+      initialTab,
+      version,
+      dismissedForVersion: settingsRec._last_seen_guide_version === version,
+      ocrConfigured: Boolean(
+        settingsRec.paddleocr_configured || settingsRec.mineru_configured
+      ),
+      onDismissVersionChange: (dismissed, ver) => {
+        settingsRec._last_seen_guide_version = dismissed ? ver : "";
+        void this.plugin.saveSettings();
+      },
+      onOpenQuickKey: (onSaved) => this._openQuickKeyModal(onSaved),
+      onOpenSettingsTab: (tabId: string) => {
+        this.activeTab = tabId as typeof this.activeTab;
+        this.display();
+      },
+      onOpenFeedback: () => this._openFeedbackModal("bug"),
+    }).open();
+  }
+
+  private _openQuickKeyModal(onSaved?: () => void): void {
+    const pluginAny = this.plugin as unknown as {
+      getClient?: () => PaperForgeClient | null;
+      _saveSecret?: (id: string, val: string) => Promise<void>;
+    };
+    const settingsRec = this.plugin.settings as unknown as Record<
+      string,
+      unknown
+    >;
+    new QuickKeyModal(this.app, {
+      hasExistingToken: Boolean(settingsRec.paddleocr_configured),
+      notifyHost: this.plugin,
+      onSaved,
+      onSaveToken: async (sanitizedToken: string) => {
+        const cli = pluginAny.getClient?.();
+        if (cli && typeof cli.configSet === "function") {
+          await cli.configSet("paddleocr_token", sanitizedToken);
+        } else if (typeof pluginAny._saveSecret === "function") {
+          await pluginAny._saveSecret("paddleocr_token", sanitizedToken);
+        }
+        this.plugin.settings.ocr_provider = "paddleocr";
+        settingsRec.paddleocr_configured = true;
+        await this.plugin.saveSettings();
+        this.display();
+      },
+    }).open();
+  }
+
+  private _openFeedbackModal(
+    defaultCategory: FeedbackCategory = "bug",
+    defaultIncludeDiagnostics = true
+  ): void {
+    const settingsRec = this.plugin.settings as unknown as Record<
+      string,
+      unknown
+    >;
+    const pluginAny = this.plugin as unknown as {
+      getClient?: () => PaperForgeClient | null;
+      _baseSnapshotCache?: {
+        total_papers?: number;
+        rows?: Record<string, unknown>;
+      } | null;
+    };
+    const snap = pluginAny._baseSnapshotCache;
+    const vaultNoteCount =
+      typeof snap?.total_papers === "number"
+        ? snap.total_papers
+        : snap?.rows
+          ? Object.keys(snap.rows).length
+          : undefined;
+    const customRelayUrl = String(settingsRec.feedback_relay_url ?? "").trim();
+    const defaultRelayKey = String(
+      process.env.PF_DEFAULT_FEEDBACK_KEY ?? ""
+    ).trim();
+    const defaultRelayUrl = String(
+      process.env.PF_DEFAULT_FEEDBACK_URL ||
+        "https://dev.asterlab.party/api/paperforge-feedback"
+    ).trim();
+    const resolvedRelayUrl = customRelayUrl
+      ? customRelayUrl
+      : defaultRelayKey
+        ? defaultRelayUrl
+        : "";
+    const resolvedRelayKey = customRelayUrl
+      ? String(settingsRec.feedback_relay_key ?? "").trim()
+      : defaultRelayKey;
+    new FeedbackModal(this.app, {
+      pluginVersion: this.plugin.manifest?.version ?? "unknown",
+      daemonVersion:
+        this._kernelStateCache?.engine_capabilities?.daemon?.version ?? null,
+      ocrConfigured: Boolean(
+        settingsRec.paddleocr_configured || settingsRec.mineru_configured
+      ),
+      ocrEngine: String(this.plugin.settings.ocr_provider ?? "native_pdf"),
+      fetchMode: String(settingsRec.fetch_identity ?? "auto"),
+      vaultNoteCount,
+      relayUrl: resolvedRelayUrl,
+      relayKey: resolvedRelayKey,
+      defaultCategory,
+      defaultIncludeDiagnostics,
+      getClient: () => pluginAny.getClient?.() ?? null,
+      notifyHost: this.plugin,
+      saveBundleToVault: async (filename, zipBytes) => {
+        const vp = this._getVaultBasePath();
+        if (!vp) return null;
+        try {
+          const outDir = path.join(vp, ".paperforge", "diagnostics");
+          fs.mkdirSync(outDir, { recursive: true });
+          const outPath = path.join(outDir, filename);
+          fs.writeFileSync(outPath, Buffer.from(zipBytes));
+          return outPath;
+        } catch {
+          return null;
+        }
+      },
+    }).open();
+  }
+
+  private _handleActionableErrorAction(kind: string, targetTab?: string): void {
+    if (kind === "open_quick_key") {
+      this._openQuickKeyModal();
+    } else if (kind === "open_quick_guide") {
+      this._openQuickGuide("troubleshoot");
+    } else if (kind === "open_feedback_modal" || kind === "copy_diagnostics") {
+      this._openFeedbackModal("bug", true);
+    } else if (kind === "open_settings_tab" && targetTab) {
+      this.activeTab = targetTab;
+      this.display();
+    } else if (kind === "run_webvpn_verify") {
+      this.activeTab = "fetch";
+      this.display();
+    } else if (kind === "import_offline_daemon") {
+      this.activeTab = "kernel_storage";
+      this.display();
+    } else {
+      this.display();
+    }
+  }
+
+  private _augmentOcrEmbedTab(contentEl: HTMLElement): void {
+    if (contentEl.querySelector("[data-pf-testid='ocr-zero-support-bar']")) {
+      return;
+    }
+    const bar = document.createElement("div");
+    bar.className = "pf-settings-topbar-help";
+    bar.setAttribute("data-pf-testid", "ocr-zero-support-bar");
+
+    const guideLink = bar.createEl("button", {
+      cls: "pf-help-link",
+      text: "? OCR 怎么选（本地免费 vs 云端）",
+      attr: { type: "button", "data-pf-testid": "ocr-open-quick-guide" },
+    });
+    guideLink.addEventListener("click", () => this._openQuickGuide("ocr"));
+
+    const quickKeyBtn = bar.createEl("button", {
+      cls: "pf-set-btn is-ghost",
+      text: "60 秒配免费 OCR 令牌",
+      attr: { type: "button", "data-pf-testid": "ocr-open-quick-key" },
+    });
+    quickKeyBtn.addEventListener("click", () => this._openQuickKeyModal());
+
+    const anchor = contentEl.querySelector(".pf-set-panel") ?? contentEl;
+    anchor.insertBefore(bar, anchor.firstChild);
+
+    // Sanitize pasted OCR / API tokens automatically
+    contentEl
+      .querySelectorAll<HTMLInputElement>('input[type="password"]')
+      .forEach((input) => {
+        input.addEventListener("paste", (ev: ClipboardEvent) => {
+          const raw = ev.clipboardData?.getData("text/plain");
+          if (!raw) return;
+          const cleaned = sanitizeApiKeyInput(raw);
+          if (cleaned !== raw) {
+            ev.preventDefault();
+            input.value = cleaned;
+            input.dispatchEvent(new Event("input", { bubbles: true }));
+            input.dispatchEvent(new Event("change", { bubbles: true }));
+          }
+        });
+      });
+  }
+
+  private _augmentFetchTab(contentEl: HTMLElement): void {
+    if (contentEl.querySelector("[data-pf-testid='fetch-honest-note']")) {
+      return;
+    }
+    const panel =
+      contentEl.querySelector<HTMLElement>(".pf-set-panel") ?? contentEl;
+    const settingsRec = this.plugin.settings as unknown as Record<
+      string,
+      unknown
+    >;
+    const pluginAny = this.plugin as unknown as {
+      getClient?: () => PaperForgeClient | null;
+    };
+
+    const wrap = document.createElement("div");
+
+    // 1. Honest external-limits notice
+    const honest = wrap.createDiv({
+      cls: "pf-fetch-honest-note",
+      attr: { "data-pf-testid": "fetch-honest-note" },
+    });
+    honest.createEl("strong", { text: "下载说明" });
+    honest.createEl("p", {
+      text: "开放获取自动下载；订阅文献需校园网或 WebVPN；无权限或遇网站验证时可稍后重试或手动拖入 PDF。",
+    });
+    const fetchHelpRow = honest.createDiv({ cls: "pf-settings-topbar-help" });
+    const fetchGuideLink = fetchHelpRow.createEl("button", {
+      cls: "pf-help-link",
+      text: "? 查看校园网与下载说明",
+      attr: { type: "button", "data-pf-testid": "fetch-open-guide" },
+    });
+    fetchGuideLink.addEventListener("click", () =>
+      this._openQuickGuide("fetch")
+    );
+    const fetchFeedbackLink = fetchHelpRow.createEl("button", {
+      cls: "pf-help-link",
+      text: "反馈下载问题",
+      attr: { type: "button", "data-pf-testid": "fetch-open-feedback" },
+    });
+    fetchFeedbackLink.addEventListener("click", () =>
+      this._openFeedbackModal("fetch_ocr")
+    );
+
+    // 2. 4-identity selector
+    const grid = wrap.createDiv({
+      cls: "pf-fetch-identity-grid",
+      attr: {
+        role: "radiogroup",
+        "aria-label": "选择你的文献下载网络身份",
+        "data-pf-testid": "fetch-identity-grid",
+      },
+    });
+    let currentIdentity = String(settingsRec.fetch_identity ?? "webvpn");
+    const identityButtons: Array<{ id: string; btn: HTMLButtonElement }> = [];
+    const syncIdentityActive = () => {
+      for (const item of identityButtons) {
+        const active = item.id === currentIdentity;
+        item.btn.classList.toggle("is-active", active);
+        item.btn.setAttribute("aria-checked", String(active));
+      }
+    };
+    for (const ident of FETCH_IDENTITIES) {
+      const btn = grid.createEl("button", {
+        cls: `pf-fetch-identity-card${ident.id === currentIdentity ? " is-active" : ""}`,
+        attr: {
+          type: "button",
+          role: "radio",
+          "aria-checked": String(ident.id === currentIdentity),
+          "data-pf-fetch-identity": ident.id,
+        },
+      }) as HTMLButtonElement;
+      btn.createEl("strong", { text: ident.label });
+      btn.createEl("span", { text: ident.desc });
+      btn.addEventListener("click", () => {
+        currentIdentity = ident.id;
+        settingsRec.fetch_identity = ident.id;
+        syncIdentityActive();
+        void this.plugin.saveSettings();
+        const cli = pluginAny.getClient?.();
+        if (cli && typeof cli.nativeFetchConfigure === "function") {
+          const modeMap: Record<string, string> = {
+            campus_direct: "campus_direct",
+            webvpn: "auto",
+            oa_only: "disabled",
+            manual: "disabled",
+          };
+          void cli
+            .nativeFetchConfigure({
+              institution_mode: modeMap[ident.id] ?? "auto",
+            })
+            .catch(() => undefined);
+        }
+        pfNotify(this.plugin, `已切换下载身份：${ident.label}`, 3500);
+      });
+      identityButtons.push({ id: ident.id, btn });
+    }
+
+    // 3. WebVPN URL smart detector
+    const detectCard = wrap.createDiv({ cls: "pf-feedback-field" });
+    detectCard.createEl("label", {
+      text: "粘贴学校 WebVPN / 图书馆链接，一键智能识别",
+    });
+    const detectRow = detectCard.createDiv({ cls: "pf-feedback-actions" });
+    const detectInput = detectRow.createEl("input", {
+      type: "url",
+      placeholder: "https://webvpn.example.edu.cn/...",
+      attr: { "data-pf-testid": "webvpn-detect-input" },
+    }) as HTMLInputElement;
+    const detectBtn = detectRow.createEl("button", {
+      cls: "pf-set-btn is-ghost",
+      text: "智能识别",
+      attr: { type: "button", "data-pf-testid": "webvpn-detect-btn" },
+    }) as HTMLButtonElement;
+    const detectOut = detectCard.createDiv({
+      cls: "pf-feedback-status",
+      attr: { "data-pf-testid": "webvpn-detect-result" },
+    });
+    detectBtn.addEventListener("click", () => {
+      const url = detectInput.value.trim();
+      if (!url) {
+        detectOut.textContent = "请先粘贴学校 WebVPN 或校外访问链接。";
+        return;
+      }
+      const cli = pluginAny.getClient?.();
+      if (!cli || typeof cli.fetchDetectUrl !== "function") {
+        detectOut.textContent = "本地核心服务尚未就绪，请先启动服务后再试。";
+        return;
+      }
+      detectBtn.disabled = true;
+      detectOut.textContent = "正在识别链接模式…";
+      void cli
+        .fetchDetectUrl(url)
+        .then((res: Record<string, unknown> | null) => {
+          detectOut.empty();
+          if (!res) {
+            detectOut.textContent = "未获取到识别结果。";
+            return;
+          }
+          const mode = String(res.detected_mode ?? "unknown");
+          const school =
+            res.matched_school && typeof res.matched_school === "object"
+              ? String(
+                  (res.matched_school as Record<string, unknown>).name ?? ""
+                )
+              : "";
+          const explanation = String(res.explanation_zh ?? `识别模式：${mode}`);
+          detectOut.createEl("span", {
+            text: school
+              ? `${explanation}（匹配学校：${school}）`
+              : explanation,
+          });
+          const suggested = res.suggested_config as Record<
+            string,
+            unknown
+          > | null;
+          if (suggested && mode !== "unknown") {
+            const applyBtn = detectOut.createEl("button", {
+              cls: "pf-set-btn mod-cta",
+              text: "一键应用此配置",
+              attr: {
+                type: "button",
+                "data-pf-testid": "webvpn-detect-apply",
+              },
+            });
+            applyBtn.addEventListener("click", () => {
+              if (typeof cli.nativeFetchConfigure === "function") {
+                void cli
+                  .nativeFetchConfigure({
+                    institution_mode: String(
+                      suggested.institution_mode ?? "auto"
+                    ),
+                    webvpn_base: suggested.webvpn_base
+                      ? String(suggested.webvpn_base)
+                      : undefined,
+                    school_id: suggested.school_id
+                      ? String(suggested.school_id)
+                      : undefined,
+                  })
+                  .then(() => {
+                    pfNotify(this.plugin, "已应用识别出的校园网配置", 4000);
+                  })
+                  .catch((err: unknown) => {
+                    pfNotify(this.plugin, formatHumanError(err), 5000);
+                  });
+              }
+            });
+          }
+        })
+        .catch((err: unknown) => {
+          detectOut.textContent = `识别失败：${formatHumanError(err)}`;
+        })
+        .finally(() => {
+          detectBtn.disabled = false;
+        });
+    });
+
+    // 4. Live 3-layer WebVPN proof verification
+    const verifyRow = wrap.createDiv({ cls: "pf-feedback-actions" });
+    const verifyBtn = verifyRow.createEl("button", {
+      cls: "pf-set-btn mod-cta",
+      text: "实测通道是否真生效",
+      attr: { type: "button", "data-pf-testid": "webvpn-live-verify-btn" },
+    }) as HTMLButtonElement;
+    const proofHost = wrap.createDiv({
+      attr: { "data-pf-testid": "webvpn-proof-host" },
+    });
+    verifyBtn.addEventListener("click", () => {
+      const cli = pluginAny.getClient?.();
+      if (!cli || typeof cli.fetchDiagnostics !== "function") {
+        proofHost.empty();
+        renderActionableErrorCard(
+          proofHost,
+          resolveActionableError("no_native_daemon", { action: "fetch" }),
+          { onAction: (k, tab) => this._handleActionableErrorAction(k, tab) }
+        );
+        return;
+      }
+      verifyBtn.disabled = true;
+      proofHost.empty();
+      proofHost.createEl("p", {
+        text: "正在执行 3 层实测（票据 / 网关 / 出版商风控）…",
+      });
+      void cli
+        .fetchDiagnostics({ live_verify: true })
+        .then((res: unknown) => {
+          proofHost.empty();
+          renderWebVpnProofCard(proofHost, res);
+        })
+        .catch((err: unknown) => {
+          proofHost.empty();
+          renderActionableErrorCard(
+            proofHost,
+            resolveActionableError(err, { action: "fetch" }),
+            { onAction: (k, tab) => this._handleActionableErrorAction(k, tab) }
+          );
+        })
+        .finally(() => {
+          verifyBtn.disabled = false;
+        });
+    });
+
+    panel.insertBefore(wrap, panel.firstChild);
+  }
+
+  private _augmentKernelStorageTab(contentEl: HTMLElement): void {
+    if (
+      contentEl.querySelector(
+        "[data-pf-testid='maintenance-zero-support-card']"
+      )
+    ) {
+      return;
+    }
+    const panel =
+      contentEl.querySelector<HTMLElement>(".pf-set-panel") ?? contentEl;
+    const card = panel.createDiv({
+      cls: "pf-fetch-honest-note",
+      attr: { "data-pf-testid": "maintenance-zero-support-card" },
+    });
+    card.createEl("strong", { text: "离线引擎与诊断" });
+    card.createEl("p", {
+      text: "下载受阻或被杀毒拦截时，可手动导入官方离线引擎包。",
+    });
+
+    const actions = card.createDiv({ cls: "pf-feedback-actions" });
+    const statusEl = card.createDiv({
+      cls: "pf-feedback-status",
+      attr: { "data-pf-testid": "offline-daemon-import-status" },
+    });
+
+    const importBtn = actions.createEl("button", {
+      cls: "pf-set-btn is-ghost",
+      text: "导入离线引擎包",
+      attr: { type: "button", "data-pf-testid": "import-offline-daemon-btn" },
+    });
+    const fileInput = card.createEl("input", {
+      type: "file",
+      attr: {
+        style: "display:none",
+        "data-pf-testid": "import-offline-daemon-input",
+      },
+    }) as HTMLInputElement;
+    importBtn.addEventListener("click", () => {
+      fileInput.click();
+    });
+    fileInput.addEventListener("change", () => {
+      const f = fileInput.files?.[0] as (File & { path?: string }) | undefined;
+      if (!f) return;
+      const filePath = String(f.path ?? "").trim();
+      if (!filePath) {
+        statusEl.textContent =
+          "无法读取本地文件路径，请在桌面端 Obsidian 中选择文件。";
+        return;
+      }
+      const res = importOfflineDaemonBinary(filePath);
+      statusEl.textContent = res.message;
+      pfNotify(this.plugin, res.message, 5000);
+      if (res.ok) {
+        this.display();
+      }
+    });
+
+    const diagBtn = actions.createEl("button", {
+      cls: "pf-set-btn mod-cta",
+      text: "导出脱敏诊断包 / 发送反馈",
+      attr: {
+        type: "button",
+        "data-pf-testid": "maintenance-open-feedback-btn",
+      },
+    });
+    diagBtn.addEventListener("click", () => {
+      this._openFeedbackModal("bug", true);
+    });
   }
 
   /** #15: a row matches when its visible text, its module id, or that
@@ -1887,7 +2779,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
             await hydrate.call(this.plugin).catch(() => undefined);
           }
           this._refreshPfConfig();
-          new Notice(t("config_migration_banner_done"));
+          pfNotify(this, t("config_migration_banner_done"));
           this.display();
         } catch (err) {
           status.className = "pf-test-conn-status is-err";
@@ -2803,7 +3695,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           this._setupOperation = "idle";
           this._refreshRuntimeStatus(true);
           this._refreshAllModules();
-          new Notice(t("runtime_install_complete"));
+          pfNotify(this, t("runtime_install_complete"));
           if (opts?.autoContinueSetup) {
             this._applyLibraryConfiguration({ autoCompleteOnSuccess: true });
           } else {
@@ -2826,7 +3718,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           "{error}",
           detail
         );
-        new Notice(this._setupFeedback);
+        pfNotify(this, this._setupFeedback);
         this.display();
       }
     })();
@@ -3226,7 +4118,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
                 btn.setDisabled(true);
                 try {
                   await reconcileClient.reconcileVault(true);
-                  new Notice(
+                  pfNotify(
+                    this,
                     isZhReconcile
                       ? "本地索引与视图缓存已重建完成"
                       : "Local index & view cache rebuilt"
@@ -3240,7 +4133,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
                     .catch(() => undefined);
                   await pluginCtl.refreshUpgradePlan?.().catch(() => undefined);
                 } catch (err: unknown) {
-                  new Notice(
+                  pfNotify(
+                    this,
                     (isZhReconcile
                       ? "重建本地索引失败："
                       : "Index rebuild failed: ") + formatHumanError(err),
@@ -4344,23 +5238,25 @@ export class PaperForgeSettingTab extends PluginSettingTab {
               .daemonCancelJob(daemonJobId)
               .then((r) => {
                 if (!r?.ok)
-                  new Notice(
+                  pfNotify(
+                    this,
                     t("ocr_cancel_failed") || "Could not stop the task.",
                     6000
                   );
               })
-              .catch(
-                () =>
-                  new Notice(
-                    t("ocr_cancel_failed") || "Could not stop the task.",
-                    6000
-                  )
+              .catch(() =>
+                pfNotify(
+                  this,
+                  t("ocr_cancel_failed") || "Could not stop the task.",
+                  6000
+                )
               );
           } else if (ownsStream && ownsLocalOcr()) {
             try {
               this.getClient().cancelActiveOperation();
             } catch {
-              new Notice(
+              pfNotify(
+                this,
                 t("ocr_cancel_failed") || "Could not stop the task.",
                 6000
               );
@@ -4415,7 +5311,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
             if (!keys?.length) return;
             void c.daemonClearOcrQuarantine(keys).then((result) => {
               if (!result?.cleared) {
-                new Notice(t("ocr_plan_incomplete"), 6000);
+                pfNotify(this, t("ocr_plan_incomplete"), 6000);
                 return;
               }
               if (this.plugin) {
@@ -4431,14 +5327,14 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         },
         onStartUpgrade: (keys) => {
           if (planIncomplete) {
-            new Notice(t("ocr_plan_incomplete"), 6000);
+            pfNotify(this, t("ocr_plan_incomplete"), 6000);
             return;
           }
           const execKeys = [
             ...new Set((keys?.length ? keys : derivedKeys).filter(Boolean)),
           ];
           if (execKeys.length === 0) {
-            new Notice(t("ocr_plan_incomplete"), 6000);
+            pfNotify(this, t("ocr_plan_incomplete"), 6000);
             return;
           }
           new PaperForgeConfirmModal(
@@ -4456,7 +5352,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
             },
             () => {
               if (planIncomplete) {
-                new Notice(t("ocr_plan_incomplete"), 6000);
+                pfNotify(this, t("ocr_plan_incomplete"), 6000);
                 return;
               }
               if (this.plugin) {
@@ -4474,7 +5370,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
                   confirmedKeys: execKeys,
                 });
               } else {
-                new Notice(t("ocr_plan_incomplete"), 6000);
+                pfNotify(this, t("ocr_plan_incomplete"), 6000);
               }
             }
           ).open();
@@ -4717,7 +5613,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
                   this._refreshAllModules();
                 }
               } catch (err) {
-                new Notice(formatHumanError(err));
+                pfNotify(this, formatHumanError(err));
                 actions
                   .querySelectorAll("button")
                   .forEach((b) => ((b as HTMLButtonElement).disabled = false));
@@ -4775,7 +5671,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
                 );
                 const target = (chosen?.path || chosen?.locator || "").trim();
                 if (!target) {
-                  new Notice(
+                  pfNotify(
+                    this,
                     isZhOcr
                       ? "未找到该候选 PDF 的路径"
                       : "Candidate PDF path is unavailable"
@@ -4797,7 +5694,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
                 )?.require?.("electron")?.shell;
                 if (typeof electronShell?.openPath === "function") {
                   void electronShell.openPath(target).then((err) => {
-                    if (err) new Notice(formatHumanError(err));
+                    if (err) pfNotify(this, formatHumanError(err));
                   });
                   return;
                 }
@@ -4809,7 +5706,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
                 if (typeof openPdf === "function") {
                   openPdf(item.zotero_key);
                 } else {
-                  new Notice(target);
+                  pfNotify(this, target);
                 }
               });
               const lockBtn = actions.createEl("button", {
@@ -5298,7 +6195,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           ? formatHumanError(err)
           : `${t(restored ? "local_embed_switch_failed" : "local_embed_verify_settings")} ${formatHumanError(err)}`;
       if (!opts?.silentNotice) {
-        new Notice(this._vectorError);
+        pfNotify(this, this._vectorError);
       }
       return false;
     } finally {
@@ -6270,9 +7167,9 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           }
           try {
             await navigator.clipboard?.writeText(promptText);
-            new Notice(t("agent_onboarding_copied"), 6000);
+            pfNotify(this, t("agent_onboarding_copied"), 6000);
           } catch {
-            new Notice(promptText, 8000);
+            pfNotify(this, promptText, 8000);
           }
         })();
       },
@@ -6312,9 +7209,9 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           }
           try {
             await navigator.clipboard?.writeText(copyText);
-            new Notice(t("agent_mcp_copied").replace("{file}", fileLabel));
+            pfNotify(this, t("agent_mcp_copied").replace("{file}", fileLabel));
           } catch {
-            new Notice(copyText, 8000);
+            pfNotify(this, copyText, 8000);
           }
         })();
       },
@@ -6849,15 +7746,15 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       kSave.disabled = ki.disabled = true;
       try {
         if (!(await this._storeVectorDbCredential(v))) {
-          new Notice(t("settings_save_failed"));
+          pfNotify(this, t("settings_save_failed"));
           return;
         }
         ki.value = "";
         ki.placeholder = "\u2022\u2022\u2022\u2022";
-        new Notice(t("credential_saved_untested"));
+        pfNotify(this, t("credential_saved_untested"));
         this._refreshAllReadModels({ background: true });
       } catch {
-        new Notice(t("settings_save_failed"));
+        pfNotify(this, t("settings_save_failed"));
       } finally {
         kSave.disabled = ki.disabled = false;
       }
@@ -7131,7 +8028,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         btn.setButtonText("Copy").onClick(() => {
           const text = dumpTrace();
           void navigator.clipboard?.writeText(text || "(trace is empty)");
-          new Notice(
+          pfNotify(
+            this,
             text
               ? `Copied ${text.split("\n").length} trace lines`
               : "Trace is empty"
@@ -7141,7 +8039,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       .addButton((btn) =>
         btn.setButtonText(t("dash_btn_clear")).onClick(() => {
           clearTrace();
-          new Notice(t("settings_trace_cleared"));
+          pfNotify(this, t("settings_trace_cleared"));
         })
       );
 
@@ -7534,7 +8432,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           this._runBackendMigration();
         } else {
           // fail-closed: never substitute an unknown memory action (#05 corrective)
-          new Notice(
+          pfNotify(
+            this,
             (t("action_unknown_pair") || "Unknown action: {verb}").replace(
               "{verb}",
               actionId || verb
@@ -7549,9 +8448,10 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       if (verb === "restore_backup" || actionId === "memory.restore_backup") {
         void this.getClient()
           .memoryRestoreBackup()
-          .then(() => new Notice(t("memory_restore_done")))
+          .then(() => pfNotify(this, t("memory_restore_done")))
           .catch((error: unknown) => {
-            new Notice(
+            pfNotify(
+              this,
               t("memory_restore_failed").replace(
                 "{error}",
                 error instanceof Error ? error.message : "Unknown error"
@@ -7567,7 +8467,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     }
 
     // Unknown pair → Notice + re-probe
-    new Notice(
+    pfNotify(
+      this,
       (t("action_unknown_pair") || "Unknown action: {verb}").replace(
         "{verb}",
         verb
@@ -7583,11 +8484,12 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     void this.getClient()
       .embedMigrate()
       .then(() => {
-        new Notice(t("migrate_done") || "Backend migrated to sqlite-vec");
+        pfNotify(this, t("migrate_done") || "Backend migrated to sqlite-vec");
         this._refreshAllReadModels();
       })
       .catch((err: Error) => {
-        new Notice(
+        pfNotify(
+          this,
           (t("migrate_failed") || "Backend migration failed") +
             ": " +
             (err.message || "unknown error")
@@ -7611,18 +8513,22 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       })
       .then((result) => {
         if (result.ok) {
-          new Notice(t("repair_done") || "PaperForge runtime repaired");
+          pfNotify(this, t("repair_done") || "PaperForge runtime repaired");
         } else {
           const reason =
             typeof result.payload?.availability_reason === "string"
               ? result.payload.availability_reason
               : `exit code ${result.exitCode}`;
-          new Notice((t("repair_failed") || "Repair failed") + ": " + reason);
+          pfNotify(
+            this,
+            (t("repair_failed") || "Repair failed") + ": " + reason
+          );
         }
         this._refreshAllReadModels();
       })
       .catch((err: Error) => {
-        new Notice(
+        pfNotify(
+          this,
           (t("repair_failed") || "Repair failed") + ": " + err.message
         );
         this._refreshAllReadModels();
@@ -7680,7 +8586,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     const runMode = opts?.mode ?? "redo";
     const report = this.plugin?._ocrUpgradesReport;
     if (report?.plan_complete === false) {
-      new Notice(t("ocr_plan_incomplete"), 6000);
+      pfNotify(this, t("ocr_plan_incomplete"), 6000);
       return;
     }
     const states = report?.paper_states ?? {};
@@ -7688,7 +8594,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     if (blocked.length > 0) {
       const reason =
         states[blocked[0]]?.reason || states[blocked[0]]?.state || "";
-      new Notice(
+      pfNotify(
+        this,
         (t("ocr_state_blocked_dispatch") || "")
           .replace("{keys}", blocked.slice(0, 3).join(", "))
           .replace("{reason}", reason),
@@ -7699,7 +8606,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     }
     const client = this.getClient();
     if (this._isOcrBlockedByActiveOp()) {
-      new Notice(t("ocr_already_running"));
+      pfNotify(this, t("ocr_already_running"));
       return;
     }
     new PaperForgeConfirmModal(
@@ -7747,7 +8654,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
               clearTimeout(this._ocrProgressRefreshTimer);
               this._ocrProgressRefreshTimer = null;
             }
-            new Notice(
+            pfNotify(
+              this,
               result.ok ? t("ocr_run_complete") : t("ocr_failed_notice")
             );
             void this.plugin.checkAndMaybeAutoUpgradeOcr?.({
@@ -7758,7 +8666,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
             this.display();
           })
           .catch((err: Error) => {
-            new Notice(
+            pfNotify(
+              this,
               (t("repair_failed") || "Repair failed") + ": " + err.message
             );
             this._refreshAllReadModels();
@@ -7784,15 +8693,17 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     if (blockedOp) {
       const isZhBusy = getActiveLang(this.app) === "zh";
       if (blockedOp.startsWith("ocr.rebuild")) {
-        new Notice(
+        pfNotify(
+          this,
           isZhBusy
             ? "本地结构修复正在运行中，请稍候完成。"
             : "Local artifact repair is already running."
         );
       } else if (blockedOp.startsWith("ocr")) {
-        new Notice(t("ocr_already_running"));
+        pfNotify(this, t("ocr_already_running"));
       } else {
-        new Notice(
+        pfNotify(
+          this,
           isZhBusy
             ? `当前有互斥任务正在运行（${blockedOp}），请等待完成后再试。`
             : `A conflicting task (${blockedOp}) is running. Wait for it to finish.`
@@ -7886,9 +8797,9 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           envelopes["ocr"].activity_progress = null;
         }
         if (result.ok) {
-          new Notice(completeNotice[mode] || "OCR completed");
+          pfNotify(this, completeNotice[mode] || "OCR completed");
         } else if (result.cancelled || sawCancelled) {
-          new Notice(t("ocr_stopped_notice"));
+          pfNotify(this, t("ocr_stopped_notice"));
         } else {
           // #126: surface the real reason instead of a generic failure —
           // failed keys, then the registry's availability_reason, then the
@@ -7914,7 +8825,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
                   `exit code ${result.exitCode}`,
                   "ocr_error_notice"
                 );
-          new Notice(t("ocr_failed_notice") + ": " + detail, 8000);
+          pfNotify(this, t("ocr_failed_notice") + ": " + detail, 8000);
         }
         this._refreshAllReadModels();
         this.display();
@@ -7925,7 +8836,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           envelopes["ocr"].activity_label = null;
           envelopes["ocr"].activity_progress = null;
         }
-        new Notice(
+        pfNotify(
+          this,
           t("ocr_failed_notice") +
             ": " +
             formatHumanError(err, "ocr_error_notice"),
@@ -7947,14 +8859,14 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     if (process.env.PF_INCLUDE_GALLERY === "0") return;
     const client = this.getClient();
     if (!client) {
-      new Notice(t("runtime_not_available") || "Environment unavailable");
+      pfNotify(this, t("runtime_not_available") || "Environment unavailable");
       return;
     }
     if (
       typeof client?.isOperationActive === "function" &&
       client.isOperationActive()
     ) {
-      new Notice(t("embed_already_running") || "Operation already running");
+      pfNotify(this, t("embed_already_running") || "Operation already running");
       return;
     }
 
@@ -7993,7 +8905,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     };
 
     if (!ALLOWED_ACTIONS[kind].has(actionId)) {
-      new Notice(
+      pfNotify(
+        this,
         (t("action_unknown_pair") || "Unknown action: {verb}").replace(
           "{verb}",
           actionId
@@ -8047,13 +8960,14 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         }
 
         if (result.ok) {
-          new Notice(
+          pfNotify(
+            this,
             kind === "embed"
               ? t("embed_build_complete")
               : t("feat_memory_rebuild_done")
           );
         } else if (result.cancelled || sawCancelled) {
-          new Notice(t("embed_build_stopped"), 8000);
+          pfNotify(this, t("embed_build_stopped"), 8000);
         } else {
           const payload = result.payload as Record<string, unknown> | null;
           const payloadError = payload?.error as
@@ -8065,7 +8979,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
               : typeof payloadError?.message === "string"
                 ? payloadError.message
                 : `exit code ${result.exitCode}`;
-          new Notice(
+          pfNotify(
+            this,
             (t("sr_build_failed_notice") || "Build failed: {detail}").replace(
               "{detail}",
               reason
@@ -8079,7 +8994,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           envelopes["memory"].activity_label = null;
           envelopes["memory"].activity_progress = null;
         }
-        new Notice(
+        pfNotify(
+          this,
           (t("sr_build_failed_notice") || "Build failed: {detail}").replace(
             "{detail}",
             err?.message ?? String(err)
@@ -8544,13 +9460,14 @@ export class PaperForgeSettingTab extends PluginSettingTab {
 
   _runManualSync() {
     if (this._libraryRunning || this.plugin._autoSyncRunning) {
-      new Notice(t("settings_sync_already_running"), 4000);
+      pfNotify(this, t("settings_sync_already_running"), 4000);
       this.display();
       return;
     }
     if (this._libraryConfigDraftDirty) {
       const isZhDraft = getActiveLang(this.app) === "zh";
-      new Notice(
+      pfNotify(
+        this,
         isZhDraft
           ? "文件夹选择已修改但尚未应用，后台仍是上次保存的范围。请点击「保存并同步」应用这次选择后再同步。"
           : 'Your folder selection changed but is not applied yet; the saved scope is still in effect. Use "Save & Sync" to apply this selection first.',
@@ -8564,7 +9481,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       "";
     const client = this.getClient();
     if (!client) {
-      new Notice(t("runtime_not_available") || "Environment unavailable");
+      pfNotify(this, t("runtime_not_available") || "Environment unavailable");
       return;
     }
 
@@ -8598,7 +9515,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         if (typeof client.configList === "function") {
           const isZhSync = getActiveLang(this.app) === "zh";
           const blockSync = (zh: string, en: string): boolean => {
-            new Notice(zh ? (isZhSync ? zh : en) : en, 8000);
+            pfNotify(this, zh ? (isZhSync ? zh : en) : en, 8000);
             return true;
           };
           let fields: { key: string; value: string | boolean }[] = [];
@@ -8710,7 +9627,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           this.plugin._lastSyncTime = this._lastSyncTime;
           pluginCtl.clearLastAutoSyncError?.();
           void pluginCtl.refreshBaseSnapshot?.().catch(() => undefined);
-          new Notice(t("settings_sync_complete"), 4000);
+          pfNotify(this, t("settings_sync_complete"), 4000);
           // #127: consume backend next_actions. Automatic local work starts
           // now; consent-required work remains visible in the module card.
           void orchestrateFromSync(JSON.stringify(result), {
@@ -8734,7 +9651,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
               .refreshUpgradePlan?.()
               .then(() => this.display())
               .catch(() => undefined);
-            new Notice(
+            pfNotify(
+              this,
               t(
                 vaultBlock === "upgrade_required"
                   ? "settings_sync_upgrade_required"
@@ -8743,7 +9661,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
               8000
             );
           } else {
-            new Notice(
+            pfNotify(
+              this,
               t("settings_sync_failed").replace(
                 "{detail}",
                 formatHumanError(errObj?.message || "sync_failed")
@@ -8761,7 +9680,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
             .refreshUpgradePlan?.()
             .then(() => this.display())
             .catch(() => undefined);
-          new Notice(
+          pfNotify(
+            this,
             t(
               vaultBlock === "upgrade_required"
                 ? "settings_sync_upgrade_required"
@@ -8770,7 +9690,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
             8000
           );
         } else {
-          new Notice(
+          pfNotify(
+            this,
             t("settings_sync_failed").replace(
               "{detail}",
               formatHumanError(err)
@@ -9891,7 +10812,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
               };
               const openErr = await electron?.shell?.openPath?.(target);
               if (typeof openErr === "string" && openErr.trim()) {
-                new Notice(
+                pfNotify(
+                  this,
                   isZhNotice
                     ? `无法打开备份目录（可能不存在或已被清理）：${openErr.trim()}`
                     : `Could not open backup folder (directory missing or already cleaned up): ${openErr.trim()}`
@@ -10017,7 +10939,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
             void navigator.clipboard
               ?.writeText?.(decision.codeBlock)
               .then(() => {
-                new Notice(t("main_defender_path_copied"));
+                pfNotify(this, t("main_defender_path_copied"));
               });
           }
           break;
@@ -11311,7 +12233,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     const vp = this._getVaultBasePath();
     if (!vp) return;
     if (!this._isNativeEngineReady()) {
-      new Notice(t("next_action_runtime_unavailable"));
+      pfNotify(this, t("next_action_runtime_unavailable"));
       return;
     }
     new PaperForgeOrphanModal(
@@ -11391,7 +12313,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       () => {
         fallbackBox?.remove();
         fallbackBox = null;
-        new Notice(t("support_diagnostic_copied"), 3000);
+        pfNotify(this, t("support_diagnostic_copied"), 3000);
       },
       showFallback
     );
@@ -12819,7 +13741,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
                   });
                   copyPull.addEventListener("click", () => {
                     void navigator.clipboard?.writeText?.("ollama pull bge-m3");
-                    new Notice(
+                    pfNotify(
+                      this,
                       isZh ? "已复制 ollama pull bge-m3" : "Copied command"
                     );
                   });
@@ -13250,7 +14173,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
               1500
             );
           }
-          new Notice(
+          pfNotify(
+            this,
             !sc.collectionsKnown
               ? isZh
                 ? this._zoteroDetectError
@@ -13899,7 +14823,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
                 fs.mkdirSync(exportsDir, { recursive: true });
                 void shell.openPath(exportsDir);
               } catch {
-                new Notice(exportsDir);
+                pfNotify(this, exportsDir);
               }
             });
         }
@@ -14056,9 +14980,9 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       btn.disabled = false;
     }
     if (results.length === 0) {
-      new Notice(t("migrate_none_found"));
+      pfNotify(this, t("migrate_none_found"));
     } else {
-      results.forEach((line) => new Notice(line, 6000));
+      results.forEach((line) => pfNotify(this, line, 6000));
     }
     this._refreshVectorDbCredentialStatus();
     this._refreshAllReadModels();
@@ -14183,7 +15107,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       })
       .catch((error) => {
         input.value = previous;
-        new Notice(
+        pfNotify(
+          this,
           t("settings_config_set_failed")
             .replace("{key}", key)
             .replace("{detail}", formatHumanError(error)),
@@ -14974,6 +15899,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
    * resume the Setup Journey at the stage the user left. */
   hide(): void {
     this._isOpen = false;
+    this._invalidateSettingsCache();
     this._expressAiDraftKeys = { ocr: "", embed: "", easyscholar: "" };
     this._runV21Cleanups();
     this._cancelScheduledDisplay();

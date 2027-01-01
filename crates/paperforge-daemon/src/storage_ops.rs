@@ -20,7 +20,7 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -31,8 +31,125 @@ const DEBOUNCE_MS: u64 = 250;
 const SUMMARY_SNAPSHOT_SCHEMA_VERSION: u64 = 2;
 const SUMMARY_STALE_AFTER_MS: u64 = 60_000;
 const SUMMARY_SNAPSHOT_REL: &str = "indexes/storage-summary.json";
+const MAX_STORAGE_CACHE_ENTRIES: usize = 16;
 
 static OP_COUNTER: AtomicU64 = AtomicU64::new(1);
+static STORAGE_CACHE_CLOCK: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StorageFileSig {
+    exists: bool,
+    len: u64,
+    mtime_nanos: u128,
+}
+
+impl StorageFileSig {
+    fn from_path(path: &Path) -> Self {
+        match fs::metadata(path) {
+            Ok(md) => {
+                let mtime_nanos = md
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                Self {
+                    exists: true,
+                    len: md.len(),
+                    mtime_nanos,
+                }
+            }
+            Err(_) => Self {
+                exists: false,
+                len: 0,
+                mtime_nanos: 0,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StorageSummaryFingerprint {
+    db: StorageFileSig,
+    wal: StorageFileSig,
+    embed_db: StorageFileSig,
+    state_seq: i64,
+    trash_dir: StorageFileSig,
+    top_fp: String,
+}
+
+#[derive(Debug, Clone)]
+struct CachedStorageSummary {
+    fingerprint: StorageSummaryFingerprint,
+    snapshot: Value,
+    last_access: u64,
+}
+
+static STORAGE_SUMMARY_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedStorageSummary>>> =
+    OnceLock::new();
+
+fn storage_summary_cache() -> &'static Mutex<HashMap<PathBuf, CachedStorageSummary>> {
+    STORAGE_SUMMARY_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn canonical_engine_key(engine_root: &Path) -> PathBuf {
+    fs::canonicalize(engine_root).unwrap_or_else(|_| engine_root.to_path_buf())
+}
+
+fn compute_storage_summary_fingerprint(engine_root: &Path) -> StorageSummaryFingerprint {
+    let indexes = engine_root.join("indexes");
+    StorageSummaryFingerprint {
+        db: StorageFileSig::from_path(&indexes.join("paperforge.db")),
+        wal: StorageFileSig::from_path(&indexes.join("paperforge.db-wal")),
+        embed_db: StorageFileSig::from_path(&indexes.join("embed.db")),
+        state_seq: read_state_seq_from_engine(engine_root),
+        trash_dir: StorageFileSig::from_path(&engine_root.join("trash")),
+        top_fp: compute_dir_mtime_fingerprint(engine_root),
+    }
+}
+
+/// Immediately invalidate cached `storage.summary` / `storage.report` responses
+/// for one engine root or all vaults.
+pub fn invalidate_storage_summary_cache(engine_root: Option<&Path>) {
+    let mut cache = storage_summary_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(root) = engine_root {
+        cache.remove(&canonical_engine_key(root));
+        drop(cache);
+        let db_path = root.join("indexes").join("paperforge.db");
+        crate::db_pool::invalidate_db_path(&db_path);
+    } else {
+        cache.clear();
+        drop(cache);
+        crate::db_pool::invalidate_all();
+    }
+}
+
+fn store_storage_summary_cache(engine_root: &Path, fp: StorageSummaryFingerprint, snapshot: &Value) {
+    let key = canonical_engine_key(engine_root);
+    let tick = STORAGE_CACHE_CLOCK.fetch_add(1, Ordering::Relaxed);
+    let mut cache = storage_summary_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= MAX_STORAGE_CACHE_ENTRIES && !cache.contains_key(&key) {
+        if let Some(oldest) = cache
+            .iter()
+            .min_by_key(|(_, e)| e.last_access)
+            .map(|(k, _)| k.clone())
+        {
+            cache.remove(&oldest);
+        }
+    }
+    cache.insert(
+        key,
+        CachedStorageSummary {
+            fingerprint: fp,
+            snapshot: snapshot.clone(),
+            last_access: tick,
+        },
+    );
+}
 
 fn now_unix_ms() -> u64 {
     SystemTime::now()
@@ -1221,6 +1338,7 @@ fn move_to_trash_native(
         serde_json::to_string_pretty(&manifest).unwrap_or_default(),
     )
     .map_err(|e| e.to_string())?;
+    invalidate_storage_summary_cache(Some(engine_root));
     Ok(manifest)
 }
 
@@ -2860,6 +2978,7 @@ fn run_storage_op(
 
     if !dirty_paths.is_empty() {
         rescan_dirty_paths(state_arc, engine_root, &dirty_paths);
+        invalidate_storage_summary_cache(Some(engine_root));
     }
     let disk_after = disk_space_stats(engine_root).map(|d| d.0).unwrap_or(0);
     let freed = disk_after.saturating_sub(disk_before);
@@ -2990,6 +3109,7 @@ fn restore_trash_manifest_entry(
     if let Some(stamp_dir) = manifest_dir.parent() {
         let _ = fs::remove_dir(stamp_dir);
     }
+    invalidate_storage_summary_cache(Some(&resolve_engine_root(vault)));
     Ok(())
 }
 
@@ -3139,6 +3259,9 @@ pub fn db_compact_native(vault: &Path, apply: bool, force: bool) -> Value {
         });
     }
 
+    // Drop any pooled read-only SQLite handles before moving db/-wal/-shm (Windows os error 32 safety).
+    crate::db_pool::invalidate_db_path(&db);
+
     let db_str = db.to_string_lossy().into_owned();
     let parts = [
         db.clone(),
@@ -3182,6 +3305,7 @@ pub fn db_compact_native(vault: &Path, apply: bool, force: bool) -> Value {
                 })),
             }
         }
+        crate::db_pool::invalidate_db_path(&db);
         unlink_compact_temps(&tmp);
         let db_live = db.exists();
         let restored_integrity_ok = if db_live && rollback_errors.is_empty() {
@@ -3215,6 +3339,7 @@ pub fn db_compact_native(vault: &Path, apply: bool, force: bool) -> Value {
     }
 
     let trash_ids: Vec<String> = moved.into_iter().map(|(tid, ..)| tid).collect();
+    invalidate_storage_summary_cache(Some(&engine_root));
     json!({
         "applied": true,
         "before": before_stats,
@@ -3276,6 +3401,9 @@ fn purge_trash_ids_sync(
             Err(e) => errors.push(json!({ "trash_id": t.trash_id, "error": e })),
         }
     }
+    if !purged.is_empty() {
+        invalidate_storage_summary_cache(Some(engine_root));
+    }
     json!({
         "purged_count": purged.len(),
         "purged_ids": purged,
@@ -3285,7 +3413,25 @@ fn purge_trash_ids_sync(
 }
 
 fn storage_report_sync(engine_root: &Path, refresh: bool) -> Value {
+    let fp = compute_storage_summary_fingerprint(engine_root);
     if !refresh {
+        let key = canonical_engine_key(engine_root);
+        {
+            let mut cache = storage_summary_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = cache.get_mut(&key) {
+                if entry.fingerprint == fp {
+                    entry.last_access = STORAGE_CACHE_CLOCK.fetch_add(1, Ordering::Relaxed);
+                    let mut snap = entry.snapshot.clone();
+                    if let Some(obj) = snap.as_object_mut() {
+                        obj.insert("cached".into(), json!(true));
+                        obj.insert("stale".into(), json!(false));
+                    }
+                    return snap;
+                }
+            }
+        }
         if let Some(env) = load_summary_snapshot(engine_root) {
             if !is_snapshot_stale(
                 engine_root,
@@ -3293,6 +3439,7 @@ fn storage_report_sync(engine_root: &Path, refresh: bool) -> Value {
                 env.scanned_at_ms,
                 &env.dir_mtime_fingerprint,
             ) {
+                store_storage_summary_cache(engine_root, fp, &env.snapshot);
                 let mut snap = env.snapshot;
                 if let Some(obj) = snap.as_object_mut() {
                     obj.insert("cached".into(), json!(true));
@@ -3317,7 +3464,7 @@ fn storage_report_sync(engine_root: &Path, refresh: bool) -> Value {
     ) = perform_full_scan(engine_root);
     let state_seq = read_state_seq_from_engine(engine_root);
     let scanned_at_ms = now_unix_ms();
-    let fp = compute_dir_mtime_fingerprint(engine_root);
+    let fresh_fp = compute_storage_summary_fingerprint(engine_root);
     let mut st = VaultStorageState::new(
         engine_root.parent().unwrap_or(engine_root).to_path_buf(),
         engine_root.to_path_buf(),
@@ -3335,10 +3482,11 @@ fn storage_report_sync(engine_root: &Path, refresh: bool) -> Value {
     st.state_seq = state_seq;
     st.scan_ms = scan_ms;
     st.scanned_at_ms = scanned_at_ms;
-    st.dir_mtime_fingerprint = fp.clone();
+    st.dir_mtime_fingerprint = fresh_fp.top_fp.clone();
     st.last_updated_at = now_unix_secs();
     let snap = st.snapshot_json_with_meta(None, false, false);
-    save_summary_snapshot(engine_root, state_seq, scanned_at_ms, &fp, &snap);
+    save_summary_snapshot(engine_root, state_seq, scanned_at_ms, &fresh_fp.top_fp, &snap);
+    store_storage_summary_cache(engine_root, fresh_fp, &snap);
     snap
 }
 
@@ -4313,6 +4461,39 @@ mod tests {
         );
         assert!(warm_mem_ms < 25.0, "warm memory snapshot too slow: {warm_mem_ms:.3}ms");
         assert!(warm_disk2_ms < 25.0, "warm disk snapshot too slow: {warm_disk2_ms:.3}ms");
+
+        let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn storage_report_summary_cache_hits_and_invalidates_on_mutation() {
+        let vault = make_temp_vault("report_cache");
+        let engine = vault.join(".paperforge");
+        let page = engine.join("ocr").join("K1").join("pages").join("p1.png");
+        fs::create_dir_all(page.parent().unwrap()).unwrap();
+        fs::write(&page, PNG_SIG).unwrap();
+
+        let cold = storage_report_sync(&engine, false);
+        assert_eq!(cold["cached"], false);
+        assert!(cold["total_bytes"].as_u64().unwrap() >= PNG_SIG.len() as u64);
+
+        let warm = storage_report_sync(&engine, false);
+        assert_eq!(warm["cached"], true);
+        assert_eq!(warm["total_bytes"], cold["total_bytes"]);
+
+        // Moving a file to trash immediately invalidates the in-memory summary cache.
+        let _ = move_to_trash_native(&page, &engine, "ocr_page_cache_quarantine", "K1").unwrap();
+        {
+            let cache = storage_summary_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert!(
+                !cache.contains_key(&canonical_engine_key(&engine)),
+                "trash mutation must invalidate storage summary cache"
+            );
+        }
+        let after = storage_report_sync(&engine, false);
+        assert_eq!(after["cached"], false);
 
         let _ = fs::remove_dir_all(&vault);
     }

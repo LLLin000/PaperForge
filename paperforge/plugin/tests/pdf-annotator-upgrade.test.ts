@@ -633,10 +633,10 @@ describe("PaperForgePdfView upgrade: Option B selection, CRUD closed-loop, and p
         pageEl.querySelector('polyline[data-ann-id="ann_ink_1"]')
       ).toBeNull();
 
-      // 5. Undo toast button or Ctrl+Z restores deleted ink annotation
+      // 5. Undo notification emitted (routed via pfNotify -> Notice string fallback when ToastQueue is unmounted) and Ctrl+Z restores deleted ink annotation
       expect(notices.length).toBeGreaterThan(0);
       const lastNotice = notices[notices.length - 1];
-      expect(lastNotice.msg).toBeInstanceOf(dom.window.DocumentFragment);
+      expect(String(lastNotice.msg ?? "")).toContain("已删除");
       view.contentEl.dispatchEvent(
         new dom.window.KeyboardEvent("keydown", {
           key: "z",

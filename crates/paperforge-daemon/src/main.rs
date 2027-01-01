@@ -14,6 +14,7 @@ mod auth_ops;
 mod board_ops;
 mod brief;
 mod config_ops;
+mod db_pool;
 mod deep_read_ops;
 mod embed_bridge;
 mod fs_arena;
@@ -37,6 +38,7 @@ mod probe_ops;
 mod query_ops;
 mod reconstruct_ops;
 mod related_ops;
+mod runtime_log;
 mod sdk_bridge;
 mod storage_ops;
 mod supervisor;
@@ -338,6 +340,111 @@ enum DispatchOutcome {
     Deferred,
 }
 
+fn req_id_string(id: &Value) -> Option<String> {
+    match id {
+        Value::Null => None,
+        Value::String(s) => {
+            let t = s.trim();
+            (!t.is_empty()).then(|| t.to_string())
+        }
+        other => Some(other.to_string()),
+    }
+}
+
+fn req_label(req: &Value) -> (String, bool) {
+    if let Some(op) = req
+        .get("op")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let lc = op.to_ascii_lowercase();
+        let noisy = matches!(lc.as_str(), "ping" | "logs.tail");
+        return (lc, noisy);
+    }
+    if let Some(arr) = req.get("argv").and_then(Value::as_array) {
+        let head: Vec<&str> = arr
+            .iter()
+            .take(2)
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.starts_with('-'))
+            .collect();
+        if !head.is_empty() {
+            return (format!("argv:{}", head.join(" ")), false);
+        }
+    }
+    ("unknown".to_string(), false)
+}
+
+fn extract_resp_error_code(resp: &Value) -> Option<String> {
+    if resp.get("ok").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    if let Some(stdout) = resp.get("stdout").and_then(Value::as_str) {
+        if let Ok(parsed) = serde_json::from_str::<Value>(stdout.trim()) {
+            if let Some(code) = parsed
+                .get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(code.to_string());
+            }
+        }
+    }
+    if let Some(ec) = resp.get("exit_code").and_then(Value::as_i64) {
+        if ec != 0 {
+            return Some(format!("EXIT_{ec}"));
+        }
+    }
+    Some("RPC_ERROR".to_string())
+}
+
+fn log_rpc_completion(
+    label: &str,
+    noisy: bool,
+    req_id_opt: Option<&str>,
+    started: Instant,
+    resp: &Value,
+    deferred: bool,
+) {
+    let ok = resp.get("ok").and_then(Value::as_bool) == Some(true);
+    let level = if !ok {
+        "warn"
+    } else if noisy {
+        "debug"
+    } else {
+        "info"
+    };
+    let code = extract_resp_error_code(resp);
+    let duration_ms = started.elapsed().as_millis() as u64;
+    let event = if ok { "request" } else { "request_failed" };
+    let message = if ok {
+        format!("rpc {label} ok")
+    } else {
+        format!(
+            "rpc {label} failed ({})",
+            code.as_deref().unwrap_or("RPC_ERROR")
+        )
+    };
+    runtime_log::log_entry(
+        level,
+        "rpc",
+        event,
+        req_id_opt,
+        Some(duration_ms),
+        code.as_deref(),
+        &message,
+        Some(json!({
+            "op": label,
+            "ok": ok,
+            "exit_code": resp.get("exit_code").cloned().unwrap_or(Value::Null),
+            "deferred": deferred,
+        })),
+    );
+}
+
 /// Guard `dispatch_request` with `catch_unwind` so a panic in any native RPC
 /// handler returns a structured error response instead of crashing the daemon.
 fn dispatch_request_guarded(
@@ -346,18 +453,52 @@ fn dispatch_request_guarded(
     push_sink: Option<PushSink>,
 ) -> DispatchOutcome {
     let req_id = req.get("id").cloned().unwrap_or(Value::Null);
+    let req_id_str = req_id_string(&req_id);
+    let (label, noisy) = req_label(req);
+    let started = Instant::now();
+    let logged = Arc::new(AtomicBool::new(false));
+
+    let wrapped_sink: Option<PushSink> = push_sink.map(|inner| {
+        let req_id_match = req_id.clone();
+        let req_id_s = req_id_str.clone();
+        let label_c = label.clone();
+        let logged_c = Arc::clone(&logged);
+        Arc::new(move |frame: Value| {
+            if frame.get("id") == Some(&req_id_match)
+                && frame.get("ok").is_some()
+                && !logged_c.swap(true, Ordering::AcqRel)
+            {
+                log_rpc_completion(&label_c, noisy, req_id_s.as_deref(), started, &frame, true);
+            }
+            inner(frame);
+        }) as PushSink
+    });
+
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        dispatch_request(daemon, req, push_sink)
+        dispatch_request(daemon, req, wrapped_sink)
     })) {
-        Ok(outcome) => outcome,
-        Err(payload) => DispatchOutcome::Immediate(
-            json_err_resp(
-                req_id,
-                &format!("Internal daemon panic: {}", panic_payload_message(payload)),
-                1,
-            ),
-            false,
-        ),
+        Ok(DispatchOutcome::Immediate(resp, should_shutdown)) => {
+            if !logged.swap(true, Ordering::AcqRel) {
+                log_rpc_completion(&label, noisy, req_id_str.as_deref(), started, &resp, false);
+            }
+            DispatchOutcome::Immediate(resp, should_shutdown)
+        }
+        Ok(DispatchOutcome::Deferred) => DispatchOutcome::Deferred,
+        Err(payload) => {
+            let msg = format!("Internal daemon panic: {}", panic_payload_message(payload));
+            let duration_ms = started.elapsed().as_millis() as u64;
+            runtime_log::log_entry(
+                "error",
+                "rpc",
+                "request_panic",
+                req_id_str.as_deref(),
+                Some(duration_ms),
+                Some("PANIC"),
+                &format!("rpc {label} panicked"),
+                Some(json!({ "op": label })),
+            );
+            DispatchOutcome::Immediate(json_err_resp(req_id, &msg, 1), false)
+        }
     }
 }
 
@@ -1364,14 +1505,54 @@ fn dispatch_request_inner(
         }
         "native.fetch.diagnostics" => {
             if let Some(sink) = frame_sink {
+                let req_owned = req.clone();
                 let id_clone = id.clone();
                 return spawn_deferred_guarded(sink, id_clone, move || {
-                    let payload = tool_bridges::FetchBridge::handle_diagnostics();
+                    let payload =
+                        tool_bridges::FetchBridge::handle_diagnostics_with_params(&req_owned);
                     native_rpc_resp(id, payload)
                 });
             }
-            let payload = tool_bridges::FetchBridge::handle_diagnostics();
+            let payload = tool_bridges::FetchBridge::handle_diagnostics_with_params(req);
             return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
+        }
+        "native.fetch.detect_url" => {
+            if let Some(sink) = frame_sink {
+                let req_owned = req.clone();
+                let id_clone = id.clone();
+                return spawn_deferred_guarded(sink, id_clone, move || {
+                    let payload = tool_bridges::FetchBridge::handle_detect_url(&req_owned);
+                    native_rpc_resp(id, payload)
+                });
+            }
+            let payload = tool_bridges::FetchBridge::handle_detect_url(req);
+            return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
+        }
+        "logs.tail" => {
+            let limit = req.get("limit").and_then(Value::as_u64).map(|n| n as usize);
+            let level = req.get("level").and_then(Value::as_str);
+            let component = req.get("component").and_then(Value::as_str);
+            let since_ms = req.get("since_ms").and_then(Value::as_u64);
+            let req_id_filter = req.get("req_id").and_then(Value::as_str);
+            let payload = runtime_log::tail(limit, level, component, since_ms, req_id_filter);
+            return DispatchOutcome::Immediate(json_ok_resp(id, payload), false);
+        }
+        "diagnostics.bundle" => {
+            let include_vault_stats = req
+                .get("include_vault_stats")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let limit = req
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+                .unwrap_or(100);
+            let payload = runtime_log::build_redacted_diagnostics_with_context(
+                vault_path.as_deref(),
+                include_vault_stats,
+                limit,
+            );
+            return DispatchOutcome::Immediate(json_ok_resp(id, payload), false);
         }
         "native.fetch.configure" => {
             if let Some(sink) = frame_sink {
@@ -2051,6 +2232,7 @@ fn run_finalize_on_parent_exit(args: &[String]) {
 }
 
 fn main() {
+    runtime_log::init();
     let args: Vec<String> = env::args().skip(1).collect();
     if args.first().map(|s| s.as_str()) == Some("--finalize-on-parent-exit") {
         run_finalize_on_parent_exit(&args);
@@ -2299,6 +2481,24 @@ fn main() {
     let daemon = NativeControlDaemon::new(parent_pid, push_sink);
     let start_instant = Instant::now();
     let last_activity_ms = Arc::new(AtomicU64::new(0));
+    runtime_log::log_entry(
+        "info",
+        "daemon",
+        "startup",
+        None,
+        None,
+        None,
+        "paperforge-daemon started",
+        Some(json!({
+            "version": PF_VERSION,
+            "os": env::consts::OS,
+            "arch": env::consts::ARCH,
+            "pid": std::process::id(),
+            "parent_pid": parent_pid,
+            "idle_timeout_secs": idle_timeout_secs,
+            "push_enabled": push_enabled,
+        })),
+    );
 
     if idle_timeout_secs > 0 || parent_pid.is_some() {
         let d_watch = daemon.clone();
@@ -2312,6 +2512,7 @@ fn main() {
                     return;
                 }
                 if !d_watch.check_parent_alive() {
+                    runtime_log::info("daemon", "shutdown", "parent exited; shutting down");
                     d_watch.cancel_all_jobs(1000);
                     std::process::exit(0);
                 }
@@ -2329,6 +2530,7 @@ fn main() {
                         now_ms.saturating_sub(la_watch.load(Ordering::Relaxed)) as f64 / 1000.0;
                     let _ = d_watch.trim_idle_memory(idle_secs);
                     if idle_timeout_secs > 0 && idle_secs >= idle_timeout_secs as f64 {
+                        runtime_log::info("daemon", "shutdown", "idle timeout reached; shutting down");
                         d_watch.cancel_all_jobs(1000);
                         std::process::exit(0);
                     }
@@ -2395,6 +2597,16 @@ fn main() {
 
     stop.store(true, Ordering::Relaxed);
     daemon.cancel_all_jobs(1000);
+    runtime_log::log_entry(
+        "info",
+        "daemon",
+        "shutdown",
+        None,
+        Some(runtime_log::uptime_ms()),
+        None,
+        "paperforge-daemon stopped cleanly",
+        None,
+    );
 }
 
 #[cfg(test)]

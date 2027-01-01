@@ -25,6 +25,13 @@ Enforces the machine-verifiable floor of docs/DEVELOPMENT-WORKFLOW.md:
 3. L3 Researcher Copy Hygiene (paperforge/plugin/src/i18n.ts):
    - Blocks internal companion repo names / runtime jargon from regressing into
      user-facing copy.
+4. Canonical Status Copy Gate (paperforge/plugin/src/**/*.ts):
+   - Scans user-facing string/template literals (excluding comments and
+     `release-notes.json`) and fails if drifted `"缺 PDF"` or `"缺少 PDF"`
+     appears anywhere.
+5. Raw `new Notice(` Gate (paperforge/plugin/src/**/*.ts):
+   - Scans code outside comments and strings (excluding `services/notify.ts`)
+     and fails if any raw `new Notice(` call remains.
 """
 
 from __future__ import annotations
@@ -37,7 +44,28 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 RFCS_DIR = REPO_ROOT / "docs" / "rfcs"
 TEMPLATES_DIR = RFCS_DIR / "templates"
 STYLES_CSS = REPO_ROOT / "paperforge" / "plugin" / "styles.css"
-I18N_TS = REPO_ROOT / "paperforge" / "plugin" / "src" / "i18n.ts"
+PLUGIN_SRC = REPO_ROOT / "paperforge" / "plugin" / "src"
+I18N_TS = PLUGIN_SRC / "i18n.ts"
+DRIFTED_STATUS_COPY_TERMS = ("缺 PDF", "缺少 PDF")
+EXCLUDED_STATUS_COPY_FILES = {"release-notes.json"}
+NOTIFY_SERVICE_REL = "services/notify.ts"
+RAW_NOTICE_RE = re.compile(r"\bnew\s+Notice\s*\(")
+REGEX_PREFIX_KEYWORDS = {
+    "return",
+    "throw",
+    "case",
+    "typeof",
+    "void",
+    "delete",
+    "in",
+    "of",
+    "new",
+    "yield",
+    "await",
+    "else",
+    "do",
+    "instanceof",
+}
 
 REQUIRED_TEMPLATES = (
     "xc-contract.md",
@@ -431,6 +459,204 @@ def check_css_closed_loop(errors: list[str]) -> None:
                     )
 
 
+def _scan_ts_source(text: str) -> tuple[str, list[tuple[int, str]]]:
+    """Scan TypeScript source into (code_without_comments_or_strings, string_literals).
+
+    Preserves all newlines in `code_without_comments_or_strings` so regex match
+    offsets map directly to 1-based source line numbers. Each tuple in
+    `string_literals` is `(start_lineno, literal_text)` for single-quoted,
+    double-quoted, and template-literal static segments.
+    """
+    n = len(text)
+    i = 0
+    line = 1
+    code_out: list[str] = []
+    strings: list[tuple[int, str]] = []
+    # Tracks brace depth inside `${ ... }` template expressions.
+    template_brace_stack: list[int] = []
+    in_template_text = False
+    last_sig_char = ""
+    last_word = ""
+
+    def emit_blank(ch: str) -> None:
+        code_out.append("\n" if ch == "\n" else " ")
+
+    while i < n:
+        ch = text[i]
+
+        # Static text inside a template literal `...`
+        if in_template_text:
+            start_line = line
+            buf: list[str] = []
+            while i < n:
+                tc = text[i]
+                if tc == "\\" and i + 1 < n:
+                    nxt = text[i + 1]
+                    buf.append(tc)
+                    buf.append(nxt)
+                    emit_blank(tc)
+                    emit_blank(nxt)
+                    if nxt == "\n":
+                        line += 1
+                    i += 2
+                    continue
+                if tc == "`":
+                    emit_blank(tc)
+                    i += 1
+                    in_template_text = False
+                    last_sig_char = "`"
+                    last_word = ""
+                    break
+                if tc == "$" and i + 1 < n and text[i + 1] == "{":
+                    emit_blank(tc)
+                    emit_blank("{")
+                    i += 2
+                    in_template_text = False
+                    template_brace_stack.append(1)
+                    last_sig_char = "{"
+                    last_word = ""
+                    break
+                buf.append(tc)
+                emit_blank(tc)
+                if tc == "\n":
+                    line += 1
+                i += 1
+            if buf:
+                strings.append((start_line, "".join(buf)))
+            continue
+
+        # Line comment //
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            emit_blank(ch)
+            emit_blank(text[i + 1])
+            i += 2
+            while i < n and text[i] != "\n":
+                emit_blank(text[i])
+                i += 1
+            continue
+
+        # Block comment /* ... */
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            emit_blank(ch)
+            emit_blank(text[i + 1])
+            i += 2
+            while i < n:
+                bc = text[i]
+                emit_blank(bc)
+                if bc == "\n":
+                    line += 1
+                if bc == "*" and i + 1 < n and text[i + 1] == "/":
+                    emit_blank(text[i + 1])
+                    i += 2
+                    break
+                i += 1
+            continue
+
+        # Single- or double-quoted string literal
+        if ch in ("'", '"'):
+            quote = ch
+            start_line = line
+            buf = []
+            emit_blank(ch)
+            i += 1
+            while i < n:
+                sc = text[i]
+                if sc == "\\" and i + 1 < n:
+                    nxt = text[i + 1]
+                    buf.append(sc)
+                    buf.append(nxt)
+                    emit_blank(sc)
+                    emit_blank(nxt)
+                    if nxt == "\n":
+                        line += 1
+                    i += 2
+                    continue
+                if sc == quote:
+                    emit_blank(sc)
+                    i += 1
+                    break
+                buf.append(sc)
+                emit_blank(sc)
+                if sc == "\n":
+                    line += 1
+                i += 1
+            strings.append((start_line, "".join(buf)))
+            last_sig_char = quote
+            last_word = ""
+            continue
+
+        # Template literal start
+        if ch == "`":
+            emit_blank(ch)
+            i += 1
+            in_template_text = True
+            continue
+
+        # Regex literal heuristic (prevents quotes inside /.../ from starting strings)
+        if ch == "/" and (
+            last_sig_char == ""
+            or last_sig_char in "([{,;:!&|?+-*%^~<>="
+            or last_word in REGEX_PREFIX_KEYWORDS
+        ):
+            j = i + 1
+            in_class = False
+            closed = False
+            while j < n:
+                rc = text[j]
+                if rc == "\n":
+                    break
+                if rc == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if rc == "[":
+                    in_class = True
+                elif rc == "]":
+                    in_class = False
+                elif rc == "/" and not in_class:
+                    closed = True
+                    j += 1
+                    while j < n and text[j].isalpha():
+                        j += 1
+                    break
+                j += 1
+            if closed:
+                while i < j:
+                    emit_blank(text[i])
+                    i += 1
+                last_sig_char = "/"
+                last_word = ""
+                continue
+
+        # Track braces inside template literal `${...}` expressions
+        if template_brace_stack:
+            if ch == "{":
+                template_brace_stack[-1] += 1
+            elif ch == "}":
+                template_brace_stack[-1] -= 1
+                if template_brace_stack[-1] == 0:
+                    template_brace_stack.pop()
+                    emit_blank(ch)
+                    i += 1
+                    in_template_text = True
+                    continue
+
+        code_out.append(ch)
+        if ch == "\n":
+            line += 1
+        elif ch.isalnum() or ch in ("_", "$"):
+            if last_sig_char and not (last_sig_char.isalnum() or last_sig_char in ("_", "$")):
+                last_word = ch
+            else:
+                last_word += ch
+            last_sig_char = ch
+        elif not ch.isspace():
+            last_sig_char = ch
+            last_word = ""
+        i += 1
+
+    return "".join(code_out), strings
+
+
 def check_i18n_jargon(errors: list[str]) -> None:
     """Prevent regression of banned internal jargon in researcher-facing L3 copy."""
     if not I18N_TS.is_file():
@@ -446,11 +672,65 @@ def check_i18n_jargon(errors: list[str]) -> None:
                 )
 
 
+def check_canonical_status_copy(errors: list[str]) -> int:
+    """Check 4: Fail if drifted '缺 PDF' or '缺少 PDF' appears in string literals."""
+    if not PLUGIN_SRC.is_dir():
+        errors.append("Missing paperforge/plugin/src/ directory.")
+        return 0
+
+    violations = 0
+    for ts_path in sorted(PLUGIN_SRC.rglob("*.ts")):
+        if ts_path.name in EXCLUDED_STATUS_COPY_FILES:
+            continue
+        rel = ts_path.relative_to(REPO_ROOT).as_posix()
+        text = ts_path.read_text(encoding="utf-8")
+        _, strings = _scan_ts_source(text)
+        for start_line, lit in strings:
+            for term in DRIFTED_STATUS_COPY_TERMS:
+                pos = 0
+                while True:
+                    idx = lit.find(term, pos)
+                    if idx == -1:
+                        break
+                    lineno = start_line + lit[:idx].count("\n")
+                    errors.append(
+                        f"{rel}:{lineno} contains drifted status copy `{term}` (use canonical `无 PDF`)."
+                    )
+                    violations += 1
+                    pos = idx + len(term)
+    return violations
+
+
+def check_raw_notice_calls(errors: list[str]) -> int:
+    """Check 5: Fail if any raw `new Notice(` exists outside services/notify.ts."""
+    if not PLUGIN_SRC.is_dir():
+        errors.append("Missing paperforge/plugin/src/ directory.")
+        return 0
+
+    violations = 0
+    for ts_path in sorted(PLUGIN_SRC.rglob("*.ts")):
+        src_rel = ts_path.relative_to(PLUGIN_SRC).as_posix()
+        if src_rel == NOTIFY_SERVICE_REL:
+            continue
+        rel = ts_path.relative_to(REPO_ROOT).as_posix()
+        text = ts_path.read_text(encoding="utf-8")
+        code_only, _ = _scan_ts_source(text)
+        for m in RAW_NOTICE_RE.finditer(code_only):
+            lineno = code_only[: m.start()].count("\n") + 1
+            errors.append(
+                f"{rel}:{lineno} contains raw `new Notice(` (use `pfNotify(...)` from `services/notify.ts`)."
+            )
+            violations += 1
+    return violations
+
+
 def main() -> int:
     errors: list[str] = []
     template_count, rfc_count, link_pairs = check_rfcs(errors)
     check_css_closed_loop(errors)
     check_i18n_jargon(errors)
+    drifted_copy = check_canonical_status_copy(errors)
+    raw_notices = check_raw_notice_calls(errors)
 
     if errors:
         print("Closed-loop hygiene gate FAILED:", file=sys.stderr)
@@ -461,7 +741,8 @@ def main() -> int:
     print(
         f"Closed-loop hygiene gate passed "
         f"(templates={template_count}/{len(REQUIRED_TEMPLATES)}, rfcs={rfc_count}, "
-        f"bidirectional_links={link_pairs}, css=0-important/tail-hidden/0-self-container, i18n=0-jargon)."
+        f"bidirectional_links={link_pairs}, css=0-important/tail-hidden/0-self-container, "
+        f"i18n=0-jargon, status_copy={drifted_copy}-drifted, raw_notice={raw_notices})."
     )
     return 0
 

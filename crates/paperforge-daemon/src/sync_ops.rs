@@ -887,11 +887,113 @@ fn is_same_dir_name(lit_dir: &Path, name: &str) -> bool {
         .is_some_and(|base| base.eq_ignore_ascii_case(trimmed))
 }
 
-fn is_under_stale_nested_dir(lit_dir: &Path, candidate: &Path) -> bool {
-    let lit_canon = fs::canonicalize(lit_dir).unwrap_or_else(|_| lit_dir.to_path_buf());
+struct WorkspaceDirIndex {
+    flat: HashMap<String, PathBuf>,
+    by_parent: HashMap<(String, String), PathBuf>,
+    any_domain: HashMap<String, PathBuf>,
+    lit_dir_canon: PathBuf,
+    vault_clean: String,
+}
+
+fn extract_ws_key_from_dir_name(name: &str) -> Option<String> {
+    let key_part = name
+        .split_once(" - ")
+        .map(|(k, _)| k)
+        .unwrap_or(name)
+        .trim();
+    if !key_part.is_empty()
+        && key_part.len() == 8
+        && key_part.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        Some(key_part.to_ascii_uppercase())
+    } else {
+        None
+    }
+}
+
+fn clean_path_str(p: &Path) -> String {
+    let c = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let s = c.to_string_lossy().replace('\\', "/");
+    s.strip_prefix("//?/").map(ToOwned::to_owned).unwrap_or(s)
+}
+
+impl WorkspaceDirIndex {
+    /// Scan `lit_dir` and its immediate non-nested domain subdirectories ONCE
+    /// so per-paper workspace lookups are O(1) instead of O(N * M) `read_dir` calls.
+    fn build(vault: &Path, lit_dir: &Path) -> Self {
+        let mut flat = HashMap::new();
+        let mut by_parent = HashMap::new();
+        let mut any_domain = HashMap::new();
+        let lit_dir_canon = fs::canonicalize(lit_dir).unwrap_or_else(|_| lit_dir.to_path_buf());
+        let vault_clean = clean_path_str(vault);
+
+        if let Ok(rd) = fs::read_dir(lit_dir) {
+            let mut domain_dirs: Vec<(String, PathBuf)> = Vec::new();
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if !p.is_dir() {
+                    continue;
+                }
+                let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if is_same_dir_name(lit_dir, name) {
+                    continue;
+                }
+                if let Some(k) = extract_ws_key_from_dir_name(name) {
+                    flat.entry(k).or_insert_with(|| p.clone());
+                } else {
+                    domain_dirs.push((name.to_ascii_lowercase(), p));
+                }
+            }
+            domain_dirs.sort_by(|a, b| a.0.cmp(&b.0));
+            for (dom_lower, dom_path) in domain_dirs {
+                if let Ok(sub_rd) = fs::read_dir(&dom_path) {
+                    for sub in sub_rd.flatten() {
+                        let sp = sub.path();
+                        if !sp.is_dir() {
+                            continue;
+                        }
+                        let Some(sname) = sp.file_name().and_then(|n| n.to_str()) else {
+                            continue;
+                        };
+                        if let Some(k) = extract_ws_key_from_dir_name(sname) {
+                            by_parent
+                                .entry((dom_lower.clone(), k.clone()))
+                                .or_insert_with(|| sp.clone());
+                            any_domain.entry(k).or_insert(sp);
+                        }
+                    }
+                }
+            }
+        }
+
+        Self {
+            flat,
+            by_parent,
+            any_domain,
+            lit_dir_canon,
+            vault_clean,
+        }
+    }
+
+    fn find_in_parent(&self, lit_dir: &Path, parent: &Path, key: &str) -> Option<PathBuf> {
+        let ku = key.to_ascii_uppercase();
+        if parent == lit_dir {
+            return self.flat.get(&ku).cloned();
+        }
+        let dom_lower = parent
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|s| s.to_ascii_lowercase())?;
+        self.by_parent.get(&(dom_lower, ku)).cloned()
+    }
+}
+
+fn is_under_stale_nested_dir(lit_dir: &Path, lit_dir_canon: &Path, candidate: &Path) -> bool {
     let cand_canon = fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
     let rel = cand_canon
-        .strip_prefix(&lit_canon)
+        .strip_prefix(lit_dir_canon)
         .or_else(|_| candidate.strip_prefix(lit_dir));
     let Ok(rel) = rel else {
         return false;
@@ -983,10 +1085,11 @@ fn find_existing_workspace(
     domain_mode: &str,
     key: &str,
     existing: Option<&Value>,
+    ws_index: &WorkspaceDirIndex,
 ) -> Option<PathBuf> {
     // 1. Preferred parent directory (flat `lit_dir` in unified mode, `lit_dir/<domain>` otherwise).
     let preferred_parent = workspace_parent_dir(lit_dir, domain, domain_mode);
-    if let Some(p) = find_workspace_in_dir(&preferred_parent, key) {
+    if let Some(p) = ws_index.find_in_parent(lit_dir, &preferred_parent, key) {
         return Some(p);
     }
     // 2. Existing index entry's paper_root / main_note_path parent if still present on disk,
@@ -999,7 +1102,10 @@ fn find_existing_workspace(
             .filter(|s| !s.is_empty())
         {
             let cand = vault.join(pr.trim_end_matches('/'));
-            if cand.is_dir() && cand != lit_dir && !is_under_stale_nested_dir(lit_dir, &cand) {
+            if cand.is_dir()
+                && cand != lit_dir
+                && !is_under_stale_nested_dir(lit_dir, &ws_index.lit_dir_canon, &cand)
+            {
                 return Some(cand);
             }
         }
@@ -1012,7 +1118,9 @@ fn find_existing_workspace(
         {
             let note_abs = vault.join(np);
             if let Some(parent) = note_abs.parent().filter(|p| p.is_dir()) {
-                if parent != lit_dir && !is_under_stale_nested_dir(lit_dir, parent) {
+                if parent != lit_dir
+                    && !is_under_stale_nested_dir(lit_dir, &ws_index.lit_dir_canon, parent)
+                {
                     return Some(parent.to_path_buf());
                 }
             }
@@ -1021,23 +1129,22 @@ fn find_existing_workspace(
     // 3. Fallback across `lit_dir` (in unified mode) and sibling domain directories so changing
     //    domain/collection formatting never creates duplicate workspaces, while always skipping
     //    stale self-nested directories such as `Resources/Literature/Literature/`.
+    let ku = key.to_ascii_uppercase();
     if !domain_mode.eq_ignore_ascii_case("unified") {
-        if let Some(found) = find_workspace_in_dir(lit_dir, key) {
-            return Some(found);
+        if let Some(found) = ws_index.flat.get(&ku) {
+            return Some(found.clone());
         }
     }
-    if let Ok(rd) = fs::read_dir(lit_dir) {
-        for ent in rd.flatten() {
-            let p = ent.path();
-            if !p.is_dir() {
-                continue;
-            }
-            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                if is_same_dir_name(lit_dir, name) {
-                    continue;
-                }
-            }
-            if let Some(found) = find_workspace_in_dir(&p, key) {
+    if let Some(found) = ws_index.any_domain.get(&ku) {
+        return Some(found.clone());
+    }
+    // Handle non-8-char legacy keys only as a rare fallback without scanning on normal keys.
+    if extract_ws_key_from_dir_name(key).is_none() {
+        if let Some(found) = find_workspace_in_dir(&preferred_parent, key) {
+            return Some(found);
+        }
+        if !domain_mode.eq_ignore_ascii_case("unified") {
+            if let Some(found) = find_workspace_in_dir(lit_dir, key) {
                 return Some(found);
             }
         }
@@ -1071,18 +1178,12 @@ fn heal_legacy_workspace_note(ws_dir: &Path, key: &str, main_note_path: &Path) {
     }
 }
 
-fn normalize_rel(vault: &Path, path: &Path) -> String {
+fn normalize_rel_fast(vault: &Path, vault_clean: &str, path: &Path) -> String {
     if let Ok(rel) = path.strip_prefix(vault) {
         return rel.to_string_lossy().replace('\\', "/");
     }
-    let clean = |p: &Path| {
-        let c = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-        let s = c.to_string_lossy().replace('\\', "/");
-        s.strip_prefix("//?/").map(ToOwned::to_owned).unwrap_or(s)
-    };
-    let v_s = clean(vault);
-    let p_s = clean(path);
-    let v_prefix = format!("{}/", v_s.trim_end_matches('/'));
+    let p_s = clean_path_str(path);
+    let v_prefix = format!("{}/", vault_clean.trim_end_matches('/'));
     if let Some(rest) = p_s.strip_prefix(&v_prefix) {
         return rest.to_string();
     }
@@ -1154,6 +1255,7 @@ fn build_synced_entry(
     domain_mode: &str,
     journal_metrics_mode: &str,
     allow_journal_network: bool,
+    ws_index: &WorkspaceDirIndex,
 ) -> (Value, PathBuf, PathBuf) {
     let domain = resolve_domain(item, existing, domain_map, lit_dir, domain_mode);
     let authors = item.authors();
@@ -1200,21 +1302,31 @@ fn build_synced_entry(
             .unwrap_or(false)
         {
             has_pdf = true;
-            pdf_path = normalize_rel(vault, &local_fetched);
+            pdf_path = normalize_rel_fast(vault, &ws_index.vault_clean, &local_fetched);
         }
     }
 
-    let ws_dir = find_existing_workspace(vault, lit_dir, &domain, domain_mode, &item.key, existing)
-        .unwrap_or_else(|| {
-            let slug = slugify_filename(&item.title);
-            workspace_parent_dir(lit_dir, &domain, domain_mode)
-                .join(format!("{} - {slug}", item.key))
-        });
+    let ws_dir = find_existing_workspace(
+        vault,
+        lit_dir,
+        &domain,
+        domain_mode,
+        &item.key,
+        existing,
+        ws_index,
+    )
+    .unwrap_or_else(|| {
+        let slug = slugify_filename(&item.title);
+        workspace_parent_dir(lit_dir, &domain, domain_mode).join(format!("{} - {slug}", item.key))
+    });
     // Canonical formal note filename shared with Python sync: `<ws_dir>/<KEY>.md`
     let main_note_path = ws_dir.join(format!("{}.md", item.key));
-    let paper_root_rel = format!("{}/", normalize_rel(vault, &ws_dir));
-    let main_note_rel = normalize_rel(vault, &main_note_path);
-    let ai_rel = format!("{}/", normalize_rel(vault, &ws_dir.join("ai")));
+    let paper_root_rel = format!("{}/", normalize_rel_fast(vault, &ws_index.vault_clean, &ws_dir));
+    let main_note_rel = normalize_rel_fast(vault, &ws_index.vault_clean, &main_note_path);
+    let ai_rel = format!(
+        "{}/",
+        normalize_rel_fast(vault, &ws_index.vault_clean, &ws_dir.join("ai"))
+    );
 
     // Discover OCR artifacts on disk (including v2 bundles and legacy/moved bundles without meta.json).
     let ocr_dir = ocr_root.join(&item.key);
@@ -1222,11 +1334,11 @@ fn build_synced_entry(
         .filter(|m| !m.corrupt && !m.status.is_empty())
         .map(|m| m.status);
     let disk_fulltext = crate::ocr_artifact::resolve_fulltext_md(&ocr_dir)
-        .map(|p| normalize_rel(vault, &p))
+        .map(|p| normalize_rel_fast(vault, &ws_index.vault_clean, &p))
         .unwrap_or_default();
     let disk_ocr_json = crate::ocr_artifact::resolve_raw_truth(&ocr_dir)
         .or_else(|| crate::ocr_artifact::resolve_structured_blocks(&ocr_dir))
-        .map(|p| normalize_rel(vault, &p))
+        .map(|p| normalize_rel_fast(vault, &ws_index.vault_clean, &p))
         .unwrap_or_default();
     let disk_ocr_status = meta_ocr_status.as_deref().unwrap_or(
         if !disk_fulltext.is_empty() || !disk_ocr_json.is_empty() {
@@ -1729,6 +1841,7 @@ pub fn try_handle_sync_cli_with_progress_and_cancel(
     }
 
     let domain_map = read_domain_map(&engine);
+    let ws_index = WorkspaceDirIndex::build(vault, &lit_dir);
     let mut synced_items = Vec::with_capacity(library.items.len());
     let mut added = 0usize;
     let mut updated = 0usize;
@@ -1790,6 +1903,7 @@ pub fn try_handle_sync_cli_with_progress_and_cancel(
                 domain_mode,
                 &journal_metrics_mode,
                 allow_journal_network,
+                &ws_index,
             );
             if let Some(obj) = entry.as_object_mut() {
                 obj.insert("zotero_out_of_scope".into(), json!(false));
@@ -1886,6 +2000,7 @@ pub fn try_handle_sync_cli_with_progress_and_cancel(
                                     domain_mode,
                                     &journal_metrics_mode,
                                     false,
+                                    &ws_index,
                                 );
                                 if let Some(obj) = entry.as_object_mut() {
                                     obj.insert("zotero_out_of_scope".into(), json!(true));

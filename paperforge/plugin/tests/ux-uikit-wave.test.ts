@@ -290,7 +290,7 @@ describe("UIKit component A11y & viewport closures", () => {
         label: "状态",
         options: [
           { value: "indexed", label: "已索引" },
-          { value: "no_pdf", label: "缺 PDF" },
+          { value: "no_pdf", label: "无 PDF" },
         ],
       },
     ];

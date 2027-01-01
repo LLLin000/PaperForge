@@ -6,7 +6,7 @@
  * executable, `-m paperforge`, env, or runtime resolution: it parses,
  * filters, notifies, and hands ActionRequests to the capability.
  */
-import { Notice } from "obsidian";
+import { pfNotify } from "./notify";
 import { t } from "../i18n";
 import { orchestrateNextActions } from "./next-actions-orchestrator";
 import { parseNextActions, trackerDeps } from "./next-actions-types";
@@ -17,6 +17,8 @@ export interface NextActionBridgeContext {
    * its epoch/OperationLock semantics with user-initiated actions. */
   runAction: (req: ActionRequest) => Promise<ActionRunResult>;
   silentPending?: boolean;
+  /** Optional plugin/view host for routing notifications through ToastQueue. */
+  notifyHost?: unknown;
 }
 
 const _notifiedPendingSigs = new Set<string>();
@@ -53,7 +55,7 @@ export async function orchestrateFromSync(
       .join(",");
     if (!_notifiedPendingSigs.has(sig)) {
       _notifiedPendingSigs.add(sig);
-      new Notice(t("next_action_pending"), 8000);
+      pfNotify(ctx.notifyHost, t("next_action_pending"), 8000);
     }
   }
   if (runnable.length === 0) return 0;
@@ -66,11 +68,12 @@ export async function orchestrateFromSync(
       try {
         const res = await ctx.runAction(req);
         if (res.ok) {
-          new Notice(t("next_action_done"));
+          pfNotify(ctx.notifyHost, t("next_action_done"));
         } else {
           const err = (res.payload?.error as Record<string, unknown> | null)
             ?.message;
-          new Notice(
+          pfNotify(
+            ctx.notifyHost,
             t("next_action_failed").replace(
               "{detail}",
               String(err ?? "unknown error")
@@ -79,7 +82,8 @@ export async function orchestrateFromSync(
         }
         return res;
       } catch (err: unknown) {
-        new Notice(
+        pfNotify(
+          ctx.notifyHost,
           t("next_action_failed").replace(
             "{detail}",
             String((err as Error)?.message ?? err ?? "unknown error")
@@ -90,7 +94,7 @@ export async function orchestrateFromSync(
     },
     // Only automatic actions reach this orchestrator call.
     confirm: async () => false,
-    notify: (message) => new Notice(message),
+    notify: (message) => pfNotify(ctx.notifyHost, message),
     ...trackerDeps,
   });
 }

@@ -852,6 +852,209 @@ describe("PaperForge Performance & Host-Impact Benchmark", () => {
     expect(perFrameMs).toBeLessThan(frameBudget);
   });
 
+  it("3b. Base Table chunked render + live filter + surgical selection at 5,000 papers", () => {
+    const rows = makeBenchmarkRows(5000);
+    const snap = {
+      generated_at: "2026-01-01T00:00:00Z",
+      row_count: 5000,
+      rows,
+    };
+    const root = document.createElement("div");
+    document.body.appendChild(root);
+
+    const entries = Object.values(rows).map((r) => ({
+      file: { path: r.main_note_path, basename: r.zotero_key },
+      getValue: () => null,
+    }));
+    const controller = {
+      containerEl: root,
+      app: {
+        workspace: {
+          on: vi.fn(() => ({})),
+          offref: vi.fn(),
+          openLinkText: vi.fn(),
+        },
+        vault: { getAbstractFileByPath: vi.fn() },
+      },
+      data: {
+        data: entries,
+        groupedData: [{ key: { toString: () => "" }, entries }],
+      },
+      config: {
+        name: "BenchView5000",
+        getOrder: () => [
+          "title",
+          "first_author",
+          "year",
+          "journal",
+          "impact_factor",
+          "domain",
+          "ocr_status",
+        ],
+        getDisplayName: (id: string) => id,
+        get: () => undefined,
+        set: vi.fn(),
+      },
+    };
+
+    const view = new PaperForgeBasesView({} as never, root, {
+      app: controller.app as never,
+      getClient: vi.fn(),
+      getBaseSnapshotCache: () => snap,
+      getBaseFilters: () => ({}),
+      setBaseFilters: vi.fn(),
+      refreshBaseSnapshot: vi.fn(async () => snap),
+      isOcrRunningForKey: () => false,
+      openPaperPdf: vi.fn(async () => undefined),
+      openPaperSplitReading: vi.fn(async () => undefined),
+      requestOcrRun: vi.fn(async () => undefined),
+      triggerManualSync: vi.fn(),
+      openOcrDiagnostic: vi.fn(),
+    });
+    (view as unknown as { data: unknown }).data = controller.data;
+    (view as unknown as { config: unknown }).config = controller.config;
+
+    const tRender0 = performance.now();
+    view.render();
+    const renderMs = performance.now() - tRender0;
+
+    const renderedRowsOnFirstPaint =
+      root.querySelectorAll("tr.pf-base-row").length;
+    expect(renderedRowsOnFirstPaint).toBeGreaterThan(0);
+    expect(renderedRowsOnFirstPaint).toBeLessThanOrEqual(120);
+
+    const searchInput = root.querySelector<HTMLInputElement>(
+      '[data-pf-testid="base-filter-search"]'
+    )!;
+    expect(searchInput).not.toBeNull();
+    searchInput.value = "Stroke 2022";
+
+    const tFilter0 = performance.now();
+    (
+      view as unknown as {
+        _updateFilters: (
+          patch: Record<string, unknown>,
+          opts?: { preserveSearchFocus?: boolean }
+        ) => void;
+      }
+    )._updateFilters({ query: "Stroke 2022" }, { preserveSearchFocus: true });
+    const filterMs = performance.now() - tFilter0;
+
+    const cb = root.querySelector<HTMLInputElement>(
+      'input[type="checkbox"][data-pf-select-key]'
+    )!;
+    cb.checked = true;
+    const tSel0 = performance.now();
+    cb.dispatchEvent(new Event("change"));
+    const selMs = performance.now() - tSel0;
+
+    view.onunload();
+    root.remove();
+
+    const renderBudget = isStandaloneBench ? 800 : 3000;
+    const filterBudget = isStandaloneBench ? 100 : 500;
+    const selBudget = isStandaloneBench ? 30 : 200;
+
+    recordBench(
+      `Bases initial render (5,000 papers, chunked ${renderedRowsOnFirstPaint})`,
+      `${renderMs.toFixed(2)} ms`,
+      `< ${renderBudget.toFixed(2)} ms`
+    );
+    recordBench(
+      "Bases filter update (5,000 papers)",
+      `${filterMs.toFixed(2)} ms`,
+      `< ${filterBudget.toFixed(2)} ms`
+    );
+    recordBench(
+      "Bases surgical checkbox toggle (5,000 papers)",
+      `${selMs.toFixed(2)} ms`,
+      `< ${selBudget.toFixed(2)} ms`
+    );
+
+    expect(renderMs).toBeLessThan(renderBudget);
+    expect(filterMs).toBeLessThan(filterBudget);
+    expect(selMs).toBeLessThan(selBudget);
+  });
+
+  it("4b. Quick Switcher multi-token query across 5,000 papers stays responsive", () => {
+    const rows = Object.values(makeBenchmarkRows(5000));
+    const queries = [
+      "stroke 2022",
+      "radiology author12",
+      "oncology nejm",
+      "deep analysis 2020",
+      "chest medIA",
+    ];
+    const t0 = performance.now();
+    let totalHits = 0;
+    for (let iter = 0; iter < 4; iter += 1) {
+      for (const q of queries) {
+        for (const r of rows) {
+          if (scorePaperQuickMatch(r, q) > 0) totalHits += 1;
+        }
+      }
+    }
+    const perQueryMs = (performance.now() - t0) / 20;
+    expect(totalHits).toBeGreaterThan(0);
+
+    const qsBudget = isStandaloneBench ? 15 : 80;
+    recordBench(
+      "Quick Switcher query (5,000 papers)",
+      `${perQueryMs.toFixed(2)} ms/query`,
+      `< ${qsBudget.toFixed(2)} ms`
+    );
+    expect(perQueryMs).toBeLessThan(qsBudget);
+  });
+
+  it("8c. VirtualList 5,000-row keyed recycling scroll stays < 16ms/frame under 60 scroll ticks", () => {
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const items = Array.from({ length: 5000 }, (_, i) => ({
+      id: `ROW-${i}`,
+      title: `Paper #${i}`,
+    }));
+    const vlist = new VirtualList(host, {
+      rowHeight: 32,
+      overscan: 4,
+      maxHeightPx: 320,
+      renderRow: (el, item) => {
+        el.textContent = `${item.id}: ${item.title}`;
+      },
+    });
+    vlist.setItems(items);
+    const initialNodes = vlist.root.querySelectorAll(".pf-vlist-row").length;
+    expect(initialNodes).toBeGreaterThan(0);
+    expect(initialNodes).toBeLessThanOrEqual(24);
+
+    const origRaf = window.requestAnimationFrame;
+    window.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+      cb(16);
+      return 1;
+    }) as typeof window.requestAnimationFrame;
+
+    const t0 = performance.now();
+    for (let step = 1; step <= 60; step += 1) {
+      vlist.root.scrollTop = step * 32;
+      vlist.root.dispatchEvent(new Event("scroll"));
+    }
+    const elapsedMs = performance.now() - t0;
+    const perFrameMs = elapsedMs / 60;
+
+    window.requestAnimationFrame = origRaf;
+    const finalNodes = vlist.root.querySelectorAll(".pf-vlist-row").length;
+    expect(finalNodes).toBeLessThanOrEqual(24);
+    vlist.destroy();
+    host.remove();
+
+    const frameBudget = isStandaloneBench ? 4 : 30;
+    recordBench(
+      "VirtualList 60x scroll frame avg (5,000 rows)",
+      `${perFrameMs.toFixed(2)} ms/frame (${elapsedMs.toFixed(1)} ms total)`,
+      `< ${frameBudget.toFixed(2)} ms/frame`
+    );
+    expect(perFrameMs).toBeLessThan(frameBudget);
+  });
+
   it("9. main.js production bundle output check + Scorecard summary", () => {
     const mainJsPath = path.resolve(__dirname, "..", "main.js");
     if (fs.existsSync(mainJsPath)) {

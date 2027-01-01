@@ -57,7 +57,7 @@ const TERMINAL_EVENTS: ReadonlySet<string> = new Set([
 
 /** Stateful, protocol-fail-closed NDJSON stream parser (#137 §5). */
 export class NdjsonStreamParser {
-  private _buffer = "";
+  private _bufferChunks: string[] = [];
   private _terminalSeen = false;
   private _protocolFailure: string | undefined;
 
@@ -69,39 +69,63 @@ export class NdjsonStreamParser {
     return this._terminalSeen;
   }
 
+  private _processLine(line: string, out: NdjsonEvent[]): boolean {
+    if (line.length === 0 || !line.trim()) return true;
+    let parsed: NdjsonEvent;
+    try {
+      parsed = JSON.parse(line) as NdjsonEvent;
+    } catch {
+      this._protocolFailure = `non-JSON stdout line: ${line.slice(0, 80)}`;
+      return false;
+    }
+    if (parsed.schema_version !== 1) {
+      this._protocolFailure = `schema_version ${parsed.schema_version} != 1`;
+      return false;
+    }
+    if (typeof parsed.event !== "string" || !KNOWN_EVENTS.has(parsed.event)) {
+      this._protocolFailure = `unknown event: ${String(parsed.event)}`;
+      return false;
+    }
+    if (this._terminalSeen) {
+      this._protocolFailure = "event after terminal";
+      return false;
+    }
+    if (TERMINAL_EVENTS.has(parsed.event)) {
+      this._terminalSeen = true;
+    }
+    out.push(parsed);
+    return true;
+  }
+
   /** Feed a raw chunk; returns the parsed events (empty after failure). */
   feed(chunk: string): NdjsonEvent[] {
-    if (this._protocolFailure) return [];
-    const full = this._buffer + chunk;
-    const lines = full.split("\n");
-    this._buffer = lines.pop() ?? "";
+    if (this._protocolFailure || chunk.length === 0) return [];
+    let nl = chunk.indexOf("\n", 0);
+    if (nl < 0) {
+      this._bufferChunks.push(chunk);
+      return [];
+    }
 
     const out: NdjsonEvent[] = [];
-    for (const line of lines) {
-      if (!line.trim()) continue;
-      let parsed: NdjsonEvent;
-      try {
-        parsed = JSON.parse(line) as NdjsonEvent;
-      } catch {
-        this._protocolFailure = `non-JSON stdout line: ${line.slice(0, 80)}`;
-        break;
+    let firstLine: string;
+    if (this._bufferChunks.length === 0) {
+      firstLine = chunk.slice(0, nl);
+    } else {
+      this._bufferChunks.push(chunk.slice(0, nl));
+      firstLine = this._bufferChunks.join("");
+      this._bufferChunks.length = 0;
+    }
+    if (!this._processLine(firstLine, out)) return out;
+
+    let offset = nl + 1;
+    while (offset < chunk.length) {
+      nl = chunk.indexOf("\n", offset);
+      if (nl < 0) {
+        this._bufferChunks.push(chunk.slice(offset));
+        return out;
       }
-      if (parsed.schema_version !== 1) {
-        this._protocolFailure = `schema_version ${parsed.schema_version} != 1`;
-        break;
-      }
-      if (typeof parsed.event !== "string" || !KNOWN_EVENTS.has(parsed.event)) {
-        this._protocolFailure = `unknown event: ${String(parsed.event)}`;
-        break;
-      }
-      if (this._terminalSeen) {
-        this._protocolFailure = "event after terminal";
-        break;
-      }
-      if (TERMINAL_EVENTS.has(parsed.event)) {
-        this._terminalSeen = true;
-      }
-      out.push(parsed);
+      if (!this._processLine(chunk.slice(offset, nl), out)) return out;
+      offset = nl + 1;
     }
     return out;
   }
@@ -578,12 +602,28 @@ interface DaemonSession {
   child: ChildProcess;
   nextId: number;
   nextStreamSeq: number;
-  buffer: string;
+  bufferChunks: string[];
+  bufferLength: number;
   settledAny: boolean;
   stderrRing: BoundedTextRing;
   pending: Map<number, PendingDaemonRpc>;
   streams: Map<string, ActiveDaemonStream>;
   activeJobKinds: Map<string, string>;
+}
+
+const STDIO_OVERFLOW_CHAR_THRESHOLD = Math.floor(MAX_STDIO_LINE_BYTES / 3);
+
+function chunksExceedUtf8Limit(
+  chunks: readonly string[],
+  extra: string
+): boolean {
+  let bytes = extra.length > 0 ? Buffer.byteLength(extra, "utf8") : 0;
+  if (bytes > MAX_STDIO_LINE_BYTES) return true;
+  for (let i = 0; i < chunks.length; i++) {
+    bytes += Buffer.byteLength(chunks[i], "utf8");
+    if (bytes > MAX_STDIO_LINE_BYTES) return true;
+  }
+  return false;
 }
 
 export class NodeProcessTransport implements Transport {
@@ -799,7 +839,8 @@ export class NodeProcessTransport implements Transport {
       child,
       nextId: 1,
       nextStreamSeq: 1,
-      buffer: "",
+      bufferChunks: [],
+      bufferLength: 0,
       settledAny: false,
       stderrRing: new BoundedTextRing(DAEMON_STDERR_RING_MAX_CHARS),
       pending: new Map(),
@@ -851,23 +892,44 @@ export class NodeProcessTransport implements Transport {
       child.stdout.setEncoding("utf-8");
     }
     child.stdout?.on("data", (chunk: string | Buffer) => {
-      session.buffer += chunk.toString();
-      if (
-        session.buffer.length > Math.floor(MAX_STDIO_LINE_BYTES / 3) &&
-        Buffer.byteLength(session.buffer, "utf8") > MAX_STDIO_LINE_BYTES
-      ) {
-        session.buffer = "";
-        failPending(
-          `PaperForge daemon stdio buffer exceeded ${MAX_STDIO_LINE_BYTES} bytes`
-        );
-        hardKill(child);
+      const text = typeof chunk === "string" ? chunk : chunk.toString();
+      if (text.length === 0) return;
+
+      let nl = text.indexOf("\n", 0);
+      if (nl < 0) {
+        session.bufferLength += text.length;
+        if (
+          session.bufferLength > STDIO_OVERFLOW_CHAR_THRESHOLD &&
+          chunksExceedUtf8Limit(session.bufferChunks, text)
+        ) {
+          session.bufferChunks.length = 0;
+          session.bufferLength = 0;
+          failPending(
+            `PaperForge daemon stdio buffer exceeded ${MAX_STDIO_LINE_BYTES} bytes`
+          );
+          hardKill(child);
+          return;
+        }
+        session.bufferChunks.push(text);
         return;
       }
-      const lines = session.buffer.split("\n");
-      session.buffer = lines.pop() ?? "";
-      for (const rawLine of lines) {
+
+      const handleLine = (rawLine: string): boolean => {
+        if (rawLine.length === 0) return true;
+        if (
+          rawLine.length > STDIO_OVERFLOW_CHAR_THRESHOLD &&
+          Buffer.byteLength(rawLine, "utf8") > MAX_STDIO_LINE_BYTES
+        ) {
+          session.bufferChunks.length = 0;
+          session.bufferLength = 0;
+          failPending(
+            `PaperForge daemon stdio buffer exceeded ${MAX_STDIO_LINE_BYTES} bytes`
+          );
+          hardKill(child);
+          return false;
+        }
         const line = rawLine.trim();
-        if (!line) continue;
+        if (!line) return true;
         let msg: {
           id?: unknown;
           event?: unknown;
@@ -887,7 +949,7 @@ export class NodeProcessTransport implements Transport {
         try {
           msg = JSON.parse(line);
         } catch {
-          continue;
+          return true;
         }
         if (
           msg.event === "stream.chunk" &&
@@ -910,7 +972,7 @@ export class NodeProcessTransport implements Transport {
               }
             }
           }
-          continue;
+          return true;
         }
         if (
           msg.event === "stream.end" &&
@@ -959,7 +1021,7 @@ export class NodeProcessTransport implements Transport {
                 typeof msg.trace_id === "string" ? msg.trace_id : undefined,
             });
           }
-          continue;
+          return true;
         }
         if (typeof msg.event === "string" && msg.id === undefined) {
           const pushEv: DaemonPushEvent = {
@@ -996,11 +1058,11 @@ export class NodeProcessTransport implements Transport {
             }
           }
           this._emitDaemonEvent(pushEv);
-          continue;
+          return true;
         }
         const rpcId = typeof msg.id === "number" ? msg.id : Number(msg.id);
         const rpc = session.pending.get(rpcId);
-        if (!rpc) continue;
+        if (!rpc) return true;
         session.pending.delete(rpcId);
         if (rpc.timer) clearTimeout(rpc.timer);
         const firstReply = !session.settledAny;
@@ -1033,6 +1095,43 @@ export class NodeProcessTransport implements Transport {
         if (firstReply && this._daemon === session) {
           this._emitDaemonEvent({ event: "daemon.connected" });
         }
+        return true;
+      };
+
+      let firstLine: string;
+      if (session.bufferChunks.length === 0) {
+        firstLine = text.slice(0, nl);
+      } else {
+        session.bufferChunks.push(text.slice(0, nl));
+        firstLine = session.bufferChunks.join("");
+        session.bufferChunks.length = 0;
+        session.bufferLength = 0;
+      }
+      if (!handleLine(firstLine)) return;
+
+      let offset = nl + 1;
+      while (offset < text.length) {
+        nl = text.indexOf("\n", offset);
+        if (nl < 0) {
+          const rem = text.slice(offset);
+          if (
+            rem.length > STDIO_OVERFLOW_CHAR_THRESHOLD &&
+            Buffer.byteLength(rem, "utf8") > MAX_STDIO_LINE_BYTES
+          ) {
+            session.bufferChunks.length = 0;
+            session.bufferLength = 0;
+            failPending(
+              `PaperForge daemon stdio buffer exceeded ${MAX_STDIO_LINE_BYTES} bytes`
+            );
+            hardKill(child);
+            return;
+          }
+          session.bufferChunks.push(rem);
+          session.bufferLength = rem.length;
+          return;
+        }
+        if (!handleLine(text.slice(offset, nl))) return;
+        offset = nl + 1;
       }
     });
 

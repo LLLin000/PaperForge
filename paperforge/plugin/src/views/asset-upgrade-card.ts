@@ -358,7 +358,7 @@ export function renderAssetUpgradeCard(
     };
     const formatReOcrReasonLabel = (code?: string): string => {
       if (code === "source_missing") {
-        return isZhCard ? "缺少 PDF" : "Missing PDF";
+        return isZhCard ? "无 PDF" : "Missing PDF";
       }
       if (code === "tier0_missing") {
         return isZhCard ? "原始解析缺失" : "Missing OCR source";
@@ -476,7 +476,7 @@ export function renderAssetUpgradeCard(
         text:
           item.reason_code === "source_missing"
             ? isZhCard
-              ? "缺少 PDF 来源，补齐 PDF 并同步后重新解析"
+              ? "无 PDF 来源，补齐 PDF 并同步后重新解析"
               : "Missing PDF source — add the PDF, sync, then re-OCR"
             : item.reason_code === "tier0_missing"
               ? isZhCard
