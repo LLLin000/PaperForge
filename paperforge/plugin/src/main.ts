@@ -9627,11 +9627,14 @@ export default class PaperForgePlugin extends Plugin {
       initialTab,
       version,
       dismissedForVersion: settingsRec._last_seen_guide_version === version,
+      ocrConfigured: Boolean(
+        settingsRec.paddleocr_configured || settingsRec.mineru_configured
+      ),
       onDismissVersionChange: (dismissed, ver) => {
         settingsRec._last_seen_guide_version = dismissed ? ver : "";
         void this.saveSettings();
       },
-      onOpenQuickKey: () => this.openQuickKeyModal(),
+      onOpenQuickKey: (onSaved) => this.openQuickKeyModal(onSaved),
       onOpenSettingsTab: (tabId: string) => {
         const appAny = this.app as unknown as {
           setting?: { open?: () => void; openTabById?: (id: string) => void };
@@ -9652,11 +9655,12 @@ export default class PaperForgePlugin extends Plugin {
     }).open();
   }
 
-  openQuickKeyModal(): void {
+  openQuickKeyModal(onSaved?: () => void): void {
     const settingsRec = this.settings as unknown as Record<string, unknown>;
     new QuickKeyModal(this.app, {
       hasExistingToken: Boolean(settingsRec.paddleocr_configured),
       notifyHost: this,
+      onSaved,
       onSaveToken: async (sanitizedToken: string) => {
         const cli = this.getClient?.();
         if (cli && typeof cli.configSet === "function") {

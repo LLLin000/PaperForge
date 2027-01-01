@@ -860,6 +860,9 @@ def run_newbie_e2e(out_dir: Path) -> int:
             page.screenshot(path=str(out_dir / "newbie-01b-quick-guide-ocr.png"))
             page.click('[data-pf-guide-tab-btn="hub"]')
             page.wait_for_timeout(100)
+            hub_has_zotero_exit = page.evaluate(
+                "() => Boolean(document.querySelector('[data-pf-testid=\"quick-guide-open-zotero-settings\"]'))"
+            )
             page.screenshot(path=str(out_dir / "newbie-01-quick-guide.png"))
 
             feature_text = "\n".join(guide_texts[k] for k in ("hub", "reader", "ocr", "ai"))
@@ -873,6 +876,7 @@ def run_newbie_e2e(out_dir: Path) -> int:
                     and img_checks[k]["naturalWidth"] > 0
                     for k in ("hub", "reader", "ocr", "ai")
                 )
+                and not hub_has_zotero_exit
                 and inline_ocr_in_body
                 and not inline_ocr_in_footer
                 and "前往抓取设置" not in feature_text

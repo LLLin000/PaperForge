@@ -2015,11 +2015,14 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       initialTab,
       version,
       dismissedForVersion: settingsRec._last_seen_guide_version === version,
+      ocrConfigured: Boolean(
+        settingsRec.paddleocr_configured || settingsRec.mineru_configured
+      ),
       onDismissVersionChange: (dismissed, ver) => {
         settingsRec._last_seen_guide_version = dismissed ? ver : "";
         void this.plugin.saveSettings();
       },
-      onOpenQuickKey: () => this._openQuickKeyModal(),
+      onOpenQuickKey: (onSaved) => this._openQuickKeyModal(onSaved),
       onOpenSettingsTab: (tabId: string) => {
         this.activeTab = tabId as typeof this.activeTab;
         this.display();
@@ -2028,7 +2031,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     }).open();
   }
 
-  private _openQuickKeyModal(): void {
+  private _openQuickKeyModal(onSaved?: () => void): void {
     const pluginAny = this.plugin as unknown as {
       getClient?: () => PaperForgeClient | null;
       _saveSecret?: (id: string, val: string) => Promise<void>;
@@ -2040,6 +2043,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     new QuickKeyModal(this.app, {
       hasExistingToken: Boolean(settingsRec.paddleocr_configured),
       notifyHost: this.plugin,
+      onSaved,
       onSaveToken: async (sanitizedToken: string) => {
         const cli = pluginAny.getClient?.();
         if (cli && typeof cli.configSet === "function") {

@@ -12,6 +12,8 @@ export interface QuickKeyModalOptions {
   hasExistingToken?: boolean;
   /** Persist the sanitized token. Throw an Error with plain message on failure. */
   onSaveToken: (sanitizedToken: string) => Promise<void> | void;
+  /** Optional callback fired right after `onSaveToken` succeeds (e.g. to refresh underlying guide badge). */
+  onSaved?: () => void;
   /** Optional hook to open external URL (defaults to `window.open`). */
   openExternalUrl?: (url: string) => void;
   /** Optional plugin-like host passed to `pfNotify`. */
@@ -131,6 +133,7 @@ export class QuickKeyModal extends PaperForgeModal {
         await this.opts.onSaveToken(sanitized);
         input.value = "";
         setStatus("已保存 PaddleOCR 令牌。", "ok");
+        this.opts.onSaved?.();
         pfNotify(
           this.opts.notifyHost ?? this.app,
           "已保存 PaddleOCR 令牌",

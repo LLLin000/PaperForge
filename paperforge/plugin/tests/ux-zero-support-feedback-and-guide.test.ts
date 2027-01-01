@@ -174,19 +174,20 @@ describe("Zero-Support Release Pack: QuickGuide / QuickKey / Feedback / Proof Ca
       }
     }
 
-    // Inline Zotero button on hub slide
+    // Slide 1 keeps the user inside the tour (no jump-away Zotero button)
     modal.contentEl
       .querySelector<HTMLButtonElement>('[data-pf-guide-tab-btn="hub"]')!
       .click();
-    modal.contentEl
-      .querySelector<HTMLButtonElement>(
-        '.pf-guide-body [data-pf-testid="quick-guide-open-zotero-settings"]'
-      )!
-      .click();
-    expect(onOpenSettingsTab).toHaveBeenCalledWith("zotero");
+    expect(
+      modal.contentEl.querySelector(
+        '[data-pf-testid="quick-guide-open-zotero-settings"]'
+      )
+    ).toBeNull();
+    expect(modal.contentEl.textContent).toContain("设置 →「Zotero」");
 
-    // Inline OCR key button lives inside the OCR slide body, NOT detached in the footer
-    modal.open();
+    // Inline OCR key button lives inside the OCR slide body, does NOT close the tour,
+    // and live-updates to configured state via onSaved()
+    const closeSpy = vi.spyOn(modal, "close");
     modal.contentEl
       .querySelector<HTMLButtonElement>('[data-pf-guide-tab-btn="ocr"]')!
       .click();
@@ -194,21 +195,29 @@ describe("Zero-Support Release Pack: QuickGuide / QuickKey / Feedback / Proof Ca
       '.pf-guide-body [data-pf-testid="quick-guide-open-ocr-key"]'
     );
     expect(inlineOcrBtn).toBeTruthy();
+    expect(inlineOcrBtn!.textContent).toBe("现在配置 OCR");
     expect(
       modal.contentEl.querySelector(
         '.pf-guide-footer [data-pf-testid="quick-guide-open-ocr-key"]'
       )
     ).toBeNull();
     inlineOcrBtn!.click();
+    expect(closeSpy).not.toHaveBeenCalled();
     expect(onOpenQuickKey).toHaveBeenCalledTimes(1);
+    const onSavedCb = onOpenQuickKey.mock.calls[0]?.[0] as
+      | (() => void)
+      | undefined;
+    expect(typeof onSavedCb).toBe("function");
+    onSavedCb?.();
+    expect(inlineOcrBtn!.textContent).toBe("✓ 已配置（更换令牌）");
 
-    // FAQ mentions on-demand fetch calmly without nagging
-    modal.open();
+    // FAQ mentions on-demand fetch and how to reopen the tour
     modal.contentEl
       .querySelector<HTMLButtonElement>('[data-pf-guide-tab-btn="faq"]')!
       .click();
     expect(modal.contentEl.textContent).toContain("文献库体检");
     expect(modal.contentEl.textContent).toContain("离线引擎包");
+    expect(modal.contentEl.textContent).toContain("打开使用指南");
     expect(
       modal.contentEl.querySelector('[data-pf-testid="quick-guide-ack"]')
         ?.textContent

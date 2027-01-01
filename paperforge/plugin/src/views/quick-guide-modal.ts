@@ -23,9 +23,11 @@ export interface QuickGuideModalOptions {
   dismissedForVersion?: boolean;
   /** Optional callback when user toggles `"本次版本不再提示"`. */
   onDismissVersionChange?: (dismissed: boolean, version: string) => void;
-  /** Callback invoked when user clicks inline `"配置 OCR 令牌"`. */
-  onOpenQuickKey?: () => void;
-  /** Callback invoked when user clicks inline `"前往 Zotero 设置"`. */
+  /** Whether a cloud OCR token is already configured (updates Slide 3 button label). */
+  ocrConfigured?: boolean;
+  /** Callback invoked when user clicks inline `"现在配置 OCR"`. Receives `onSaved` to live-update the slide without closing the tour. */
+  onOpenQuickKey?: (onSaved?: () => void) => void;
+  /** Optional callback for future callers; unused on Slide 1 so the tour stays uninterrupted. */
   onOpenSettingsTab?: (tabId: string) => void;
   /** Callback invoked when user clicks `"反馈问题"`. */
   onOpenFeedback?: () => void;
@@ -65,13 +67,8 @@ interface SlideContent {
 const SLIDE_CONTENT: Record<GuideImageKey, SlideContent> = {
   hub: {
     title: "文献中心与 Zotero 同步",
-    desc: "点左侧书库图标打开。只读同步 Zotero 文献和 PDF（不改原库），支持筛选、按项目归类和追踪阅读进度。",
+    desc: "点左侧书库图标打开。只读同步 Zotero 文献和 PDF（不改原库），支持筛选、按项目归类和追踪阅读进度；数据目录可在设置 →「Zotero」调整。",
     alt: "文献中心界面示意图",
-    action: {
-      label: "前往 Zotero 设置",
-      testId: "quick-guide-open-zotero-settings",
-      run: (opts) => opts.onOpenSettingsTab?.("zotero"),
-    },
   },
   reader: {
     title: "PDF 精读与沉浸双语",
@@ -80,13 +77,8 @@ const SLIDE_CONTENT: Record<GuideImageKey, SlideContent> = {
   },
   ocr: {
     title: "版面解析（OCR）与语义检索",
-    desc: "纯文字 PDF 直接本地提取；扫描件、公式和表格用 PaddleOCR（百度 AI Studio 有每日免费额度）或 MinerU 解析，完成后自动建好本地语义搜索。",
+    desc: "纯文字 PDF 直接本地提取；扫描件、公式和表格用 PaddleOCR（百度 AI Studio 有每日免费额度）或 MinerU 解析。现在就能配，也可以跳过，之后随时在设置 →「解析与检索」配置。",
     alt: "OCR 版面解析与语义检索示意图",
-    action: {
-      label: "配置 OCR 令牌",
-      testId: "quick-guide-open-ocr-key",
-      run: (opts) => opts.onOpenQuickKey?.(),
-    },
   },
   ai: {
     title: "AI 助手联动（MCP）",
@@ -108,6 +100,10 @@ const FAQ_ITEMS: ReadonlyArray<[string, string]> = [
     "引擎下载失败或被杀毒拦截？",
     "在设置 →「存储与维护」手动导入官方离线引擎包；在线更新只走 github.com。",
   ],
+  [
+    "之后从哪重开本导览？",
+    "随时可从设置顶栏「? 使用指南」或命令面板「打开使用指南」重新打开。",
+  ],
 ];
 
 function normalizeSlide(tab?: QuickGuideTabId): CanonicalSlideId {
@@ -126,12 +122,14 @@ export class QuickGuideModal extends PaperForgeModal {
   private readonly opts: QuickGuideModalOptions;
   private activeSlide: CanonicalSlideId;
   private dismissedForVersion: boolean;
+  private ocrConfigured: boolean;
 
   constructor(app: App, opts: QuickGuideModalOptions = {}) {
     super(app);
     this.opts = opts;
     this.activeSlide = normalizeSlide(opts.initialTab);
     this.dismissedForVersion = Boolean(opts.dismissedForVersion);
+    this.ocrConfigured = Boolean(opts.ocrConfigured);
   }
 
   onOpen(): void {
@@ -298,7 +296,23 @@ export class QuickGuideModal extends PaperForgeModal {
     const caption = stage.createDiv({ cls: "pf-guide-caption" });
     const head = caption.createDiv({ cls: "pf-guide-step-head" });
     head.createEl("strong", { text: content.title });
-    if (content.action) {
+    if (slide === "ocr") {
+      const btn = head.createEl("button", {
+        cls: "pf-set-btn is-ghost pf-guide-inline-btn",
+        text: this.ocrConfigured ? "✓ 已配置（更换令牌）" : "现在配置 OCR",
+        attr: {
+          type: "button",
+          "data-pf-testid": "quick-guide-open-ocr-key",
+        },
+      }) as HTMLButtonElement;
+      btn.addEventListener("click", () => {
+        // Keep the tour open underneath so saving returns smoothly to Slide 3.
+        this.opts.onOpenQuickKey?.(() => {
+          this.ocrConfigured = true;
+          btn.textContent = "✓ 已配置（更换令牌）";
+        });
+      });
+    } else if (content.action) {
       const action = content.action;
       const btn = head.createEl("button", {
         cls: "pf-set-btn is-ghost pf-guide-inline-btn",
