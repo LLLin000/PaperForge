@@ -307,12 +307,19 @@ def main() -> int:
                 boot_state = page.evaluate(
                     """async () => {
                         const a = window.app;
-                        // Dismiss trust modal if present
-                        const btns = Array.from(document.querySelectorAll("button.mod-cta"));
+                        // Dismiss trust modal if present (Obsidian 1.16.2 button is not always .mod-cta)
+                        const btns = Array.from(document.querySelectorAll(".modal button, button.mod-cta, button"));
                         for (const b of btns) {
-                            const txt = (b.textContent || "").toLowerCase();
-                            if (txt.includes("trust") || txt.includes("信任") || txt.includes("turn on") || txt.includes("开启")) {
+                            const txt = (b.textContent || "").trim().toLowerCase();
+                            if (
+                                txt.includes("trust author") ||
+                                txt.includes("trust") ||
+                                txt.includes("信任") ||
+                                txt.includes("turn on") ||
+                                txt.includes("开启")
+                            ) {
                                 b.click();
+                                break;
                             }
                         }
                         if (!a.plugins.getPlugin("paperforge")) {
@@ -609,8 +616,16 @@ def main() -> int:
             obs5_settings = page.evaluate(
                 """async () => {
                     const a = window.app;
+                    for (const b of Array.from(document.querySelectorAll(".modal button, button"))) {
+                        const txt = (b.textContent || "").trim().toLowerCase();
+                        if (txt.includes("trust author") || txt.includes("信任")) {
+                            b.click();
+                            await new Promise((r) => setTimeout(r, 300));
+                            break;
+                        }
+                    }
                     a.setting.open();
-                    await new Promise((r) => setTimeout(r, 300));
+                    await new Promise((r) => setTimeout(r, 400));
                     a.setting.openTabById("paperforge");
                     await new Promise((r) => setTimeout(r, 900));
                     const activeTab = a.setting.activeTab;
@@ -725,40 +740,46 @@ def main() -> int:
                         const btn = findInSettings("[data-pf-testid='vault-health-deep-scan']");
                         if (!btn || btn.disabled) return false;
                         return Boolean(
-                            document.querySelector(".pf-vh-clean") ||
-                            document.querySelector(".pf-vh-summary") ||
-                            document.querySelector("[data-pf-testid^='vault-health-card-']") ||
-                            document.querySelector("[data-pf-testid='vault-health-error']")
+                            findInSettings(".pf-vh-clean") ||
+                            findInSettings(".pf-vh-summary") ||
+                            findInSettings("[data-pf-testid^='vault-health-card-']") ||
+                            findInSettings("[data-pf-testid='vault-health-error']")
                         );
                     }, 20000);
 
-                    const hasErr = Boolean(document.querySelector("[data-pf-testid='vault-health-error']"));
-                    const errText = (document.querySelector("[data-pf-testid='vault-health-error']")?.textContent || "").trim();
-                    const cardCount = document.querySelectorAll("[data-pf-testid^='vault-health-card-']").length;
-                    const isClean = Boolean(document.querySelector(".pf-vh-clean"));
+                    const errEl = findInSettings("[data-pf-testid='vault-health-error']");
+                    const hasErr = Boolean(errEl);
+                    const errText = (errEl?.textContent || "").trim();
+                    const panelScope =
+                        document.querySelector("[data-pf-testid='vault-health-panel']") ||
+                        a.setting?.activeTab?.containerEl ||
+                        document;
+                    const cardCount = panelScope.querySelectorAll("[data-pf-testid^='vault-health-card-']").length;
+                    const isClean = Boolean(findInSettings(".pf-vh-clean"));
+                    const hasSummary = Boolean(findInSettings(".pf-vh-summary"));
 
                     let archivedAttempted = false;
                     let archivedDone = false;
-                    const firstArchiveBtn = document.querySelector("[data-pf-testid^='vault-health-archive-']");
+                    const firstArchiveBtn = findInSettings("[data-pf-testid^='vault-health-archive-']");
                     if (firstArchiveBtn) {
                         archivedAttempted = true;
                         firstArchiveBtn.click();
                         const confirmReady = await waitFor(() =>
-                            Boolean(document.querySelector("[data-pf-testid^='vault-health-confirm-ok-']"))
+                            Boolean(findInSettings("[data-pf-testid^='vault-health-confirm-ok-']"))
                         , 5000);
                         if (confirmReady) {
-                            const okBtn = document.querySelector("[data-pf-testid^='vault-health-confirm-ok-']");
+                            const okBtn = findInSettings("[data-pf-testid^='vault-health-confirm-ok-']");
                             okBtn.click();
                             archivedDone = await waitFor(() => {
-                                const b = document.querySelector("[data-pf-testid='vault-health-deep-scan']");
+                                const b = findInSettings("[data-pf-testid='vault-health-deep-scan']");
                                 return Boolean(b && !b.disabled);
                             }, 15000);
                         }
                     }
 
-                    const panelStillMounted = Boolean(document.querySelector("[data-pf-testid='vault-health-panel']"));
-                    a.setting.close();
-                    await new Promise((r) => setTimeout(r, 250));
+                    const panelStillMounted = Boolean(findInSettings("[data-pf-testid='vault-health-panel']"));
+                    const panelInDocument = Boolean(document.querySelector("[data-pf-testid='vault-health-panel']"));
+                    const diagSample = (panelScope?.textContent || "").trim().slice(0, 140);
                     return {
                         foundTab6: true,
                         panelReady,
@@ -767,12 +788,19 @@ def main() -> int:
                         errText,
                         cardCount,
                         isClean,
+                        hasSummary,
                         archivedAttempted,
                         archivedDone,
                         panelStillMounted,
+                        panelInDocument,
+                        diagSample,
                     };
                 }"""
             )
+            if art_dir:
+                page.screenshot(path=str(art_dir / "real-obsidian-tab6.png"))
+            page.evaluate("() => { try { window.app.setting.close(); } catch {} }")
+            page.wait_for_timeout(250)
             check(
                 "OBS-6 Real Obsidian Tab 6 Vault Health renders cleanly, runs full check, handles safe findings/healthy state + 0 pageerrors",
                 obs6.get("foundTab6") is True
