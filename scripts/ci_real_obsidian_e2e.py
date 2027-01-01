@@ -209,6 +209,7 @@ def main() -> int:
                     "ocr_provider": "native_pdf",
                     "local_embedding_enabled": False,
                     "onboardingCompleted": True,
+                    "_setup_complete": True,
                 },
                 indent=2,
             ),
@@ -665,10 +666,13 @@ def main() -> int:
             obs6 = page.evaluate(
                 """async () => {
                     const a = window.app;
+                    try {
+                        a.commands?.executeCommandById?.("app:open-settings");
+                    } catch {}
                     a.setting.open();
-                    await new Promise((r) => setTimeout(r, 300));
+                    await new Promise((r) => setTimeout(r, 400));
                     a.setting.openTabById("paperforge");
-                    await new Promise((r) => setTimeout(r, 600));
+                    await new Promise((r) => setTimeout(r, 700));
 
                     const waitFor = async (pred, timeoutMs = 15000) => {
                         const deadline = Date.now() + timeoutMs;
@@ -679,28 +683,46 @@ def main() -> int:
                         return Boolean(pred());
                     };
 
-                    const tab6Btn = document.querySelector("[data-pf-tab='kernel_storage'], #pf-v21-tab-kernel_storage");
+                    const findInSettings = (sel) =>
+                        document.querySelector(sel) ||
+                        a.setting?.activeTab?.containerEl?.querySelector?.(sel) ||
+                        a.setting?.containerEl?.querySelector?.(sel) ||
+                        null;
+
+                    let tab6Btn = findInSettings("[data-pf-tab='kernel_storage'], #pf-v21-tab-kernel_storage");
                     if (!tab6Btn) {
+                        const active = a.setting?.activeTab;
+                        if (active) {
+                            active._setupJourneyDismissedForSession = true;
+                            active._setupJourneyExplicitlyOpened = false;
+                            if (typeof active.display === "function") active.display();
+                            await new Promise((r) => setTimeout(r, 400));
+                        }
+                        tab6Btn = findInSettings("[data-pf-tab='kernel_storage'], #pf-v21-tab-kernel_storage");
+                    }
+                    if (!tab6Btn) {
+                        const activeEl = a.setting?.activeTab?.containerEl;
+                        const textSample = (activeEl?.textContent || "").slice(0, 120);
                         a.setting.close();
-                        return { foundTab6: false };
+                        return { foundTab6: false, textSample };
                     }
                     tab6Btn.click();
 
                     const panelReady = await waitFor(() =>
-                        Boolean(document.querySelector("[data-pf-testid='vault-health-panel']")) &&
-                        Boolean(document.querySelector("[data-pf-testid='vault-health-deep-scan']"))
+                        Boolean(findInSettings("[data-pf-testid='vault-health-panel']")) &&
+                        Boolean(findInSettings("[data-pf-testid='vault-health-deep-scan']"))
                     );
                     if (!panelReady) {
                         a.setting.close();
                         return { foundTab6: true, panelReady: false };
                     }
 
-                    const scanBtn = document.querySelector("[data-pf-testid='vault-health-deep-scan']");
+                    const scanBtn = findInSettings("[data-pf-testid='vault-health-deep-scan']");
                     scanBtn.click();
 
                     // Wait for deep scan to complete (button re-enabled and result or error rendered)
                     const settled = await waitFor(() => {
-                        const btn = document.querySelector("[data-pf-testid='vault-health-deep-scan']");
+                        const btn = findInSettings("[data-pf-testid='vault-health-deep-scan']");
                         if (!btn || btn.disabled) return false;
                         return Boolean(
                             document.querySelector(".pf-vh-clean") ||
