@@ -43,13 +43,13 @@ export class QuickKeyModal extends PaperForgeModal {
 
     contentEl.createEl("h2", {
       attr: { id: "pf-quick-key-modal-title" },
-      text: "60 秒配置免费 OCR 令牌（PaddleOCR）",
+      text: "配置 PaddleOCR 令牌",
     });
 
     const steps = contentEl.createDiv({ cls: "pf-quick-key-steps" });
     const step1 = steps.createEl("p");
     step1.createEl("span", {
-      text: "1. 登录百度 AI Studio 获取免费 Access Token（每日自带免费额度）：",
+      text: "1. 前往百度 AI Studio 复制你的 Access Token（每日自带免费额度）",
     });
     const link = step1.createEl("a", {
       cls: "pf-help-link",
@@ -69,10 +69,7 @@ export class QuickKeyModal extends PaperForgeModal {
     });
 
     steps.createEl("p", {
-      text: "2. 复制你的 Access Token 并粘贴到下方（若带 Bearer 前缀、引号或换行空格，会自动清洗）。",
-    });
-    steps.createEl("p", {
-      text: "3. 点击保存后即可在扫描件、公式与复杂排版 PDF 上使用云端 PaddleOCR；纯文字原生 PDF 仍可随时切回本地免费 native_pdf。",
+      text: "2. 粘贴到下方输入框并保存，扫描件、公式与表格解析即可生效。",
     });
 
     const input = contentEl.createEl("input", {
@@ -115,7 +112,7 @@ export class QuickKeyModal extends PaperForgeModal {
 
     const saveBtn = actions.createEl("button", {
       cls: "pf-set-btn mod-cta",
-      text: "清洗并保存令牌",
+      text: "保存令牌",
       attr: { type: "button", "data-pf-testid": "quick-key-save" },
     }) as HTMLButtonElement;
 
@@ -133,7 +130,7 @@ export class QuickKeyModal extends PaperForgeModal {
       try {
         await this.opts.onSaveToken(sanitized);
         input.value = "";
-        setStatus("已清洗并保存 PaddleOCR 令牌。", "ok");
+        setStatus("已保存 PaddleOCR 令牌。", "ok");
         pfNotify(
           this.opts.notifyHost ?? this.app,
           "已保存 PaddleOCR 令牌",

@@ -417,8 +417,9 @@ function resetStage(theme: "light" | "dark" = "light"): HTMLElement {{
   const host = resetStage(theme);
   const modal = new QuickGuideModal(fakeApp, {{
     version: "2.1.14",
-    initialTab: "start",
+    initialTab: "features",
     onOpenQuickKey: () => {{}},
+    onOpenSettingsTab: () => {{}},
     onOpenFeedback: () => {{}},
   }});
   const shell = (modal as any).modalEl as HTMLElement;
@@ -466,9 +467,9 @@ function evaluateWebVpnProof(state: {{
   const cardWrap = host.createDiv({{ cls: "pf-e2e-panel", attr: {{ style: "width:min(820px,94vw);display:flex;flex-direction:column;gap:14px;" }} }});
   cardWrap.createEl("h2", {{ text: "抓取设置 · 校园网与通道实测", attr: {{ style: "margin:0;font-size:18px;" }} }});
   const note = cardWrap.createDiv({{ cls: "pf-fetch-honest-note" }});
-  note.createEl("strong", {{ text: "文献下载能力边界说明（客观透明）" }});
+  note.createEl("strong", {{ text: "下载说明" }});
   note.createEl("span", {{
-    text: "开放获取（OA）论文支持自动下载；付费订阅论文需先完成学校 WebVPN 登录后再自动拉取；无订阅权限的文献需要你手动下载后拖入；出版商随机反爬风控属于客观常见现象，我们会尽力规避重试，但无法承诺必过。",
+    text: "开放获取论文自动下载；付费订阅论文通过校园网直连或学校 WebVPN 获取；无订阅权限或遇网站临时验证时，可稍后再试或手动拖入 PDF。",
   }});
 
   // 4-identity selector matching settings.ts FETCH_IDENTITIES
@@ -820,36 +821,53 @@ def run_newbie_e2e(out_dir: Path) -> int:
             )
             page.goto(harness.as_uri(), wait_until="load")
 
-            # Scenario 1: Quick Guide modal (all 4 tabs)
+            # Scenario 1: Quick Guide modal (3 clean tabs: features / start / troubleshoot)
             page.evaluate("() => window.__mountQuickGuide('light')")
             page.wait_for_timeout(120)
             guide_texts: dict[str, str] = {}
-            for tab_id in ("start", "ocr", "fetch", "troubleshoot"):
+            for tab_id in ("features", "start", "troubleshoot"):
                 page.click(f'[data-pf-guide-tab-btn="{tab_id}"]')
                 page.wait_for_timeout(60)
                 guide_texts[tab_id] = page.evaluate(
                     "() => document.querySelector('.pf-guide-body')?.textContent || ''"
                 )
-            # Switch back to OCR tab & Fetch tab for crisp screenshots
-            page.click('[data-pf-guide-tab-btn="fetch"]')
+            page.click('[data-pf-guide-tab-btn="start"]')
             page.wait_for_timeout(80)
-            page.screenshot(path=str(out_dir / "newbie-01b-quick-guide-fetch.png"))
-            page.click('[data-pf-guide-tab-btn="ocr"]')
+            page.screenshot(path=str(out_dir / "newbie-01b-quick-guide-start.png"))
+            page.click('[data-pf-guide-tab-btn="features"]')
             page.wait_for_timeout(80)
             page.screenshot(path=str(out_dir / "newbie-01-quick-guide.png"))
 
+            inline_ocr_in_body = page.evaluate(
+                "() => Boolean(document.querySelector('.pf-guide-body [data-pf-testid=\"quick-guide-open-ocr-key\"]'))"
+            )
+            inline_ocr_in_footer = page.evaluate(
+                "() => Boolean(document.querySelector('.pf-guide-footer [data-pf-testid=\"quick-guide-open-ocr-key\"]'))"
+            )
             all_guide_text = "\n".join(guide_texts.values())
             record(
                 "scenario_1_quick_guide_tabs",
-                len(guide_texts) == 4
+                len(guide_texts) == 3
                 and all(len(t.strip()) > 20 for t in guide_texts.values())
-                and "native_pdf" in all_guide_text
+                and inline_ocr_in_body
+                and not inline_ocr_in_footer
+                and "文献中心与 Zotero 同步" in all_guide_text
+                and "PDF 精读与双语翻译" in all_guide_text
+                and "AI 助手联动（MCP）" in all_guide_text
                 and "PaddleOCR" in all_guide_text
                 and "WebVPN" in all_guide_text
+                and "如实说明" not in all_guide_text
+                and "客观透明" not in all_guide_text
+                and "诚实边界说明" not in all_guide_text
+                and "只讲真实能跑通" not in all_guide_text
                 and "高清 OCR 重解析" not in all_guide_text
                 and "缺 PDF" not in all_guide_text
                 and "缺少 PDF" not in all_guide_text,
-                {"tabs": {k: len(v) for k, v in guide_texts.items()}},
+                {
+                    "tabs": {k: len(v) for k, v in guide_texts.items()},
+                    "inline_ocr_in_body": inline_ocr_in_body,
+                    "inline_ocr_in_footer": inline_ocr_in_footer,
+                },
             )
 
             # Scenario 2: Quick Key modal + messy token sanitization
@@ -981,7 +999,7 @@ def run_newbie_e2e(out_dir: Path) -> int:
         "out_dir": str(out_dir),
         "screenshots": [
             "newbie-01-quick-guide.png",
-            "newbie-01b-quick-guide-fetch.png",
+            "newbie-01b-quick-guide-start.png",
             "newbie-02-quick-key.png",
             "newbie-03-webvpn-proof.png",
             "newbie-04-feedback-modal.png",

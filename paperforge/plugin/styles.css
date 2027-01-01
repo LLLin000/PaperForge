@@ -30666,6 +30666,20 @@ body.pf-reduce-motion .pf-pdf-selection-bar button.pf-sel-quick-btn:active {
   font-size: 13.5px;
 }
 
+.pf-guide-step-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.pf-guide-inline-btn {
+  flex-shrink: 0;
+  padding: 4px 10px;
+  font-size: 12px;
+}
+
 .pf-guide-step p {
   margin: 0;
   color: var(--text-muted);

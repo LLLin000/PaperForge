@@ -2020,6 +2020,10 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         void this.plugin.saveSettings();
       },
       onOpenQuickKey: () => this._openQuickKeyModal(),
+      onOpenSettingsTab: (tabId: string) => {
+        this.activeTab = tabId as typeof this.activeTab;
+        this.display();
+      },
       onOpenFeedback: () => this._openFeedbackModal("bug"),
     }).open();
   }
@@ -2206,9 +2210,9 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       cls: "pf-fetch-honest-note",
       attr: { "data-pf-testid": "fetch-honest-note" },
     });
-    honest.createEl("strong", { text: "文献下载能力边界说明（客观透明）" });
+    honest.createEl("strong", { text: "下载说明" });
     honest.createEl("p", {
-      text: "开放获取（OA）论文支持自动下载；付费订阅论文需先完成学校 WebVPN 登录后再自动拉取；无订阅权限的文献需要你手动下载后拖入；出版商随机反爬风控属于客观常见现象，我们会尽力规避重试，但无法承诺必过。",
+      text: "开放获取论文自动下载；付费订阅论文通过校园网直连或学校 WebVPN 获取；无订阅权限或遇网站临时验证时，可稍后再试或手动拖入 PDF。",
     });
     const fetchHelpRow = honest.createDiv({ cls: "pf-settings-topbar-help" });
     const fetchGuideLink = fetchHelpRow.createEl("button", {

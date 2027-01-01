@@ -124,50 +124,81 @@ describe("Zero-Support Release Pack: QuickGuide / QuickKey / Feedback / Proof Ca
     runtimeLogger.clear();
   });
 
-  it("QuickGuideModal renders 4 tabs, honest OCR & fetch copy, and no fake/banned strings", () => {
+  it("QuickGuideModal renders 3 calm tabs, full 5-capability overview, inline actions, and zero defensive copy", () => {
     const onDismissVersionChange = vi.fn();
+    const onOpenQuickKey = vi.fn();
+    const onOpenSettingsTab = vi.fn();
     const modal = new QuickGuideModal({} as never, {
       version: "2.1.15",
       onDismissVersionChange,
+      onOpenQuickKey,
+      onOpenSettingsTab,
     });
     modal.open();
 
     const tabs = Array.from(
       modal.contentEl.querySelectorAll(".pf-guide-tab")
     ).map((el) => el.textContent?.trim());
-    expect(tabs).toEqual([
-      "3 步上手",
-      "OCR 令牌",
-      "文献下载与校园网",
-      "遇到问题",
-    ]);
+    expect(tabs).toEqual(["核心功能", "快速上手", "常见问题"]);
 
-    const startText = modal.contentEl.textContent ?? "";
-    expect(startText).toContain("native_pdf");
-    expect(startText).toContain("PaddleOCR");
-    expect(startText).toContain("MinerU");
-    expect(startText).toContain("无 PDF");
-    expect(startText).not.toContain("高清 OCR 重解析");
-    expect(startText).not.toContain("缺 PDF");
-    expect(startText).not.toContain("缺少 PDF");
+    const featuresText = modal.contentEl.textContent ?? "";
+    for (const expected of [
+      "文献中心与 Zotero 同步",
+      "PDF 精读与双语翻译",
+      "版面解析（OCR）与语义检索",
+      "全文自动获取",
+      "AI 助手联动（MCP）",
+    ]) {
+      expect(featuresText).toContain(expected);
+    }
+    for (const banned of [
+      "如实说明",
+      "客观透明",
+      "诚实边界说明",
+      "只讲真实能跑通",
+      "高清 OCR 重解析",
+      "缺 PDF",
+      "缺少 PDF",
+    ]) {
+      expect(featuresText).not.toContain(banned);
+    }
 
-    // Switch to Fetch tab and assert honest boundaries
-    const fetchTabBtn = modal.contentEl.querySelector<HTMLButtonElement>(
-      '[data-pf-guide-tab-btn="fetch"]'
+    // Inline OCR key button lives inside the body, NOT detached in the footer
+    const inlineOcrBtn = modal.contentEl.querySelector<HTMLButtonElement>(
+      '.pf-guide-body [data-pf-testid="quick-guide-open-ocr-key"]'
     );
-    expect(fetchTabBtn).toBeTruthy();
-    fetchTabBtn!.click();
-    const fetchText = modal.contentEl.textContent ?? "";
-    expect(fetchText).toContain("开放获取");
-    expect(fetchText).toContain("WebVPN");
-    expect(fetchText).toContain("反爬风控");
-    expect(fetchText).not.toContain("高清 OCR 重解析");
+    expect(inlineOcrBtn).toBeTruthy();
+    expect(
+      modal.contentEl.querySelector(
+        '.pf-guide-footer [data-pf-testid="quick-guide-open-ocr-key"]'
+      )
+    ).toBeNull();
+    inlineOcrBtn!.click();
+    expect(onOpenQuickKey).toHaveBeenCalledTimes(1);
 
-    // Switch to OCR tab and check honesty
+    // Inline Fetch settings button calls onOpenSettingsTab("fetch")
+    modal.open();
+    const inlineFetchBtn = modal.contentEl.querySelector<HTMLButtonElement>(
+      '.pf-guide-body [data-pf-testid="quick-guide-open-fetch-settings"]'
+    );
+    expect(inlineFetchBtn).toBeTruthy();
+    inlineFetchBtn!.click();
+    expect(onOpenSettingsTab).toHaveBeenCalledWith("fetch");
+
+    // Re-open and inspect Start & Troubleshoot tabs
+    modal.open();
     modal.contentEl
-      .querySelector<HTMLButtonElement>('[data-pf-guide-tab-btn="ocr"]')!
+      .querySelector<HTMLButtonElement>('[data-pf-guide-tab-btn="start"]')!
       .click();
-    expect(modal.contentEl.textContent).toContain("每日免费额度");
+    expect(modal.contentEl.textContent).toContain("连接 Zotero 并首次同步");
+    expect(modal.contentEl.textContent).toContain("无 PDF");
+
+    modal.contentEl
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-guide-tab-btn="troubleshoot"]'
+      )!
+      .click();
+    expect(modal.contentEl.textContent).toContain("文献库体检");
 
     // Toggle dismiss checkbox
     const cb = modal.contentEl.querySelector<HTMLInputElement>(

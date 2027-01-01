@@ -9632,6 +9632,22 @@ export default class PaperForgePlugin extends Plugin {
         void this.saveSettings();
       },
       onOpenQuickKey: () => this.openQuickKeyModal(),
+      onOpenSettingsTab: (tabId: string) => {
+        const appAny = this.app as unknown as {
+          setting?: { open?: () => void; openTabById?: (id: string) => void };
+        };
+        appAny.setting?.open?.();
+        appAny.setting?.openTabById?.(this.manifest?.id ?? "paperforge");
+        const tabObj = (
+          this as unknown as {
+            _settingTab?: { activeTab?: string; display?: () => void };
+          }
+        )._settingTab;
+        if (tabObj) {
+          tabObj.activeTab = tabId;
+          tabObj.display?.();
+        }
+      },
       onOpenFeedback: () => this.openFeedbackModal("bug", true),
     }).open();
   }

@@ -2,10 +2,15 @@ import { App } from "obsidian";
 import { LAYER_PRIORITY } from "../uikit/layer-stack";
 import { PaperForgeModal, type ModalLayerStackLike } from "./modals";
 
-export type QuickGuideTabId = "start" | "ocr" | "fetch" | "troubleshoot";
+export type QuickGuideTabId =
+  | "features"
+  | "start"
+  | "troubleshoot"
+  | "ocr"
+  | "fetch";
 
 export interface QuickGuideModalOptions {
-  /** Initial active tab. Defaults to `"start"`. */
+  /** Initial active tab. Defaults to `"features"`. Legacy `"ocr"`/`"fetch"` map to `"features"`. */
   initialTab?: QuickGuideTabId;
   /** Current plugin version used when persisting `"本次版本不再提示"`. */
   version?: string;
@@ -13,42 +18,52 @@ export interface QuickGuideModalOptions {
   dismissedForVersion?: boolean;
   /** Optional callback when user toggles `"本次版本不再提示"`. */
   onDismissVersionChange?: (dismissed: boolean, version: string) => void;
-  /** Callback invoked when user clicks `"配置 OCR 令牌"`. */
+  /** Callback invoked when user clicks inline `"配置 OCR 令牌"`. */
   onOpenQuickKey?: () => void;
-  /** Callback invoked when user clicks `"打开反馈"`. */
+  /** Callback invoked when user clicks inline `"前往抓取设置"` / `"前往 Zotero 设置"`. */
+  onOpenSettingsTab?: (tabId: string) => void;
+  /** Callback invoked when user clicks `"反馈问题"`. */
   onOpenFeedback?: () => void;
-  /** Optional callback when user closes with `"知道了"`. */
+  /** Optional callback when user closes with `"开始使用"`. */
   onAcknowledge?: (opts: {
     dismissedForVersion: boolean;
     version: string;
   }) => void;
 }
 
+type CanonicalTabId = "features" | "start" | "troubleshoot";
+
 interface GuideTabDef {
-  id: QuickGuideTabId;
+  id: CanonicalTabId;
   label: string;
 }
 
 const GUIDE_TABS: readonly GuideTabDef[] = [
-  { id: "start", label: "3 步上手" },
-  { id: "ocr", label: "OCR 令牌" },
-  { id: "fetch", label: "文献下载与校园网" },
-  { id: "troubleshoot", label: "遇到问题" },
+  { id: "features", label: "核心功能" },
+  { id: "start", label: "快速上手" },
+  { id: "troubleshoot", label: "常见问题" },
 ];
 
+function normalizeTab(tab?: QuickGuideTabId): CanonicalTabId {
+  if (tab === "start") return "start";
+  if (tab === "troubleshoot") return "troubleshoot";
+  return "features";
+}
+
 /**
- * Concise, plain-Chinese quick guide modal (4 tabs).
- * Explicitly honest about local vs cloud OCR and external download/anti-bot boundaries.
+ * Concise, calm Chinese quick guide modal (3 tabs: 核心功能 / 快速上手 / 常见问题).
+ * Actions sit inline inside the relevant card so opening a setup modal never
+ * competes with numbered sub-steps.
  */
 export class QuickGuideModal extends PaperForgeModal {
   private readonly opts: QuickGuideModalOptions;
-  private activeTab: QuickGuideTabId;
+  private activeTab: CanonicalTabId;
   private dismissedForVersion: boolean;
 
   constructor(app: App, opts: QuickGuideModalOptions = {}) {
     super(app);
     this.opts = opts;
-    this.activeTab = opts.initialTab ?? "start";
+    this.activeTab = normalizeTab(opts.initialTab);
     this.dismissedForVersion = Boolean(opts.dismissedForVersion);
   }
 
@@ -71,7 +86,7 @@ export class QuickGuideModal extends PaperForgeModal {
       text: "PaperForge 使用指南",
     });
     header.createEl("p", {
-      text: "只讲真实能跑通的步骤。原始 Zotero 数据库与 PDF 全程只读，绝不会被修改。",
+      text: "连接 Zotero 与 Obsidian 的文献管理、阅读与 AI 检索工作台。",
     });
 
     // Tabs
@@ -79,13 +94,13 @@ export class QuickGuideModal extends PaperForgeModal {
       cls: "pf-guide-tabs",
       attr: { role: "tablist", "aria-label": "使用指南分类" },
     });
-    const tabBtns = new Map<QuickGuideTabId, HTMLButtonElement>();
+    const tabBtns = new Map<CanonicalTabId, HTMLButtonElement>();
     const bodyEl = contentEl.createDiv({
       cls: "pf-guide-body",
       attr: { role: "tabpanel" },
     });
 
-    const renderBody = (tab: QuickGuideTabId) => {
+    const renderBody = (tab: CanonicalTabId) => {
       this.activeTab = tab;
       for (const [id, btn] of tabBtns.entries()) {
         const active = id === tab;
@@ -96,12 +111,10 @@ export class QuickGuideModal extends PaperForgeModal {
       bodyEl.empty();
       bodyEl.setAttribute("data-pf-guide-tab", tab);
 
-      if (tab === "start") {
+      if (tab === "features") {
+        this.renderFeaturesTab(bodyEl);
+      } else if (tab === "start") {
         this.renderStartTab(bodyEl);
-      } else if (tab === "ocr") {
-        this.renderOcrTab(bodyEl);
-      } else if (tab === "fetch") {
-        this.renderFetchTab(bodyEl);
       } else {
         this.renderTroubleshootTab(bodyEl);
       }
@@ -124,7 +137,7 @@ export class QuickGuideModal extends PaperForgeModal {
 
     renderBody(this.activeTab);
 
-    // Footer
+    // Footer (only dismiss checkbox + 反馈问题 + 开始使用)
     const footer = contentEl.createDiv({ cls: "pf-guide-footer" });
     const dismissLabel = footer.createEl("label", {
       cls: "pf-help-link",
@@ -144,7 +157,7 @@ export class QuickGuideModal extends PaperForgeModal {
 
     const feedbackBtn = actions.createEl("button", {
       cls: "pf-set-btn is-ghost",
-      text: "打开反馈",
+      text: "反馈问题",
       attr: { type: "button", "data-pf-testid": "quick-guide-open-feedback" },
     });
     feedbackBtn.addEventListener("click", () => {
@@ -152,19 +165,9 @@ export class QuickGuideModal extends PaperForgeModal {
       this.opts.onOpenFeedback?.();
     });
 
-    const quickKeyBtn = actions.createEl("button", {
-      cls: "pf-set-btn is-ghost",
-      text: "配置 OCR 令牌",
-      attr: { type: "button", "data-pf-testid": "quick-guide-open-ocr-key" },
-    });
-    quickKeyBtn.addEventListener("click", () => {
-      this.close();
-      this.opts.onOpenQuickKey?.();
-    });
-
     const okBtn = actions.createEl("button", {
       cls: "pf-set-btn mod-cta",
-      text: "知道了",
+      text: "开始使用",
       attr: { type: "button", "data-pf-testid": "quick-guide-ack" },
     });
     okBtn.addEventListener("click", () => {
@@ -193,108 +196,127 @@ export class QuickGuideModal extends PaperForgeModal {
     });
   }
 
-  private renderStep(
+  private renderCard(
     parent: HTMLElement,
-    index: string,
     title: string,
-    desc: string
+    desc: string,
+    action?: {
+      label: string;
+      testId?: string;
+      onClick: () => void;
+    }
   ): void {
-    const step = parent.createDiv({ cls: "pf-guide-step" });
-    step.createEl("strong", { text: `${index}. ${title}` });
-    step.createEl("p", { text: desc });
+    const card = parent.createDiv({ cls: "pf-guide-step" });
+    const head = card.createDiv({ cls: "pf-guide-step-head" });
+    head.createEl("strong", { text: title });
+    if (action) {
+      const btn = head.createEl("button", {
+        cls: "pf-set-btn is-ghost pf-guide-inline-btn",
+        text: action.label,
+        attr: {
+          type: "button",
+          ...(action.testId ? { "data-pf-testid": action.testId } : {}),
+        },
+      });
+      btn.addEventListener("click", () => {
+        this.close();
+        action.onClick();
+      });
+    }
+    card.createEl("p", { text: desc });
+  }
+
+  private renderFeaturesTab(parent: HTMLElement): void {
+    this.renderCard(
+      parent,
+      "文献中心与 Zotero 同步",
+      "只读同步 Zotero 题录与附件，在 Obsidian 中按项目归类、分诊和跟踪阅读状态。"
+    );
+    this.renderCard(
+      parent,
+      "PDF 精读与双语翻译",
+      "支持原文 / 覆盖 / 双语 / 并排四种阅读模式、专注模式（f）、无损批注与阅读进度续读。"
+    );
+    this.renderCard(
+      parent,
+      "版面解析（OCR）与语义检索",
+      "原生 PDF 本地直接提取；扫描件、公式与表格支持云端 PaddleOCR（百度 AI Studio 免费每日额度）或 MinerU 精准还原，并建立本地语义检索。",
+      {
+        label: "配置 OCR 令牌",
+        testId: "quick-guide-open-ocr-key",
+        onClick: () => this.opts.onOpenQuickKey?.(),
+      }
+    );
+    this.renderCard(
+      parent,
+      "全文自动获取",
+      "开放获取文献自动下载，订阅文献支持校园网直连或学校 WebVPN 抓取。",
+      {
+        label: "前往抓取设置",
+        testId: "quick-guide-open-fetch-settings",
+        onClick: () => this.opts.onOpenSettingsTab?.("fetch"),
+      }
+    );
+    this.renderCard(
+      parent,
+      "AI 助手联动（MCP）",
+      "一键接入 Claude、Cursor、Codex、Antigravity，直接检索文献库并引用原文。"
+    );
   }
 
   private renderStartTab(parent: HTMLElement): void {
-    this.renderStep(
+    this.renderCard(
       parent,
-      "1",
-      "连接本地引擎与 Zotero",
-      "在「概览」或「Zotero」标签页确认本地辅助服务已就绪，选择 Zotero 数据目录并同步。只读读取题录与附件，不改原库。"
+      "1. 连接 Zotero 并首次同步",
+      "在「Zotero」设置中确认数据目录后点击同步，文献会自动汇总到文献中心。",
+      {
+        label: "前往 Zotero 设置",
+        testId: "quick-guide-open-zotero-settings",
+        onClick: () => this.opts.onOpenSettingsTab?.("zotero"),
+      }
     );
-    this.renderStep(
+    this.renderCard(
       parent,
-      "2",
-      "选好 OCR 解析引擎（核心能力）",
-      "文字版原生 PDF 可直接用本地免费 native_pdf 提取；扫描件、公式和复杂双栏排版推荐接入云端 PaddleOCR（有每日免费额度）或 MinerU。"
+      "2. 按需配置云端 OCR",
+      "纯文字 PDF 开箱即用；扫描件或含公式表格的论文可接入免费的 PaddleOCR 令牌。",
+      {
+        label: "配置 OCR 令牌",
+        testId: "quick-guide-start-ocr-key",
+        onClick: () => this.opts.onOpenQuickKey?.(),
+      }
     );
-    this.renderStep(
+    this.renderCard(
       parent,
-      "3",
-      "打开文献库开始阅读与检索",
-      "点击左侧栏书库图标打开 Literature Hub。遇到状态为「无 PDF」的条目，可按开放获取或校园网通道尝试补全，或直接手动拖入 PDF。"
-    );
-  }
-
-  private renderOcrTab(parent: HTMLElement): void {
-    const note = parent.createDiv({ cls: "pf-fetch-honest-note" });
-    note.createEl("strong", { text: "如实说明：OCR 是核心功能" });
-    note.createEl("p", {
-      text: "本地免费引擎（native_pdf）适合可复制文字的原生 PDF，免密钥、离线可用；若文献是扫描件或含大量公式/表格，请选用云端 PaddleOCR（百度 AI Studio 提供每日免费额度）或 MinerU。",
-    });
-    this.renderStep(
-      parent,
-      "1",
-      "打开百度 AI Studio 获取 Access Token",
-      "点击下方「配置 OCR 令牌」，按 3 步打开令牌页面并复制 Access Token。"
-    );
-    this.renderStep(
-      parent,
-      "2",
-      "直接粘贴即可，自动去除多余前缀",
-      "粘贴时哪怕带了 Bearer 前缀、引号或换行空格，PaperForge 都会自动清洗后安全保存。"
-    );
-    this.renderStep(
-      parent,
-      "3",
-      "按需切换引擎",
-      "在设置 →「解析与检索」中可随时在本地 native_pdf、云端 PaddleOCR 与 MinerU 之间切换。"
-    );
-  }
-
-  private renderFetchTab(parent: HTMLElement): void {
-    const honest = parent.createDiv({ cls: "pf-fetch-honest-note" });
-    honest.createEl("strong", { text: "下载能力边界说明（客观透明）" });
-    honest.createEl("p", {
-      text: "开放获取（OA）论文可自动下载；付费订阅论文需先完成学校 WebVPN 登录后再自动尝试拉取；无订阅权限的文献需你手动下载后拖入；遇到出版商随机反爬风控属于客观常见情况，工具会尽力规避与重试，但无法承诺 100% 必过。",
-    });
-    this.renderStep(
-      parent,
-      "1",
-      "先选你的网络身份",
-      "在设置 →「抓取」中选择：在校校园网直连 / 校外走学校 WebVPN / 海外或无校内权限（仅开放获取）/ 暂不自动下载，手动拖 PDF。"
-    );
-    this.renderStep(
-      parent,
-      "2",
-      "粘贴学校 WebVPN 链接一键识别",
-      "不确定校园网配置时，粘贴任意一条通过 WebVPN 打开的论文或图书馆网址，点击「智能识别」自动判断模式与学校。"
-    );
-    this.renderStep(
-      parent,
-      "3",
-      "用「实测通道是否真生效」做 3 层核验",
-      "它会分别检查：① 本地登录态票据、② 网关实时连通性、③ 出版商/反爬风控状态，如实告诉你哪一层通了、哪一层需要处理。"
+      "3. 阅读、翻译与补全无 PDF 文献",
+      "在文献中心直接打开精读或双语翻译；无 PDF 条目可通过开放获取或校园网补全，也可手动拖入。",
+      {
+        label: "打开抓取设置",
+        testId: "quick-guide-start-fetch-settings",
+        onClick: () => this.opts.onOpenSettingsTab?.("fetch"),
+      }
     );
   }
 
   private renderTroubleshootTab(parent: HTMLElement): void {
-    this.renderStep(
+    this.renderCard(
       parent,
-      "1",
-      "引擎下载慢或连不上 GitHub",
-      "在设置 →「存储与维护」点击「导入离线引擎包」手动导入官方安装包；注意在线自动更新与 SHA-256 校验始终严格仅限 github.com 官方源。"
+      "下载无权限或遇到网站验证",
+      "开放获取与校园网可访问的文献会自动获取；未订阅文献或遇到出版商临时验证时，可稍后再试或手动下载后拖入。"
     );
-    this.renderStep(
+    this.renderCard(
       parent,
-      "2",
-      "WebVPN 提示过期或被拦截",
-      "重新完成学校统一身份登录，再点「实测通道是否真生效」确认网关层是否通过；若遇出版商随机风控，请稍后再试或手动下载拖入。"
+      "扫描件或公式解析效果一般",
+      "原生文字提取（native_pdf）适合可复制文字的 PDF；扫描件或含公式/表格的论文建议切换为云端 PaddleOCR 或 MinerU。"
     );
-    this.renderStep(
+    this.renderCard(
       parent,
-      "3",
-      "一键导出脱敏诊断包 / 发送反馈",
-      "点击下方「打开反馈」可生成仅含脱敏日志与环境摘要的 .zip 诊断包（绝不含笔记正文、密钥或密码）。即使没有配置在线中继，也能离线导出。"
+      "本地引擎被安全软件拦截或下载慢",
+      "可在设置 →「存储与维护」点击「导入离线引擎包」手动安装官方程序包；在线更新始终仅从 github.com 校验下载。"
+    );
+    this.renderCard(
+      parent,
+      "文献库计数偏高或存在重复笔记",
+      "打开设置 →「存储与维护」运行「文献库体检」，可对比差异并将旧重复项安全移入可恢复回收站。"
     );
   }
 
