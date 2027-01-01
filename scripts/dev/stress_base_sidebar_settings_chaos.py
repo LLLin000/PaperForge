@@ -15,6 +15,7 @@ Brutal Real-Chromium Interactive Chaos & Stress Test for:
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -172,6 +173,7 @@ export class Setting {
     base_src = (PLUGIN_DIR / "src" / "views" / "paperforge-base-view.ts").resolve().as_posix()
     dash_src = (PLUGIN_DIR / "src" / "views" / "dashboard.ts").resolve().as_posix()
     set_src = (PLUGIN_DIR / "src" / "settings-v21-layout.ts").resolve().as_posix()
+    vh_src = (PLUGIN_DIR / "src" / "views" / "vault-health-panel.ts").resolve().as_posix()
     const_src = (PLUGIN_DIR / "src" / "constants.ts").resolve().as_posix()
 
     entry_path = tmp_dir / "entry.ts"
@@ -189,6 +191,7 @@ import {{
   renderV21FetchTab,
   renderV21KernelStorageTab,
 }} from "{set_src}";
+import {{ renderVaultHealthPanel }} from "{vh_src}";
 import {{ DEFAULT_SETTINGS }} from "{const_src}";
 
 // Polyfill Obsidian HTMLElement helpers in browser
@@ -441,6 +444,155 @@ if (!proto.createSpan) proto.createSpan = function (opts?: any) {{ return this.c
   (window as any).__SETTINGS_SET_TAB__ = (tab: string) => {{ activeTab = tab; renderAll(); }};
 }};
 
+// ===== 2B. TAB 6 VAULT HEALTH VISUAL CRAFT MOUNT =====
+(window as any).__mountTab6 = (theme: "light" | "dark" = "light") => {{
+  document.body.className = theme === "dark" ? "theme-dark pf-theme-obsidian" : "theme-light pf-theme-obsidian";
+  const root = document.getElementById("stage")!;
+  root.textContent = "";
+  const wrap = document.createElement("div");
+  wrap.className = "pf-settings-container pf-v21-settings pf-settings-scope pf-scope-obsidian";
+  wrap.style.cssText = "width:100%;height:100%;overflow-y:auto;padding:20px 24px;box-sizing:border-box;background:var(--background-primary);color:var(--text-normal);";
+  root.appendChild(wrap);
+
+  const report: any = {{
+    scan_id: "scan-visual-craft-1",
+    mode: "deep",
+    scanned_at: "2026-12-26T10:30:00Z",
+    elapsed_ms: 412,
+    counts: {{ tier0: 1, tier1: 1, tier2: 2, tier3: 1, total: 5, actionable: 4 }},
+    blocked_reason: null,
+    vault_state_seq: 42,
+    findings: [
+      {{
+        finding_id: "hf-t3-unique",
+        check_id: "workspace.coexisting_legacy_note",
+        category: "workspace",
+        tier: 3,
+        title_zh: "发现含独特内容的旧版笔记（已保护）",
+        title_en: "Legacy notes with unique content (protected)",
+        summary_zh: "这 5 篇旧版笔记包含与主笔记不同的批注或段落，系统不会自动修改或移走。",
+        summary_en: "These 5 legacy notes contain unique prose and will never be touched automatically.",
+        affected_count: 5,
+        reclaimable_bytes: 0,
+        safety_evidence: {{}},
+        samples: ["P0000017 - Paper Title 17.md", "P0000199 - Paper Title 199.md", "P0000412 - Paper Title 412.md"],
+        action_kind: "manual_review",
+        reversible: true,
+        barrier_required: false,
+        dismissed: false,
+      }},
+      {{
+        finding_id: "hf-t2-nested",
+        check_id: "workspace.nested_same_name_dir",
+        category: "workspace",
+        tier: 2,
+        title_zh: "重复的嵌套文献目录",
+        title_en: "Duplicate nested literature folders",
+        summary_zh: "检测到 995 个内容完全一致的旧嵌套目录副本，确认后将整批移入可恢复回收站。",
+        summary_en: "995 identical nested folder copies can be safely moved to recoverable Trash.",
+        affected_count: 995,
+        reclaimable_bytes: 19293798,
+        safety_evidence: {{}},
+        samples: ["Resources/Literature/Literature/P0000001 - Paper Title 1", "P0000002 - Paper Title 2"],
+        action_kind: "archive_to_trash",
+        reversible: true,
+        barrier_required: false,
+        dismissed: false,
+      }},
+      {{
+        finding_id: "hf-t2-legacy",
+        check_id: "workspace.coexisting_legacy_note",
+        category: "workspace",
+        tier: 2,
+        title_zh: "可安全归档的旧版重复笔记",
+        title_en: "Safe-to-archive legacy duplicate notes",
+        summary_zh: "已逐行比对确认与当前主笔记内容一致，移入回收站后随时可整批放回原处。",
+        summary_en: "Line-verified duplicates of canonical notes; restore anytime from Trash.",
+        affected_count: 995,
+        reclaimable_bytes: 4404019,
+        safety_evidence: {{}},
+        samples: ["Ortho/P0000001 - Paper Title 1/P0000001 - Paper Title 1.md"],
+        action_kind: "archive_to_trash",
+        reversible: true,
+        barrier_required: false,
+        dismissed: false,
+      }},
+      {{
+        finding_id: "hf-t1-journal",
+        check_id: "layout.interrupted_migration",
+        category: "layout",
+        tier: 1,
+        title_zh: "检测到未清理的迁移日志",
+        title_en: "Leftover migration log found",
+        summary_zh: "上次迁移留下的过程日志已无用途，可一键核验并移入回收站。",
+        summary_en: "A leftover log from a finished migration can be safely archived.",
+        affected_count: 1,
+        reclaimable_bytes: 4096,
+        safety_evidence: {{}},
+        samples: [".migration-journal.json"],
+        action_kind: "one_click",
+        reversible: true,
+        barrier_required: false,
+        dismissed: false,
+      }},
+      {{
+        finding_id: "hf-t0-compact",
+        check_id: "index.db_integrity_or_drift",
+        category: "index",
+        tier: 0,
+        title_zh: "索引空间待自动整理",
+        title_en: "Index storage compaction ready",
+        summary_zh: "后台可在空闲时自动回收冗余索引空间，不影响任何笔记内容。",
+        summary_en: "Unused index space can be reclaimed silently without touching notes.",
+        affected_count: 1,
+        reclaimable_bytes: 12582912,
+        safety_evidence: {{}},
+        samples: ["index-cache"],
+        action_kind: "auto_heal",
+        reversible: true,
+        barrier_required: false,
+        dismissed: false,
+      }},
+    ],
+  }};
+
+  renderVaultHealthPanel(wrap, {{
+    isZh: true,
+    getCachedHealth: () => report,
+    scanHealth: async () => report,
+    applyHealth: async () => ({{ ok: true, dry_run: false, applied: [], skipped: [], failed: [], trash_batch_ids: [], audit_event_ids: [], rescan_summary: {{}} }}),
+    dismissFinding: async () => true,
+    getHistory: async () => [
+      {{
+        event_id: "ev-batch-1",
+        timestamp: "2026-12-26T10:12:45Z",
+        action: "archive_to_trash",
+        check_id: "workspace.nested_same_name_dir",
+        finding_id: "hf-t2-nested",
+        tier: 2,
+        affected_count: 995,
+        status: "ok",
+        summary: "已将 995 个重复嵌套目录移入可恢复回收站（18.4 MB）",
+        trash_batch_id: "tb-visual-demo-001",
+      }},
+      {{
+        event_id: "ev-journal-2",
+        timestamp: "2026-12-25T18:05:11Z",
+        action: "one_click",
+        check_id: "layout.interrupted_migration",
+        finding_id: "hf-t1-journal",
+        tier: 1,
+        affected_count: 1,
+        status: "ok",
+        summary: "已核验并清理 1 份旧迁移日志",
+        trash_batch_id: null,
+      }},
+    ],
+    restoreTrashBatch: async () => ({{ ok: true }}),
+    notify: () => {{}},
+  }});
+}};
+
 // ===== 3. SIDEBAR MOUNT (Library + Companion Paper Mode) =====
 (window as any).__mountSidebar = async () => {{
   const root = document.getElementById("stage")!;
@@ -611,10 +763,24 @@ await esbuild.build({{
       --background-modifier-hover: rgba(0, 0, 0, 0.05);
       --text-normal: #1e1e1e;
       --text-muted: #5a5a5a;
-      --text-faint: #888888;
+      --text-faint: #767676;
       --interactive-accent: #5b5bd6;
       --text-on-accent: #ffffff;
-      --font-interface: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      --color-orange: #b45309;
+      --font-interface: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+    }}
+    body.theme-dark {{
+      --background-primary: #1e1e1e;
+      --background-primary-alt: #252526;
+      --background-secondary: #262626;
+      --background-modifier-border: #3a3a3a;
+      --background-modifier-hover: rgba(255, 255, 255, 0.06);
+      --text-normal: #e8e8e8;
+      --text-muted: #a6a6a6;
+      --text-faint: #8c8c8c;
+      --interactive-accent: #7f7ff0;
+      --text-on-accent: #ffffff;
+      --color-orange: #f0a52b;
     }}
     html, body {{ margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: var(--background-primary); color: var(--text-normal); font-family: var(--font-interface); }}
     /* Authentic Obsidian app.css hostile defaults (catches double-checkmark & mask collisions in Chromium!) */
@@ -1211,7 +1377,152 @@ def main() -> int:
             )
             check(comp_check["overflowX"] <= 2, f"Companion sidebar at 260px has zero horizontal overflow across all lens tabs (got {comp_check['overflowX']}px)")
 
-            check(len(console_errors) == 0, f"Zero console/page errors across Base, Settings & Sidebar suites (got {console_errors})")
+            # =====================================================================
+            # SUITE 4: Tab 6 Vault Health Visual Craft & Anti-Ugliness (Light/Dark x 1280/680)
+            # =====================================================================
+            print("\n=== Suite 4: Tab 6 Vault Health Visual Craft (Light + Dark, 1280px + 680px) ===")
+            shot_dir_raw = os.environ.get("PF_VISUAL_SHOT_DIR", "").strip()
+            shot_dir = Path(shot_dir_raw) if shot_dir_raw else None
+            if shot_dir:
+                shot_dir.mkdir(parents=True, exist_ok=True)
+
+            for theme in ("light", "dark"):
+                for vw in (1280, 680):
+                    page.set_viewport_size({"width": vw, "height": 900})
+                    page.evaluate(f"() => window.__mountTab6('{theme}')")
+                    page.wait_for_timeout(120)
+
+                    # Expand inline confirm strip on Tier 2 nested item, Tier 0 disclosure, and History log
+                    page.evaluate(
+                        """() => {
+                            document.querySelector('[data-pf-testid="vault-health-archive-workspace.nested_same_name_dir"]')?.click();
+                            const t0 = document.querySelector('.pf-vh-sub-disc');
+                            if (t0) t0.open = true;
+                            const hist = document.querySelector('[data-pf-testid="vault-health-history"]');
+                            if (hist && !hist.open) hist.querySelector('summary')?.click();
+                        }"""
+                    )
+                    page.wait_for_timeout(180)
+
+                    craft = page.evaluate(
+                        """() => {
+                            const section = document.querySelector('.pf-vh-section');
+                            if (!section) return { ok: false, reason: 'missing_section' };
+                            const group = section.querySelector('.pf-vh-group');
+                            const nestedCardCount = group ? group.querySelectorAll('.pf-vh-card').length : 99;
+                            const confirmVisible = !!section.querySelector('[data-pf-testid="vault-health-confirm-workspace.nested_same_name_dir"]');
+                            const undoBtn = section.querySelector('[data-pf-testid="vault-health-undo-ev-batch-1"]');
+                            const undoText = undoBtn ? (undoBtn.textContent || '').trim() : '';
+
+                            let stripeViolations = [];
+                            let smallTextViolations = [];
+                            let tinyBtnViolations = [];
+                            let iconAlignViolations = [];
+
+                            const isVisible = (el) => {
+                                const cs = getComputedStyle(el);
+                                if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) === 0) return false;
+                                const r = el.getBoundingClientRect();
+                                return r.width > 0 && r.height > 0;
+                            };
+
+                            for (const el of Array.from(section.querySelectorAll('*'))) {
+                                if (!isVisible(el)) continue;
+                                const cs = getComputedStyle(el);
+                                const blw = parseFloat(cs.borderLeftWidth || '0');
+                                if (blw >= 3) {
+                                    stripeViolations.push(`${el.tagName}.${el.className}: borderLeftWidth=${blw}px`);
+                                }
+                                // Check direct text-bearing elements for >= 12px Chinese readability floor
+                                const hasDirectText = Array.from(el.childNodes).some(
+                                    (n) => n.nodeType === Node.TEXT_NODE && (n.textContent || '').trim().length > 0
+                                );
+                                if (hasDirectText) {
+                                    const fs = parseFloat(cs.fontSize || '0');
+                                    if (fs < 12) {
+                                        smallTextViolations.push(`${el.tagName}.${el.className}: fontSize=${fs}px`);
+                                    }
+                                }
+                            }
+
+                            for (const btn of Array.from(section.querySelectorAll('button'))) {
+                                if (!isVisible(btn)) continue;
+                                const r = btn.getBoundingClientRect();
+                                if (r.height < 24 || r.width < 36) {
+                                    tinyBtnViolations.push(`${(btn.textContent || '').trim()}: ${Math.round(r.width)}x${Math.round(r.height)}`);
+                                }
+                            }
+
+                            for (const lead of Array.from(section.querySelectorAll('.pf-vh-row-lead'))) {
+                                if (!isVisible(lead)) continue;
+                                const icon = lead.querySelector('.pf-vh-row-icon');
+                                const copy = lead.querySelector('.pf-vh-row-copy');
+                                if (icon && copy) {
+                                    const ir = icon.getBoundingClientRect();
+                                    const cr = copy.getBoundingClientRect();
+                                    if (!(ir.left < cr.left)) {
+                                        iconAlignViolations.push(`icon.left=${Math.round(ir.left)} copy.left=${Math.round(cr.left)}`);
+                                    }
+                                }
+                            }
+
+                            const docOverflow = section.scrollWidth > section.clientWidth + 1 ||
+                                document.documentElement.scrollWidth > document.documentElement.clientWidth + 1;
+                            const secScrollW = section.scrollWidth;
+                            const secClientW = section.clientWidth;
+
+                            return {
+                                ok: true,
+                                nestedCardCount,
+                                confirmVisible,
+                                undoText,
+                                stripeViolations,
+                                smallTextViolations,
+                                tinyBtnViolations,
+                                iconAlignViolations,
+                                docOverflow,
+                                secScrollW,
+                                secClientW,
+                            };
+                        }"""
+                    )
+                    tag = f"Tab6[{theme}@{vw}px]"
+                    check(
+                        craft.get("ok") and craft.get("confirmVisible") and craft.get("undoText") == "放回原处",
+                        f"{tag}: inline confirm strip & history「放回原处」button rendered ({craft.get('confirmVisible')}, {craft.get('undoText')!r})",
+                    )
+                    check(
+                        craft.get("nestedCardCount") == 0,
+                        f"{tag}: zero nested .pf-vh-card boxes inside .pf-vh-group (count={craft.get('nestedCardCount')})",
+                    )
+                    check(
+                        len(craft.get("stripeViolations", ["err"])) == 0,
+                        f"{tag}: zero border-left >= 3px accent stripes ({craft.get('stripeViolations')})",
+                    )
+                    check(
+                        len(craft.get("smallTextViolations", ["err"])) == 0,
+                        f"{tag}: Chinese readability floor fontSize >= 12px ({craft.get('smallTextViolations')})",
+                    )
+                    check(
+                        not craft.get("docOverflow", True),
+                        f"{tag}: zero horizontal overflow (section {craft.get('secScrollW')}/{craft.get('secClientW')})",
+                    )
+                    check(
+                        len(craft.get("tinyBtnViolations", ["err"])) == 0,
+                        f"{tag}: zero clipped/tiny buttons >= 36x24px ({craft.get('tinyBtnViolations')})",
+                    )
+                    if vw == 680:
+                        check(
+                            len(craft.get("iconAlignViolations", ["err"])) == 0,
+                            f"{tag}: row icon aligned strictly left of copy ({craft.get('iconAlignViolations')})",
+                        )
+
+                    if shot_dir and vw == 1280:
+                        shot_path = shot_dir / f"tab6_{theme}.png"
+                        page.screenshot(path=str(shot_path), full_page=True)
+                        print(f"  Saved screenshot: {shot_path}")
+
+            check(len(console_errors) == 0, f"Zero console/page errors across Base, Settings, Sidebar & Tab6 suites (got {console_errors})")
             browser.close()
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -1222,7 +1533,7 @@ def main() -> int:
         for f in failures:
             print(f"  - {f}")
         return 1
-    print("ALL 3 BASE / SETTINGS / SIDEBAR CHAOS SUITES PASSED 100%!")
+    print("ALL 4 BASE / SETTINGS / SIDEBAR / TAB 6 CHAOS SUITES PASSED 100%!")
     return 0
 
 

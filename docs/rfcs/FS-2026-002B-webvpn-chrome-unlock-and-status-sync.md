@@ -24,6 +24,15 @@ contracts:
 ```yaml rfc-status
 module: "文献抓取与入库"
 ceo_summary: "已通过 SCH-005 学术保真深审：stderr 错误摘要自动脱敏 Cookie/Ticket/Authorization/密钥，严防校园网会话凭据泄漏。"
+stage: ci_green
+owned_paths:
+  - "crates/paperforge-daemon/src/auth_ops.rs"
+  - "crates/paperforge-daemon/src/native_engines.rs"
+release_gates:
+  cuj_e2e: ["CUJ-03"]
+  perf_budget: "login 调度迁 Deferred 池，主线程阻塞 < 20ms"
+  upgrade_compat: "兼容无 Chrome 或登录墙失效诚实降级"
+  rollback_safe: true
 rings:
   outer: done
   middle: done

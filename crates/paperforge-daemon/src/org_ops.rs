@@ -3056,4 +3056,65 @@ mod tests {
         let _ = fs::remove_dir_all(&vault_esc);
         let _ = fs::remove_dir_all(&vault_explicit);
     }
+
+    #[test]
+    fn fault_injection_invalid_utf8_snapshot_and_note_fail_closed() {
+        let vault = make_test_vault("org-fault-inject");
+        let snap = snapshot_path(&vault);
+        fs::create_dir_all(snap.parent().unwrap()).unwrap();
+
+        // 1. Invalid UTF-8 bytes in org-snapshot.json fail closed without crashing or wiping DB.
+        fs::write(&snap, [0xff, 0xfe, b'{', 0x80, 0x81]).unwrap();
+        {
+            let (mut conn, _lock) = open_org_rw_db(&vault).unwrap();
+            let restored = maybe_restore_org_snapshot(&mut conn, &vault)
+                .expect("invalid UTF-8 snapshot must not crash restore");
+            assert!(!restored);
+        }
+
+        // 2. Live folder create + assign against an invalid UTF-8 user note:
+        //    note bytes MUST remain untouched and projection_warnings must report the failure.
+        let p2_note = vault.join("Literature").join("P2").join("P2.md");
+        let invalid_note_bytes = b"---\ntitle: Bad\n---\n\n\xff\xfeUser prose bytes";
+        fs::write(&p2_note, invalid_note_bytes).unwrap();
+
+        let created = handle_org_folder_create(&vault, &json!({ "name": "FaultTest" }));
+        assert_eq!(created["ok"], true, "{created}");
+        let fid = created["data"]["folder"]["id"].as_str().unwrap().to_string();
+
+        let assigned = handle_org_assign(
+            &vault,
+            &json!({ "folder_id": fid, "add_keys": ["P1", "P2"] }),
+        );
+        assert_eq!(assigned["ok"], true, "{assigned}");
+        assert_eq!(
+            fs::read(&p2_note).unwrap().as_slice(),
+            invalid_note_bytes.as_slice(),
+            "invalid UTF-8 user note must never be corrupted or wiped"
+        );
+        let warns = assigned["data"]["projection_warnings"]
+            .as_array()
+            .expect("projection_warnings array");
+        assert!(
+            warns.iter().any(|w| w.as_str().unwrap_or("").contains("P2")),
+            "expected projection warning for unreadable invalid UTF-8 P2.md: {assigned}"
+        );
+
+        // 3. Traversal/slash/control-char folder names fail closed with VALIDATION_ERROR without mutating existing folders.
+        for bad_name in ["../escape", "foo/bar", "bad\0name"] {
+            let r = handle_org_folder_create(&vault, &json!({ "name": bad_name }));
+            assert_eq!(r["ok"], false, "bad_name={bad_name:?} should fail: {r}");
+            assert_eq!(r["error"]["code"], "VALIDATION_ERROR", "{r}");
+        }
+
+        // Existing folder and membership remain intact after corrupt snapshot + failed projections.
+        let tree = handle_org_tree(&vault);
+        assert_eq!(tree["ok"], true, "{tree}");
+        assert_eq!(tree["data"]["folders"].as_array().unwrap().len(), 1);
+        assert_eq!(tree["data"]["folders"][0]["name"], "FaultTest");
+        assert!(tree["data"]["memberships"].get("P1").is_some());
+        assert!(tree["data"]["memberships"].get("P2").is_some());
+
+        let _ = fs::remove_dir_all(&vault);
+    }
 }

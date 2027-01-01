@@ -51,6 +51,16 @@ contracts:
 ```yaml rfc-status
 module: "跨模块共享契约"
 ceo_summary: "跨表面状态总线、序号防回环与草稿保活已闭环（Loop 2 已补 clear_quarantine 与同步删文献通知）；待多窗格真机验。"
+stage: ci_green
+owned_paths:
+  - "paperforge/plugin/src/state/vault-store.ts"
+  - "crates/paperforge-daemon/src/brief.rs"
+  - "crates/paperforge-daemon/src/board_ops.rs"
+release_gates:
+  cuj_e2e: ["CUJ-04", "CUJ-05"]
+  perf_budget: "状态变更广播合并窗口 < 50ms"
+  upgrade_compat: "兼容旧 vault_state_seq 缺失字段降级重拉"
+  rollback_safe: true
 rings:
   outer: done
   middle: done

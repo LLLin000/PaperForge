@@ -30,6 +30,16 @@ contracts:
 ```yaml rfc-status
 module: "文献库与整理"
 ceo_summary: "已通过 SCH-004 学术保真深审：预印本与正刊强制隔离且不挂虚假期刊 IF，EasyScholar 指标携带数据年份与来源。"
+stage: ci_green
+owned_paths:
+  - "crates/paperforge-daemon/src/sync_ops.rs"
+  - "crates/paperforge-daemon/src/journal_metrics.rs"
+  - "crates/paperforge-daemon/src/index_ops.rs"
+release_gates:
+  cuj_e2e: ["CUJ-02"]
+  perf_budget: "只读在线备份不抢 Zotero 锁；7d 负缓存防封"
+  upgrade_compat: "严格遵循 domain_mode 防嵌套目录再生"
+  rollback_safe: true
 rings:
   outer: done
   middle: done

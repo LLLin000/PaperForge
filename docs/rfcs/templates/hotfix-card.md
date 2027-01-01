@@ -15,6 +15,30 @@ contracts: []
 
 # [HF] <缺陷 / 局部增强标题> 1 页 PDCA 闭环修复卡
 
+```yaml rfc-status
+module: "<所属模块>"
+ceo_summary: "<一句话人话说明缺陷现象与修复进展>"
+stage: draft # draft | approved | built | ci_green | beta_verified | shipped
+rings:
+  outer: pending
+  middle: pending
+  l1: pending
+  l2: pending
+rigor:
+  six_dim: pending
+  domain: na
+open_gaps: 0
+owned_paths:
+  - "<修复涉及文件>"
+release_gates:
+  cuj_e2e: []
+  perf_budget: "不恶化既有预算"
+  upgrade_compat: "不破坏既有接口与老库格式"
+  rollback_safe: true
+ceo_decisions: []
+verified_commit: "pending"
+```
+
 > **适用范围**：单模块 Bug 修复或局部打磨（不新增跨端协议、不改动核心状态机）。若排查中发现跨 ≥2 域或需改状态机/控制权，请立即升级为 `XC` / `FE` / `BE` / `FS` 完整 RFC。
 > 流程规范见 [docs/DEVELOPMENT-WORKFLOW.md](../../DEVELOPMENT-WORKFLOW.md)。
 

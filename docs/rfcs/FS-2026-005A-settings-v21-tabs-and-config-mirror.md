@@ -39,6 +39,16 @@ contracts:
 ```yaml rfc-status
 module: "设置与安装向导"
 ceo_summary: "6 标签页设置中心、历史明文密钥剥离与串行保存已闭环；待桌面窄窗与自定义 configDir 真机复核。"
+stage: ci_green
+owned_paths:
+  - "paperforge/plugin/src/settings.ts"
+  - "paperforge/plugin/src/settings-v21-layout.ts"
+  - "crates/paperforge-daemon/src/config_ops.rs"
+release_gates:
+  cuj_e2e: ["CUJ-01"]
+  perf_budget: "Settings 6 Tabs 切换 < 50ms；saveSettings 串行队列"
+  upgrade_compat: "兼容 schema v2 迁移与自定义 configDir"
+  rollback_safe: true
 rings:
   outer: done
   middle: done

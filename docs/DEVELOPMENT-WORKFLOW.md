@@ -92,12 +92,39 @@ flowchart LR
 
 ---
 
-## 5. 自动化闭环门禁速查表
+## 5. 七道发版前 CI 防线、12 条核心用户旅程与 4 灯 `release_gates`
+
+在日常 L0/L1 预检之上，全仓统一维护 **7 道发版前 CI 防线**（由 `docs/CUJ-MATRIX.yaml`、`scripts/check_cuj_and_drift.py` 与 `.github/workflows/{ci,publish,companion-roll}.yml` 机器执行）：
+
+| 防线 | 覆盖目标 | 权威入口 / 门禁 |
+| :--- | :--- | :--- |
+| **1. N-1 混版本与脏库矩阵** | 旧 daemon `UNKNOWN_OP` 诚实报错、老库 v1.5、脏库嵌套目录/重名笔记/坏配置 fail-closed | `paperforge/plugin/tests/client/real-client-e2e.test.ts` |
+| **2. 大库规模性能预算** | 1,000 篇脏库 `fast < 800ms`、`deep < 6s`、单项修复 `< 600ms`、归档→缓存新鲜→还原 `< 15s`、并发锁与浸泡内存 | `scripts/dev/ci_scale_perf_gate.py` |
+| **3. 12 条 CUJ 真按钮 E2E** | 覆盖安装到 MCP 的 12 条核心用户旅程（`CUJ-01`..`CUJ-12`），真按钮端到端操作与真实 Obsidian 验真 | `docs/CUJ-MATRIX.yaml` + `smoke_fullstack_gui_daemon.py` + `ci_real_obsidian_e2e.py` |
+| **4. 视觉工艺防退化** | 浅/深双主题、`1280px`/`680px`、零嵌套框、零 `border-left` 色条、`>=12px` 中文下限与截图留档 | `scripts/dev/stress_base_sidebar_settings_chaos.py` + `ux-uikit-wave.test.ts` |
+| **5. 伴随仓预发布联动** | 伴随引擎发布后自动触发 `companion-roll.yml` 兼容性冒烟与 SHA-256 核验 | `.github/workflows/companion-roll.yml` + 4 伴随仓 `release.yml` |
+| **6. 故障注入与破坏性护栏** | 坏 JSONL / 非法 UTF-8 / 路径穿越 fail-closed、不破坏既有笔记与批注、错误横幅诚实可重试 | `annotations_ops.rs` / `org_ops.rs` 单测 + `L3.5:fault-injection` |
+| **7. Beta → Stable 两级发版闸门** | 稳定版强制校验 `open_gaps == 0`、CUJ 锚点全绿、全 RFC 带 `release_gates`，且同版本号已先发 `beta` 预发布 | `.github/workflows/publish.yml` + `check_cuj_and_drift.py --require-stable-ready` |
+
+### 4 灯 `release_gates` 与 Spec-Code 漂移门禁
+
+每份活 RFC 的 ```` ```yaml rfc-status ```` 状态卡均须维护 `stage`（`draft | approved | built | ci_green | beta_verified | shipped`）、`owned_paths` 与 4 灯 `release_gates`：
+- `cuj_e2e`（**核心流程灯**）：关联的 `CUJ-01`..`CUJ-12` 测试编号。
+- `perf_budget`（**大库性能灯**）：可量化延迟/内存上限。
+- `upgrade_compat`（**升级兼容灯**）：N-1 守护进程与老库兼容性结论。
+- `rollback_safe`（**可逆恢复灯**）：是否支持无损回退/原子恢复（布尔值）。
+
+**Spec-Code 漂移门禁**：`scripts/check_cuj_and_drift.py --base <sha>` 会对照 `git diff --name-only <base>...HEAD`——若改动命中某 RFC 的 `owned_paths` 却未同步更新该 RFC 或其关联 CUJ 锚点测试，将自动告警（加 `--strict-drift` 直接阻断）。
+
+---
+
+## 6. 自动化闭环门禁速查表
 
 | 门禁层 | 命令 | 守住的闭环底线 |
 | :--- | :--- | :--- |
-| **一键本地预检** | `python3 -I scripts/preflight.py` | 串联全套 L0 静态检查、ESLint、CSS、Obsidian Review 与活 RFC 门禁 |
-| **活 RFC 与双向互链门禁** | `python3 -I scripts/check_closed_loop_hygiene.py` | 校验 5 套模板、全部 `docs/rfcs/` 命名/元数据/阶段闸门、**`related_rfcs` 100% 双向对称**、CSS `0 !important` / 尾部唯一 `.pf-is-hidden` / `0 @container` 自查、L3 零黑话 |
+| **一键本地预检（13 门禁）** | `python3 -I scripts/preflight.py` | 串联全套 L0 静态检查、ESLint、CSS、Obsidian Review、活 RFC 门禁与 CUJ/漂移门禁 |
+| **活 RFC 与双向互链门禁** | `python3 -I scripts/check_closed_loop_hygiene.py` | 校验 5 套模板、全部 `docs/rfcs/` 命名/元数据/阶段闸门、`stage`/`release_gates` 语法、**`related_rfcs` 100% 双向对称**、CSS `0 !important` / 尾部唯一 `.pf-is-hidden` / `0 @container` 自查、L3 零黑话 |
+| **12-CUJ 锚点、README 同步与漂移门禁** | `python3 -I scripts/check_cuj_and_drift.py --check-readme` | 校验 `CUJ-01`..`CUJ-12` 实存锚点、全部 35 份 RFC 的 `stage`/`owned_paths`/`release_gates`、`docs/rfcs/README.md` 自动汇总一致性（`--sync-readme` 可确定性回写，`--base <sha>` 检测规范-代码漂移，`--require-stable-ready` 用于稳定版闸门） |
 | **IPC 跨端路由覆盖** | `node scripts/check_ipc_route_coverage.mjs` | 防止前端调用未注册后端路由或协议漂移 |
 | **产品行为契约** | `python3 -I scripts/contracts_lint.py` | 226 条产品行为契约（`docs/PRODUCT-BEHAVIOR-CONTRACT.md`）与 `tests/contracts_ratchet.json` 双向对齐 |
 | **真实 Chromium UI 混沌** | `python3 scripts/dev/run_all_ui_chaos.py` | 真引擎校验多宽度溢出、工具栏单行、隐藏泄漏、滚轮物理与并排同步 |

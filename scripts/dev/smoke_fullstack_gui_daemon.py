@@ -8,7 +8,7 @@ plus authentic Obsidian `app.css` defaults) directly to the REAL compiled
 `paperforge-daemon --stdio` binary + real companion binaries via a thin local
 HTTP JSON-RPC bridge (ZERO mocked RPC responses).
 
-Verifies 5 live full-stack journeys in headless Chromium:
+Verifies 7 live full-stack journeys in headless Chromium:
   1. Veteran v2 vault (`paperforge.db` + leftover `System/` & `exports/`) ->
      real `upgrade --plan --json` confirms `needs_upgrade === false` (no false
      upgrade modal) + live Zotero WAL `sync` -> real `PaperForgeBasesView`
@@ -26,6 +26,13 @@ Verifies 5 live full-stack journeys in headless Chromium:
   5. Settings V2.1 Live Kernel State Strip & Fetch Tab -> populated directly from
      real `kernel.state`, `native.fetch.status`, and `native.fetch.schools`, with
      ZERO console/page errors across all journeys.
+  6. `L3.5:health-panel` -> real `renderVaultHealthPanel` wired to live daemon
+     against a dirty vault (nested dir + coexisting legacy note) -> 「全面体检」
+     -> 「移入回收站」 -> 「确认移入回收站」 -> optimistic row removal ->
+     open 「最近维护记录」 -> 「放回原处」 -> verify files return on disk.
+  7. `L3.5:fault-injection` -> inject `UNKNOWN_OP` on `health.scan` ->
+     「全面体检」 -> honest error banner (`data-pf-testid="vault-health-error"`)
+     + 「重试」 button with zero unhandled page errors.
 """
 
 from __future__ import annotations
@@ -241,6 +248,7 @@ export default { promises, existsSync, readFileSync, join, resolve, basename, di
     base_src = (PLUGIN_DIR / "src" / "views" / "paperforge-base-view.ts").resolve().as_posix()
     fb_src = (PLUGIN_DIR / "src" / "services" / "feedback.ts").resolve().as_posix()
     set_src = (PLUGIN_DIR / "src" / "settings-v21-layout.ts").resolve().as_posix()
+    vh_src = (PLUGIN_DIR / "src" / "views" / "vault-health-panel.ts").resolve().as_posix()
     const_src = (PLUGIN_DIR / "src" / "constants.ts").resolve().as_posix()
 
     entry_path = tmp_dir / "entry.ts"
@@ -251,6 +259,7 @@ import {{ PaperForgeClient }} from "{client_src}";
 import {{ PaperForgeBasesView }} from "{base_src}";
 import {{ formatHumanError }} from "{fb_src}";
 import {{ renderKernelStateStrip, renderV21FetchTab }} from "{set_src}";
+import {{ renderVaultHealthPanel }} from "{vh_src}";
 import {{ DEFAULT_SETTINGS }} from "{const_src}";
 
 // Polyfill Obsidian HTMLElement helpers in browser
@@ -285,6 +294,15 @@ if (!proto.createSpan) proto.createSpan = function (opts?: any) {{ return this.c
 // Zero mocked responses, zero hand-written RPC payloads — 100% production PaperForgeClient!
 class HttpDaemonTransport {{
   async rpc(payload: Record<string, unknown>): Promise<string> {{
+    if ((window as any).__injectUnknownOpHealthScan && payload.op === "health.scan") {{
+      return JSON.stringify({{
+        ok: false,
+        error: {{
+          code: "UNKNOWN_OP",
+          message: "UNKNOWN_OP: health.scan is not supported by this daemon version",
+        }},
+      }});
+    }}
     const r = await fetch("/rpc", {{
       method: "POST",
       headers: {{ "Content-Type": "application/json" }},
@@ -535,6 +553,124 @@ async function fetchLiveSnapshot() {{
   out.fetch_tab_text_len = (fetchHost.textContent || "").trim().length;
   out.fetch_schools_count = (fetchSchools?.schools || []).length;
   out.notices = (window as any).__NOTICES__ || [];
+
+  // ── Journey 6 (L3.5:health-panel): Real renderVaultHealthPanel -> scan -> archive -> undo restore ──
+  const vhHostEl = document.createElement("div");
+  vhHostEl.className = "pf-settings-container pf-v21-settings";
+  stage.textContent = "";
+  stage.appendChild(vhHostEl);
+
+  let cachedVh: any = null;
+  const vhHost: any = {{
+    isZh: true,
+    getCachedHealth: () => cachedVh,
+    updateCachedHealth: (next: any) => {{ cachedVh = next; }},
+    getLastError: () => realClient.getLastVaultHealthError(),
+    scanHealth: async (mode: "fast" | "deep") => {{
+      const rep = await realClient.vaultHealthScan({{ mode }});
+      if (rep) cachedVh = rep;
+      return rep;
+    }},
+    applyHealth: (opts: any) => realClient.vaultHealthApply(opts),
+    dismissFinding: (fid: string, scope: "session" | "until_changed") =>
+      realClient.vaultHealthDismiss(fid, scope),
+    getHistory: (limit?: number) => realClient.vaultHealthHistory(limit),
+    restoreTrashBatch: async (groupId: string) => {{
+      const r = await realClient.storageOpStart({{ op: "trash_restore", groupId }});
+      return r?.ok === false
+        ? {{ ok: false, error: String(r.error || "restore failed") }}
+        : {{ ok: true }};
+    }},
+    notify: (msg: string) => new Notice(msg),
+  }};
+
+  const waitFor = async (pred: () => boolean | Promise<boolean>, timeoutMs = 15000) => {{
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {{
+      if (await pred()) return true;
+      await new Promise((r) => setTimeout(r, 120));
+    }}
+    return Boolean(await pred());
+  }};
+
+  const fsExists = async (rel: string): Promise<boolean> => {{
+    const r = await fetch(`/fs-exists?rel=${{encodeURIComponent(rel)}}`);
+    const d = await r.json();
+    return Boolean(d.exists);
+  }};
+
+  renderVaultHealthPanel(vhHostEl, vhHost);
+  const deepScanBtn = vhHostEl.querySelector("[data-pf-testid='vault-health-deep-scan']") as HTMLButtonElement | null;
+  deepScanBtn?.click();
+
+  const legacyRowSel = "[data-pf-testid='vault-health-card-workspace.coexisting_legacy_note']";
+  const nestedRowSel = "[data-pf-testid='vault-health-card-workspace.nested_same_name_dir']";
+  const legacyShown = await waitFor(() => Boolean(vhHostEl.querySelector("[data-pf-testid='vault-health-archive-workspace.coexisting_legacy_note']")));
+  const nestedShown = Boolean(vhHostEl.querySelector(nestedRowSel));
+
+  const archiveBtn = vhHostEl.querySelector("[data-pf-testid='vault-health-archive-workspace.coexisting_legacy_note']") as HTMLButtonElement | null;
+  archiveBtn?.click();
+  const confirmBtnShown = await waitFor(() => Boolean(vhHostEl.querySelector("[data-pf-testid='vault-health-confirm-ok-workspace.coexisting_legacy_note']")));
+  const confirmBtn = vhHostEl.querySelector("[data-pf-testid='vault-health-confirm-ok-workspace.coexisting_legacy_note']") as HTMLButtonElement | null;
+  confirmBtn?.click();
+
+  const legacyRowGone = await waitFor(() => !vhHostEl.querySelector(legacyRowSel), 20000);
+  const legacyRel = "Resources/Literature/ABCD1234 - Clean Paper/ABCD1234 - Clean Paper.md";
+  const legacyArchivedOnDisk = await waitFor(async () => !(await fsExists(legacyRel)), 10000);
+
+  // Open 「最近维护记录」 and click 「放回原处」
+  const histSummary = vhHostEl.querySelector("[data-pf-testid='vault-health-history'] summary") as HTMLElement | null;
+  histSummary?.click();
+  const undoBtnShown = await waitFor(() => Boolean(vhHostEl.querySelector("[data-pf-testid^='vault-health-undo-']")), 10000);
+  const undoBtn = vhHostEl.querySelector("[data-pf-testid^='vault-health-undo-']") as HTMLButtonElement | null;
+  undoBtn?.click();
+  const legacyRestoredOnDisk = await waitFor(async () => await fsExists(legacyRel), 15000);
+
+  out.j6_health = {{
+    legacyShown,
+    nestedShown,
+    confirmBtnShown,
+    legacyRowGone,
+    legacyArchivedOnDisk,
+    undoBtnShown,
+    legacyRestoredOnDisk,
+  }};
+
+  // ── Journey 7 (L3.5:fault-injection): Inject UNKNOWN_OP on health.scan -> honest error banner + retry ──
+  const fiHostEl = document.createElement("div");
+  fiHostEl.className = "pf-settings-container pf-v21-settings";
+  stage.textContent = "";
+  stage.appendChild(fiHostEl);
+
+  let fiCached: any = null;
+  const fiHost: any = {{
+    ...vhHost,
+    getCachedHealth: () => fiCached,
+    updateCachedHealth: (next: any) => {{ fiCached = next; }},
+    scanHealth: async (mode: "fast" | "deep") => {{
+      const rep = await realClient.vaultHealthScan({{ mode }});
+      if (rep) fiCached = rep;
+      return rep;
+    }},
+  }};
+  (window as any).__injectUnknownOpHealthScan = true;
+  try {{
+    renderVaultHealthPanel(fiHostEl, fiHost);
+    const fiScanBtn = fiHostEl.querySelector("[data-pf-testid='vault-health-deep-scan']") as HTMLButtonElement | null;
+    fiScanBtn?.click();
+    const errBannerShown = await waitFor(() => Boolean(fiHostEl.querySelector("[data-pf-testid='vault-health-error']")), 10000);
+    const errBannerEl = fiHostEl.querySelector("[data-pf-testid='vault-health-error']");
+    const retryBtnEl = fiHostEl.querySelector("[data-pf-testid='vault-health-retry']");
+    out.j7_fault = {{
+      errBannerShown,
+      errText: (errBannerEl?.textContent || "").trim(),
+      retryBtnShown: Boolean(retryBtnEl),
+      retryBtnText: (retryBtnEl?.textContent || "").trim(),
+    }};
+  }} finally {{
+    (window as any).__injectUnknownOpHealthScan = false;
+  }}
+
   return out;
 }};
 """,
@@ -615,9 +751,10 @@ await esbuild.build({{
 class DaemonBridgeServer:
     """Thin HTTP bridge exposing real `paperforge-daemon --stdio` to Chromium."""
 
-    def __init__(self, static_dir: Path, dc: DaemonClient) -> None:
+    def __init__(self, static_dir: Path, dc: DaemonClient, vault_dir: Path) -> None:
         self.static_dir = static_dir
         self.dc = dc
+        self.vault_dir = vault_dir.resolve()
         self._lock = threading.Lock()
         outer = self
 
@@ -633,13 +770,25 @@ class DaemonBridgeServer:
                 self.wfile.write(data)
 
             def do_GET(self) -> None:
-                if self.path in ("/", "/index.html"):
+                from urllib.parse import parse_qs, urlparse
+                parsed = urlparse(self.path)
+                if parsed.path in ("/", "/index.html"):
                     self._send(200, "text/html; charset=utf-8", (outer.static_dir / "index.html").read_bytes())
                     return
-                if self.path == "/bundle.js":
+                if parsed.path == "/bundle.js":
                     self._send(200, "application/javascript; charset=utf-8", (outer.static_dir / "bundle.js").read_bytes())
                     return
-                if self.path == "/favicon.ico":
+                if parsed.path == "/fs-exists":
+                    rel = (parse_qs(parsed.query).get("rel") or [""])[0]
+                    target = (outer.vault_dir / rel).resolve()
+                    try:
+                        target.relative_to(outer.vault_dir)
+                        exists = target.exists()
+                    except ValueError:
+                        exists = False
+                    self._send(200, "application/json; charset=utf-8", json.dumps({"exists": exists}).encode("utf-8"))
+                    return
+                if parsed.path == "/favicon.ico":
                     self.send_response(204)
                     self.end_headers()
                     return
@@ -720,6 +869,15 @@ def main() -> int:
         (vault / "System" / "PaperForge").mkdir(parents=True, exist_ok=True)
         (vault / "exports").mkdir(parents=True, exist_ok=True)
         (vault / "exports" / "legacy.bib").write_text("@article{old, title={Old}}\n", encoding="utf-8")
+        # Dirty fixtures for Journey 6 (L3.5:health-panel): nested duplicate dir + coexisting legacy duplicate note
+        clean_dir = vault / "Resources" / "Literature" / "ABCD1234 - Clean Paper"
+        clean_nested = vault / "Resources" / "Literature" / "Literature" / "ABCD1234 - Clean Paper"
+        clean_dir.mkdir(parents=True, exist_ok=True)
+        clean_nested.mkdir(parents=True, exist_ok=True)
+        clean_md = "---\nzotero_key: ABCD1234\ntitle: Clean Paper\n---\n\nIdentical clean body.\n"
+        (clean_dir / "ABCD1234.md").write_text(clean_md, encoding="utf-8")
+        (clean_dir / "ABCD1234 - Clean Paper.md").write_text(clean_md, encoding="utf-8")
+        (clean_nested / "ABCD1234.md").write_text(clean_md, encoding="utf-8")
         (vault / "paperforge.json").write_text(
             json.dumps({
                 "schema_version": 2,
@@ -767,7 +925,7 @@ def main() -> int:
         build_fullstack_bundle(ui_dir)
 
         dc = DaemonClient(daemon_bin, vault, env)
-        bridge = DaemonBridgeServer(ui_dir, dc)
+        bridge = DaemonBridgeServer(ui_dir, dc, vault)
         console_errors: list[str] = []
         page_errors: list[str] = []
 
@@ -836,6 +994,28 @@ def main() -> int:
             and len(unexpected_console_errors) == 0
             and len(page_errors) == 0,
             f"schools={res.get('fetch_schools_count')} unexpected_console_err={unexpected_console_errors} page_err={page_errors}",
+        )
+        j6 = res.get("j6_health") or {}
+        check(
+            "L3.5:health-panel Journey 6 Vault Health scan -> archive -> optimistic removal -> history -> undo restore returns files on disk",
+            j6.get("legacyShown") is True
+            and j6.get("nestedShown") is True
+            and j6.get("confirmBtnShown") is True
+            and j6.get("legacyRowGone") is True
+            and j6.get("legacyArchivedOnDisk") is True
+            and j6.get("undoBtnShown") is True
+            and j6.get("legacyRestoredOnDisk") is True,
+            f"j6={j6}",
+        )
+        j7 = res.get("j7_fault") or {}
+        check(
+            "L3.5:fault-injection Journey 7 UNKNOWN_OP health.scan shows honest error banner + retry button with 0 page errors",
+            j7.get("errBannerShown") is True
+            and len(str(j7.get("errText") or "")) > 5
+            and j7.get("retryBtnShown") is True
+            and "重试" in str(j7.get("retryBtnText") or "")
+            and len(page_errors) == 0,
+            f"j7={j7} page_err={page_errors}",
         )
 
     finally:

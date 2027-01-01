@@ -30,6 +30,16 @@ contracts:
 ```yaml rfc-status
 module: "文献库与整理"
 ceo_summary: "Hub 表格/卡片双模、双树保位与弹窗焦点陷阱已闭环；待 600+ 篇真实库滚动与拖拽撤回体验实机验。"
+stage: ci_green
+owned_paths:
+  - "paperforge/plugin/src/views/paperforge-base-view.ts"
+  - "paperforge/plugin/src/uikit/filter-bar.ts"
+  - "paperforge/plugin/src/uikit/side-peek.ts"
+release_gates:
+  cuj_e2e: ["CUJ-09"]
+  perf_budget: "2,000+ 行虚拟滚动流畅，切视图零跳顶"
+  upgrade_compat: "兼容表格/卡片双模偏好与旧筛选状态"
+  rollback_safe: true
 rings:
   outer: done
   middle: done

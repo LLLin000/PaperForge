@@ -31,6 +31,16 @@ contracts:
 ```yaml rfc-status
 module: "阅读与翻译"
 ceo_summary: "PDF 视口缩放、瓦片上限、40px 工具栏与暗色护图已闭环；待 Windows 物理滚轮、触控板与高分屏真机抽检。"
+stage: ci_green
+owned_paths:
+  - "paperforge/plugin/src/views/pdf-annotator.ts"
+  - "paperforge/plugin/src/views/pdf-dark-mode.ts"
+  - "crates/paperforge-daemon/src/pdf_render_ops.rs"
+release_gates:
+  cuj_e2e: ["CUJ-07"]
+  perf_budget: "渲染硬顶 max_edge_px <= 8192；40px 单行顶栏无换行"
+  upgrade_compat: "兼容 HiDPI 与独立 popout 窗口 canvas 隔离"
+  rollback_safe: true
 rings:
   outer: done
   middle: done

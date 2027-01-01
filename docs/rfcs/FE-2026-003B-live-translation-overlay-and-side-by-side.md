@@ -24,6 +24,15 @@ contracts:
 ```yaml rfc-status
 module: "阅读与翻译"
 ceo_summary: "并排滚动同步、译文缓存 LRU 与 SCH-001 学术保真（按住 Alt 秒看原 PDF、缺段/过期译文诚实提示、失败回滚原文）已闭环；待双栏真机验。"
+stage: ci_green
+owned_paths:
+  - "paperforge/plugin/src/views/pdf-live-translation.ts"
+  - "paperforge/plugin/src/views/pdf-keymap.ts"
+release_gates:
+  cuj_e2e: ["CUJ-07"]
+  perf_budget: "双栏同步 120ms 回声锁；译文文档 LRU 上限 4 篇"
+  upgrade_compat: "兼容无译文 PDF 时优雅降级显示状态胶囊"
+  rollback_safe: true
 rings:
   outer: done
   middle: done

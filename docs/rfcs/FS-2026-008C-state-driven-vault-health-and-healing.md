@@ -6,9 +6,9 @@ tier: T3
 status: verifying
 owner: "PaperForge Core"
 created: 2026-12-30
-updated: 2026-12-30
+updated: 2027-01-01
 target_version: "2.1.14"
-pr_or_commit: "pending-closure"
+pr_or_commit: "93d21dc5"
 related_rfcs:
   - XC-2026-002-cross-surface-state-ssot
   - XC-2026-003-storage-locks-atomic-io-recovery
@@ -33,7 +33,19 @@ contracts:
 
 ```yaml rfc-status
 module: "升级与存储管理"
-ceo_summary: "状态驱动自动体检与分级自愈框架已加固并完成 10 轴极限对抗压测（5,000 篇 20,000+ 文件、108 Fuzz 0 漏判、TOCTOU/NTFS Junction/20 路并发/Win32 独占锁/50 轮浸泡 +0.5MB、实库 fast 235ms & 972/972 0 误报）；待 Obsidian Tab 6 真机点验。"
+ceo_summary: "状态驱动自动体检与分级自愈框架已完成 v1.3（红队 5 缺口收口 + Tab 6 去嵌套重设计 + 13 轴压测 13/13 PASS）与 v1.4（亚秒级扫描/应用优化 + 逐按钮乐观 UX），目标 2.1.14-beta.11；待 Obsidian Tab 6 真机点验。"
+stage: ci_green
+owned_paths:
+  - "crates/paperforge-daemon/src/vault_health.rs"
+  - "crates/paperforge-daemon/src/vault_world.rs"
+  - "paperforge/plugin/src/views/vault-health-panel.ts"
+  - "paperforge/plugin/src/settings-v21-layout.ts"
+  - "scripts/dev/stress_vault_health.py"
+release_gates:
+  cuj_e2e: ["CUJ-10", "CUJ-11"]
+  perf_budget: "1,000 篇脏库 fast < 800ms、deep < 6s、单项修复 < 600ms"
+  upgrade_compat: "零版本门控兼容所有历史脏库；N-1 UNKNOWN_OP 诚实报错"
+  rollback_safe: true
 rings:
   outer: done
   middle: done
@@ -44,7 +56,7 @@ rigor:
   domain: na
 open_gaps: 0
 ceo_decisions: []
-verified_commit: "pending"
+verified_commit: "93d21dc5"
 ```
 
 > **文档角色**：PaperForge **统一状态驱动（零版本门控）文献库体检与分级自愈框架**的唯一权威活 RFC。本文档负责定义统一的「物理不变量检查器 → `HealthFinding` → 四级安全处置 → 单一前端健康中心 → 审计日志」调度大脑，把此前分散在 `008A`、`008B`、`001A`、`001C`、`004C`、`009C` 等处的升级、自愈、对账、清理与漂移提示收编进同一个闭环框架。
@@ -251,4 +263,5 @@ flowchart LR
 | 2026-12-30 | `v1.0` | 初建活 RFC | 实库排查出 `Resources/Literature/Literature/`（972 篇）与并存 `<KEY> - <Title>.md`（972 份）导致 Obsidian Bases 计数翻倍（2,917 vs 973），且现有版本判断体系无法覆盖非升级来源的异常 | 废除版本门控提示，确立「物理不变量检查器 + 四级安全处置 + 内容零丢失 diff 门禁 + 统一 `VaultHealthEngine`」架构并收编 6 大类 16 项存量检查 | 前置防再犯修复已提交 `02330ac5` | `02330ac5` |
 | 2026-12-30 | `v1.1` | 落地与实库验证 | CEO 拍板全部 3 项决策后完成前后端核心落地与热部署 | 新增 `vault_health.rs` + `vault-health-panel.ts`，接线 `health.*`、`doctor`、`repair --fix`；实库 `fast` 扫优化至 `279.8ms`，`deep` 扫精准护住 3 篇 `#` 标题差异笔记（`4IG7M4FI`/`JQMRCEXY`/`P2T8IH9M`） | Rust `361/361`、Vitest `114` 文件 `1,493`、`preflight.py` `12/12`、IPC `90 CLI + 62 RPC + 2 job` | `adbd4e55` |
 | 2026-12-30 | `v1.2` | 加固与 10 轴极限压测 | 复核 3 篇保护项确认为 Zotero 一级标题大小写差异，并执行极端对抗压测 | 加入仅限 H1 标题大小写等价判定、空主笔记/非法 UTF-8 fail-closed、嵌套目录部分安全归档 + NTFS junction 拦截、补齐 `db_bloat`/`migration-journal`/`config.migrate`/`orphan_papers` 4 执行器 | `vault_health` `7/7`、`preflight` `12/12`、IPC `90/62/2`、10 轴压测 `Axis1–9 PASS` + 实库稳态 `fast 235.5ms` / `972/972` `0` 误报 | `532f5807` |
-| 2026-12-30 | `v1.3` | 红队 5 缺口收口、UI 重设计与 13 轴压测 | 真机点击「全面体检」无响应（旧版 `beta.10` `.daemon-meta.json` 指针 + 前端吞错 `null`）且 Tab 6 存在多层嵌套框与 `border-left` 色条 | 后端：`has_unrecognized_user_files`（放行 `.paper-meta.json.*.tmp`、严护自定义文件/目录）、`VaultWorldManager::refresh_trash_and_emit` 即时刷新回收站缓存、`layout.legacy_engine_dir`/`ocr.bundle_upgrade_available` 改 `open_resolver`、`embed.incomplete_or_hash_stub` 接 `maybe_trigger_auto_embed`、`health.apply.lock` 并发锁（`HEALTH_APPLY_BUSY`）；前端：结构化错误透传与重试、`scanSeq` 深扫抢占快扫、历史行直连「放回原处」、Tab 6 按 `DESIGN-SYSTEM.md` 去嵌套重设计并移除冗余 `<details>` 包裹 | Rust `365/365`、Vitest `114` 文件 `1,497`、`preflight` `12/12`、IPC `90/62/2`、13 轴压测 **`13/13 PASS`**（含 5,000 篇归档→即时缓存新鲜→全量 `trash_restore` `0` 丢失/`0` SHA 失配）、Playwright 5 张截图复核（浅/深/确认与历史/680px/错误态） | `local` |
+| 2026-12-30 | `v1.3` | 红队 5 缺口收口、UI 重设计与 13 轴压测 | 真机点击「全面体检」无响应（旧版 `beta.10` `.daemon-meta.json` 指针 + 前端吞错 `null`）且 Tab 6 存在多层嵌套框与 `border-left` 色条 | 后端：`has_unrecognized_user_files`（放行 `.paper-meta.json.*.tmp`、严护自定义文件/目录）、`VaultWorldManager::refresh_trash_and_emit` 即时刷新回收站缓存、`layout.legacy_engine_dir`/`ocr.bundle_upgrade_available` 改 `open_resolver`、`embed.incomplete_or_hash_stub` 接 `maybe_trigger_auto_embed`、`health.apply.lock` 并发锁（`HEALTH_APPLY_BUSY`）；前端：结构化错误透传与重试、`scanSeq` 深扫抢占快扫、历史行直连「放回原处」、Tab 6 按 `DESIGN-SYSTEM.md` 去嵌套重设计并移除冗余 `<details>` 包裹 | Rust `365/365`、Vitest `114` 文件 `1,497`、`preflight` `12/12`、IPC `90/62/2`、13 轴压测 **`13/13 PASS`**（含 5,000 篇归档→即时缓存新鲜→全量 `trash_restore` `0` 丢失/`0` SHA 失配）、Playwright 5 张截图复核（浅/深/确认与历史/680px/错误态） | `b9fdc541` |
+| 2026-12-30 | `v1.4` | 亚秒级性能与逐按钮乐观 UX | 进一步压缩 `health.scan` / `health.apply` 延迟并消除点击按钮后整表等待卡顿 | 后端优化 `vault_health.rs`、`vault_world.rs` 与 `mcp.rs` 热路径；前端 `vault-health-panel.ts`、`settings.ts`、`main.ts` 增加逐按钮即时乐观反馈与状态收敛（配套 `2.1.14-beta.11` 目标验证） | `vault-health-panel.test.ts` 新增回归用例；`ci_scale_perf_gate.py` 常驻守护 `fast < 800ms`、`deep < 6s` | `93d21dc5` |

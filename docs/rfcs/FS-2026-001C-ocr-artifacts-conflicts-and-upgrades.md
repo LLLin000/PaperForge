@@ -43,6 +43,16 @@ contracts:
 ```yaml rfc-status
 module: "OCR 与向量索引"
 ceo_summary: "已上线纯学习 KB 级逻辑回归模型（kb-ngram-logreg-v2，9.4 KB，零硬编码 SI 词表）并补齐 Settings 冲突待确认标签与一键预览按钮；1,210 篇真实 Zotero PDF 盲测 0 误杀。"
+stage: ci_green
+owned_paths:
+  - "crates/paperforge-daemon/src/ocr_conflicts_ops.rs"
+  - "crates/paperforge-daemon/src/ocr_upgrade_eval.rs"
+  - "paperforge/plugin/src/views/paper-interactions.ts"
+release_gates:
+  cuj_e2e: ["CUJ-04"]
+  perf_budget: "多 PDF 冲突检测与元数据快读封顶 64 MiB"
+  upgrade_compat: "兼容旧版 ocr-rs 产物目录与隔离恢复"
+  rollback_safe: true
 rings:
   outer: done
   middle: done

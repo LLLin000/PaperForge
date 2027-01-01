@@ -35,6 +35,16 @@ contracts:
 ```yaml rfc-status
 module: "升级与存储管理"
 ceo_summary: "存储浏览器、原子回收站与保护红线（含 embed.db）已闭环；待 500+ 篇真实库回收还原全链路实机验。"
+stage: ci_green
+owned_paths:
+  - "crates/paperforge-daemon/src/trash_engine.rs"
+  - "crates/paperforge-daemon/src/health_ops.rs"
+  - "crates/paperforge-daemon/src/probe_ops.rs"
+release_gates:
+  cuj_e2e: ["CUJ-10"]
+  perf_budget: "1,000 篇归档→缓存新鲜→还原 < 15s（SHA-256 零失配）"
+  upgrade_compat: "跨盘/symlink 拦截，TrashBatch 支持整批还原"
+  rollback_safe: true
 rings:
   outer: done
   middle: done

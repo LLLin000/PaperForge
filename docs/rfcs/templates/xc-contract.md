@@ -15,6 +15,30 @@ contracts: []
 
 # [XC] <跨切面机制 / 控制权仲裁契约名称>
 
+```yaml rfc-status
+module: "跨模块共享契约"
+ceo_summary: "<一句话人话说明当前状态与剩余门槛>"
+stage: draft # draft | approved | built | ci_green | beta_verified | shipped
+rings:
+  outer: pending
+  middle: pending
+  l1: pending
+  l2: pending
+rigor:
+  six_dim: pending
+  domain: na
+open_gaps: 0
+owned_paths:
+  - "paperforge/plugin/src/"
+release_gates:
+  cuj_e2e: []
+  perf_budget: "<延迟/内存上限或 N/A 原因>"
+  upgrade_compat: "<升级兼容说明>"
+  rollback_safe: true
+ceo_decisions: []
+verified_commit: "pending"
+```
+
 > **文档类型**：跨切面共享机制 / 多域控制权仲裁契约（Cross-Cutting & Arbitration Contract）。
 > **触发条件**：跨 ≥2 个产品域/表面的共享机制，或两份及以上 RFC 对同一状态/手势/数据存在控制权冲突时，**严禁在各功能 RFC 中重复定义**，必须在此建立唯一权威裁决。
 > 流程规范见 [docs/DEVELOPMENT-WORKFLOW.md](../../DEVELOPMENT-WORKFLOW.md)。

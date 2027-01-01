@@ -40,6 +40,16 @@ contracts:
 ```yaml rfc-status
 module: "混合检索与引用"
 ceo_summary: "已通过 SCH-004 审查：支持变音折叠匹配、CJK 多词与同年 a/b 无损保真，并新增重复引用键冲突徽标与 #zotero_key 区分。"
+stage: ci_green
+owned_paths:
+  - "paperforge/plugin/src/views/quick-switcher.ts"
+  - "paperforge/plugin/src/views/citation-suggest.ts"
+  - "paperforge/plugin/src/views/floating-orb.ts"
+release_gates:
+  cuj_e2e: ["CUJ-06"]
+  perf_budget: "空库 [@ 补全零 IPC 风暴；拼音 IME 零抢键"
+  upgrade_compat: "兼容既有 bibkey/wikilink 双格式插入"
+  rollback_safe: true
 rings:
   outer: done
   middle: done

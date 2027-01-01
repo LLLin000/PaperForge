@@ -37,6 +37,14 @@ contracts:
 ```yaml rfc-status
 module: "AI 助手与扩展"
 ceo_summary: "16 个 MCP 工具已复用单源 coverage 与 provenance_summary，并完成双封包/无黑框加固；待四大真实宿主联调。"
+stage: ci_green
+owned_paths:
+  - "crates/paperforge-daemon/src/mcp.rs"
+release_gates:
+  cuj_e2e: ["CUJ-12"]
+  perf_budget: "JSON-RPC initialize/tools/list 握手 < 500ms"
+  upgrade_compat: "兼容四大宿主配置与 Codex TOML 转义"
+  rollback_safe: true
 rings:
   outer: done
   middle: done

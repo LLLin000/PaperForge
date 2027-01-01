@@ -29,6 +29,16 @@ contracts:
 ```yaml rfc-status
 module: "批注与记忆卡"
 ceo_summary: "已通过 SCH-002 学术保真深审：版本查看/恢复/重置均透出 sidecar_impact（批注漂移与记忆卡计数），弹窗诚实提醒仅改展示层。"
+stage: ci_green
+owned_paths:
+  - "crates/paperforge-daemon/src/versions_ops.rs"
+  - "paperforge/plugin/src/services/version-diff.ts"
+  - "paperforge/plugin/src/views/version-restore-modal.ts"
+release_gates:
+  cuj_e2e: ["CUJ-08"]
+  perf_budget: "diff 初始渲染上限 200 行（支持展开全部）"
+  upgrade_compat: "兼容旧备份格式与 CRLF 行尾归一化"
+  rollback_safe: true
 rings:
   outer: done
   middle: done

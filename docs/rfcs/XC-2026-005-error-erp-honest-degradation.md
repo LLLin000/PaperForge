@@ -50,6 +50,16 @@ contracts:
 ```yaml rfc-status
 module: "跨模块共享契约"
 ceo_summary: "禁假绿探针、L3 恢复文案与空态分治已闭环（Loop 2 接通密钥恢复按钮与真实错误透传）；待真实 WebVPN 与钥匙链复核。"
+stage: ci_green
+owned_paths:
+  - "paperforge/plugin/src/services/feedback.ts"
+  - "paperforge/plugin/src/i18n.ts"
+  - "paperforge/plugin/src/settings.ts"
+release_gates:
+  cuj_e2e: ["CUJ-01", "CUJ-03", "CUJ-11"]
+  perf_budget: "错误提示渲染 < 50ms（零阻塞重试）"
+  upgrade_compat: "兼容未知错误码安全兜底文案与零内部黑话"
+  rollback_safe: true
 rings:
   outer: done
   middle: done

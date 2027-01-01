@@ -30,6 +30,15 @@ contracts:
 ```yaml rfc-status
 module: "文献库与整理"
 ceo_summary: "SQLite 统一整理真源与 PF-INBOX 状态机已切全原子写盘；待 600+ 篇真实库并发编辑 .md 实机验。"
+stage: ci_green
+owned_paths:
+  - "crates/paperforge-daemon/src/org_ops.rs"
+  - "crates/paperforge-daemon/src/sync_ops.rs"
+release_gates:
+  cuj_e2e: ["CUJ-02", "CUJ-09"]
+  perf_budget: "SQLite 树读取 < 50ms（0 向量加载）；原子写盘"
+  upgrade_compat: "兼容既有 pf-inbox 标签与 .base 视图修复"
+  rollback_safe: true
 rings:
   outer: done
   middle: done

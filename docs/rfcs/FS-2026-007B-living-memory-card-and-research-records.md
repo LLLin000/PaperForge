@@ -39,6 +39,16 @@ contracts:
 ```yaml rfc-status
 module: "批注与记忆卡"
 ceo_summary: "已通过 SCH-002/005 学术保真深审：记忆卡与历史记录强制携带 author 与 human/ai_synthesis 归因隔离，MCP 日志默认标 mcp-agent。"
+stage: ci_green
+owned_paths:
+  - "crates/paperforge-daemon/src/memory_log_ops.rs"
+  - "paperforge/plugin/src/views/research-record.ts"
+  - "paperforge/plugin/src/views/dashboard.ts"
+release_gates:
+  cuj_e2e: ["CUJ-08"]
+  perf_budget: "记忆卡内联编辑与保存 < 100ms（保草稿防丢）"
+  upgrade_compat: "note set-flag 保留 UTF-8 BOM 与人工正文主权"
+  rollback_safe: true
 rings:
   outer: done
   middle: done

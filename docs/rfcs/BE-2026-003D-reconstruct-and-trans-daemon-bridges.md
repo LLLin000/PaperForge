@@ -28,6 +28,17 @@ contracts:
 ```yaml rfc-status
 module: "阅读与翻译"
 ceo_summary: "翻译/重构后端桥接已完成 15s 超时、无黑窗、协议净化及 SCH-001 4 项修复（LaTeX 词边界、$$ 公式、数值单位保护、低置信表格回退标记）；待配合 trans v0.4.4 联调。"
+stage: ci_green
+owned_paths:
+  - "crates/paperforge-daemon/src/reconstruct_ops.rs"
+  - "crates/paperforge-daemon/src/tool_bridges.rs"
+  - "crates/paperforge-reconstruct/src/ingest_html.rs"
+  - "crates/paperforge-reconstruct/src/ingest_xml.rs"
+release_gates:
+  cuj_e2e: ["CUJ-07"]
+  perf_budget: "单次桥接 15s 超时托管 + 有界 stdout/stderr"
+  upgrade_compat: "兼容 paperforge-trans v0.4.4 三源输出"
+  rollback_safe: true
 rings:
   outer: done
   middle: done

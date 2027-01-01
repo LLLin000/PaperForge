@@ -63,6 +63,14 @@ jobs:
           "$RUNNER_TEMP/actionlint/actionlint" .github/workflows/*.yml
       - name: Check version consistency
         run: python -I scripts/check_version_sync.py
+      - name: CUJ matrix, RFC README sync & spec-code drift gate
+        if: github.event_name != 'pull_request'
+        run: python -I scripts/check_cuj_and_drift.py --check-readme
+      - name: CUJ matrix, RFC README sync & spec-code drift gate (PR)
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: python -I scripts/check_cuj_and_drift.py --check-readme --base "$BASE_SHA"
       - name: Product Behavior Contract L0 gate
         if: github.event_name != 'pull_request'
         run: python -I scripts/contracts_lint.py
@@ -165,6 +173,13 @@ jobs:
           assert body["heavy_modules_loaded"] == [], body
           print(f"Verified rust-native daemon: version={body['version']} rss_mb={body['rss_mb']}")
           PY
+      - name: L1+L4 — Scale & Perf Budget Gate (1,000-paper dirty vault)
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="crates/paperforge-daemon/target/release/paperforge-daemon"
+          if [ -f "${BIN}.exe" ]; then BIN="${BIN}.exe"; fi
+          python -I scripts/dev/ci_scale_perf_gate.py --bin "$BIN"
       - name: Install plugin dependencies
         run: npm ci --prefer-offline --no-audit --no-fund
         working-directory: paperforge/plugin
@@ -344,7 +359,17 @@ jobs:
           python -m pip install --quiet playwright
           python -m playwright install chromium --with-deps
       - name: Run all real-Chromium UI chaos harnesses (4 harnesses, 17+ suites)
+        env:
+          PF_VISUAL_SHOT_DIR: ${{ runner.temp }}/visual-craft-shots
         run: python scripts/dev/run_all_ui_chaos.py
+      - name: Upload visual craft screenshots
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ui-chaos-visual-craft-shots
+          path: ${{ runner.temp }}/visual-craft-shots/
+          if-no-files-found: warn
+          retention-days: 14
 
   # ---------------------------------------------------------------------------
   # L3.5 — Real-Chromium + Real Production PaperForgeClient + Real Daemon Smoke

@@ -52,6 +52,16 @@ contracts:
 ```yaml rfc-status
 module: "跨模块共享契约"
 ceo_summary: "6-worker 异步池、协作取消与无黑窗回收已闭环（Loop 2 迁出阻塞路由并修重复终态）；待三平台强退孤儿压测。"
+stage: ci_green
+owned_paths:
+  - "crates/paperforge-daemon/src/main.rs"
+  - "crates/paperforge-daemon/src/supervisor.rs"
+  - "paperforge/plugin/src/client/node-transport.ts"
+release_gates:
+  cuj_e2e: ["CUJ-05", "CUJ-12"]
+  perf_budget: "并发慢请求下 ping P99 < 50ms；强退 3s 内回收子进程"
+  upgrade_compat: "兼容旧版 daemon UNKNOWN_OP 诚实透传"
+  rollback_safe: true
 rings:
   outer: done
   middle: done

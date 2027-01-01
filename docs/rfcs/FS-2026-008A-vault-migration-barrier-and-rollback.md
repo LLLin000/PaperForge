@@ -36,6 +36,15 @@ contracts:
 ```yaml rfc-status
 module: "升级与存储管理"
 ceo_summary: "老库无损升级、排他屏障与失败回滚防越界已闭环；待 Windows Defender 下大库切分与回滚实机演练。"
+stage: ci_green
+owned_paths:
+  - "crates/paperforge-daemon/src/storage_ops.rs"
+  - "crates/paperforge-daemon/src/vault_world.rs"
+release_gates:
+  cuj_e2e: ["CUJ-11"]
+  perf_budget: "大库切分走排他屏障与中断日志，支持一键回滚"
+  upgrade_compat: "兼容 v1.5 老库识别且失败 apply 不写 v2"
+  rollback_safe: true
 rings:
   outer: done
   middle: done

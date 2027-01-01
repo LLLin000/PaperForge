@@ -46,6 +46,16 @@ contracts:
 ```yaml rfc-status
 module: "设置与安装向导"
 ceo_summary: "跨平台密钥链、下载单飞锁与伴随安全升级已闭环；待三平台锁屏保活与 Windows 运行中热替换实机验。"
+stage: ci_green
+owned_paths:
+  - "paperforge/plugin/src/services/companion-bins.ts"
+  - "paperforge/plugin/src/services/system-proxy.ts"
+  - "paperforge/plugin/src/services/native-daemon.ts"
+release_gates:
+  cuj_e2e: ["CUJ-01"]
+  perf_budget: "伴随下载单飞锁；零假绿启动探针"
+  upgrade_compat: "兼容显式 proxyUrl 与跨平台密钥链锁定降级"
+  rollback_safe: true
 rings:
   outer: done
   middle: done

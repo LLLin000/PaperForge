@@ -32,6 +32,16 @@ contracts:
 ```yaml rfc-status
 module: "跨模块共享契约"
 ceo_summary: "双模阅读器视口手势与批注撤销仲裁已闭环（Loop 2 加跨篇竞态守卫与译文缓存 LRU）；待 Windows 三模快切手感验。"
+stage: ci_green
+owned_paths:
+  - "paperforge/plugin/src/views/pdf-annotator.ts"
+  - "paperforge/plugin/src/views/reconstruct-reader.ts"
+  - "paperforge/plugin/src/views/pdf-live-translation.ts"
+release_gates:
+  cuj_e2e: ["CUJ-07", "CUJ-08"]
+  perf_budget: "滚轮/双栏同步 60fps（LRU 缓存上限 4 文档）"
+  upgrade_compat: "保留既有 sidecar 锚点与旧模式映射"
+  rollback_safe: true
 rings:
   outer: done
   middle: done

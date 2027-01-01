@@ -62,6 +62,7 @@ def build_gates(*, full: bool = False) -> list[GateSpec]:
         GateSpec("module_graph", (py, "-I", "scripts/check_module_graph.py", "--check")),
         GateSpec("contracts_lint", (py, "-I", "scripts/contracts_lint.py")),
         GateSpec("closed_loop", (py, "-I", "scripts/check_closed_loop_hygiene.py")),
+        GateSpec("cuj_and_drift", (py, "-I", "scripts/check_cuj_and_drift.py", "--check-readme")),
         GateSpec("consistency_audit", (py, "-I", "scripts/consistency_audit.py")),
         GateSpec(
             "pf_deep_cli",

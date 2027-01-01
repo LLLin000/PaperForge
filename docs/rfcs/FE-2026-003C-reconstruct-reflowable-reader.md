@@ -25,6 +25,15 @@ contracts:
 ```yaml rfc-status
 module: "阅读与翻译"
 ceo_summary: "重构流式阅读器、跨篇守卫、灯箱占位及 SCH-001 保真展示（无损公式/单位/低置信表格回退提示 + 一键返回 PDF）已闭环；待真机快切验。"
+stage: ci_green
+owned_paths:
+  - "paperforge/plugin/src/views/reconstruct-reader.ts"
+  - "paperforge/plugin/src/views/pdf-rich-render.ts"
+release_gates:
+  cuj_e2e: ["CUJ-07"]
+  perf_budget: "暖复用 iframe 快切 < 250ms；跨篇竞态零串写"
+  upgrade_compat: "兼容 Windows 反斜杠路径与缺失图片占位"
+  rollback_safe: true
 rings:
   outer: done
   middle: done

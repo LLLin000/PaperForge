@@ -35,6 +35,18 @@ contracts:
 ```yaml rfc-status
 module: "跨模块共享契约"
 ceo_summary: "全局 LayerStack、Esc 退栈、IME 守卫与灯箱归焦已通过 Loop 2 修复与单测；待 Windows 中文 IME 真机抽检。"
+stage: ci_green
+owned_paths:
+  - "paperforge/plugin/src/uikit/layer-stack.ts"
+  - "paperforge/plugin/src/uikit/context-menu.ts"
+  - "paperforge/plugin/src/uikit/focus-trap.ts"
+  - "paperforge/plugin/src/uikit/side-peek.ts"
+  - "paperforge/plugin/src/views/modals.ts"
+release_gates:
+  cuj_e2e: ["CUJ-06", "CUJ-07"]
+  perf_budget: "Esc 退栈与焦点归位 < 16ms（单帧）"
+  upgrade_compat: "兼容现有 Obsidian 原生弹窗与 popout 窗口"
+  rollback_safe: true
 rings:
   outer: done
   middle: done

@@ -69,6 +69,16 @@ contracts:
 ```yaml rfc-status
 module: "跨模块共享契约"
 ceo_summary: "SQLite/Sidecar 锁序与全仓原子写盘已闭环（Loop 2 清零非原子写入与坏 JSON 风险）；待真机断电/升级回滚演练。"
+stage: ci_green
+owned_paths:
+  - "crates/paperforge-daemon/src/platform.rs"
+  - "crates/paperforge-daemon/src/trash_engine.rs"
+  - "crates/paperforge-daemon/src/storage_ops.rs"
+release_gates:
+  cuj_e2e: ["CUJ-10", "CUJ-11"]
+  perf_budget: "原子写盘与锁获取开销 < 10ms（无 contention）"
+  upgrade_compat: "跨盘 EXDEV 与 NTFS 独占锁 fail-closed 保护"
+  rollback_safe: true
 rings:
   outer: done
   middle: done

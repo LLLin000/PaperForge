@@ -22,6 +22,12 @@ Playwright via CDP directly to the real Obsidian renderer window, and exercises:
   5. Real Obsidian Settings Tab (`app.setting.openTabById("paperforge")`),
      Real Companion Sidebar command, Real `plugin.openPaperPdf("NEW00973")`,
      and ZERO unhandled `pageerror` exceptions.
+  6. `OBS-6` Real Obsidian Tab 6 (`kernel_storage`) Vault Health -> click
+     「全面体检」 -> verify panel renders cleanly and archive any safe finding
+     if present (or confirm healthy state) with zero `page_errors`.
+  7. `OBS-7` Real Obsidian Search + Annotation Persistence -> `cli.search("Biofilm")`
+     + `cli.addAnnotation("NEW00973", ...)` -> verify persists via `listAnnotations`
+     with zero `page_errors`.
 """
 
 from __future__ import annotations
@@ -653,6 +659,148 @@ def main() -> int:
                 and int(obs5.get("openTypes") or 0) >= 1
                 and len(page_errors) == 0,
                 f"tab={obs5_settings.get('activeTabId')} settingsLen={obs5_settings.get('settingsTextLen')} sidebar={obs5.get('hasSidebar')} pdfLeaves={obs5.get('openTypes')} pages={obs5.get('pdfRenderedPages')} pageErrors={page_errors}",
+            )
+
+            # ── OBS-6: Real Obsidian Tab 6 (kernel_storage) Vault Health ──
+            obs6 = page.evaluate(
+                """async () => {
+                    const a = window.app;
+                    a.setting.open();
+                    await new Promise((r) => setTimeout(r, 300));
+                    a.setting.openTabById("paperforge");
+                    await new Promise((r) => setTimeout(r, 600));
+
+                    const waitFor = async (pred, timeoutMs = 15000) => {
+                        const deadline = Date.now() + timeoutMs;
+                        while (Date.now() < deadline) {
+                            if (pred()) return true;
+                            await new Promise((r) => setTimeout(r, 150));
+                        }
+                        return Boolean(pred());
+                    };
+
+                    const tab6Btn = document.querySelector("[data-pf-tab='kernel_storage'], #pf-v21-tab-kernel_storage");
+                    if (!tab6Btn) {
+                        a.setting.close();
+                        return { foundTab6: false };
+                    }
+                    tab6Btn.click();
+
+                    const panelReady = await waitFor(() =>
+                        Boolean(document.querySelector("[data-pf-testid='vault-health-panel']")) &&
+                        Boolean(document.querySelector("[data-pf-testid='vault-health-deep-scan']"))
+                    );
+                    if (!panelReady) {
+                        a.setting.close();
+                        return { foundTab6: true, panelReady: false };
+                    }
+
+                    const scanBtn = document.querySelector("[data-pf-testid='vault-health-deep-scan']");
+                    scanBtn.click();
+
+                    // Wait for deep scan to complete (button re-enabled and result or error rendered)
+                    const settled = await waitFor(() => {
+                        const btn = document.querySelector("[data-pf-testid='vault-health-deep-scan']");
+                        if (!btn || btn.disabled) return false;
+                        return Boolean(
+                            document.querySelector(".pf-vh-clean") ||
+                            document.querySelector(".pf-vh-summary") ||
+                            document.querySelector("[data-pf-testid^='vault-health-card-']") ||
+                            document.querySelector("[data-pf-testid='vault-health-error']")
+                        );
+                    }, 20000);
+
+                    const hasErr = Boolean(document.querySelector("[data-pf-testid='vault-health-error']"));
+                    const errText = (document.querySelector("[data-pf-testid='vault-health-error']")?.textContent || "").trim();
+                    const cardCount = document.querySelectorAll("[data-pf-testid^='vault-health-card-']").length;
+                    const isClean = Boolean(document.querySelector(".pf-vh-clean"));
+
+                    let archivedAttempted = false;
+                    let archivedDone = false;
+                    const firstArchiveBtn = document.querySelector("[data-pf-testid^='vault-health-archive-']");
+                    if (firstArchiveBtn) {
+                        archivedAttempted = true;
+                        firstArchiveBtn.click();
+                        const confirmReady = await waitFor(() =>
+                            Boolean(document.querySelector("[data-pf-testid^='vault-health-confirm-ok-']"))
+                        , 5000);
+                        if (confirmReady) {
+                            const okBtn = document.querySelector("[data-pf-testid^='vault-health-confirm-ok-']");
+                            okBtn.click();
+                            archivedDone = await waitFor(() => {
+                                const b = document.querySelector("[data-pf-testid='vault-health-deep-scan']");
+                                return Boolean(b && !b.disabled);
+                            }, 15000);
+                        }
+                    }
+
+                    const panelStillMounted = Boolean(document.querySelector("[data-pf-testid='vault-health-panel']"));
+                    a.setting.close();
+                    await new Promise((r) => setTimeout(r, 250));
+                    return {
+                        foundTab6: true,
+                        panelReady,
+                        settled,
+                        hasErr,
+                        errText,
+                        cardCount,
+                        isClean,
+                        archivedAttempted,
+                        archivedDone,
+                        panelStillMounted,
+                    };
+                }"""
+            )
+            check(
+                "OBS-6 Real Obsidian Tab 6 Vault Health renders cleanly, runs full check, handles safe findings/healthy state + 0 pageerrors",
+                obs6.get("foundTab6") is True
+                and obs6.get("panelReady") is True
+                and obs6.get("settled") is True
+                and obs6.get("hasErr") is False
+                and obs6.get("panelStillMounted") is True
+                and (obs6.get("archivedAttempted") is False or obs6.get("archivedDone") is True)
+                and len(page_errors) == 0,
+                f"obs6={obs6} pageErrors={page_errors}",
+            )
+
+            # ── OBS-7: Real Obsidian Search + Annotation Persistence ──
+            obs7 = page.evaluate(
+                """async () => {
+                    const cli = window.app.plugins.getPlugin("paperforge").getClient();
+                    const searchHits = await cli.search("Biofilm");
+                    const created = await cli.addAnnotation("NEW00973", {
+                        page: 1,
+                        rects: [[0.1, 0.2, 0.7, 0.28]],
+                        kind: "highlight",
+                        color: "yellow",
+                        intent: "evidence",
+                        exact_text: "Real Obsidian OBS-7 annotation payload",
+                        comment: "OBS-7 persisted comment",
+                    });
+                    const listed = await cli.listAnnotations("NEW00973");
+                    const found = Array.isArray(listed)
+                        ? listed.find((a) => a && a.ann_id === created?.ann_id)
+                        : null;
+                    return {
+                        searchHitCount: Array.isArray(searchHits) ? searchHits.length : 0,
+                        createdId: created?.ann_id || "",
+                        listedCount: Array.isArray(listed) ? listed.length : 0,
+                        persistedComment: found?.comment || "",
+                        persistedMatch: Boolean(
+                            created?.ann_id &&
+                            found &&
+                            found.comment === "OBS-7 persisted comment"
+                        ),
+                    };
+                }"""
+            )
+            check(
+                "OBS-7 Real Obsidian Search + Annotation Persistence (NEW00973) + 0 pageerrors",
+                int(obs7.get("searchHitCount") or 0) >= 1
+                and bool(obs7.get("createdId"))
+                and obs7.get("persistedMatch") is True
+                and len(page_errors) == 0,
+                f"obs7={obs7} pageErrors={page_errors}",
             )
 
             browser.close()

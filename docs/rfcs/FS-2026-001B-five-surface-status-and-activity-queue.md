@@ -29,6 +29,17 @@ contracts:
 ```yaml rfc-status
 module: "OCR 与向量索引"
 ceo_summary: "五表面状态词表、统一派生与活动队列已闭环（Loop 2 消除冷缓存 SHA 阻塞）；待批量取消重启一致性真机抽检。"
+stage: ci_green
+owned_paths:
+  - "crates/paperforge-daemon/src/brief.rs"
+  - "crates/paperforge-daemon/src/board_ops.rs"
+  - "paperforge/plugin/src/views/activity-popover.ts"
+  - "paperforge/plugin/src/views/floating-orb.ts"
+release_gates:
+  cuj_e2e: ["CUJ-05"]
+  perf_budget: "全库状态汇总禁冷缓存全量 SHA-256 阻塞（< 300ms）"
+  upgrade_compat: "兼容五表面既有 6 态枚举与空队列显示"
+  rollback_safe: true
 rings:
   outer: done
   middle: done

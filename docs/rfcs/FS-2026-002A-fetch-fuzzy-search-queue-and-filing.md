@@ -25,6 +25,15 @@ contracts:
 ```yaml rfc-status
 module: "文献抓取与入库"
 ceo_summary: "已通过 SCH-004/005 学术保真深审：DOI/PMID/arXiv 优先去重、拒绝模糊同名与冲突 DOI 误合并，HTML 假 PDF 显式拦截上报。"
+stage: ci_green
+owned_paths:
+  - "crates/paperforge-daemon/src/query_ops.rs"
+  - "paperforge/plugin/src/views/floating-orb.ts"
+release_gates:
+  cuj_e2e: ["CUJ-03"]
+  perf_budget: "6 源检索子进程有界管道与超时保护"
+  upgrade_compat: "兼容离线 %PDF- 暂存与 Zotero 未打开状态"
+  rollback_safe: true
 rings:
   outer: done
   middle: done

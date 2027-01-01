@@ -29,6 +29,15 @@ contracts:
 ```yaml rfc-status
 module: "混合检索与引用"
 ceo_summary: "已通过 SCH-002 学术保真深审：桥接证据透出原文摘录类型/块 ID/溯源态与真实资产态，对比表导出诚实标注未定位与截断。"
+stage: ci_green
+owned_paths:
+  - "crates/paperforge-daemon/src/deep_read_ops.rs"
+  - "paperforge/plugin/src/views/dashboard.ts"
+release_gates:
+  cuj_e2e: ["CUJ-06"]
+  perf_budget: "relations 计算走 Deferred 池；引用发现 Top-20 有界"
+  upgrade_compat: "兼容无向量论文退化为 TF-IDF/元信息关联"
+  rollback_safe: true
 rings:
   outer: done
   middle: done

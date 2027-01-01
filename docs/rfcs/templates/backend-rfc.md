@@ -15,6 +15,30 @@ contracts: []
 
 # [BE] <原子后端模块名称> 活 RFC 与闭环设计文档
 
+```yaml rfc-status
+module: "<模块分组名称>"
+ceo_summary: "<一句话人话说明当前状态与剩余门槛>"
+stage: draft # draft | approved | built | ci_green | beta_verified | shipped
+rings:
+  outer: pending
+  middle: pending
+  l1: pending
+  l2: pending
+rigor:
+  six_dim: pending
+  domain: na
+open_gaps: 0
+owned_paths:
+  - "crates/paperforge-daemon/src/"
+release_gates:
+  cuj_e2e: []
+  perf_budget: "<延迟/内存/吞吐量预算>"
+  upgrade_compat: "<N-1 协议与数据格式兼容说明>"
+  rollback_safe: true
+ceo_decisions: []
+verified_commit: "pending"
+```
+
 > **使用说明**：本模板适用于纯后端（Rust Daemon 独立子系统、伴随引擎桥接、MCP/Skills 或 CLI 协议，不改动前端视图）的 T2 需求。
 > 凡跨模块共享基础设施（锁/原子 IO/调度取消/错误码规范）直接引用 `XC-2026-NNN` 契约，**严禁重复定义**。
 > 流程规范见 [docs/DEVELOPMENT-WORKFLOW.md](../../DEVELOPMENT-WORKFLOW.md)，架构底线见 [AGENTS.md](../../../AGENTS.md)。

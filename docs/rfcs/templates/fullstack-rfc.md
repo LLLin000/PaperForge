@@ -15,6 +15,31 @@ contracts: []
 
 # [FS] <前后端融合原子功能名称> 活 RFC 与闭环设计文档
 
+```yaml rfc-status
+module: "<模块分组名称>"
+ceo_summary: "<一句话人话说明当前状态与剩余门槛>"
+stage: draft # draft | approved | built | ci_green | beta_verified | shipped
+rings:
+  outer: pending
+  middle: pending
+  l1: pending
+  l2: pending
+rigor:
+  six_dim: pending
+  domain: na
+open_gaps: 0
+owned_paths:
+  - "crates/paperforge-daemon/src/"
+  - "paperforge/plugin/src/"
+release_gates:
+  cuj_e2e: []
+  perf_budget: "<端到端耗时与内存预算>"
+  upgrade_compat: "<老库/N-1 daemon 兼容说明>"
+  rollback_safe: true
+ceo_decisions: []
+verified_commit: "pending"
+```
+
 > **使用说明**：本模板适用于同时涉及 Rust Daemon + Obsidian 插件的**单一原子核心功能**（T3）。
 > 严禁把多个独立成熟度周期的子系统硬塞进一份文档；共享机制与控制权冲突一律引用对应 `XC-2026-NNN` 契约并双向互链。
 > 流程规范见 [docs/DEVELOPMENT-WORKFLOW.md](../../DEVELOPMENT-WORKFLOW.md)。

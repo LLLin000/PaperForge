@@ -56,6 +56,18 @@ contracts:
 ```yaml rfc-status
 module: "AI 助手与扩展"
 ceo_summary: "--stdio 64 MiB 限顶、现代密钥剥离与 100% 路由覆盖已闭环；待三平台强退孤儿回收与慢请求压测。"
+stage: ci_green
+owned_paths:
+  - "crates/paperforge-daemon/src/kernel_router.rs"
+  - "crates/paperforge-daemon/src/lookup_status_ops.rs"
+  - "crates/paperforge-daemon/src/main.rs"
+  - "paperforge/plugin/src/client/node-transport.ts"
+  - "paperforge/plugin/src/client/paperforge-client.ts"
+release_gates:
+  cuj_e2e: ["CUJ-11", "CUJ-12"]
+  perf_budget: "NDJSON 帧硬顶 64 MiB；断连自动重启"
+  upgrade_compat: "N-1 混版本 UNKNOWN_OP 诚实透传不静默吞错"
+  rollback_safe: true
 rings:
   outer: done
   middle: done

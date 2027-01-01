@@ -38,6 +38,16 @@ contracts:
 ```yaml rfc-status
 module: "OCR 与向量索引"
 ceo_summary: "OCR→DB→自动建向量、取消回收与 SCH-001 学术内容保真（done_degraded 显式透传、原 PDF 零污染、块级溯源）已闭环；待 3 篇混合文献批量真机验。"
+stage: ci_green
+owned_paths:
+  - "crates/paperforge-daemon/src/supervisor.rs"
+  - "crates/paperforge-daemon/src/embed_bridge.rs"
+  - "crates/paperforge-daemon/src/ops_misc.rs"
+release_gates:
+  cuj_e2e: ["CUJ-05"]
+  perf_budget: "stderr 排空有界 <= 256 KiB；终态收敛零重复事件"
+  upgrade_compat: "兼容旧版 OCR 产物与无向量模型环境降级"
+  rollback_safe: true
 rings:
   outer: done
   middle: done

@@ -29,6 +29,16 @@ contracts:
 ```yaml rfc-status
 module: "AI 助手与扩展"
 ceo_summary: "零依赖 Skills Hub tarball 校验与原子替换已闭环；待全新零源码机实网安装升级演练。"
+stage: ci_green
+owned_paths:
+  - "paperforge/skills/paperforge/scripts/pf_bootstrap.py"
+  - "paperforge/skills/paperforge/scripts/pf_deep.py"
+  - "crates/paperforge-daemon/src/mcp.rs"
+release_gates:
+  cuj_e2e: ["CUJ-12"]
+  perf_budget: "Zero-Python 校验与 atomic_replace_dir 4 次重试"
+  upgrade_compat: "坏 agent-installs.json fail-closed 与单飞锁"
+  rollback_safe: true
 rings:
   outer: done
   middle: done

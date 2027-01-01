@@ -41,6 +41,16 @@ contracts:
 ```yaml rfc-status
 module: "批注与记忆卡"
 ceo_summary: "无损批注、SVG XSS 防护及 PDF 换版漂移汇总（provenance_summary）已落地并过单测；待 Windows Defender 下并发实测。"
+stage: ci_green
+owned_paths:
+  - "crates/paperforge-daemon/src/annotations_ops.rs"
+  - "crates/paperforge-daemon/src/annotations_batch_ops.rs"
+  - "paperforge/plugin/src/views/pdf-annotator.ts"
+release_gates:
+  cuj_e2e: ["CUJ-08"]
+  perf_budget: "单篇千条批注流畅渲染；原子 JSONL 落盘"
+  upgrade_compat: "坏 JSONL / 非法 UTF-8 fail-closed 不毁既有批注"
+  rollback_safe: true
 rings:
   outer: done
   middle: done

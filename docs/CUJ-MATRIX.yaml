@@ -1,0 +1,229 @@
+schema_version: 1
+updated: 2027-01-01
+cujs:
+  - id: CUJ-01
+    title: "全新安装向导与首次连接"
+    summary: "覆盖 Welcome 授权、Express 安装向导、代理绕过与跨平台密钥链读写及锁定降级"
+    rfc_ids:
+      - FE-2026-005B-express-onboarding-and-welcome
+      - FS-2026-005A-settings-v21-tabs-and-config-mirror
+      - FS-2026-005C-credentials-keyring-and-companion-updater
+      - XC-2026-005-error-erp-honest-degradation
+    perf_budget: "向导首屏渲染 < 300ms；冷启动状态探测不阻塞 UI 主线程"
+    fault_injection: "断直连切换代理、Keychain 锁定保留旧值、老用户重开向导不清已完成态"
+    anchors:
+      - file: paperforge/plugin/tests/settings-decision-tree-walkthrough.test.ts
+        contains: "engine_quarantined: codeBlock + copy_quarantine_path + dismiss_quarantine"
+      - file: paperforge/plugin/tests/secret-storage.test.ts
+        contains: "keeps the old SecretStorage value when the capability write fails"
+      - file: paperforge/plugin/tests/system-proxy.test.ts
+        contains: "respects explicit env proxies and injects loopback-safe overlay when unset"
+
+  - id: CUJ-02
+    title: "Zotero 活跃写入同步与防嵌套目录"
+    summary: "覆盖 Zotero 只读在线备份同步、选区范围读回门禁、domain_mode 防嵌套目录与 .base 修复"
+    rfc_ids:
+      - BE-2026-004C-zotero-readonly-sync-and-easyscholar
+      - FS-2026-004B-sqlite-organizer-and-pf-inbox-fsm
+      - XC-2026-007-human-sovereign-notes-and-zotero-boundary
+    perf_budget: "只读同步不抢 Zotero 写锁；增量变更精准收敛 changed_keys"
+    fault_injection: "选区写回失败阻断同步、预印本隔离不赋期刊 IF、异常 .base 自动修复"
+    anchors:
+      - file: paperforge/plugin/tests/zotero-scope-sync-gate.test.ts
+        contains: "blocks sync when readback still shows the old scope after writes"
+      - file: crates/paperforge-daemon/src/sync_ops.rs
+        contains: "fn test_heal_broken_paperforge_bases_in_vault_repairs_legacy_pf_inbox_and_preserves_healthy"
+      - file: crates/paperforge-daemon/src/sync_ops.rs
+        contains: "fn test_sch004_preprint_isolated_from_peer_reviewed_and_never_assigned_if"
+
+  - id: CUJ-03
+    title: "文献检索抓取与登录墙解锁"
+    summary: "覆盖 6 源模糊检索、队列归档、离线 PDF 暂存以及高校校园网 WebVPN Chrome 解锁续抓"
+    rfc_ids:
+      - FS-2026-002A-fetch-fuzzy-search-queue-and-filing
+      - FS-2026-002B-webvpn-chrome-unlock-and-status-sync
+      - XC-2026-005-error-erp-honest-degradation
+    perf_budget: "login 调度迁 Deferred 池，主 RPC 线程阻塞 < 20ms"
+    fault_injection: "查询参数 -- 注入防护、登录墙会话失效诚实降级、检索超时有界管道回收"
+    anchors:
+      - file: paperforge/plugin/tests/spec2-fetch-webvpn-closed-loop.test.ts
+        contains: "Spec #2 (Fetch"
+
+  - id: CUJ-04
+    title: "多 PDF 冲突预览与主稿锁定"
+    summary: "覆盖正文与补充材料（SI）多 PDF 冲突识别、重复文件名父目录消歧与主稿切换锁定"
+    rfc_ids:
+      - FS-2026-001C-ocr-artifacts-conflicts-and-upgrades
+      - XC-2026-002-cross-surface-state-ssot
+    perf_budget: "冲突扫描与元数据快读封顶 64 MiB；总览不闪烁 0/N"
+    fault_injection: "冲突列表超时/报错呈现重试按钮、多附件 SHA-256 重复识别"
+    anchors:
+      - file: paperforge/plugin/tests/ocr-conflict-resolver.test.ts
+        contains: "passes conflictKeys to ocrConflicts() and renders retry button on timeout/error"
+      - file: paperforge/plugin/tests/ocr-conflict-resolver.test.ts
+        contains: "disambiguates duplicate candidate filenames with parent folder tag"
+
+  - id: CUJ-05
+    title: "OCR 解析与自动生成向量索引"
+    summary: "覆盖 ocr-rs 流水线、自动建向量链式衔接、五表面 6 态收敛与诚实向量覆盖率"
+    rfc_ids:
+      - FS-2026-001A-ocr-execution-and-auto-embed
+      - FS-2026-001B-five-surface-status-and-activity-queue
+      - XC-2026-002-cross-surface-state-ssot
+      - XC-2026-004-daemon-dispatch-cancel-lifecycle
+    perf_budget: "全库状态汇总 < 300ms（禁冷缓存全量 SHA-256）；stderr 排空有界 <= 256 KiB"
+    fault_injection: "部分 OCR 失败仍为成功篇衔接自动建向量、取消后无重复终态事件"
+    anchors:
+      - file: paperforge/plugin/tests/spec1-ocr-embed-closed-loop.test.ts
+        contains: "GAP-OCR-02: partial OCR failure still chains embed for succeeded keys"
+      - file: paperforge/plugin/tests/client/real-client-e2e.test.ts
+        contains: "3. Real PaperForgeClient.runOcrIndex() & runAction("
+
+  - id: CUJ-06
+    title: "混合搜索与精准跳页定位"
+    summary: "覆盖 FTS5 + 本地 ONNX 混合检索、Spotlight、Quick Switcher、[@ 引用补全与精准跳页"
+    rfc_ids:
+      - FS-2026-006A-hybrid-search-fts5-onnx-and-evidence-filter
+      - FS-2026-006B-spotlight-quick-switcher-and-citations
+      - FS-2026-006C-related-papers-and-evidence-comparison
+      - XC-2026-001-layerstack-focus-lightbox
+    perf_budget: "1,000+ 篇混合检索走 Deferred 池支持协作取消；空库 [@ 零 IPC 风暴"
+    fault_injection: "不支持深度检索运行时诚实区分空结果、拼音 IME 组合态防抢键"
+    anchors:
+      - file: paperforge/plugin/tests/deep-search-ux.test.ts
+        contains: "distinguishes an unsupported runtime from a normal empty deep search"
+      - file: paperforge/plugin/tests/quick-switcher.test.ts
+        contains: "filters, renders, and dispatches open / PDF / split / cite actions"
+      - file: paperforge/plugin/tests/citation-suggest.test.ts
+        contains: "ranks prefix citation_key match above title/author substring"
+      - file: scripts/ci_real_obsidian_e2e.py
+        contains: "OBS-7 Real Obsidian Search + Annotation Persistence (NEW00973) + 0 pageerrors"
+
+  - id: CUJ-07
+    title: "阅读器三模切换与翻译联动"
+    summary: "覆盖原 PDF 视口、实时翻译并排滚动（Alt 瞬看原稿）与 Reconstruct 流式重构阅读器切换"
+    rfc_ids:
+      - FE-2026-003A-pdf-viewport-zoom-tiles-and-toolbar
+      - FE-2026-003B-live-translation-overlay-and-side-by-side
+      - FE-2026-003C-reconstruct-reflowable-reader
+      - BE-2026-003D-reconstruct-and-trans-daemon-bridges
+      - XC-2026-001-layerstack-focus-lightbox
+      - XC-2026-006-reader-viewport-vs-annotations-arbitration
+    perf_budget: "暖复用 iframe 快切 < 250ms；译文文档 LRU 上限 4；render max_edge_px <= 8192"
+    fault_injection: "译文缺失显示优雅状态胶囊、跨篇快速切换无旧高亮串写、popout 窗口 canvas 隔离"
+    anchors:
+      - file: paperforge/plugin/tests/spec3-pdf-reader-closed-loop.test.ts
+        contains: "creates independent 64x64 probe canvases per Document (popout window isolation)"
+      - file: paperforge/plugin/tests/reader-sidebar-and-live-trans.test.ts
+        contains: "toggles original PDF peek cleanly on Alt keydown/keyup/blur"
+      - file: paperforge/plugin/tests/reconstruct-reader.test.ts
+        contains: "calls native.reconstruct.render with layout/lang/force/embed options"
+
+  - id: CUJ-08
+    title: "无损批注、撤销与研究记忆"
+    summary: "覆盖 Sidecar JSONL 无损批注、旁注栏、Living Memory 内联记忆卡与 OCR 版本历史恢复"
+    rfc_ids:
+      - FS-2026-007A-lossless-sidecar-annotations-and-margin-rail
+      - FS-2026-007B-living-memory-card-and-research-records
+      - FS-2026-007C-ocr-version-history-and-restore
+      - XC-2026-006-reader-viewport-vs-annotations-arbitration
+      - XC-2026-007-human-sovereign-notes-and-zotero-boundary
+    perf_budget: "千条批注流畅渲染；version-diff 初始渲染封顶 200 行"
+    fault_injection: "坏 JSONL/非法 UTF-8/路径穿越 fail-closed 不毁既有批注、SVG 白名单防 XSS、保 UTF-8 BOM"
+    anchors:
+      - file: paperforge/plugin/tests/wave2-annotations-modals-closed-loop.test.ts
+        contains: "keeps focus inside ResearchRecordModal on the newly appended correction item"
+      - file: paperforge/plugin/tests/living-memory-and-reset.test.ts
+        contains: "renders VersionRestoreModal reset-live button and invokes callback"
+      - file: crates/paperforge-daemon/src/annotations_ops.rs
+        contains: "fault_injection_corrupt_jsonl_invalid_utf8_and_traversal_fail_closed"
+
+  - id: CUJ-09
+    title: "文献库整理与 Bases 计数准确"
+    summary: "覆盖 SQLite org_* 目录树、pf-inbox 6 态机、2,000+ 行虚拟滚动与 Bases 计数不翻倍"
+    rfc_ids:
+      - FE-2026-004A-paperforge-hub-table-cards-and-trees
+      - FS-2026-004B-sqlite-organizer-and-pf-inbox-fsm
+      - XC-2026-008-uikit-primitives-theme-and-vault-store
+    perf_budget: "2,000+ 行虚拟滚动流畅无跳顶；SQLite 树读取 < 50ms（0 向量加载）"
+    fault_injection: "只读路径不抢 10s 排他写锁、跨窗体删除确认弹窗焦点陷阱与卸载清理"
+    anchors:
+      - file: paperforge/plugin/tests/organizer-workbench.test.ts
+        contains: "dispatches org.tree, org.folder.create/rename/delete, and org.assign with vault param"
+      - file: paperforge/plugin/tests/spec4-base-organizer-closed-loop.test.ts
+        contains: "Spec #4 Base Organizer & Spec #1/#2 Base Closed-Loop Regressions"
+      - file: crates/paperforge-daemon/src/org_ops.rs
+        contains: "fault_injection_invalid_utf8_snapshot_and_note_fail_closed"
+
+  - id: CUJ-10
+    title: "状态驱动体检、回收站归档与逐字节还原"
+    summary: "覆盖 Tab 6 VaultHealthEngine 物理不变量体检、Tier 2 内联确认移入回收站、Tier 3 自动保护与逐字节还原"
+    rfc_ids:
+      - FS-2026-008B-storage-explorer-trash-orphans-and-repair
+      - FS-2026-008C-state-driven-vault-health-and-healing
+      - XC-2026-003-storage-locks-atomic-io-recovery
+      - XC-2026-007-human-sovereign-notes-and-zotero-boundary
+    perf_budget: "1,000 篇脏库 fast < 800ms、deep < 6s、单项修复 < 600ms、归档→缓存新鲜→还原 < 15s"
+    fault_injection: "含独有内容笔记自动升格 Tier 3、TOCTOU 抢改拦截、NTFS Junction 逃逸拦截、并发锁 HEALTH_APPLY_BUSY"
+    anchors:
+      - file: paperforge/plugin/tests/vault-health-panel.test.ts
+        contains: "requires inline confirmation before sending confirmTier2: true"
+      - file: paperforge/plugin/tests/vault-health-panel.test.ts
+        contains: "protects Tier 3 findings with no archive button"
+      - file: paperforge/plugin/tests/vault-health-panel.test.ts
+        contains: "surfaces honest error banner when daemon returns UNKNOWN_OP"
+      - file: paperforge/plugin/tests/storage-explorer.test.ts
+        contains: "filters duplicate cleanup.ocr_page_cache candidates from migration maintenance section"
+      - file: scripts/dev/stress_vault_health.py
+        contains: "def axis12_5000_trash_restore_roundtrip("
+      - file: scripts/dev/smoke_fullstack_gui_daemon.py
+        contains: "L3.5:health-panel Journey 6 Vault Health scan -> archive -> optimistic removal -> history -> undo restore returns files on disk"
+      - file: scripts/ci_real_obsidian_e2e.py
+        contains: "OBS-6 Real Obsidian Tab 6 Vault Health renders cleanly, runs full check, handles safe findings/healthy state + 0 pageerrors"
+      - file: scripts/dev/ci_scale_perf_gate.py
+        contains: "apply_plus_restore_roundtrip"
+      - file: scripts/dev/stress_base_sidebar_settings_chaos.py
+        contains: "Suite 4: Tab 6 Vault Health Visual Craft (Light + Dark, 1280px + 680px)"
+      - file: paperforge/plugin/tests/ux-uikit-wave.test.ts
+        contains: "bans border-left accent stripes (>=3px) and nested .pf-vh-card selectors in Tab 6 Vault Health rules"
+
+  - id: CUJ-11
+    title: "跨版本升级与故障诚实降级"
+    summary: "覆盖 N-1 混版本 daemon UNKNOWN_OP、v1.5 老库/脏库/坏配置识别、Win 独占锁与断网/缺 Key 诚实降级"
+    rfc_ids:
+      - FS-2026-008A-vault-migration-barrier-and-rollback
+      - FS-2026-008C-state-driven-vault-health-and-healing
+      - BE-2026-009A-daemon-ipc-transport-and-route-coverage
+      - XC-2026-003-storage-locks-atomic-io-recovery
+      - XC-2026-005-error-erp-honest-degradation
+    perf_budget: "N-1 未知路由立即返回结构化错误不静默挂起；回滚失败支持内联重试"
+    fault_injection: "UNKNOWN_OP 诚实透传、损坏 paperforge.json/DB fail-closed、rollback 失败显示重试按钮"
+    anchors:
+      - file: paperforge/plugin/tests/legacy-1511-upgrade-and-connectivity.test.ts
+        contains: "translates config.migration_required cleanly in EN & ZH with zero raw code leak"
+      - file: paperforge/plugin/tests/wave2-settings-upgrade-closed-loop.test.ts
+        contains: "GAP-UPG-12: rollback failure renders an inline Retry rollback button"
+      - file: paperforge/plugin/tests/client/real-client-e2e.test.ts
+        contains: "7. N-1 Mixed-Version Handshake: UNKNOWN_OP on health.scan returns null and records getLastVaultHealthError()"
+      - file: paperforge/plugin/tests/client/real-client-e2e.test.ts
+        contains: "8. 3-Vault Dirty Upgrade & Recovery Matrix (Vault A legacy v1.5, Vault B dirty v2 + byte-for-byte restore, Vault C corrupt fail-closed)"
+      - file: scripts/dev/smoke_fullstack_gui_daemon.py
+        contains: "L3.5:fault-injection Journey 7 UNKNOWN_OP health.scan shows honest error banner + retry button with 0 page errors"
+
+  - id: CUJ-12
+    title: "AI Agent MCP 与 Zero-Python Skills"
+    summary: "覆盖 Rust MCP JSON-RPC 握手、16 工具发现与 Zero-Python Skills Hub 原子分发校验"
+    rfc_ids:
+      - BE-2026-009A-daemon-ipc-transport-and-route-coverage
+      - BE-2026-009B-rust-mcp-server-and-probe
+      - BE-2026-009C-zero-dependency-skills-hub-and-distribution
+      - XC-2026-004-daemon-dispatch-cancel-lifecycle
+    perf_budget: "JSON-RPC initialize/tools/list 握手 < 500ms；NDJSON 帧硬顶 64 MiB"
+    fault_injection: "坏 agent-installs.json fail-closed、MCP Content-Length 错误恢复与 tarball SHA-256 校验"
+    anchors:
+      - file: crates/paperforge-daemon/src/mcp.rs
+        contains: "fn mcp_tools_list("
+      - file: paperforge/skills/paperforge/scripts/pf_deep.py
+        contains: "def main("
+      - file: paperforge/plugin/tests/client/real-client-e2e.test.ts
+        contains: "9. CUJ-12 Real MCP stdio JSON-RPC handshake (initialize + tools/list) against compiled paperforge-daemon"

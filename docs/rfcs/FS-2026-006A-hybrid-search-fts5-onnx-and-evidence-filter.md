@@ -34,6 +34,15 @@ contracts:
 ```yaml rfc-status
 module: "混合检索与引用"
 ceo_summary: "检索覆盖率（coverage）与跨语言生效状态（crosslingual_effective）已贯通 Rust/插件/MCP 并过单测；待千篇实库抽查。"
+stage: ci_green
+owned_paths:
+  - "crates/paperforge-daemon/src/embed_bridge.rs"
+  - "crates/paperforge-daemon/src/query_ops.rs"
+release_gates:
+  cuj_e2e: ["CUJ-06"]
+  perf_budget: "1,000+ 篇混合检索走 Deferred 池支持协作取消"
+  upgrade_compat: "无 ONNX/断网时诚实降级为 FTS5 检索"
+  rollback_safe: true
 rings:
   outer: done
   middle: done

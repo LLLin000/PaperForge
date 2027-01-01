@@ -41,6 +41,16 @@ contracts:
 ```yaml rfc-status
 module: "跨模块共享契约"
 ceo_summary: "人类 .md 正文主权、Zotero 只读与零 PDF 内嵌写回已全线验证闭环（SCH-005 已达标）；待老库迁移回滚实机验。"
+stage: ci_green
+owned_paths:
+  - "crates/paperforge-daemon/src/org_ops.rs"
+  - "crates/paperforge-daemon/src/trash_engine.rs"
+  - "crates/paperforge-daemon/src/sync_ops.rs"
+release_gates:
+  cuj_e2e: ["CUJ-02", "CUJ-08", "CUJ-10"]
+  perf_budget: "归档前 diff 复核开销随目标文件线性可控（5,000 篇 < 6s）"
+  upgrade_compat: "Zotero 全程只读，老库独有笔记 100% 保护"
+  rollback_safe: true
 rings:
   outer: done
   middle: done

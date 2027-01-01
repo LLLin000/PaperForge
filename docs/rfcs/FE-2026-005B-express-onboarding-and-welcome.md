@@ -26,6 +26,15 @@ contracts:
 ```yaml rfc-status
 module: "设置与安装向导"
 ceo_summary: "欢迎授权、代理重试引导与老用户重进向导已闭环；待断直连填代理拉取守护进程与双主题真机验。"
+stage: ci_green
+owned_paths:
+  - "paperforge/plugin/src/views/welcome-modal.ts"
+  - "paperforge/plugin/src/views/modals.ts"
+release_gates:
+  cuj_e2e: ["CUJ-01"]
+  perf_budget: "向导首屏渲染 < 300ms；冷启动不阻塞 UI"
+  upgrade_compat: "老用户重入向导不清空已完成态与已有配置"
+  rollback_safe: true
 rings:
   outer: done
   middle: done

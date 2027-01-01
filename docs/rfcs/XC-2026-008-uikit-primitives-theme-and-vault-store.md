@@ -54,6 +54,17 @@ contracts:
 ```yaml rfc-status
 module: "跨模块共享契约"
 ceo_summary: "UIKit 原语、主题系统与 VaultStateStore 已闭环（Loop 2 修 Toast 淘汰、Esc 冒泡与焦点归还）；待多主题真机验。"
+stage: ci_green
+owned_paths:
+  - "paperforge/plugin/src/uikit/theme.ts"
+  - "paperforge/plugin/src/uikit/toast.ts"
+  - "paperforge/plugin/src/uikit/commands.ts"
+  - "paperforge/plugin/styles.css"
+release_gates:
+  cuj_e2e: ["CUJ-09"]
+  perf_budget: "4 档宽度零溢出，CSS 零 !important 与零嵌套框"
+  upgrade_compat: "兼容 Obsidian 浅/深双主题与自定义 CSS 变量"
+  rollback_safe: true
 rings:
   outer: done
   middle: done

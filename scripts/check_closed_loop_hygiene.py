@@ -234,6 +234,8 @@ def check_rfcs(errors: list[str]) -> tuple[int, int, int]:
         if rpath.name not in readme_text:
             errors.append(f"RFC `{rel}` is not indexed in docs/rfcs/README.md.")
 
+        _validate_optional_status_card(rel, text, errors)
+
         rel_targets = set(lists.get("related_rfcs", []))
         if expected_id in rel_targets:
             errors.append(f"RFC `{rel}` must not self-reference in `related_rfcs`.")
@@ -297,6 +299,41 @@ def check_rfcs(errors: list[str]) -> tuple[int, int, int]:
                 )
 
     return template_count, len(rfc_files), edge_count // 2
+
+
+RFC_STATUS_BLOCK_RE = re.compile(
+    r"```yaml[ \t]+rfc-status[ \t]*\r?\n(.*?)```", re.DOTALL
+)
+VALID_STAGES = {"draft", "approved", "built", "ci_green", "beta_verified", "shipped"}
+REQUIRED_RELEASE_GATE_KEYS = ("cuj_e2e", "perf_budget", "upgrade_compat", "rollback_safe")
+
+
+def _validate_optional_status_card(rel: str, text: str, errors: list[str]) -> None:
+    """Validate stage / release_gates syntax when present in an rfc-status block."""
+    m = RFC_STATUS_BLOCK_RE.search(text)
+    if not m:
+        return
+    block = m.group(1)
+    stage_m = re.search(r"^stage:\s*(.+)$", block, flags=re.MULTILINE)
+    if stage_m:
+        raw_stage = stage_m.group(1).split("#", 1)[0].strip().strip('"').strip("'")
+        if raw_stage not in VALID_STAGES:
+            errors.append(
+                f"RFC `{rel}` rfc-status invalid `stage` `{raw_stage}` "
+                f"(expected one of {sorted(VALID_STAGES)})."
+            )
+    if re.search(r"^release_gates:\s*$", block, flags=re.MULTILINE):
+        rg_match = re.search(
+            r"^release_gates:\s*\r?\n((?:[ \t]+.*\r?\n?)*)",
+            block,
+            flags=re.MULTILINE,
+        )
+        rg_body = rg_match.group(1) if rg_match else ""
+        for key in REQUIRED_RELEASE_GATE_KEYS:
+            if not re.search(rf"^[ \t]+{key}:", rg_body, flags=re.MULTILINE):
+                errors.append(
+                    f"RFC `{rel}` rfc-status `release_gates` missing `{key}`."
+                )
 
 
 def _strip_css_comments(css: str) -> str:
