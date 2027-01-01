@@ -47,6 +47,13 @@ import {
   formatHumanError,
   formatLiveTaskPhase,
 } from "./services/feedback";
+import { runtimeLogger } from "./services/runtime-logger";
+import { FeedbackModal, type FeedbackCategory } from "./views/feedback-modal";
+import {
+  QuickGuideModal,
+  type QuickGuideTabId,
+} from "./views/quick-guide-modal";
+import { QuickKeyModal } from "./views/quick-key-modal";
 import { pfNotify } from "./services/notify";
 import {
   MAX_CHECKSUMS_BYTES,
@@ -2907,6 +2914,25 @@ export default class PaperForgePlugin extends Plugin {
       window.addEventListener("beforeunload", this._onBeforeUnload);
     }
     await this.loadSettings();
+    const adapterAny = this.app?.vault?.adapter as
+      | { getBasePath?: () => string; basePath?: string }
+      | undefined;
+    const loggerVaultPath =
+      typeof adapterAny?.getBasePath === "function"
+        ? adapterAny.getBasePath()
+        : typeof adapterAny?.basePath === "string"
+          ? adapterAny.basePath
+          : "";
+    if (loggerVaultPath) {
+      try {
+        runtimeLogger.configure({ vaultPath: loggerVaultPath });
+      } catch {
+        // Ignore logger configure errors in restricted/mock environments
+      }
+    }
+    runtimeLogger.info("plugin", "plugin.load", "PaperForge plugin loaded", {
+      meta: { version: this.manifest?.version ?? "unknown" },
+    });
     this.applyUiThemeMode();
     const cssWs = (
       this.app as unknown as {
@@ -3049,6 +3075,16 @@ export default class PaperForgePlugin extends Plugin {
       id: "paperforge-status-panel",
       name: t("guide_open"),
       callback: () => PaperForgeStatusView.open(this as any),
+    });
+    this.addCommand({
+      id: "paperforge:open-quick-guide",
+      name: "打开使用指南",
+      callback: () => this.openQuickGuideModal("start"),
+    });
+    this.addCommand({
+      id: "paperforge:send-feedback",
+      name: "发送反馈与脱敏诊断包",
+      callback: () => this.openFeedbackModal("bug", true),
     });
     this.addCommand({
       id: "paperforge-open-literature-base",
@@ -3363,6 +3399,7 @@ export default class PaperForgePlugin extends Plugin {
     this._setupEcosystemHooks();
 
     this._checkReleaseNotes();
+    this._schedulePostUpdateGuide();
 
     const vaultBase = (
       this.app.vault.adapter as unknown as { basePath?: string }
@@ -9126,6 +9163,8 @@ export default class PaperForgePlugin extends Plugin {
 
   onunload() {
     this._unloaded = true;
+    runtimeLogger.info("plugin", "plugin.unload", "PaperForge plugin unloaded");
+    void runtimeLogger.flush().catch(() => undefined);
     this.vaultStore?.reset();
     if (this._cssChangeRef) {
       const cssWs = (
@@ -9579,6 +9618,114 @@ export default class PaperForgePlugin extends Plugin {
     // Non-blocking: record pending release notes for an inline banner in
     // Settings / Help instead of interrupting startup with an unsolicited Modal.
     this._pendingReleaseNotesVersion = currentVersion;
+  }
+
+  openQuickGuideModal(initialTab: QuickGuideTabId = "start"): void {
+    const version = this.manifest?.version ?? "";
+    const settingsRec = this.settings as unknown as Record<string, unknown>;
+    new QuickGuideModal(this.app, {
+      initialTab,
+      version,
+      dismissedForVersion: settingsRec._last_seen_guide_version === version,
+      onDismissVersionChange: (dismissed, ver) => {
+        settingsRec._last_seen_guide_version = dismissed ? ver : "";
+        void this.saveSettings();
+      },
+      onOpenQuickKey: () => this.openQuickKeyModal(),
+      onOpenFeedback: () => this.openFeedbackModal("bug", true),
+    }).open();
+  }
+
+  openQuickKeyModal(): void {
+    const settingsRec = this.settings as unknown as Record<string, unknown>;
+    new QuickKeyModal(this.app, {
+      hasExistingToken: Boolean(settingsRec.paddleocr_configured),
+      notifyHost: this,
+      onSaveToken: async (sanitizedToken: string) => {
+        const cli = this.getClient?.();
+        if (cli && typeof cli.configSet === "function") {
+          await cli.configSet("paddleocr_token", sanitizedToken);
+        }
+        this.settings.ocr_provider = "paddleocr";
+        settingsRec.paddleocr_configured = true;
+        await this.saveSettings();
+      },
+    }).open();
+  }
+
+  openFeedbackModal(
+    defaultCategory: FeedbackCategory = "bug",
+    defaultIncludeDiagnostics = true
+  ): void {
+    const settingsRec = this.settings as unknown as Record<string, unknown>;
+    const snap = this._baseSnapshotCache;
+    const vaultNoteCount = snap?.rows
+      ? Object.keys(snap.rows).length
+      : undefined;
+    new FeedbackModal(this.app, {
+      pluginVersion: this.manifest?.version ?? "unknown",
+      ocrConfigured: Boolean(
+        settingsRec.paddleocr_configured || settingsRec.mineru_configured
+      ),
+      ocrEngine: String(this.settings.ocr_provider ?? "native_pdf"),
+      fetchMode: String(settingsRec.fetch_identity ?? "auto"),
+      vaultNoteCount,
+      relayUrl: String(settingsRec.feedback_relay_url ?? ""),
+      relayKey: String(settingsRec.feedback_relay_key ?? ""),
+      defaultCategory,
+      defaultIncludeDiagnostics,
+      getClient: () => this.getClient?.() ?? null,
+      notifyHost: this,
+      saveBundleToVault: async (filename, zipBytes) => {
+        const adapterAny = this.app?.vault?.adapter as
+          | { getBasePath?: () => string; basePath?: string }
+          | undefined;
+        const vp =
+          typeof adapterAny?.getBasePath === "function"
+            ? adapterAny.getBasePath()
+            : typeof adapterAny?.basePath === "string"
+              ? adapterAny.basePath
+              : "";
+        if (!vp) return null;
+        try {
+          const outDir = path.join(vp, ".paperforge", "diagnostics");
+          fs.mkdirSync(outDir, { recursive: true });
+          const outPath = path.join(outDir, filename);
+          fs.writeFileSync(outPath, Buffer.from(zipBytes));
+          return outPath;
+        } catch {
+          return null;
+        }
+      },
+    }).open();
+  }
+
+  private _schedulePostUpdateGuide(): void {
+    const currentVersion = this.manifest?.version ?? "";
+    if (!currentVersion) return;
+    const settingsRec = this.settings as unknown as Record<string, unknown>;
+    if (settingsRec._last_seen_guide_version === currentVersion) return;
+    // Never interrupt fresh first-run setup (welcome modal handles that)
+    if (this.settings._setup_complete === false) return;
+    // Never interrupt mock/test environments where workspace layout isn't ready
+    const ws = this.app?.workspace as
+      | { onLayoutReady?: (cb: () => void) => void }
+      | undefined;
+    if (typeof ws?.onLayoutReady !== "function") return;
+    ws.onLayoutReady(() => {
+      const timer = setTimeout(() => {
+        if (this._unloaded) return;
+        if (settingsRec._last_seen_guide_version === currentVersion) return;
+        this.openQuickGuideModal("start");
+      }, 2500);
+      if (
+        typeof timer === "object" &&
+        timer !== null &&
+        typeof (timer as { unref?: () => void }).unref === "function"
+      ) {
+        (timer as { unref: () => void }).unref();
+      }
+    });
   }
 
   openReleaseNotesModal(): void {

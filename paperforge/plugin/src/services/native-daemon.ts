@@ -1486,3 +1486,181 @@ export function createObsidianRequestFetcher(
     return buf;
   };
 }
+
+export interface OfflineDaemonImportResult {
+  ok: boolean;
+  installedPath?: string;
+  message: string;
+  bytes?: number;
+}
+
+const MIN_OFFLINE_DAEMON_BYTES = 1024 * 1024; // 1 MB
+
+function detectExecutablePlatform(header: Buffer): NodeJS.Platform | null {
+  if (header.length < 4) return null;
+  // Windows PE: "MZ"
+  if (header[0] === 0x4d && header[1] === 0x5a) {
+    return "win32";
+  }
+  // Linux ELF: \x7fELF
+  if (
+    header[0] === 0x7f &&
+    header[1] === 0x45 &&
+    header[2] === 0x4c &&
+    header[3] === 0x46
+  ) {
+    return "linux";
+  }
+  // macOS Mach-O / Universal Fat binary
+  const be = header.readUInt32BE(0);
+  if (
+    be === 0xfeedface ||
+    be === 0xfeedfacf ||
+    be === 0xcefaedfe ||
+    be === 0xcffaedfe ||
+    be === 0xcafebabe ||
+    be === 0xbebafeca
+  ) {
+    return "darwin";
+  }
+  return null;
+}
+
+function platformDisplayName(plat: NodeJS.Platform): string {
+  if (plat === "win32") return "Windows (PE)";
+  if (plat === "darwin") return "macOS (Mach-O)";
+  if (plat === "linux") return "Linux (ELF)";
+  return plat;
+}
+
+/**
+ * Validate and install a user-supplied offline `paperforge-daemon` binary.
+ * Enforces regular-file check, minimum 1 MB size, executable magic bytes, and
+ * current-platform matching (unless explicitly overridden via `opts.targetName`).
+ */
+export function importOfflineDaemonBinary(
+  sourcePath: string,
+  opts?: { destDir?: string; targetName?: string }
+): OfflineDaemonImportResult {
+  const src = String(sourcePath ?? "").trim();
+  if (!src) {
+    return { ok: false, message: "请选择有效的本地核心程序文件。" };
+  }
+
+  let st: fs.Stats;
+  try {
+    st = fs.statSync(src);
+  } catch {
+    return { ok: false, message: "所选文件不存在或无法读取。" };
+  }
+
+  if (!st.isFile()) {
+    return { ok: false, message: "所选路径不是普通文件，无法导入。" };
+  }
+
+  if (st.size < MIN_OFFLINE_DAEMON_BYTES) {
+    return {
+      ok: false,
+      bytes: st.size,
+      message: `所选文件过小（${st.size} bytes，不足 1 MB），不是有效的本地核心程序包。`,
+    };
+  }
+
+  const magic = Buffer.alloc(4);
+  let fd: number | null = null;
+  let bytesRead = 0;
+  try {
+    fd = fs.openSync(src, "r");
+    bytesRead = fs.readSync(fd, magic, 0, 4, 0);
+  } catch {
+    return {
+      ok: false,
+      bytes: st.size,
+      message: "读取文件头失败，请检查文件权限。",
+    };
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close errors
+      }
+    }
+  }
+
+  if (bytesRead < 4) {
+    return {
+      ok: false,
+      bytes: st.size,
+      message: "文件头不完整，无法校验可执行格式。",
+    };
+  }
+
+  const detectedPlatform = detectExecutablePlatform(magic);
+  if (!detectedPlatform) {
+    return {
+      ok: false,
+      bytes: st.size,
+      message:
+        "文件头校验未通过：所选文件不是有效的可执行程序（仅支持 Windows PE / macOS Mach-O / Linux ELF）。",
+    };
+  }
+
+  const explicitTargetName = opts?.targetName?.trim() || "";
+  if (!explicitTargetName && detectedPlatform !== process.platform) {
+    return {
+      ok: false,
+      bytes: st.size,
+      message: `平台不匹配：所选文件为 ${platformDisplayName(detectedPlatform)}，但当前系统为 ${platformDisplayName(process.platform)}。`,
+    };
+  }
+
+  const destDir =
+    opts?.destDir?.trim() || path.dirname(managedNativeDaemonPath());
+  const targetName =
+    explicitTargetName ||
+    (process.platform === "win32"
+      ? "paperforge-daemon.exe"
+      : "paperforge-daemon");
+  const installedPath = path.join(destDir, targetName);
+  const tmpPath = `${installedPath}.${process.pid}.${Date.now()}.tmp`;
+
+  try {
+    fs.mkdirSync(destDir, { recursive: true });
+    fs.copyFileSync(src, tmpPath);
+    if (process.platform !== "win32") {
+      try {
+        fs.chmodSync(tmpPath, 0o755);
+      } catch {
+        // Ignore read-only chmod errors
+      }
+    }
+    try {
+      replaceFileAtomicWithRetry(tmpPath, installedPath);
+    } catch {
+      unlinkQuiet(tmpPath);
+      fs.copyFileSync(src, installedPath);
+    }
+    if (process.platform !== "win32") {
+      try {
+        fs.chmodSync(installedPath, 0o755);
+      } catch {
+        // Ignore read-only chmod errors
+      }
+    }
+    return {
+      ok: true,
+      installedPath,
+      bytes: st.size,
+      message: "本地核心程序导入成功，已通过文件大小与格式校验。",
+    };
+  } catch (err) {
+    unlinkQuiet(tmpPath);
+    const detail = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      bytes: st.size,
+      message: `复制核心程序失败：${detail}`,
+    };
+  }
+}

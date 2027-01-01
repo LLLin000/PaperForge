@@ -16,6 +16,7 @@ import {
   MAX_CHECKSUMS_BYTES,
   createObsidianRequestFetcher,
   getLastNativeDaemonError,
+  importOfflineDaemonBinary,
   managedNativeDaemonPath,
   resolveNativeDaemonBinary,
   syncStableDaemonEntry,
@@ -34,7 +35,16 @@ import {
   classifyVaultUpgradeSyncError,
   formatElapsedDuration,
   formatHumanError,
+  resolveActionableError,
+  sanitizeApiKeyInput,
+  type ActionableError,
 } from "./services/feedback";
+import { FeedbackModal, type FeedbackCategory } from "./views/feedback-modal";
+import {
+  QuickGuideModal,
+  type QuickGuideTabId,
+} from "./views/quick-guide-modal";
+import { QuickKeyModal } from "./views/quick-key-modal";
 import { resolveSetupDecision } from "./services/setup-decision-tree";
 import {
   EMBEDDING_PRESETS,
@@ -319,6 +329,212 @@ import {
   applyPathConfigFromList,
   resolveVaultPaths,
 } from "./services/runtime-paths";
+
+export function renderActionableErrorCard(
+  parent: HTMLElement,
+  info: ActionableError,
+  handlers?: {
+    onAction?: (kind: string, targetTab?: string) => void;
+  }
+): HTMLElement {
+  const card = parent.createDiv({
+    cls: "pf-actionable-error-card",
+    attr: { "data-pf-error-id": info.id },
+  });
+  const head = card.createDiv({ cls: "pf-actionable-error-head" });
+  head.createEl("strong", { text: info.title });
+  head.createEl("p", { text: info.summary });
+
+  if (info.dataSafetyNote) {
+    card.createDiv({
+      cls: "pf-actionable-error-safety",
+      text: info.dataSafetyNote,
+    });
+  }
+
+  if (Array.isArray(info.actions) && info.actions.length > 0) {
+    const actionsEl = card.createDiv({ cls: "pf-actionable-error-actions" });
+    for (const act of info.actions) {
+      const btn = actionsEl.createEl("button", {
+        cls: `pf-set-btn${act.primary ? " mod-cta" : " is-ghost"}`,
+        text: act.label,
+        attr: { type: "button", "data-pf-action-kind": act.kind },
+      });
+      btn.addEventListener("click", () => {
+        handlers?.onAction?.(act.kind, act.targetTab);
+      });
+    }
+  }
+
+  if (info.rawDetail) {
+    const details = card.createEl("details", {
+      cls: "pf-actionable-error-raw",
+    });
+    details.createEl("summary", { text: "查看脱敏技术详情" });
+    details.createEl("pre", { text: info.rawDetail });
+  }
+  return card;
+}
+
+type ProofBadgeStatus = "pass" | "fail" | "unknown" | "skipped";
+
+function normalizeProofBadgeStatus(raw: unknown): ProofBadgeStatus {
+  const v = String(raw ?? "").toLowerCase();
+  if (v === "pass" || v === "ok" || v === "verified") return "pass";
+  if (v === "fail" || v === "error" || v === "not_working") return "fail";
+  if (v === "skipped") return "skipped";
+  return "unknown";
+}
+
+function proofBadgeLabel(status: ProofBadgeStatus): string {
+  switch (status) {
+    case "pass":
+      return "通过";
+    case "fail":
+      return "未通过";
+    case "skipped":
+      return "未实测";
+    default:
+      return "未知";
+  }
+}
+
+export function renderWebVpnProofCard(
+  parent: HTMLElement,
+  rawProof: unknown
+): HTMLElement {
+  const card = parent.createDiv({
+    cls: "pf-webvpn-proof-card",
+    attr: { "data-pf-testid": "webvpn-proof-card" },
+  });
+  const root =
+    rawProof && typeof rawProof === "object"
+      ? (rawProof as Record<string, unknown>)
+      : {};
+  const proof =
+    root.verification_proof && typeof root.verification_proof === "object"
+      ? (root.verification_proof as Record<string, unknown>)
+      : root;
+
+  const l1 = (proof.layer1_ticket ?? {}) as Record<string, unknown>;
+  const l2 = (proof.layer2_gateway ?? {}) as Record<string, unknown>;
+  const l3 = (proof.layer3_publisher ?? {}) as Record<string, unknown>;
+  const verdict = (proof.honest_verdict ?? {}) as Record<string, unknown>;
+
+  const layersEl = card.createDiv({ cls: "pf-webvpn-proof-layers" });
+  const layerDefs: Array<{
+    key: string;
+    title: string;
+    data: Record<string, unknown>;
+    fallback: string;
+  }> = [
+    {
+      key: "layer1",
+      title: "第 1 层 · 本地票据",
+      data: l1,
+      fallback: "尚未检测本地登录态票据。",
+    },
+    {
+      key: "layer2",
+      title: "第 2 层 · 网关实测",
+      data: l2,
+      fallback: "未执行网关实时连通检查。",
+    },
+    {
+      key: "layer3",
+      title: "第 3 层 · 出版商与风控",
+      data: l3,
+      fallback: "暂无近期出版商拦截或风控记录。",
+    },
+  ];
+
+  for (const def of layerDefs) {
+    const status = normalizeProofBadgeStatus(def.data.status);
+    const layerEl = layersEl.createDiv({
+      cls: "pf-webvpn-proof-layer",
+      attr: { "data-pf-proof-layer": def.key, "data-pf-proof-status": status },
+    });
+    const head = layerEl.createDiv();
+    head.createEl("strong", { text: def.title });
+    head.createEl("span", {
+      cls: `pf-webvpn-proof-badge is-${status}`,
+      text: proofBadgeLabel(status),
+    });
+    layerEl.createEl("p", {
+      text: String(def.data.detail_zh ?? def.data.detail ?? def.fallback),
+    });
+  }
+
+  const level = String(verdict.level ?? "untested").toLowerCase();
+  const verdictBadgeStatus: ProofBadgeStatus =
+    level === "verified"
+      ? "pass"
+      : level === "not_working"
+        ? "fail"
+        : "unknown";
+  const levelTextMap: Record<string, string> = {
+    verified: "通道已实测生效",
+    partial: "部分验证（需留意未完成层）",
+    not_working: "当前通道未生效",
+    untested: "尚未完成实测",
+  };
+  const verdictEl = card.createDiv({
+    cls: "pf-webvpn-proof-verdict",
+    attr: { "data-pf-verdict-level": level },
+  });
+  const verdictHead = verdictEl.createDiv();
+  verdictHead.createEl("span", {
+    cls: `pf-webvpn-proof-badge is-${verdictBadgeStatus}`,
+    text: levelTextMap[level] ?? "待核验",
+  });
+  const headline = String(
+    verdict.headline_zh ?? verdict.headline ?? levelTextMap[level] ?? ""
+  ).trim();
+  if (headline) {
+    verdictHead.createEl("strong", { text: ` ${headline}` });
+  }
+  const explanation = String(
+    verdict.explanation_zh ?? verdict.summary_zh ?? verdict.explanation ?? ""
+  ).trim();
+  if (explanation) {
+    verdictEl.createEl("p", { text: explanation });
+  }
+  const nextAction = String(
+    verdict.next_action_zh ?? verdict.next_action ?? ""
+  ).trim();
+  if (nextAction) {
+    verdictEl.createEl("p", { text: `建议下一步：${nextAction}` });
+  }
+
+  return card;
+}
+
+const FETCH_IDENTITIES: ReadonlyArray<{
+  id: "campus_direct" | "webvpn" | "oa_only" | "manual";
+  label: string;
+  desc: string;
+}> = [
+  {
+    id: "campus_direct",
+    label: "在校校园网直连",
+    desc: "直连学校订阅权限与开放获取资源",
+  },
+  {
+    id: "webvpn",
+    label: "校外走学校 WebVPN",
+    desc: "登录后通过学校网关尝试拉取订阅全文",
+  },
+  {
+    id: "oa_only",
+    label: "海外 / 无校内权限（仅开放获取）",
+    desc: "仅自动下载合法开放获取 (OA) 版本",
+  },
+  {
+    id: "manual",
+    label: "暂不自动下载，手动拖 PDF",
+    desc: "状态为「无 PDF」的文献由你自行拖入",
+  },
+];
 
 // ── Interface ──
 
@@ -1510,6 +1726,44 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       const quickWrap = row1.createDiv({
         cls: "pf-set-topbar-right pf-cc-topbar-right",
       });
+      const helpGroup = quickWrap.createDiv({
+        cls: "pf-settings-topbar-help",
+        attr: { "data-pf-testid": "settings-topbar-help" },
+      });
+      const guideBtn = helpGroup.createEl("button", {
+        cls: "pf-help-link",
+        text: "? 使用指南",
+        attr: {
+          type: "button",
+          "data-pf-testid": "settings-open-quick-guide",
+        },
+      });
+      guideBtn.addEventListener("click", () => {
+        const tabHint: QuickGuideTabId =
+          this.activeTab === "ocr_embed"
+            ? "ocr"
+            : this.activeTab === "fetch"
+              ? "fetch"
+              : this.activeTab === "kernel_storage"
+                ? "troubleshoot"
+                : "start";
+        this._openQuickGuide(tabHint);
+      });
+      const feedbackBtn = helpGroup.createEl("button", {
+        cls: "pf-help-link",
+        text: "反馈问题",
+        attr: {
+          type: "button",
+          "data-pf-testid": "settings-open-feedback",
+        },
+      });
+      feedbackBtn.addEventListener("click", () => {
+        this._openFeedbackModal(
+          this.activeTab === "fetch" || this.activeTab === "ocr_embed"
+            ? "fetch_ocr"
+            : "bug"
+        );
+      });
       const quickInput = quickWrap.createEl("input", {
         cls: "pf-cc-quick-filter",
         type: "search",
@@ -1687,12 +1941,15 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           renderV21ZoteroTab(contentEl, v21Host);
         } else if (this.activeTab === "ocr_embed") {
           renderV21OcrEmbedTab(contentEl, v21Host);
+          this._augmentOcrEmbedTab(contentEl);
         } else if (this.activeTab === "reading_trans") {
           renderV21ReadingTransTab(contentEl, v21Host);
         } else if (this.activeTab === "fetch") {
           renderV21FetchTab(contentEl, v21Host);
+          this._augmentFetchTab(contentEl);
         } else if (this.activeTab === "kernel_storage") {
           renderV21KernelStorageTab(contentEl, v21Host);
+          this._augmentKernelStorageTab(contentEl);
         } else if (
           process.env.PF_INCLUDE_GALLERY !== "0" &&
           this.activeTab === "module-detail"
@@ -1708,11 +1965,11 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           renderV21OverviewTab(contentEl, v21Host);
         }
       } catch (err) {
-        contentEl.createEl("p", {
-          cls: "pf-set-note",
-          text: isZh
-            ? `渲染失败：${formatHumanError(err)}`
-            : `Render failed: ${formatHumanError(err)}`,
+        const actionable = resolveActionableError(err, {
+          action: this.activeTab,
+        });
+        renderActionableErrorCard(contentEl, actionable, {
+          onAction: (kind) => this._handleActionableErrorAction(kind),
         });
       }
       shell.tabPanels.set(tabKey, { el: contentEl, sig: tabStateSig });
@@ -1746,6 +2003,484 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         containerEl.parentElement.scrollTop = prevScrollTop;
       }
     }
+  }
+
+  private _openQuickGuide(initialTab: QuickGuideTabId = "start"): void {
+    const version = this.plugin.manifest?.version ?? "";
+    const settingsRec = this.plugin.settings as unknown as Record<
+      string,
+      unknown
+    >;
+    new QuickGuideModal(this.app, {
+      initialTab,
+      version,
+      dismissedForVersion: settingsRec._last_seen_guide_version === version,
+      onDismissVersionChange: (dismissed, ver) => {
+        settingsRec._last_seen_guide_version = dismissed ? ver : "";
+        void this.plugin.saveSettings();
+      },
+      onOpenQuickKey: () => this._openQuickKeyModal(),
+      onOpenFeedback: () => this._openFeedbackModal("bug"),
+    }).open();
+  }
+
+  private _openQuickKeyModal(): void {
+    const pluginAny = this.plugin as unknown as {
+      getClient?: () => PaperForgeClient | null;
+      _saveSecret?: (id: string, val: string) => Promise<void>;
+    };
+    const settingsRec = this.plugin.settings as unknown as Record<
+      string,
+      unknown
+    >;
+    new QuickKeyModal(this.app, {
+      hasExistingToken: Boolean(settingsRec.paddleocr_configured),
+      notifyHost: this.plugin,
+      onSaveToken: async (sanitizedToken: string) => {
+        const cli = pluginAny.getClient?.();
+        if (cli && typeof cli.configSet === "function") {
+          await cli.configSet("paddleocr_token", sanitizedToken);
+        } else if (typeof pluginAny._saveSecret === "function") {
+          await pluginAny._saveSecret("paddleocr_token", sanitizedToken);
+        }
+        this.plugin.settings.ocr_provider = "paddleocr";
+        settingsRec.paddleocr_configured = true;
+        await this.plugin.saveSettings();
+        this.display();
+      },
+    }).open();
+  }
+
+  private _openFeedbackModal(
+    defaultCategory: FeedbackCategory = "bug",
+    defaultIncludeDiagnostics = true
+  ): void {
+    const settingsRec = this.plugin.settings as unknown as Record<
+      string,
+      unknown
+    >;
+    const pluginAny = this.plugin as unknown as {
+      getClient?: () => PaperForgeClient | null;
+      _baseSnapshotCache?: {
+        total_papers?: number;
+        rows?: Record<string, unknown>;
+      } | null;
+    };
+    const snap = pluginAny._baseSnapshotCache;
+    const vaultNoteCount =
+      typeof snap?.total_papers === "number"
+        ? snap.total_papers
+        : snap?.rows
+          ? Object.keys(snap.rows).length
+          : undefined;
+    new FeedbackModal(this.app, {
+      pluginVersion: this.plugin.manifest?.version ?? "unknown",
+      daemonVersion:
+        this._kernelStateCache?.engine_capabilities?.daemon?.version ?? null,
+      ocrConfigured: Boolean(
+        settingsRec.paddleocr_configured || settingsRec.mineru_configured
+      ),
+      ocrEngine: String(this.plugin.settings.ocr_provider ?? "native_pdf"),
+      fetchMode: String(settingsRec.fetch_identity ?? "auto"),
+      vaultNoteCount,
+      relayUrl: String(settingsRec.feedback_relay_url ?? ""),
+      relayKey: String(settingsRec.feedback_relay_key ?? ""),
+      defaultCategory,
+      defaultIncludeDiagnostics,
+      getClient: () => pluginAny.getClient?.() ?? null,
+      notifyHost: this.plugin,
+      saveBundleToVault: async (filename, zipBytes) => {
+        const vp = this._getVaultBasePath();
+        if (!vp) return null;
+        try {
+          const outDir = path.join(vp, ".paperforge", "diagnostics");
+          fs.mkdirSync(outDir, { recursive: true });
+          const outPath = path.join(outDir, filename);
+          fs.writeFileSync(outPath, Buffer.from(zipBytes));
+          return outPath;
+        } catch {
+          return null;
+        }
+      },
+    }).open();
+  }
+
+  private _handleActionableErrorAction(kind: string, targetTab?: string): void {
+    if (kind === "open_quick_key") {
+      this._openQuickKeyModal();
+    } else if (kind === "open_quick_guide") {
+      this._openQuickGuide("troubleshoot");
+    } else if (kind === "open_feedback_modal" || kind === "copy_diagnostics") {
+      this._openFeedbackModal("bug", true);
+    } else if (kind === "open_settings_tab" && targetTab) {
+      this.activeTab = targetTab;
+      this.display();
+    } else if (kind === "run_webvpn_verify") {
+      this.activeTab = "fetch";
+      this.display();
+    } else if (kind === "import_offline_daemon") {
+      this.activeTab = "kernel_storage";
+      this.display();
+    } else {
+      this.display();
+    }
+  }
+
+  private _augmentOcrEmbedTab(contentEl: HTMLElement): void {
+    if (contentEl.querySelector("[data-pf-testid='ocr-zero-support-bar']")) {
+      return;
+    }
+    const bar = document.createElement("div");
+    bar.className = "pf-settings-topbar-help";
+    bar.setAttribute("data-pf-testid", "ocr-zero-support-bar");
+
+    const guideLink = bar.createEl("button", {
+      cls: "pf-help-link",
+      text: "? OCR 怎么选（本地免费 vs 云端）",
+      attr: { type: "button", "data-pf-testid": "ocr-open-quick-guide" },
+    });
+    guideLink.addEventListener("click", () => this._openQuickGuide("ocr"));
+
+    const quickKeyBtn = bar.createEl("button", {
+      cls: "pf-set-btn is-ghost",
+      text: "60 秒配免费 OCR 令牌",
+      attr: { type: "button", "data-pf-testid": "ocr-open-quick-key" },
+    });
+    quickKeyBtn.addEventListener("click", () => this._openQuickKeyModal());
+
+    const anchor = contentEl.querySelector(".pf-set-panel") ?? contentEl;
+    anchor.insertBefore(bar, anchor.firstChild);
+
+    // Sanitize pasted OCR / API tokens automatically
+    contentEl
+      .querySelectorAll<HTMLInputElement>('input[type="password"]')
+      .forEach((input) => {
+        input.addEventListener("paste", (ev: ClipboardEvent) => {
+          const raw = ev.clipboardData?.getData("text/plain");
+          if (!raw) return;
+          const cleaned = sanitizeApiKeyInput(raw);
+          if (cleaned !== raw) {
+            ev.preventDefault();
+            input.value = cleaned;
+            input.dispatchEvent(new Event("input", { bubbles: true }));
+            input.dispatchEvent(new Event("change", { bubbles: true }));
+          }
+        });
+      });
+  }
+
+  private _augmentFetchTab(contentEl: HTMLElement): void {
+    if (contentEl.querySelector("[data-pf-testid='fetch-honest-note']")) {
+      return;
+    }
+    const panel =
+      contentEl.querySelector<HTMLElement>(".pf-set-panel") ?? contentEl;
+    const settingsRec = this.plugin.settings as unknown as Record<
+      string,
+      unknown
+    >;
+    const pluginAny = this.plugin as unknown as {
+      getClient?: () => PaperForgeClient | null;
+    };
+
+    const wrap = document.createElement("div");
+
+    // 1. Honest external-limits notice
+    const honest = wrap.createDiv({
+      cls: "pf-fetch-honest-note",
+      attr: { "data-pf-testid": "fetch-honest-note" },
+    });
+    honest.createEl("strong", { text: "文献下载能力边界说明（客观透明）" });
+    honest.createEl("p", {
+      text: "开放获取（OA）论文支持自动下载；付费订阅论文需先完成学校 WebVPN 登录后再自动拉取；无订阅权限的文献需要你手动下载后拖入；出版商随机反爬风控属于客观常见现象，我们会尽力规避重试，但无法承诺必过。",
+    });
+    const fetchHelpRow = honest.createDiv({ cls: "pf-settings-topbar-help" });
+    const fetchGuideLink = fetchHelpRow.createEl("button", {
+      cls: "pf-help-link",
+      text: "? 查看校园网与下载说明",
+      attr: { type: "button", "data-pf-testid": "fetch-open-guide" },
+    });
+    fetchGuideLink.addEventListener("click", () =>
+      this._openQuickGuide("fetch")
+    );
+    const fetchFeedbackLink = fetchHelpRow.createEl("button", {
+      cls: "pf-help-link",
+      text: "反馈下载问题",
+      attr: { type: "button", "data-pf-testid": "fetch-open-feedback" },
+    });
+    fetchFeedbackLink.addEventListener("click", () =>
+      this._openFeedbackModal("fetch_ocr")
+    );
+
+    // 2. 4-identity selector
+    const grid = wrap.createDiv({
+      cls: "pf-fetch-identity-grid",
+      attr: {
+        role: "radiogroup",
+        "aria-label": "选择你的文献下载网络身份",
+        "data-pf-testid": "fetch-identity-grid",
+      },
+    });
+    let currentIdentity = String(settingsRec.fetch_identity ?? "webvpn");
+    const identityButtons: Array<{ id: string; btn: HTMLButtonElement }> = [];
+    const syncIdentityActive = () => {
+      for (const item of identityButtons) {
+        const active = item.id === currentIdentity;
+        item.btn.classList.toggle("is-active", active);
+        item.btn.setAttribute("aria-checked", String(active));
+      }
+    };
+    for (const ident of FETCH_IDENTITIES) {
+      const btn = grid.createEl("button", {
+        cls: `pf-fetch-identity-card${ident.id === currentIdentity ? " is-active" : ""}`,
+        attr: {
+          type: "button",
+          role: "radio",
+          "aria-checked": String(ident.id === currentIdentity),
+          "data-pf-fetch-identity": ident.id,
+        },
+      }) as HTMLButtonElement;
+      btn.createEl("strong", { text: ident.label });
+      btn.createEl("span", { text: ident.desc });
+      btn.addEventListener("click", () => {
+        currentIdentity = ident.id;
+        settingsRec.fetch_identity = ident.id;
+        syncIdentityActive();
+        void this.plugin.saveSettings();
+        const cli = pluginAny.getClient?.();
+        if (cli && typeof cli.nativeFetchConfigure === "function") {
+          const modeMap: Record<string, string> = {
+            campus_direct: "campus_direct",
+            webvpn: "auto",
+            oa_only: "disabled",
+            manual: "disabled",
+          };
+          void cli
+            .nativeFetchConfigure({
+              institution_mode: modeMap[ident.id] ?? "auto",
+            })
+            .catch(() => undefined);
+        }
+        pfNotify(this.plugin, `已切换下载身份：${ident.label}`, 3500);
+      });
+      identityButtons.push({ id: ident.id, btn });
+    }
+
+    // 3. WebVPN URL smart detector
+    const detectCard = wrap.createDiv({ cls: "pf-feedback-field" });
+    detectCard.createEl("label", {
+      text: "粘贴学校 WebVPN / 图书馆链接，一键智能识别",
+    });
+    const detectRow = detectCard.createDiv({ cls: "pf-feedback-actions" });
+    const detectInput = detectRow.createEl("input", {
+      type: "url",
+      placeholder: "https://webvpn.example.edu.cn/...",
+      attr: { "data-pf-testid": "webvpn-detect-input" },
+    }) as HTMLInputElement;
+    const detectBtn = detectRow.createEl("button", {
+      cls: "pf-set-btn is-ghost",
+      text: "智能识别",
+      attr: { type: "button", "data-pf-testid": "webvpn-detect-btn" },
+    }) as HTMLButtonElement;
+    const detectOut = detectCard.createDiv({
+      cls: "pf-feedback-status",
+      attr: { "data-pf-testid": "webvpn-detect-result" },
+    });
+    detectBtn.addEventListener("click", () => {
+      const url = detectInput.value.trim();
+      if (!url) {
+        detectOut.textContent = "请先粘贴学校 WebVPN 或校外访问链接。";
+        return;
+      }
+      const cli = pluginAny.getClient?.();
+      if (!cli || typeof cli.fetchDetectUrl !== "function") {
+        detectOut.textContent = "本地核心服务尚未就绪，请先启动服务后再试。";
+        return;
+      }
+      detectBtn.disabled = true;
+      detectOut.textContent = "正在识别链接模式…";
+      void cli
+        .fetchDetectUrl(url)
+        .then((res: Record<string, unknown> | null) => {
+          detectOut.empty();
+          if (!res) {
+            detectOut.textContent = "未获取到识别结果。";
+            return;
+          }
+          const mode = String(res.detected_mode ?? "unknown");
+          const school =
+            res.matched_school && typeof res.matched_school === "object"
+              ? String(
+                  (res.matched_school as Record<string, unknown>).name ?? ""
+                )
+              : "";
+          const explanation = String(res.explanation_zh ?? `识别模式：${mode}`);
+          detectOut.createEl("span", {
+            text: school
+              ? `${explanation}（匹配学校：${school}）`
+              : explanation,
+          });
+          const suggested = res.suggested_config as Record<
+            string,
+            unknown
+          > | null;
+          if (suggested && mode !== "unknown") {
+            const applyBtn = detectOut.createEl("button", {
+              cls: "pf-set-btn mod-cta",
+              text: "一键应用此配置",
+              attr: {
+                type: "button",
+                "data-pf-testid": "webvpn-detect-apply",
+              },
+            });
+            applyBtn.addEventListener("click", () => {
+              if (typeof cli.nativeFetchConfigure === "function") {
+                void cli
+                  .nativeFetchConfigure({
+                    institution_mode: String(
+                      suggested.institution_mode ?? "auto"
+                    ),
+                    webvpn_base: suggested.webvpn_base
+                      ? String(suggested.webvpn_base)
+                      : undefined,
+                    school_id: suggested.school_id
+                      ? String(suggested.school_id)
+                      : undefined,
+                  })
+                  .then(() => {
+                    pfNotify(this.plugin, "已应用识别出的校园网配置", 4000);
+                  })
+                  .catch((err: unknown) => {
+                    pfNotify(this.plugin, formatHumanError(err), 5000);
+                  });
+              }
+            });
+          }
+        })
+        .catch((err: unknown) => {
+          detectOut.textContent = `识别失败：${formatHumanError(err)}`;
+        })
+        .finally(() => {
+          detectBtn.disabled = false;
+        });
+    });
+
+    // 4. Live 3-layer WebVPN proof verification
+    const verifyRow = wrap.createDiv({ cls: "pf-feedback-actions" });
+    const verifyBtn = verifyRow.createEl("button", {
+      cls: "pf-set-btn mod-cta",
+      text: "实测通道是否真生效",
+      attr: { type: "button", "data-pf-testid": "webvpn-live-verify-btn" },
+    }) as HTMLButtonElement;
+    const proofHost = wrap.createDiv({
+      attr: { "data-pf-testid": "webvpn-proof-host" },
+    });
+    verifyBtn.addEventListener("click", () => {
+      const cli = pluginAny.getClient?.();
+      if (!cli || typeof cli.fetchDiagnostics !== "function") {
+        proofHost.empty();
+        renderActionableErrorCard(
+          proofHost,
+          resolveActionableError("no_native_daemon", { action: "fetch" }),
+          { onAction: (k, tab) => this._handleActionableErrorAction(k, tab) }
+        );
+        return;
+      }
+      verifyBtn.disabled = true;
+      proofHost.empty();
+      proofHost.createEl("p", {
+        text: "正在执行 3 层实测（票据 / 网关 / 出版商风控）…",
+      });
+      void cli
+        .fetchDiagnostics({ live_verify: true })
+        .then((res: unknown) => {
+          proofHost.empty();
+          renderWebVpnProofCard(proofHost, res);
+        })
+        .catch((err: unknown) => {
+          proofHost.empty();
+          renderActionableErrorCard(
+            proofHost,
+            resolveActionableError(err, { action: "fetch" }),
+            { onAction: (k, tab) => this._handleActionableErrorAction(k, tab) }
+          );
+        })
+        .finally(() => {
+          verifyBtn.disabled = false;
+        });
+    });
+
+    panel.insertBefore(wrap, panel.firstChild);
+  }
+
+  private _augmentKernelStorageTab(contentEl: HTMLElement): void {
+    if (
+      contentEl.querySelector(
+        "[data-pf-testid='maintenance-zero-support-card']"
+      )
+    ) {
+      return;
+    }
+    const panel =
+      contentEl.querySelector<HTMLElement>(".pf-set-panel") ?? contentEl;
+    const card = panel.createDiv({
+      cls: "pf-fetch-honest-note",
+      attr: { "data-pf-testid": "maintenance-zero-support-card" },
+    });
+    card.createEl("strong", { text: "离线引擎包与脱敏诊断" });
+    card.createEl("p", {
+      text: "如因网络问题无法下载引擎，可手动导入官方离线引擎包。说明：在线自动更新与 SHA-256 校验始终严格仅限 github.com 官方源。",
+    });
+
+    const actions = card.createDiv({ cls: "pf-feedback-actions" });
+    const statusEl = card.createDiv({
+      cls: "pf-feedback-status",
+      attr: { "data-pf-testid": "offline-daemon-import-status" },
+    });
+
+    const importBtn = actions.createEl("button", {
+      cls: "pf-set-btn is-ghost",
+      text: "导入离线引擎包",
+      attr: { type: "button", "data-pf-testid": "import-offline-daemon-btn" },
+    });
+    const fileInput = card.createEl("input", {
+      type: "file",
+      attr: {
+        style: "display:none",
+        "data-pf-testid": "import-offline-daemon-input",
+      },
+    }) as HTMLInputElement;
+    importBtn.addEventListener("click", () => {
+      fileInput.click();
+    });
+    fileInput.addEventListener("change", () => {
+      const f = fileInput.files?.[0] as (File & { path?: string }) | undefined;
+      if (!f) return;
+      const filePath = String(f.path ?? "").trim();
+      if (!filePath) {
+        statusEl.textContent =
+          "无法读取本地文件路径，请在桌面端 Obsidian 中选择文件。";
+        return;
+      }
+      const res = importOfflineDaemonBinary(filePath);
+      statusEl.textContent = res.message;
+      pfNotify(this.plugin, res.message, 5000);
+      if (res.ok) {
+        this.display();
+      }
+    });
+
+    const diagBtn = actions.createEl("button", {
+      cls: "pf-set-btn mod-cta",
+      text: "导出脱敏诊断包 / 发送反馈",
+      attr: {
+        type: "button",
+        "data-pf-testid": "maintenance-open-feedback-btn",
+      },
+    });
+    diagBtn.addEventListener("click", () => {
+      this._openFeedbackModal("bug", true);
+    });
   }
 
   /** #15: a row matches when its visible text, its module id, or that

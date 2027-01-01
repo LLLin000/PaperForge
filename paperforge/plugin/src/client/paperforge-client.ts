@@ -52,6 +52,7 @@ import {
   traceConsoleError,
   traceRecord,
 } from "./trace";
+import { runtimeLogger } from "../services/runtime-logger";
 
 export interface PaperForgeClientOptions {
   transport: Transport;
@@ -3188,6 +3189,13 @@ export class PaperForgeClient {
    * failure diagnostics. Null until the first streamed operation finishes.
    * The CLI's job files are the durable record; this is the process view. */
   lastStreamDiagnostics: StreamDiagnostics | null = null;
+
+  private _rpcSeq = 0;
+
+  private _nextRpcReqId(): string {
+    this._rpcSeq += 1;
+    return `rpc_${Date.now().toString(36)}_${this._rpcSeq}`;
+  }
 
   /** Operation ID of the most recently started active long task, or null if idle. */
   get activeOperationId(): string | null {
@@ -7617,15 +7625,41 @@ export class PaperForgeClient {
     timeoutMs = 10000
   ): Promise<Record<string, unknown> | null> {
     if (typeof this._transport.rpc !== "function") return null;
+    const reqId = this._nextRpcReqId();
+    const startedAt = Date.now();
+    runtimeLogger.debug("rpc", "start", `RPC ${op} started`, {
+      req_id: reqId,
+      meta: { op, timeout_ms: timeoutMs },
+    });
     try {
       const payload: Record<string, unknown> = { op };
       for (const [k, v] of Object.entries(extra)) {
         if (v !== undefined) payload[k] = v;
       }
-      return unwrapNativeRpcObject(
+      const res = unwrapNativeRpcObject(
         await this._transport.rpc(payload, timeoutMs)
       );
-    } catch {
+      runtimeLogger.debug("rpc", "finish", `RPC ${op} finished`, {
+        req_id: reqId,
+        duration_ms: Date.now() - startedAt,
+        meta: { op, ok: res !== null },
+      });
+      return res;
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : String(err || "RPC error");
+      const rawCode = rejectionCode(err);
+      const code = rawCode
+        ? rawCode.toUpperCase()
+        : /timed?\s*out|timeout/i.test(msg)
+          ? "TIMEOUT"
+          : "RPC_ERROR";
+      runtimeLogger.warn("rpc", "error", `RPC ${op} failed: ${msg}`, {
+        req_id: reqId,
+        duration_ms: Date.now() - startedAt,
+        code,
+        meta: { op },
+      });
       return null;
     }
   }
@@ -7636,13 +7670,39 @@ export class PaperForgeClient {
     timeoutMs = 10000
   ): Promise<UnwrappedNativeRpcResult | null> {
     if (typeof this._transport.rpc !== "function") return null;
+    const reqId = this._nextRpcReqId();
+    const startedAt = Date.now();
+    runtimeLogger.debug("rpc", "start", `RPC ${op} started`, {
+      req_id: reqId,
+      meta: { op, timeout_ms: timeoutMs },
+    });
     const payload: Record<string, unknown> = { op };
     for (const [k, v] of Object.entries(extra)) {
       if (v !== undefined) payload[k] = v;
     }
     try {
       const raw = await this._transport.rpc(payload, timeoutMs);
-      return unwrapNativeRpcWithError(raw);
+      const res = unwrapNativeRpcWithError(raw);
+      if (res && !res.ok) {
+        runtimeLogger.warn(
+          "rpc",
+          "error",
+          `RPC ${op} returned error: ${res.error_message || res.error_code || "error"}`,
+          {
+            req_id: reqId,
+            duration_ms: Date.now() - startedAt,
+            code: res.error_code || "RPC_ERROR",
+            meta: { op },
+          }
+        );
+      } else {
+        runtimeLogger.debug("rpc", "finish", `RPC ${op} finished`, {
+          req_id: reqId,
+          duration_ms: Date.now() - startedAt,
+          meta: { op, ok: Boolean(res?.ok) },
+        });
+      }
+      return res;
     } catch (err) {
       const msg =
         err instanceof Error ? err.message : String(err || "RPC error");
@@ -7652,6 +7712,12 @@ export class PaperForgeClient {
         : /timed?\s*out|timeout/i.test(msg)
           ? "TIMEOUT"
           : "RPC_ERROR";
+      runtimeLogger.warn("rpc", "error", `RPC ${op} failed: ${msg}`, {
+        req_id: reqId,
+        duration_ms: Date.now() - startedAt,
+        code,
+        meta: { op },
+      });
       return { ok: false, error_code: code, error_message: msg };
     }
   }
@@ -7749,6 +7815,66 @@ export class PaperForgeClient {
     const d = await this._rpcData("native.fetch.diagnostics", {}, 12000);
     if (!d || typeof d.available !== "boolean") return null;
     return d as unknown as NativeFetchDiagnosticsDto;
+  }
+
+  /** Tail redacted daemon runtime logs (`logs.tail`). */
+  async logsTail(params?: {
+    limit?: number;
+    level?: string;
+    component?: string;
+    since_ms?: number;
+    req_id?: string;
+  }): Promise<Record<string, unknown> | null> {
+    return this._rpcData(
+      "logs.tail",
+      {
+        limit: params?.limit,
+        level: params?.level,
+        component: params?.component,
+        since_ms: params?.since_ms,
+        req_id: params?.req_id,
+      },
+      10000
+    );
+  }
+
+  /** Collect a redacted daemon diagnostics bundle (`diagnostics.bundle`). */
+  async diagnosticsBundle(params?: {
+    include_vault_stats?: boolean;
+    limit?: number;
+  }): Promise<Record<string, unknown> | null> {
+    return this._rpcData(
+      "diagnostics.bundle",
+      {
+        include_vault_stats: params?.include_vault_stats,
+        limit: params?.limit,
+      },
+      15000
+    );
+  }
+
+  /** Detect institution/WebVPN/publisher settings from a pasted URL (`native.fetch.detect_url`). */
+  async fetchDetectUrl(url: string): Promise<Record<string, unknown> | null> {
+    return this._rpcData(
+      "native.fetch.detect_url",
+      { url: String(url ?? "").trim() },
+      10000
+    );
+  }
+
+  /** Extended fetch diagnostics with optional live WebVPN verification (`native.fetch.diagnostics`). */
+  async fetchDiagnostics(params?: {
+    live_verify?: boolean;
+    probe_url?: string;
+  }): Promise<Record<string, unknown> | null> {
+    return this._rpcData(
+      "native.fetch.diagnostics",
+      {
+        live_verify: params?.live_verify,
+        probe_url: params?.probe_url?.trim() || undefined,
+      },
+      15000
+    );
   }
 
   /** Persist institutional & publisher fetch settings (`native.fetch.configure`). */

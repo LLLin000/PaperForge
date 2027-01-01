@@ -1,93 +1,173 @@
 # PaperForge 用户使用手册（`v2.1.14`）
 
-> 适用版本：**`v2.1.14`（Zero-Python Rust Core — ADR-024）**  
-> 架构：Obsidian Thin-Client 插件 + 原生 Rust `paperforge-daemon` + 4 个伴生 Rust 二进制（`ocr-rs v0.2.2` / `trans v0.4.4` / `fetch v0.1.7` / `embed v0.2.0`）+ 零依赖离线 Skills。
+> 按日常任务组织的操作指南。所有界面名称、分页标签与快捷键均与当前 `v2.1.14` 插件一致。
 
 ---
 
-## 一、整体架构与核心理念
+## 1. 文献库工作台（PaperForge Hub）
 
-PaperForge 将 Zotero 文献库、多源全文获取、双语精读与 Obsidian 长期科研记忆融为一体：
+打开方式：执行命令 **「打开文献库」**，或打开 `Bases/PaperForge Hub.base`。
 
-1. **零 Python 前置**：所有后端逻辑均由 `~/.paperforge/bin/paperforge-daemon` 与 4 个纯 Rust 伴生二进制运行，终端用户彻底无需 Python、`uv` 或 `pip`。
-2. **本地优先 & 人类笔记主权**：核心能力（Zotero 只读同步、Hub 与课题树、7+1 开源文献抓取、PDF 阅读批注、`native_pdf` 提取、首日 `:meta_abstract` 本地 ONNX 语义搜索、16 个 MCP 工具）100% 免费本地运行；用户 `.md` 笔记保持清爽，绝不未经同意注入机器记忆块。
-3. **诚实探针与可恢复治理**：所有状态探针严格杜绝“假绿”；删除与老库迁移均通过 `.paperforge/trash/` 与排他屏障保护，支持一键回滚。
+### 4 个内置视图
+
+左侧边栏顶部提供 4 个高频视角，帮你快速分拣文献：
+
+| 视图 | 显示内容 | 常见用法 |
+| :--- | :--- | :--- |
+| **`全部文献`** | 已同步到库里的所有论文 | 按标题、作者、年份、状态检索或批量操作 |
+| **`收件箱`** | 新同步/新抓取、等待人工分拣的文献（`pf-inbox`） | 每天快速扫一遍，归入具体项目后自动退出收件箱 |
+| **`未归入项目`** | 尚未分配到任何研究项目的文献 | 定期清理历史遗留论文 |
+| **`无 PDF`** | Zotero 中暂无 PDF 附件的条目 | 集中批量补抓 PDF，或导出清单手动下载 |
+
+### 统一的 6 种文献状态
+
+全界面统一使用以下状态词，不会前后不一致：
+
+- **`无 PDF`**：还没有关联 PDF 文件。
+- **`仅 PDF`**：PDF 已就绪，尚未运行 OCR。
+- **`索引中`**：正在执行 OCR、记忆提取或建立向量索引。
+- **`已 OCR`**：已完成全文版面解析，等待完成向量索引。
+- **`已索引`**：全文解析与向量索引全部就绪，可做语义检索与深度阅读。
+- **`待修复`**：文件异常、冲突或解析失败，点击查看原因并处理。
+
+### 表格 / 卡片切换与项目树
+
+- **视图切换**：在工具栏切换 `[表格 | 卡片]`，2,000+ 篇文献下保持流畅滚动，筛选和切换不会跳回顶部。
+- **空列自动隐藏**：如果当前列表里期刊名、影响因子等整列都为空，表格会自动隐藏它，不占屏幕空间。
+- **项目文件树**：在左侧 `我的项目` 下创建嵌套项目并拖拽归档。移动项目只在本地数据库中更新关系，**不会触发向量重建**，速度在毫秒级。
+- **Zotero 集合 `[只读]`**：保持与 Zotero 上游集合同步，只读展示，不会与你的本地项目整理冲突。
+- **快捷分拣**：在表格中用 `j` / `k` 上下移动焦点、空格打开侧边快速预览（SidePeek），勾选多篇后使用底部操作坞移入项目、导出或 **「建立索引」**。
 
 ---
 
-## 二、6-Tab 设置中心（Settings v2.1）
+## 2. PDF 阅读、专注模式与断点续读
 
-| 分页 | 核心配置项与交互说明 |
+打开方式：在文献库点击 PDF，或执行命令 **「Open current paper PDF」** / **「Open current paper in split PDF and Note view」**。
+
+### 专注阅读模式（`f`）
+
+- 按键盘 **`f`**（或点击右上角专注按钮）切换专注阅读模式，收起侧栏与标注工具栏，将 90%+ 视口留给论文正文。
+- 鼠标移到顶部边缘时，工具栏会自动滑出，方便临时跳页或退出专注模式。
+
+### 阅读进度自动续读
+
+- 每次翻页、滚动或切换缩放比例后，PaperForge 会自动记住当前页码、滚动位置与视图模式。
+- 下次重新打开同一篇论文时，直接回到上次阅读位置，并在侧栏展示阅读进度胶囊。
+
+### 常用阅读快捷键
+
+| 快捷键 | 功能 |
 | :--- | :--- |
-| **1. 概览（Overview）** | 确定性状态卡片（含首次 Express Setup、老库迁移引导与引擎更新提示）、4 伴生二进制状态与快捷同步入口 |
-| **2. 文献库与 Zotero** | Zotero 数据目录（只读快照直连 `zotero.sqlite`，无需 Better BibTeX）、分类导入范围门禁、EasyScholar `.cc` 密钥（4 层防封禁：90d 命中/7d 未命中缓存、`0.35s` 限频、单次 `25` 刊上限渐进补全、`15m` 熔断） |
-| **3. 解析与语义检索** | OCR 模式切换（离线 `native_pdf` vs 云端 PaddleOCR / MinerU）、本地 ONNX 模型管理（`potion-multilingual-128M` / 重排器）、云端或本地 Ollama 向量提供方配置与独立连通性测试 |
-| **4. 阅读与实时翻译** | 暗色模式（Oklab 精确图像框保护）、默认翻译视图（`original` / `overlay` / `bilingual` / `side_by_side`）、目标语言、翻译 LLM API 或本地 Ollama 模型列表拉取 |
-| **5. 检索抓取与 WebVPN** | 7+1 文献检索源配置、高校 WebVPN 列表选择与自定义 URL、**在 Chrome 中登录/解锁**、Unpaywall 邮箱与默认 Zotero 归档集合 |
-| **6. 存储与维护** | 存储空间浏览器、SQLite 压缩、`.paperforge/trash/` 回收站恢复与长按清空、老库升级/回滚、Agent MCP（Claude / Codex TOML / Cursor / Windsurf）配置与离线 Skills 同步、高级开发者选项 |
+| `f` | 切换专注阅读模式 |
+| `Ctrl/⌘ + F` | 在 PDF 内搜索文本（`Esc` 清除搜索） |
+| `Ctrl/⌘ + 滚轮` / `+` / `-` / `0` | 光标锚点缩放 / 放大 / 缩小 / 重置为 100% |
+| `w` / `z` | 适合页宽 / 智能适栏聚焦 |
+| `j` / `k` | 向下 / 向上平滑滚动 |
+| `→` / `←`（或 `PageDown` / `PageUp`） | 下一页 / 上一页 |
+| `g` / `G` | 跳到首页 / 末页 |
+| `Alt + ←` / `Alt + →` | 后退跳转 / 前进跳转 |
+| `t` | 显示或隐藏左侧栏 |
+| `d` | 切换阅读主题（含保护彩图原色的暗色模式） |
+| 选中文字后 `h` / `u` / `n` / `1–5` | 高亮 / 下划线 / 添加批注 / 按颜色高亮 |
+| `Ctrl/⌘ + Z` | 撤销上一步批注 |
+
+> 中文输入法正在组字时，快捷键会自动避让，不会误触提交或翻页。
+
+### 无损侧车批注
+
+所有高亮、下划线、框选截图和批注均保存在独立的侧车文件 `annotations.jsonl` 中，**绝不改写原始 PDF 文件**。误删批注时弹出撤销提示，点击即可恢复。
 
 ---
 
-## 三、PaperForge Hub、统一 SQLite 课题树与文献抓取
+## 3. OCR 解析与 4 模式实时双语翻译
 
-### 3.1 PaperForge Hub（`[表格 | 卡片]` + 2,000+ 行虚拟滚动）
-- 打开 `Bases/PaperForge Hub.base`：在 **`[表格 | 卡片]`** 两种布局间无缝切换，表格支持冻结像素列宽拖拽、2,000+ 文献零跳顶虚拟滚动以及 Obsidian 复选框隔离保护。
-- **6 状态标准词表**：全界面（Hub / Companion / PDF / 悬浮球 / 设置）统一使用 **`无 PDF`**、**`仅 PDF`**、**`索引中`**、**`已 OCR`**、**`已索引`**、**`待修复`**（加可选 `已精读`）。
-- **左侧 `224px` 统一 SQLite 课题树**：
-  - **`我的课题`**：支持多级嵌套课题文件夹与拖拽归档；所有变更在 `paperforge.db` 内 `<0.5ms` 完成并原子镜像到 `.paperforge/config/org-snapshot.json`，**移动课题 0 次触发向量重建**，并仅对受影响 `.md` 笔记更新 `projects: [...]`。
-  - **`pf-inbox` 收件箱状态机**：待筛查新文献自动汇入收件箱，归入课题或筛查后自动流转。
-  - **`Zotero 集合 [只读]`**：保持上游只读镜像，绝不与本地课题整理互相覆盖。
-- **底部浮动操作坞**：勾选论文即浮现 **`[移入课题 ▾]`**、**`[导出 ▾]`**、**`[建立索引]`**（原生 Rust `ocr --dry-run` 预检确认后执行 `OCR → Memory → Auto-Embed`）与 **`补抓缺失 PDF`**。
+### 选择与运行 OCR
 
-### 3.2 内置 7+1 多源文献抓取与校园网 WebVPN 解锁（`paperforge-fetch v0.1.7`）
-- **入口**：点击右下角 `38×38` 悬浮球 → **文献抓取**，或在 Hub 对 `无 PDF` 文献点击 **补抓缺失 PDF**。
-- **检索与批量导入**：支持跨 **7 个默认 OA/TDM/题录源 + 可选 SemanticScholar（`7+1`）** 模糊检索、多行粘贴 DOI/PMID/arXiv、或直接拖入 `.bib` / `.ris` 文件，自动归档至选定的 Zotero 集合与 `我的课题`。
-- **校园网 WebVPN Chrome 解锁**：遇到需要高校认证或出版商人机校验的论文时，任务如实显示 `needs_login`；点击 **在 Chrome 中解锁** 完成交互登录后，PaperForge 自动同步登录态并支持单篇重试下载。
+在 **设置 → PaperForge → 解析与检索** 中切换引擎：
 
----
+- **`native_pdf`（本地免费）**：适合文字可选中的原生电子版 PDF，无需 API 密钥。
+- **`PaddleOCR`（云端）**：适合扫描件、双栏复杂排版与表格，支持每日免费额度（在百度 AI Studio 获取 Token，默认模型 `PaddleOCR-VL-1.6`）。
+- **`MinerU`（云端）**：适合公式密集或对版面还原要求更高的 PDF，可选 `auto` / `txt` / `ocr` 模式。
 
-## 四、桌面级 PDF 阅读器、4 模式双语翻译与流式重构
+> 选好引擎后，建议先点击测试连接确认 Token 有效；HTTP `401`/`403` 鉴权失败不会把论文误标成 `待修复`，修正 Token 后重新点击 **「建立索引」** 即可。
 
-### 4.1 视口缩放与精确框暗色模式
-- 单行 `40px` 紧凑工具栏，`Ctrl + 滚轮` 实现 PDF.js 级光标锚点缩放（`25%–400%`），高倍缩放（`>= 1.85×`）自动挂载高清视口瓦片保证文字锐利；`Shift + 滚轮` 横向平推宽表。
-- Oklab 感知暗色模式结合 PDF.js CTM 提取的精确图像 XObject 边界框，保证病理切片、荧光显微与医学影像图保持原色，纯文本与浅灰框柔和反色。
+### 4 模式实时双语翻译
 
-### 4.2 4 模式实时双语翻译（`paperforge-trans v0.4.4`）
-在阅读器工具栏或悬浮球中切换 4 种阅读模式：
-1. **`原文（Original）`**：标准原始 PDF 视图。
-2. **`覆盖（Overlay）`**：按归一化坐标原地覆盖译文，自动避让图表、表格与公式。
-3. **`双语（Bilingual）`**：译文与原文交错对照。
-4. **`并排（Side-by-Side）`**：左右双栏并排阅读，支持缩放与滚动双向防抖对齐。
+在 **设置 → PaperForge → 阅读与翻译** 配置翻译服务（支持 DeepSeek、硅基流动、阿里云百炼、智谱 GLM、OpenAI、OpenRouter，或自定义/本地 Ollama），打开 PDF 后即可切换：
 
-> **快捷技巧**：在任意翻译模式下按住 **`Alt`** 键即可瞬间透视对应段落的原始英文。
+1. **原文**：显示原始 PDF。
+2. **覆盖**：按坐标在原文位置覆盖译文，自动避让图表与公式。
+3. **双语**：译文与原文交错对照阅读。
+4. **并排**：左右双栏同步缩放与滚动。
 
-### 4.3 流式重构阅读器（`crates/paperforge-reconstruct/`）
-对多栏密集排版或 JATS XML 论文，可一键切换至 **重构流式阅读视图**，自动还原章节层级、临床三线表与纯净的双语排版，消除传统 PDF 栏间跳行与中英混杂。
-
-### 4.4 无损人机双层批注与 Companion 伴读面板
-- **侧车无损存储**：高亮（`mix-blend-mode: multiply`）、下划线、删除线、框选截图、画笔与便签均写入 `<workspace>/annotations.jsonl` 并镜像至 SQLite，绝不改写原 PDF 字节；删除批注弹出**持久撤销 Toast（`ToastQueue`）**直到用户确认或撤销。
-- **右侧 Companion 4 视角**：单篇模式下提供 **`大纲`**（OCR 章节树与一键跳页）、**`记忆`**（6 维活研究记忆，支持行内编辑、未保存草稿保护、历史回溯与坐标回跳）、**`图表`**（裁切图表清单与暗室灯箱缩放）与 **`批注`**（`全部 / 我的 / AI` 过滤与一键采纳 AI 证据框）。
+> 在任意翻译模式下按住 **`Alt`** 键，可临时透视原文。如果 PDF 是多栏密集排版或含 JATS XML，也可一键切换到流式重构阅读视图（Reconstruct）。
 
 ---
 
-## 五、首日即用混合检索与关联图谱
+## 4. Zotero 同步与 `文献库体检`
 
-- **首日 `:meta_abstract` 本地向量**：`sync` 结束后，`paperforge-embed v0.2.0` 自动在本地 CPU 用 `potion-multilingual-128M` 为新文献建立标题+摘要向量，第一天即可通过悬浮球或 Spotlight（`Alt+K` / `Ctrl+O`）执行中英跨语种混合语义检索；OCR 完成后自动升级为正文与图表分块向量。
-- **证据过滤与诚实降级**：检索支持 `AbortController` 与 Rust 协作取消；当本地向量不可用时诚实提示已降级至全文关键词（FTS5）模式。
-- **关联论文图谱（`related`）**：融合 Title+Abstract TF-IDF、语义向量 k-NN 与库内引文共现，输出真实 `pdf_anchor` 与桥接证据角色。
-- **写作引用补全**：在 Markdown 笔记中输入 `[@` 触发多词模糊引用补全（内置中文输入法 IME 保护，候选期回车绝不误提交）。
+### Zotero 同步
+
+- 入口：**设置 → PaperForge → Zotero**。
+- 采用只读快照直连 `zotero.sqlite`，Zotero 开着也能同步，不需要 Better BibTeX 插件。
+- 如需期刊影响因子与分区，可在同一分页填入 EasyScholar 密钥（内置缓存、限频、单次最多 25 刊渐进补全及 15 分钟熔断保护，不会触发封禁）。
+
+### `文献库体检`
+
+- 入口：**设置 → PaperForge → 存储与维护 → 文献库体检**（发现待处理问题时，顶部也会出现温和的提示条，点击 **「查看」** 直达）。
+- 可执行快速扫描或深度扫描，识别以下问题：
+  - **重复或冲突主稿 PDF**：引导你明确选择主稿，而非盲目覆盖。
+  - **可安全清理的冗余文件**：先移入 `.paperforge/trash/` 安全回收站，维护历史记录中带 **「放回原处」** 按钮，随时一键撤销。
+  - **旧目录结构或中断的迁移**：打开迁移向导继续自愈或回滚。
 
 ---
 
-## 六、AI Agent 集成（16 个原生 MCP 工具 + 离线 Skills）
+## 5. WebVPN 配置与三层实测验证
 
-- **4 大主流宿主一键接入**：支持 **Claude Code**（`.mcp.json`）、**Codex**（自动输出标准 TOML 配置段）、**Cursor**（`.cursor/mcp.json`）与 **Windsurf**（另兼容 OpenCode / Cline / Copilot）。
-- **16 个原生 MCP 工具**：覆盖检索（`paperforge_search` / `paperforge_retrieve` / `paperforge_related`）、3 层认知黑板与懒加载（`paperforge_paper_board` / `paperforge_pull`）、原文与视觉原图（`paperforge_read_paper` / `paperforge_view_pdf`）、批注与活记忆（`paperforge_annotate_batch` / `paperforge_annotations` / `paperforge_memory_refine` / `paperforge_log_write`）、零 Shell 三遍精读（`paperforge_deep_read`）与任务控制（`paperforge_job`）。完整清单见 [docs/COMMANDS.md](COMMANDS.md)。
-- **零依赖离线 Skills**：无源码环境下插件自动从 GitHub Release 拉取并校验 `paperforge-skills-<tag>.tar.gz`，同步 `/pf-deep`、`/pf-paper`、`/pf-sync`、`/pf-ocr` 与 `/pf-status`。
+入口：**设置 → PaperForge → 抓取**。
+
+1. 选择机构访问模式：**`自动`** / **`校园网`** / **`WebVPN`**。
+2. 从学校列表中选择你的高校（或选「自定义」填入学校 WebVPN 地址）。
+3. 点击 **「Chrome 登录」**，在弹出的浏览器窗口完成统一身份认证。PaperForge 仅保存加密会话 Cookie，**绝不保存账号密码**。
+4. 登录后不要只看“已保存”，请运行 **「实测通道是否真生效」**（三层诚实验证）：
+   - **第 1 层（本地会话票据）**：检查本地是否存在未过期的 WebVPN Cookie。
+   - **第 2 层（网关连通性）**：确认能连上目标高校 WebVPN 入口且未被重定向回登录页。
+   - **第 3 层（目标文献站实测）**：真实探测能否通过该通道访问受控站点页面。
+
+> 只有第 1 层通过时，界面会如实显示 **部分就绪（未完成端到端验证）**，不会给你“假绿灯”；如果会话已失效，状态会明确标记为 **未生效 / 已过期**，提醒重新登录。
 
 ---
 
-## 七、版本历史、存储治理与老库迁移
+## 6. AI 助手与原生 MCP 集成
 
-- **OCR 版本历史与安全恢复**：在 Companion 或菜单打开版本历史，可预览不同结构版本的产物差异并安全恢复，切换后自动刷新 `vault_state_seq` 同步全部界面。
-- **老库排他迁移与回滚**：从 `v1.5` `System/PaperForge/` 迁移到 `.paperforge/` 时，由 RAII `ExclusiveBarrierGuard` 排他保护并支持 `<3s` 快速切流、退出后重型整理与一键无损回滚。详见 [docs/update-upgrade.md](update-upgrade.md)。
+在 **设置 → PaperForge → 存储与维护** 中接入 AI Agent，支持 Claude Code、Codex、Cursor、Windsurf（另兼容 OpenCode / Cline / Copilot 等平台）：
+
+```bash
+# 写入 MCP 配置（按实际平台替换 claude | codex | cursor | windsurf）
+paperforge-daemon mcp-install --vault "<VAULT_DIR>" --platform claude
+
+# 真实握手探活
+paperforge-daemon mcp-check --vault "<VAULT_DIR>" --platform claude --probe-mcp
+
+# 同步离线技能包（/pf-deep / /pf-paper / /pf-sync / /pf-ocr / /pf-status）
+paperforge-daemon skill sync-hub
+paperforge-daemon skill-sync-all
+```
+
+接入后可直接通过 16 个原生 MCP 工具完成语义检索、关联图谱、原文读取、视图截图、批注写入、活记忆更新与零 Shell 三遍精读。完整工具与参数见 [命令参考（COMMANDS.md）](COMMANDS.md)。
+
+---
+
+## 7. 运行日志与脱敏诊断反馈
+
+遇到偶发异常时，PaperForge 会在本地记录结构化运行日志，方便快速定位：
+
+- **后台服务日志**：`~/.paperforge/logs/daemon.jsonl`
+- **插件前端日志**：`<vault>/.paperforge/logs/plugin.jsonl`
+
+日志与诊断包在写入/导出前都会自动执行**脱敏清洗**（抹除 API Key、Bearer Token、邮箱、本机用户路径及长文本内容）。
+
+反馈方式：
+1. 在应用内点击 **`反馈问题`**（或 **设置 → 存储与维护 → 复制诊断**）。
+2. 预览即将导出的脱敏摘要（如需截图可按需附上）。
+3. 导出脱敏诊断 `.zip` 压缩包，连同复现步骤一并提交到 GitHub Issues，或按 [故障排除](troubleshooting.md) 自助修复。

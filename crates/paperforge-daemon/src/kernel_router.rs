@@ -393,6 +393,24 @@ pub const KERNEL_ROUTES: &[KernelRoute] = &[
         description: "Unified network mode, school, Chrome session, and configured-key diagnostics for `paperforge-fetch`.",
     },
     KernelRoute {
+        command: "native.fetch.detect_url",
+        tier: "native",
+        requires_vault: false,
+        description: "Detect institutional proxy/auth mode (WebVPN, EZproxy, CARSI, custom) and match known university presets from a pasted URL.",
+    },
+    KernelRoute {
+        command: "logs.tail",
+        tier: "native",
+        requires_vault: false,
+        description: "Tail the redacted daemon runtime log ring buffer and rotating JSONL file.",
+    },
+    KernelRoute {
+        command: "diagnostics.bundle",
+        tier: "native",
+        requires_vault: false,
+        description: "Build a redacted zero-support diagnostic bundle containing runtime info, recent logs/errors, and safe config summary.",
+    },
+    KernelRoute {
         command: "native.fetch.configure",
         tier: "companion",
         requires_vault: false,
@@ -1188,6 +1206,9 @@ mod tests {
         assert!(routes.iter().any(|r| r["command"] == "native.fetch.run"));
         assert!(routes.iter().any(|r| r["command"] == "native.fetch.schools"));
         assert!(routes.iter().any(|r| r["command"] == "native.fetch.diagnostics"));
+        assert!(routes.iter().any(|r| r["command"] == "native.fetch.detect_url"));
+        assert!(routes.iter().any(|r| r["command"] == "logs.tail"));
+        assert!(routes.iter().any(|r| r["command"] == "diagnostics.bundle"));
         assert!(routes.iter().any(|r| r["command"] == "native.fetch.configure"));
         assert!(routes.iter().any(|r| r["command"] == "native.fetch.login"));
         assert!(routes.iter().any(|r| r["command"] == "native.provider.models"));
