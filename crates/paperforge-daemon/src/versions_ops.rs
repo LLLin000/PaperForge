@@ -278,6 +278,40 @@ fn entry_paths(paper_root: &Path, label: &str) -> Option<Value> {
     }))
 }
 
+fn build_sidecar_impact_summary(root: &Path, key: &str, restored_pinned: bool) -> Value {
+    let current_sha = fs::read_to_string(root.join("meta.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| {
+            v.get("pdf_sha256")
+                .or_else(|| v.get("source_sha256"))
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_string())
+        })
+        .unwrap_or_default();
+    let anns = crate::query_ops::replay_active_annotations(root, &current_sha);
+    let ann_summary = crate::query_ops::compute_annotations_provenance_summary(&anns);
+    let card = crate::board_ops::load_memory_card_native(Some(root), None, key);
+    let facet_count = card
+        .get("facet_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let changed = ann_summary
+        .get("changed")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let total = ann_summary
+        .get("total")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    json!({
+        "scope": "display_only",
+        "annotations": ann_summary,
+        "memory_card_facets": facet_count,
+        "drift_warning": changed > 0 || (restored_pinned && (total > 0 || facet_count > 0)),
+    })
+}
+
 fn read_meta_provenance_label(paper_root: &Path) -> Option<String> {
     let meta_path = paper_root.join("meta.json");
     if !meta_path.is_file() || !contained(paper_root, &meta_path) {
@@ -488,6 +522,9 @@ pub fn try_handle_versions_cli(vault: &Path, argv: &[String]) -> Option<(i32, St
             match read_manifest(&root) {
                 None => {
                     let current_label = read_meta_provenance_label(&root).unwrap_or_default();
+                    let restored_pinned = !current_label.is_empty();
+                    let sidecar_impact =
+                        build_sidecar_impact_summary(&root, &key, restored_pinned);
                     Some(emit_ok(
                         json!({
                             "intent": "versions-show",
@@ -495,7 +532,8 @@ pub fn try_handle_versions_cli(vault: &Path, argv: &[String]) -> Option<(i32, St
                             "versions": [],
                             "current_label": current_label,
                             "current_path": current_path,
-                            "restored_pinned": !current_label.is_empty(),
+                            "restored_pinned": restored_pinned,
+                            "sidecar_impact": sidecar_impact,
                         }),
                         json_out,
                     ))
@@ -515,6 +553,8 @@ pub fn try_handle_versions_cli(vault: &Path, argv: &[String]) -> Option<(i32, St
                     let prov_label = read_meta_provenance_label(&root);
                     let restored_pinned = prov_label.is_some();
                     let current_label = prov_label.unwrap_or(manifest_label);
+                    let sidecar_impact =
+                        build_sidecar_impact_summary(&root, &key, restored_pinned);
                     Some(emit_ok(
                         json!({
                             "intent": "versions-show",
@@ -523,6 +563,7 @@ pub fn try_handle_versions_cli(vault: &Path, argv: &[String]) -> Option<(i32, St
                             "current_label": current_label,
                             "current_path": current_path,
                             "restored_pinned": restored_pinned,
+                            "sidecar_impact": sidecar_impact,
                         }),
                         json_out,
                     ))
@@ -682,6 +723,7 @@ pub fn try_handle_versions_cli(vault: &Path, argv: &[String]) -> Option<(i32, St
             let provenance_persisted = update_meta_provenance(&root, Some(&provenance));
             drop(_vlock);
             let _ = bump_vault_state_seq(vault, "versions.restore", &[key.as_str()]);
+            let sidecar_impact = build_sidecar_impact_summary(&root, &key, true);
             Some(emit_ok(
                 json!({
                     "intent": "versions-restore",
@@ -690,6 +732,7 @@ pub fn try_handle_versions_cli(vault: &Path, argv: &[String]) -> Option<(i32, St
                     "target_path": target.to_string_lossy(),
                     "provenance": provenance,
                     "provenance_persisted": provenance_persisted,
+                    "sidecar_impact": sidecar_impact,
                 }),
                 json_out,
             ))
@@ -746,6 +789,7 @@ pub fn try_handle_versions_cli(vault: &Path, argv: &[String]) -> Option<(i32, St
             let provenance_cleared = update_meta_provenance(&root, None);
             drop(_vlock);
             let _ = bump_vault_state_seq(vault, "versions.reset_live", &[key.as_str()]);
+            let sidecar_impact = build_sidecar_impact_summary(&root, &key, false);
             Some(emit_ok(
                 json!({
                     "intent": "versions-reset-live",
@@ -753,6 +797,7 @@ pub fn try_handle_versions_cli(vault: &Path, argv: &[String]) -> Option<(i32, St
                     "source_path": canonical_str,
                     "target_path": target_str,
                     "provenance_cleared": provenance_cleared,
+                    "sidecar_impact": sidecar_impact,
                 }),
                 json_out,
             ))
@@ -916,6 +961,88 @@ mod tests {
             bjson["data"]["backups"][0]["label"],
             "backup-20260101T120000Z"
         );
+
+        let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn test_sch002_versions_show_and_restore_report_sidecar_impact_and_drift() {
+        let vault = make_temp_vault("sch002_sidecar_impact");
+        let ocr = vault.join(".paperforge").join("ocr").join("KEY00001");
+        fs::write(
+            ocr.join("meta.json"),
+            r#"{"ocr_status":"done","pdf_sha256":"new_sha_999"}"#,
+        )
+        .unwrap();
+        let ann_line = json!({
+            "op": "add",
+            "ann_id": "ann_drift_1",
+            "record": {
+                "ann_id": "ann_drift_1",
+                "page": 2,
+                "author": "user",
+                "exact_text": "Original result",
+                "pdf_sha256": "old_sha_111",
+            }
+        });
+        fs::write(ocr.join("annotations.jsonl"), format!("{ann_line}\n")).unwrap();
+        fs::create_dir_all(ocr.join("ai")).unwrap();
+        fs::write(
+            ocr.join("ai").join("memory-card.json"),
+            serde_json::to_vec(&json!({
+                "paper_id": "KEY00001",
+                "facets": {
+                    "overview": {
+                        "facet": "overview",
+                        "content": "Concise synthesis",
+                        "revision": 1,
+                        "author": "user",
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let (rc_s, out_s, _) = try_handle_versions_cli(
+            &vault,
+            &[
+                "versions".into(),
+                "show".into(),
+                "--key".into(),
+                "KEY00001".into(),
+                "--json".into(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(rc_s, 0, "out_s={out_s}");
+        let parsed_s: Value = serde_json::from_str(&out_s).unwrap();
+        assert_eq!(parsed_s["data"]["sidecar_impact"]["scope"], "display_only");
+        assert_eq!(parsed_s["data"]["sidecar_impact"]["annotations"]["total"], 1);
+        assert_eq!(parsed_s["data"]["sidecar_impact"]["annotations"]["changed"], 1);
+        assert_eq!(parsed_s["data"]["sidecar_impact"]["memory_card_facets"], 1);
+        assert_eq!(parsed_s["data"]["sidecar_impact"]["drift_warning"], true);
+
+        let (rc_r, out_r, _) = try_handle_versions_cli(
+            &vault,
+            &[
+                "versions".into(),
+                "restore".into(),
+                "--key".into(),
+                "KEY00001".into(),
+                "--label".into(),
+                "v1".into(),
+                "--json".into(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(rc_r, 0, "out_r={out_r}");
+        let parsed_r: Value = serde_json::from_str(&out_r).unwrap();
+        assert_eq!(parsed_r["data"]["sidecar_impact"]["scope"], "display_only");
+        assert_eq!(parsed_r["data"]["sidecar_impact"]["annotations"]["total"], 1);
+        assert_eq!(parsed_r["data"]["sidecar_impact"]["annotations"]["changed"], 1);
+        assert_eq!(parsed_r["data"]["sidecar_impact"]["memory_card_facets"], 1);
+        assert_eq!(parsed_r["data"]["sidecar_impact"]["drift_warning"], true);
 
         let _ = fs::remove_dir_all(&vault);
     }

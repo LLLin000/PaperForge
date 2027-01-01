@@ -26,15 +26,25 @@ const LEGACY_CREDENTIAL_ENV_PREFIXES = [
   "ZOTERO_API_",
   "ANTHROPIC_",
   "MISTRAL_",
+  "MINERU_",
+  "DEEPSEEK_",
+  "SILICONFLOW_",
+  "TRANS_API_",
 ];
+
+const PAPERFORGE_SECRET_ENV_RE = /^PAPERFORGE_.*_(?:API_KEY|SECRET|TOKEN)$/i;
 
 export function stripCredentialEnv(
   env: Record<string, string | undefined>
 ): Record<string, string | undefined> {
   const result: Record<string, string | undefined> = {};
   for (const [key, value] of Object.entries(env)) {
-    if (LEGACY_CREDENTIAL_ENV_PREFIXES.some((prefix) => key.startsWith(prefix)))
+    if (
+      LEGACY_CREDENTIAL_ENV_PREFIXES.some((prefix) => key.startsWith(prefix)) ||
+      PAPERFORGE_SECRET_ENV_RE.test(key)
+    ) {
       continue;
+    }
     result[key] = value;
   }
   return result;

@@ -110,8 +110,21 @@ export function rewriteRelativeAssetsHtml(
   return html.replace(
     /(<img\b[^>]*\bsrc=)(["'])([^"']+)\2/gi,
     (full, pre: string, q: string, rawSrc: string) => {
-      const s = rawSrc.trim();
-      if (!s || /^(?:https?:|data:|blob:|app:|file:|\/)/i.test(s)) return full;
+      const s = rawSrc.trim().replace(/\\/g, "/");
+      if (!s) return full;
+      let compactScheme = "";
+      for (let i = 0; i < s.length; i += 1) {
+        if (s.charCodeAt(i) > 0x20) compactScheme += s[i];
+      }
+      compactScheme = compactScheme.toLowerCase();
+      if (
+        compactScheme.startsWith("javascript:") ||
+        compactScheme.startsWith("vbscript:") ||
+        compactScheme.startsWith("data:text/html")
+      ) {
+        return `${pre}${q}${q}`;
+      }
+      if (/^(?:https?:|data:|blob:|app:|file:|\/)/i.test(s)) return full;
       const joined = `${base}/${s.replace(/^\.\//, "")}`.replace(/^\/+/, "");
       const enc = joined
         .split("/")
@@ -292,8 +305,7 @@ export class ReconstructReaderController {
     retryBtn.type = "button";
     retryBtn.className = "pf-btn pf-btn-primary";
     retryBtn.setAttribute("data-pf-testid", "reconstruct-retry-btn");
-    retryBtn.textContent =
-      t("reconstruct_retry") || (isZh ? "重试" : "Retry");
+    retryBtn.textContent = t("reconstruct_retry") || (isZh ? "重试" : "Retry");
     retryBtn.addEventListener("click", () => {
       void this.mount(container, paperKey, { ...opts, force: true });
     });
@@ -429,7 +441,9 @@ export class ReconstructReaderController {
         err instanceof Error ? err.message.trim() : String(err || "").trim();
       const baseMsg =
         t("reconstruct_load_failed") ||
-        (this._isZh ? "重构阅读视图加载失败" : "Failed to load reflowable reader");
+        (this._isZh
+          ? "重构阅读视图加载失败"
+          : "Failed to load reflowable reader");
       this._renderStatusError(
         status,
         detail ? `${baseMsg}: ${detail}` : baseMsg,
@@ -903,9 +917,22 @@ export class ReconstructReaderController {
         backdrop.classList.remove("is-preloading");
       }
     };
+    const showBrokenPlaceholder = () => {
+      if (imgWrap.querySelector(".pf-reconstruct-lightbox-error")) return;
+      img.classList.add("pf-is-hidden");
+      const errEl = doc.createElement("div");
+      errEl.className = "pf-reconstruct-lightbox-error";
+      errEl.setAttribute("role", "status");
+      errEl.setAttribute("data-pf-testid", "reconstruct-lightbox-img-error");
+      errEl.textContent = this._isZh
+        ? "图片加载失败或资源文件不存在"
+        : "Failed to load image";
+      imgWrap.appendChild(errEl);
+      reveal();
+    };
+    img.addEventListener("error", showBrokenPlaceholder, { once: true });
     if (!alreadyReady) {
       img.addEventListener("load", reveal, { once: true });
-      img.addEventListener("error", reveal, { once: true });
       if (typeof img.decode === "function") {
         void img.decode().then(reveal, reveal);
       }
@@ -1336,10 +1363,14 @@ export class ReconstructReaderController {
   private async _commitSelection(
     payload: ReconstructSelectionPayload
   ): Promise<void> {
+    const seq = this._mountSeq;
+    const key = this._paperKey;
     this._dismissPopover();
     this._clearIframeSelection();
     const res = await this._onCreateAnnotation?.(payload);
-    if (!this._mounted) return;
+    if (!this._mounted || seq !== this._mountSeq || key !== this._paperKey) {
+      return;
+    }
     if (Array.isArray(res)) {
       this.applyHighlights(res);
     } else {

@@ -3,7 +3,7 @@
 
 Usage:
     python scripts/preflight.py          # fast (~25-35s) local CI-equivalent gate
-    python scripts/preflight.py --fix    # auto-sync ci-shards.json & technical reference first
+    python scripts/preflight.py --fix    # run available local autofixes before checks
     python scripts/preflight.py --full   # also run Rust cargo test + plugin Vitest suite
 """
 
@@ -31,6 +31,10 @@ def _npm_exe() -> str:
     return shutil.which("npm") or ("npm.cmd" if sys.platform == "win32" else "npm")
 
 
+def _node_exe() -> str:
+    return shutil.which("node") or ("node.exe" if sys.platform == "win32" else "node")
+
+
 def _run_gate(gate: GateSpec) -> tuple[bool, float, str]:
     t0 = time.perf_counter()
     proc = subprocess.run(
@@ -50,6 +54,7 @@ def _run_gate(gate: GateSpec) -> tuple[bool, float, str]:
 def build_gates(*, full: bool = False) -> list[GateSpec]:
     py = sys.executable
     npm = _npm_exe()
+    node = _node_exe()
     gates = [
         GateSpec("version_sync", (py, "-I", "scripts/check_version_sync.py")),
         GateSpec("machine_paths", (py, "-I", "scripts/check_machine_paths.py")),
@@ -57,6 +62,13 @@ def build_gates(*, full: bool = False) -> list[GateSpec]:
         GateSpec("module_graph", (py, "-I", "scripts/check_module_graph.py", "--check")),
         GateSpec("contracts_lint", (py, "-I", "scripts/contracts_lint.py")),
         GateSpec("closed_loop", (py, "-I", "scripts/check_closed_loop_hygiene.py")),
+        GateSpec("cuj_and_drift", (py, "-I", "scripts/check_cuj_and_drift.py", "--check-readme")),
+        GateSpec("consistency_audit", (py, "-I", "scripts/consistency_audit.py")),
+        GateSpec(
+            "pf_deep_cli",
+            (py, "-I", "paperforge/skills/paperforge/scripts/pf_deep.py", "--help"),
+        ),
+        GateSpec("ipc_route_coverage", (node, "scripts/check_ipc_route_coverage.mjs")),
         GateSpec("eslint", (npm, "run", "lint")),
         GateSpec("css_lint", (npm, "run", "lint:css")),
         GateSpec("obsidian_review", (npm, "run", "lint:obsidian-review")),
@@ -73,17 +85,17 @@ def build_gates(*, full: bool = False) -> list[GateSpec]:
 
 
 def apply_autofixes() -> int:
-    py = sys.executable
-    for cmd in ((py, "-I", "scripts/build_technical_reference.py"),):
-        proc = subprocess.run(cmd, cwd=REPO_ROOT)
-        if proc.returncode != 0:
-            return proc.returncode
+    # Reserved hook for future deterministic local autofixes.
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--fix", action="store_true", help="Auto-sync ci-shards.json and compiled tech reference")
+    parser.add_argument(
+        "--fix",
+        action="store_true",
+        help="Run available local autofixes before executing preflight gates",
+    )
     parser.add_argument("--full", action="store_true", help="Also run Rust cargo test and Obsidian plugin Vitest")
     args = parser.parse_args(argv)
 

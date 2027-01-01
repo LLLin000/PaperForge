@@ -568,4 +568,30 @@ describe("Global CSS Contracts: W1-13, W2-02, W2-05, W3-01 & Peer Support", () =
       expect(STYLES_CSS, `Missing CSS hook: ${selector}`).toContain(selector);
     }
   });
+
+  it("bans border-left accent stripes (>=3px) and nested .pf-vh-card selectors in Tab 6 Vault Health rules", () => {
+    const noComments = STYLES_CSS.replace(/\/\*[\s\S]*?\*\//g, "");
+    const blockRegex = /([^{}]+)\{([^{}]*)\}/g;
+    const stripeViolations: string[] = [];
+    const nestedCardSelectors: string[] = [];
+
+    let m: RegExpExecArray | null;
+    while ((m = blockRegex.exec(noComments)) !== null) {
+      const selector = m[1].trim();
+      const body = m[2];
+      if (!selector.includes(".pf-vh-")) continue;
+      if (/\.pf-vh-card\b/.test(selector)) {
+        nestedCardSelectors.push(selector);
+      }
+      if (
+        /border-left\s*:\s*[3-9](?:\.\d+)?px\s+solid\b/i.test(body) ||
+        /border-left-width\s*:\s*[3-9](?:\.\d+)?px\b/i.test(body)
+      ) {
+        stripeViolations.push(`${selector} { ${body.trim()} }`);
+      }
+    }
+
+    expect(nestedCardSelectors).toEqual([]);
+    expect(stripeViolations).toEqual([]);
+  });
 });

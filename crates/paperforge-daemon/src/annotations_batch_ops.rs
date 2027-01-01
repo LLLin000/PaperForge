@@ -341,11 +341,44 @@ fn resolve_paper_batch_context(vault: &Path, paper_key: &str) -> Result<PaperBat
     }
 
     let ws_rel = paper_root.replace('\\', "/").trim_end_matches('/').to_string();
-    let ws_dir = vault_root.join(&ws_rel);
+    if ws_rel.is_empty() || ws_rel.starts_with('/') {
+        return Err(format!("Invalid paper workspace path for {paper_key}"));
+    }
+    let mut ws_dir = vault_root.clone();
+    let mut comp_count = 0usize;
+    for comp in Path::new(&ws_rel).components() {
+        match comp {
+            std::path::Component::Normal(seg) => {
+                comp_count += 1;
+                ws_dir = ws_dir.join(seg);
+                if ws_dir.exists() && is_symlink_or_reparse(&ws_dir) {
+                    return Err(format!("Refusing symlink workspace for {paper_key}"));
+                }
+            }
+            _ => {
+                return Err(format!("Paper workspace escapes vault root for {paper_key}"));
+            }
+        }
+    }
+    if comp_count == 0 {
+        return Err(format!("Invalid paper workspace path for {paper_key}"));
+    }
     if is_symlink_or_reparse(&ws_dir) {
         return Err(format!("Refusing symlink workspace for {paper_key}"));
     }
-    if ws_dir.exists() && canonical_inside_root(&ws_dir, &vault_root).is_none() {
+    let mut anc: Option<&Path> = Some(ws_dir.as_path());
+    let mut checked_ancestor = false;
+    while let Some(p) = anc {
+        if fs::symlink_metadata(p).is_ok() {
+            if is_symlink_or_reparse(p) || canonical_inside_root(p, &vault_root).is_none() {
+                return Err(format!("Paper workspace escapes vault root for {paper_key}"));
+            }
+            checked_ancestor = true;
+            break;
+        }
+        anc = p.parent();
+    }
+    if !checked_ancestor {
         return Err(format!("Paper workspace escapes vault root for {paper_key}"));
     }
 

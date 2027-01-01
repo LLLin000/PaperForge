@@ -143,8 +143,6 @@ def main() -> None:
     npm = "npm.cmd" if sys.platform == "win32" else "npm"
     for prefix in ([], ["--prefix", str(PLUGIN)]):
         run(npm, *prefix, "install", "--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund")
-    if (ROOT / "scripts/build_technical_reference.py").exists():
-        run(sys.executable, "scripts/build_technical_reference.py")
     run(npm, "run", "build")
     run(sys.executable, "scripts/check_version_sync.py")
     if (ROOT / "scripts/preflight.py").exists():

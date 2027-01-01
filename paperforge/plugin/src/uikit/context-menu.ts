@@ -5,7 +5,7 @@
 
 import { setPfIcon, type PfIconName } from "../views/icons";
 import { applyElevation, applyFocusRing } from "./elevation";
-import type { LayerStack } from "./layer-stack";
+import { LAYER_PRIORITY, type LayerStack } from "./layer-stack";
 import { renderKeycap } from "./primitives";
 
 export type ContextMenuEntry =
@@ -178,6 +178,7 @@ export function openContextMenuAt(
       cleanup();
     } else if (ev.key === "Escape") {
       ev.preventDefault();
+      ev.stopPropagation();
       cleanup();
     }
   };
@@ -232,7 +233,10 @@ export function openContextMenuAt(
     }
   };
 
-  opts.layerStack?.register("pf-kit-context-menu", cleanup, 35);
+  opts.layerStack?.register("pf-kit-context-menu", cleanup, {
+    priority: LAYER_PRIORITY.modal + 5,
+    element: menu,
+  });
   activeMenuCleanup = cleanup;
   menu.focus();
   return cleanup;

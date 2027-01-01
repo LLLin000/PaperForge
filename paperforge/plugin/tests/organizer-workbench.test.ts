@@ -489,11 +489,90 @@ describe("Literature Organizer Workbench (Tree, Card View, Export, LayerStack, S
 
     // IF / 分区 cell renders clean unclipped `29.1 · Q1 · 1区`
     expect(parsePartitionParts("Q1 / 1区").display).toBe("Q1 · 1区");
+    expect(parsePartitionParts("生物学2区 · 微生物学2区。").display).toBe(
+      "2区"
+    );
+    expect(parsePartitionParts("核心期刊。").display).toBe("核心期刊");
     const natRow = container.querySelector(
       'tr.pf-base-row[data-paper-key="P_NAT"]'
     )!;
     expect(natRow.textContent).toContain("29.1");
     expect(natRow.textContent).toContain("Q1 · 1区");
+
+    // NULLS LAST invariant: empty journal / IF / year always sort to bottom in BOTH ASC and DESC
+    const sortedAscJournal = (
+      view as unknown as {
+        _sortItems: (
+          items: Array<{ row: Record<string, unknown> }>,
+          sort: { key: string; dir: "ASC" | "DESC" }
+        ) => Array<{ row: Record<string, unknown> }>;
+      }
+    )._sortItems(
+      [
+        { row: { zotero_key: "E1", journal: "", impact_factor: "", year: "" } },
+        {
+          row: {
+            zotero_key: "B1",
+            journal: "Biomaterials",
+            impact_factor: "12.8",
+            year: "2024",
+          },
+        },
+        {
+          row: {
+            zotero_key: "A1",
+            journal: "Acta Biomaterialia",
+            impact_factor: "9.4",
+            year: "2022",
+          },
+        },
+      ],
+      { key: "journal", dir: "ASC" }
+    );
+    expect(sortedAscJournal.map((x) => x.row.zotero_key)).toEqual([
+      "A1",
+      "B1",
+      "E1",
+    ]);
+    const sortedDescIf = (
+      view as unknown as {
+        _sortItems: (
+          items: Array<{ row: Record<string, unknown> }>,
+          sort: { key: string; dir: "ASC" | "DESC" }
+        ) => Array<{ row: Record<string, unknown> }>;
+      }
+    )._sortItems(sortedAscJournal, { key: "impact_factor", dir: "DESC" });
+    expect(sortedDescIf.map((x) => x.row.zotero_key)).toEqual([
+      "B1",
+      "A1",
+      "E1",
+    ]);
+    const sortedAscIf = (
+      view as unknown as {
+        _sortItems: (
+          items: Array<{ row: Record<string, unknown> }>,
+          sort: { key: string; dir: "ASC" | "DESC" }
+        ) => Array<{ row: Record<string, unknown> }>;
+      }
+    )._sortItems(sortedAscJournal, { key: "impact_factor", dir: "ASC" });
+    expect(sortedAscIf.map((x) => x.row.zotero_key)).toEqual([
+      "A1",
+      "B1",
+      "E1",
+    ]);
+    const sortedAscYear = (
+      view as unknown as {
+        _sortItems: (
+          items: Array<{ row: Record<string, unknown> }>,
+          sort: { key: string; dir: "ASC" | "DESC" }
+        ) => Array<{ row: Record<string, unknown> }>;
+      }
+    )._sortItems(sortedAscJournal, { key: "year", dir: "ASC" });
+    expect(sortedAscYear.map((x) => x.row.zotero_key)).toEqual([
+      "A1",
+      "B1",
+      "E1",
+    ]);
 
     // +Filter popover has pure Q1-Q4 & 1区-4区 tabs (no compound strings)
     container
@@ -951,7 +1030,8 @@ describe("Literature Organizer Workbench (Tree, Card View, Export, LayerStack, S
     )!;
     expect(inboxSmartBtn).not.toBeNull();
     expect(inboxSmartBtn.classList.contains("is-active")).toBe(true);
-    expect(inboxSmartBtn.getAttribute("title")).toContain("PF-INBOX");
+    expect(inboxSmartBtn.getAttribute("aria-label")).toContain("PF-INBOX");
+    expect(inboxSmartBtn.getAttribute("data-tooltip-position")).toBe("bottom");
     const uncatSmartBtn = container.querySelector<HTMLButtonElement>(
       '[data-pf-testid="org-smart-uncategorized"]'
     )!;
@@ -1184,7 +1264,7 @@ describe("Literature Organizer Workbench (Tree, Card View, Export, LayerStack, S
       ).not.toBeNull();
     });
 
-    // 1. P0-1: Clicking projects header sorts ASC (Alpha -> Zeta -> unassigned) then DESC (unassigned -> Zeta -> Alpha)
+    // 1. P0-1: Clicking projects header sorts ASC (Alpha -> Zeta -> unassigned) then DESC (Zeta -> Alpha -> unassigned, NULLS LAST)
     const projTh = container.querySelector<HTMLElement>(
       'th[data-pf-col="projects"]'
     )!;
@@ -1198,7 +1278,7 @@ describe("Literature Organizer Workbench (Tree, Card View, Export, LayerStack, S
     const descKeys = Array.from(
       container.querySelectorAll<HTMLElement>("tr.pf-base-row")
     ).map((tr) => tr.getAttribute("data-paper-key"));
-    expect(descKeys).toEqual(["P_NONE", "P_ZETA", "P_ALPHA"]);
+    expect(descKeys).toEqual(["P_ZETA", "P_ALPHA", "P_NONE"]);
 
     // 2. P0-3: Out-of-scope amber pill stays visible alongside project tag
     const zetaRow = container.querySelector<HTMLElement>(

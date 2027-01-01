@@ -139,7 +139,24 @@ export function resolveUiReaction(input: UiReactionInput): UiReactionOutput {
     const reason = rawMatchesCode
       ? (mapped ?? stripTestPrefix(formatHumanError(code)))
       : stripTestPrefix(formatHumanError(rawTrimmed));
-    humanMessage = t("err_secret_save_failed").replace("{reason}", reason);
+    humanMessage =
+      stage === "save"
+        ? t("err_secret_save_failed").replace("{reason}", reason)
+        : reason;
+    if (
+      credentialSubcode === "missing" ||
+      credentialSubcode === "input_required"
+    ) {
+      suggestedAction = {
+        id: "credential.focus_input",
+        labelKey: "credential_action_focus_input",
+      };
+    } else if (credentialSubcode === "backend_unavailable") {
+      suggestedAction = {
+        id: "credential.copy_libsecret_cmd",
+        labelKey: "credential_action_copy_libsecret_cmd",
+      };
+    }
   } else if (code === "vault_upgrade_barrier_active") {
     severity = "warning";
     humanMessage = t("err_human_upgrade_barrier");

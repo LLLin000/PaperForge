@@ -752,8 +752,10 @@ describe("PaperForgeClient", () => {
         expect(client.getLastRetrievalMeta()).toEqual({
           runtimeVersion: "2.0.37",
           crosslingualRetrieval: true,
+          crosslingualEffective: true,
           degraded: false,
           degradedReason: undefined,
+          coverage: undefined,
         });
         // A cached repeat keeps the served capability metadata, not null.
         await client.retrieve("modern", { deep: true });
@@ -770,8 +772,10 @@ describe("PaperForgeClient", () => {
         expect(client.getLastRetrievalMeta()).toEqual({
           runtimeVersion: undefined,
           crosslingualRetrieval: false,
+          crosslingualEffective: false,
           degraded: false,
           degradedReason: undefined,
+          coverage: undefined,
         });
       });
 

@@ -198,6 +198,129 @@ export function ensureExecutableMode(
   }
 }
 
+function isRetryableReplaceError(err: unknown): boolean {
+  const code =
+    err && typeof err === "object" && "code" in err
+      ? String((err as { code?: unknown }).code ?? "")
+      : "";
+  return code === "EPERM" || code === "EBUSY" || code === "EACCES";
+}
+
+function sleepSyncMs(ms: number): void {
+  if (ms <= 0) return;
+  try {
+    const arr = new Int32Array(new SharedArrayBuffer(4));
+    Atomics.wait(arr, 0, 0, ms);
+  } catch {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      // Fallback busy-wait for environments without SharedArrayBuffer
+    }
+  }
+}
+
+/**
+ * Atomically replace `destPath` with `srcTmp`, safely handling Windows
+ * `EPERM`/`EBUSY`/`EACCES` locks by renaming the live target aside to a `.old`
+ * sibling (which Windows permits on running `.exe`/`.dll` images) before
+ * swapping the staged file into place.
+ */
+export function replaceFileAtomicWithRetry(
+  srcTmp: string,
+  destPath: string,
+  opts?: {
+    maxRetries?: number;
+    retryDelayMs?: number;
+    renameFn?: (oldPath: string, newPath: string) => void;
+  }
+): void {
+  const maxRetries = Math.max(0, opts?.maxRetries ?? 3);
+  const retryDelayMs = Math.max(0, opts?.retryDelayMs ?? 30);
+  const rename =
+    opts?.renameFn ?? ((a: string, b: string) => fs.renameSync(a, b));
+  let lastErr: unknown = null;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      rename(srcTmp, destPath);
+      return;
+    } catch (err) {
+      lastErr = err;
+      if (!isRetryableReplaceError(err)) {
+        throw err;
+      }
+      if (fs.existsSync(destPath)) {
+        const backupOld = `${destPath}.${process.pid}.${Date.now()}.${attempt}.old`;
+        let movedAside = false;
+        try {
+          rename(destPath, backupOld);
+          movedAside = true;
+          rename(srcTmp, destPath);
+          unlinkQuiet(backupOld);
+          return;
+        } catch (swapErr) {
+          lastErr = swapErr;
+          if (
+            movedAside &&
+            !fs.existsSync(destPath) &&
+            fs.existsSync(backupOld)
+          ) {
+            try {
+              rename(backupOld, destPath);
+            } catch {
+              // Preserve backupOld for manual/next-pass recovery if rollback fails
+            }
+          }
+          if (!isRetryableReplaceError(swapErr)) {
+            throw swapErr;
+          }
+        }
+      }
+      if (attempt < maxRetries) {
+        sleepSyncMs(retryDelayMs * (attempt + 1));
+      }
+    }
+  }
+
+  throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
+}
+
+/**
+ * Rename a path with bounded retry backoff for transient Windows
+ * `EPERM`/`EBUSY`/`EACCES` locks (e.g. directory swaps during skills bundle
+ * updates).
+ */
+export function renamePathWithRetry(
+  oldPath: string,
+  newPath: string,
+  opts?: {
+    maxRetries?: number;
+    retryDelayMs?: number;
+    renameFn?: (a: string, b: string) => void;
+  }
+): void {
+  const maxRetries = Math.max(0, opts?.maxRetries ?? 3);
+  const retryDelayMs = Math.max(0, opts?.retryDelayMs ?? 30);
+  const rename =
+    opts?.renameFn ?? ((a: string, b: string) => fs.renameSync(a, b));
+  let lastErr: unknown = null;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      rename(oldPath, newPath);
+      return;
+    } catch (err) {
+      lastErr = err;
+      if (!isRetryableReplaceError(err) || attempt >= maxRetries) {
+        throw err;
+      }
+      sleepSyncMs(retryDelayMs * (attempt + 1));
+    }
+  }
+
+  throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
+}
+
 /**
  * Align the stable `~/.paperforge/bin/paperforge-daemon(.exe)` entry point with
  * the active content-addressed binary so external Agent MCP configs can bind to
@@ -233,7 +356,7 @@ export function syncStableDaemonEntry(
     const tmpCopy = `${stablePath}.${process.pid}.${Date.now()}.tmp`;
     try {
       fs.copyFileSync(targetPath, tmpCopy);
-      fs.renameSync(tmpCopy, stablePath);
+      replaceFileAtomicWithRetry(tmpCopy, stablePath);
     } catch {
       try {
         if (fs.existsSync(tmpCopy)) fs.unlinkSync(tmpCopy);
@@ -911,6 +1034,10 @@ export function envWithProxyOverride(
 }
 
 let _lastNativeDaemonError: string | null = null;
+const _inFlightNativeDaemonDownloads = new Map<
+  string,
+  Promise<string | null>
+>();
 
 /** Return the most recent actionable diagnostic from `ensureNativeDaemonDownloaded`. */
 export function getLastNativeDaemonError(): string | null {
@@ -944,11 +1071,52 @@ export async function ensureNativeDaemonDownloaded(
   const plat = opts.platform ?? process.platform;
   const arch = opts.arch ?? process.arch;
   const home = opts.home;
+  const wantTag = normalizeDaemonTag(version);
+  const proxyTrimmed =
+    typeof opts.proxyUrl === "string" ? opts.proxyUrl.trim() : "";
+  const inFlightKey = `${home ?? ""}::${plat}-${arch}::${wantTag}::${opts.checkVersionUpdate ? "1" : "0"}::${proxyTrimmed}`;
+  const existingInFlight = _inFlightNativeDaemonDownloads.get(inFlightKey);
+  if (existingInFlight) {
+    return existingInFlight;
+  }
+
+  const run = _ensureNativeDaemonDownloadedImpl(version, opts);
+  _inFlightNativeDaemonDownloads.set(inFlightKey, run);
+  try {
+    return await run;
+  } finally {
+    if (_inFlightNativeDaemonDownloads.get(inFlightKey) === run) {
+      _inFlightNativeDaemonDownloads.delete(inFlightKey);
+    }
+  }
+}
+
+async function _ensureNativeDaemonDownloadedImpl(
+  version: string,
+  opts: {
+    home?: string;
+    platform?: NodeJS.Platform;
+    arch?: string;
+    checkVersionUpdate?: boolean;
+    useRemoteTtl?: boolean;
+    proxyUrl?: string;
+    onBeforeReplace?: () => void | Promise<void>;
+    onReplace?: (swapFn: () => Promise<void> | void) => Promise<void>;
+    onQuarantineSuspected?: (binDir: string) => void;
+    onDiagnostic?: (message: string) => void;
+    logger?: (level: "info" | "warn" | "error", message: string) => void;
+    fetchBuffer?: (url: string) => Promise<Buffer>;
+  } = {}
+): Promise<string | null> {
+  const plat = opts.platform ?? process.platform;
+  const arch = opts.arch ?? process.arch;
+  const home = opts.home;
   const legacyDest = managedNativeDaemonPath(home, plat);
   const binDir = path.dirname(legacyDest);
   const verFile = path.join(binDir, ".daemon-version");
   const metaFile = nativeDaemonMetaFile(home, plat);
   const wantTag = normalizeDaemonTag(version);
+  const hasProxyOverride = Boolean(opts.proxyUrl?.trim());
   const httpEnv = envWithProxyOverride(process.env, opts.proxyUrl);
   const recordDiagnostic = (msg: string) => {
     _lastNativeDaemonError = msg;
@@ -964,11 +1132,12 @@ export async function ensureNativeDaemonDownloaded(
     }
   };
   _lastNativeDaemonError = null;
+  const effectiveFetchBuffer = hasProxyOverride ? undefined : opts.fetchBuffer;
   const checksumFetcher =
-    opts.fetchBuffer ??
+    effectiveFetchBuffer ??
     ((u: string) => httpsGetBuffer(u, 5, 10000, MAX_CHECKSUMS_BYTES, httpEnv));
   const binaryFetcher =
-    opts.fetchBuffer ??
+    effectiveFetchBuffer ??
     ((u: string) =>
       httpsGetBuffer(u, 5, 25000, MAX_DAEMON_BINARY_BYTES, httpEnv));
 
@@ -1128,7 +1297,7 @@ export async function ensureNativeDaemonDownloaded(
             JSON.stringify(refreshed, null, 2),
             "utf-8"
           );
-          fs.renameSync(refreshTmp, metaFile);
+          replaceFileAtomicWithRetry(refreshTmp, metaFile);
         } finally {
           unlinkQuiet(refreshTmp);
         }
@@ -1170,7 +1339,7 @@ export async function ensureNativeDaemonDownloaded(
 
       const promoteBinary = () => {
         try {
-          fs.renameSync(tmpPath!, targetPath);
+          replaceFileAtomicWithRetry(tmpPath!, targetPath);
         } catch {
           // Target already exists with identical content-addressed hash
           if (
@@ -1193,7 +1362,7 @@ export async function ensureNativeDaemonDownloaded(
         };
         metaTmp = `${metaFile}.${process.pid}.${Date.now()}.tmp`;
         fs.writeFileSync(metaTmp, JSON.stringify(nextMeta, null, 2), "utf-8");
-        fs.renameSync(metaTmp, metaFile);
+        replaceFileAtomicWithRetry(metaTmp, metaFile);
         metaTmp = null;
         try {
           fs.writeFileSync(verFile, tag, "utf-8");

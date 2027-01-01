@@ -718,7 +718,10 @@ describe("Wave 2 — Domain 006 & 007: Dashboard Search, Memory Draft, Versions 
     expect(register).toHaveBeenCalledWith(
       expect.stringContaining("memory-facet-history:"),
       expect.any(Function),
-      LAYER_PRIORITY.modal
+      expect.objectContaining({
+        priority: LAYER_PRIORITY.modal,
+        element: expect.anything(),
+      })
     );
     modal.onClose();
     expect(unregister).toHaveBeenCalledTimes(1);

@@ -848,12 +848,32 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn rename_dir_with_retry(src: &Path, dst: &Path) -> io::Result<()> {
+    let mut last_err = None;
+    for attempt in 0..4u32 {
+        match fs::rename(src, dst) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 3 {
+                    std::thread::sleep(Duration::from_millis(15u64 << attempt));
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::other("rename failed")))
+}
+
 fn atomic_replace_dir(src: &Path, dst: &Path) -> Result<(), String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SKILL_REPLACE_NONCE: AtomicU64 = AtomicU64::new(0);
+
     let parent = dst
         .parent()
         .ok_or_else(|| "Target skill dir has no parent".to_string())?;
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    let nonce = format!("{}_{}", std::process::id(), now_unix_secs().to_bits());
+    let seq = SKILL_REPLACE_NONCE.fetch_add(1, Ordering::Relaxed);
+    let nonce = format!("{}_{}_{}", std::process::id(), now_unix_secs().to_bits(), seq);
     let stage = parent.join(format!(".paperforge-skill-stage-{nonce}"));
     let backup = parent.join(format!(".paperforge-skill-bak-{nonce}"));
 
@@ -866,18 +886,18 @@ fn atomic_replace_dir(src: &Path, dst: &Path) -> Result<(), String> {
         return Err("Staged skill digest mismatch".into());
     }
     if dst.exists() {
-        fs::rename(dst, &backup).map_err(|e| {
+        rename_dir_with_retry(dst, &backup).map_err(|e| {
             let _ = fs::remove_dir_all(&stage);
             e.to_string()
         })?;
-        if let Err(e) = fs::rename(&stage, dst) {
-            let _ = fs::rename(&backup, dst);
+        if let Err(e) = rename_dir_with_retry(&stage, dst) {
+            let _ = rename_dir_with_retry(&backup, dst);
             let _ = fs::remove_dir_all(&stage);
             return Err(e.to_string());
         }
         let _ = fs::remove_dir_all(&backup);
     } else {
-        fs::rename(&stage, dst).map_err(|e| {
+        rename_dir_with_retry(&stage, dst).map_err(|e| {
             let _ = fs::remove_dir_all(&stage);
             e.to_string()
         })?;
@@ -885,17 +905,34 @@ fn atomic_replace_dir(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn read_agent_installs_file(reg_path: &Path) -> Vec<Value> {
-    let Ok(raw) = fs::read_to_string(reg_path) else {
-        return Vec::new();
+fn read_agent_installs_file(reg_path: &Path) -> Result<Vec<Value>, String> {
+    let raw = match fs::read_to_string(reg_path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(format!(
+                "Failed to read agent-installs.json ({}): {e}",
+                reg_path.display()
+            ));
+        }
     };
-    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
-        return Vec::new();
-    };
-    val.get("installs")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default()
+    let val: Value = serde_json::from_str(&raw).map_err(|e| {
+        format!(
+            "Corrupt agent-installs.json ({}): {e}",
+            reg_path.display()
+        )
+    })?;
+    match val.get("installs") {
+        Some(Value::Array(arr)) => Ok(arr.clone()),
+        Some(_) => Err(format!(
+            "Corrupt agent-installs.json ({}): 'installs' is not an array",
+            reg_path.display()
+        )),
+        None => Err(format!(
+            "Corrupt agent-installs.json ({}): missing 'installs' field",
+            reg_path.display()
+        )),
+    }
 }
 
 fn write_agent_installs_file(reg_path: &Path, installs: &[Value]) -> Result<(), String> {
@@ -920,7 +957,18 @@ pub fn sync_all_registered_installs_with_paths(hub: &Path, reg_path: &Path) -> V
         );
     };
 
-    let installs = read_agent_installs_file(reg_path);
+    let installs = match read_agent_installs_file(reg_path) {
+        Ok(v) => v,
+        Err(e) => {
+            return pf_err(
+                "skill-sync-all",
+                "CORRUPT_REGISTRY",
+                &e,
+                json!({ "registry_path": reg_path.to_string_lossy() }),
+                &["Inspect or repair agent-installs.json before syncing."],
+            );
+        }
+    };
     let mut next_installs: Vec<Value> = Vec::with_capacity(installs.len());
     let mut updated = 0usize;
     let mut up_to_date = 0usize;
@@ -1591,6 +1639,7 @@ fn probe_configured_mcp_binary(cmd_path: &Path, vault: &Path) -> (bool, usize) {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    crate::platform::configure_worker_command(&mut cmd);
     let Ok(mut child) = cmd.spawn() else {
         return (false, 0);
     };
@@ -1708,6 +1757,79 @@ pub fn resolve_default_agent_platform(vault: &Path) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Fast skill-drift check used by `VaultHealthEngine` (`FS-2026-008C`).
+/// Computes only hub vs. installed skill directory digests without running
+/// `build_agent_brief` or MCP config inspection (reduces check from ~2.2s to ~5ms).
+pub fn check_skill_drift_fast(vault: &Path) -> Option<String> {
+    let hub_opt = resolve_skill_source_dir()?;
+    let hub_digest = skill_tree_digest(&hub_opt)?;
+    let norm_plat = normalize_platform("opencode");
+    let clean_vault = strip_verbatim_prefix(&fs::canonicalize(vault).unwrap_or_else(|_| vault.to_path_buf()));
+    let clean_vault_str = clean_vault.to_string_lossy().into_owned();
+    let existing_installs = agent_installs_registry_path()
+        .and_then(|p| read_agent_installs_file(&p).ok())
+        .unwrap_or_default();
+
+    let mut resolved_skill_dir: Option<PathBuf> = None;
+    for item in &existing_installs {
+        let v_match = item
+            .get("vault")
+            .and_then(Value::as_str)
+            .is_some_and(|v| vault_paths_equal(v, &clean_vault_str));
+        let p_match = item
+            .get("platform")
+            .and_then(Value::as_str)
+            .map(|p| normalize_platform(p) == norm_plat)
+            .unwrap_or(true);
+        if v_match && p_match {
+            if let Some(sd) = item.get("skill_dir").and_then(|v| v.as_str()) {
+                if let Some(norm) = normalize_installed_skill_dir(Path::new(sd)) {
+                    resolved_skill_dir = Some(norm);
+                    break;
+                }
+            }
+        }
+    }
+    if resolved_skill_dir.is_none() {
+        for item in &existing_installs {
+            let v_match = item
+                .get("vault")
+                .and_then(Value::as_str)
+                .is_some_and(|v| vault_paths_equal(v, &clean_vault_str));
+            if v_match {
+                if let Some(sd) = item.get("skill_dir").and_then(|v| v.as_str()) {
+                    if let Some(norm) = normalize_installed_skill_dir(Path::new(sd)) {
+                        resolved_skill_dir = Some(norm);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if resolved_skill_dir.is_none() {
+        for cand in [
+            clean_vault.join(platform_skill_relpath(&norm_plat)),
+            clean_vault.join(".agents").join("skills"),
+        ] {
+            if let Some(norm) = normalize_installed_skill_dir(&cand) {
+                resolved_skill_dir = Some(norm);
+                break;
+            }
+        }
+    }
+
+    let sd = resolved_skill_dir?;
+    if is_link_to_dir(&sd, &hub_opt) {
+        return None;
+    }
+    let installed_digest = skill_tree_digest(&sd)?;
+    if installed_digest == hub_digest {
+        None
+    } else {
+        Some(installed_digest)
+    }
+}
+
 pub fn handle_mcp_check_with_options(
     vault: &Path,
     platform: &str,
@@ -1729,10 +1851,13 @@ pub fn handle_mcp_check_with_options(
     let reg_path_opt = reg_path_override
         .map(PathBuf::from)
         .or_else(agent_installs_registry_path);
-    let existing_installs = reg_path_opt
-        .as_ref()
-        .map(|p| read_agent_installs_file(p))
-        .unwrap_or_default();
+    let (existing_installs, registry_corrupt) = match reg_path_opt.as_ref() {
+        Some(p) => match read_agent_installs_file(p) {
+            Ok(v) => (v, false),
+            Err(_) => (Vec::new(), true),
+        },
+        None => (Vec::new(), false),
+    };
 
     let hub_opt = resolve_skill_source_dir();
     let hub_digest = hub_opt.as_ref().and_then(|h| skill_tree_digest(h));
@@ -1932,7 +2057,7 @@ pub fn handle_mcp_check_with_options(
                 "last_synced_digest": reg_digest,
                 "updated_at": now_unix_secs(),
             }));
-            if write_agent_installs_file(reg_path, &next).is_ok() {
+            if !registry_corrupt && write_agent_installs_file(reg_path, &next).is_ok() {
                 registered = true;
             }
         }
@@ -2458,7 +2583,7 @@ fn check_skill_ready(vault: Option<&Path>) -> bool {
         }
     }
     if let Some(reg_path) = agent_installs_registry_path() {
-        for entry in read_agent_installs_file(&reg_path) {
+        for entry in read_agent_installs_file(&reg_path).unwrap_or_default() {
             if let Some(sd) = entry.get("skill_dir").and_then(|v| v.as_str()) {
                 if normalize_installed_skill_dir(Path::new(sd)).is_some() {
                     return true;
@@ -2776,7 +2901,7 @@ fn detect_configured_platforms(vault: Option<&Path>) -> Vec<String> {
         }
     }
     if let Some(reg_path) = agent_installs_registry_path() {
-        for item in read_agent_installs_file(&reg_path) {
+        for item in read_agent_installs_file(&reg_path).unwrap_or_default() {
             let iv = item.get("vault").and_then(|v| v.as_str()).unwrap_or("");
             let matches_vault = match vault {
                 Some(vp) => iv.is_empty() || vault_paths_equal(iv, &vp.to_string_lossy()),
@@ -4254,7 +4379,13 @@ fn execute_mcp_tool_with_meta(
                 Ok(parsed) => parsed,
                 Err(e) => return (Ok(tool_err(&e)), Some(vault), reconciled_now),
             };
-            match crate::memory_log_ops::refine_memory_card_batch(&vault, key, &items) {
+            let author = args
+                .get("author")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("agent");
+            match crate::memory_log_ops::refine_memory_card_batch_with_author(&vault, key, &items, author) {
                 Ok(data) => {
                     daemon.invalidate_vault(Some(&vault));
                     Ok(tool_ok(pf_ok("memory-card", data)))
@@ -4312,6 +4443,13 @@ fn execute_mcp_tool_with_meta(
                     };
                     if let Some(obj) = payload.as_object_mut() {
                         obj.insert("paper_id".into(), json!(key));
+                        let has_agent = obj
+                            .get("agent")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.trim().is_empty());
+                        if !has_agent {
+                            obj.insert("agent".into(), json!("mcp-agent"));
+                        }
                     }
                     match crate::memory_log_ops::append_reading_note_native(&vault, &payload) {
                         Ok(data) => Ok(tool_ok(pf_ok("reading-log", data))),
@@ -5205,10 +5343,12 @@ pub fn serve_mcp_with_io<R: BufRead, W: Write>(
 ) {
     let daemon = NativeControlDaemon::new(None, None);
     let mut session: Option<McpSessionTracker> = None;
+    let mut last_mode = FramingMode::Ndjson;
 
     loop {
         match read_next_mcp_message(reader) {
             Ok(Some((req, mode))) => {
+                last_mode = mode;
                 if let Some(resp) = process_mcp_message_with_session(
                     &daemon,
                     default_vault.as_deref(),
@@ -5222,15 +5362,25 @@ pub fn serve_mcp_with_io<R: BufRead, W: Write>(
             }
             Ok(None) => break,
             Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                let err_msg = e.to_string();
+                let is_oversized_content_length = err_msg.contains("Content-Length")
+                    && err_msg.contains("exceeds maximum allowed size");
+                let err_mode = if is_oversized_content_length {
+                    FramingMode::ContentLength
+                } else {
+                    last_mode
+                };
                 let parse_err = json!({
                     "jsonrpc": "2.0",
                     "id": Value::Null,
                     "error": {
                         "code": -32700,
-                        "message": format!("Parse error: {e}"),
+                        "message": format!("Parse error: {err_msg}"),
                     }
                 });
-                if write_mcp_message(writer, &parse_err, FramingMode::Ndjson).is_err() {
+                if write_mcp_message(writer, &parse_err, err_mode).is_err()
+                    || is_oversized_content_length
+                {
                     break;
                 }
             }
@@ -5558,6 +5708,49 @@ mod mcp_safety_tests {
             "unconfigured mcp-check --probe-mcp must never report fake-green: {check}"
         );
         assert_eq!(check["data"]["self_test_ok"], true);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn serve_mcp_uses_content_length_for_parse_error_and_breaks_on_oversized_frame() {
+        let huge = MAX_MCP_MESSAGE_BYTES + 1024;
+        let input = format!("Content-Length: {huge}\r\n\r\nGARBAGE_FOLLOWING_BODY\n");
+        let mut reader = io::Cursor::new(input.as_bytes());
+        let mut out = Vec::new();
+        serve_mcp_with_io(None, &mut reader, &mut out);
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(
+            rendered.starts_with("Content-Length: "),
+            "oversized Content-Length error must use Content-Length framing: {rendered:?}"
+        );
+        assert!(rendered.contains("-32700"), "{rendered}");
+        // Must emit exactly one error frame and break cleanly instead of parsing trailing garbage
+        assert_eq!(
+            rendered.matches("Content-Length: ").count(),
+            1,
+            "must close cleanly after oversized Content-Length frame: {rendered:?}"
+        );
+    }
+
+    #[test]
+    fn read_agent_installs_file_fails_closed_on_corrupt_json_and_preserves_file() {
+        let tmp = env::temp_dir().join(format!("pf-mcp-corrupt-reg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let hub = tmp.join("hub");
+        fs::create_dir_all(&hub).unwrap();
+        fs::write(hub.join("SKILL.md"), "# skill\n").unwrap();
+        let reg = tmp.join("agent-installs.json");
+        fs::write(&reg, "{corrupt json").unwrap();
+
+        assert!(read_agent_installs_file(&reg).is_err());
+        let res = sync_all_registered_installs_with_paths(&hub, &reg);
+        assert_eq!(res["ok"], false, "sync must fail closed on corrupt registry: {res}");
+        assert_eq!(res["error"]["code"], "CORRUPT_REGISTRY");
+        assert_eq!(
+            fs::read_to_string(&reg).unwrap(),
+            "{corrupt json",
+            "corrupt registry must not be overwritten"
+        );
         let _ = fs::remove_dir_all(&tmp);
     }
 }

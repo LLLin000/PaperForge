@@ -345,6 +345,17 @@ fn ensure_pdfium_loaded_locked(state: &mut PdfiumGlobalState) -> Result<Arc<Pdfi
     ))
 }
 
+const HARD_MAX_EDGE_PX: u32 = 8192;
+
+#[inline]
+fn effective_render_max_edge_px(max_edge_px: u32) -> u32 {
+    if max_edge_px == 0 {
+        HARD_MAX_EDGE_PX
+    } else {
+        max_edge_px.min(HARD_MAX_EDGE_PX)
+    }
+}
+
 /// Render a full PDF page or normalized `[x0, y0, x1, y1]` region to tight RGBA8 pixels.
 ///
 /// Uses dynamic `libpdfium` serialized behind a process-global mutex.
@@ -441,13 +452,12 @@ pub fn render_pdf_region_rgba(
     let crop_frac_w = (crop[2] - crop[0]).max(1e-6);
     let crop_frac_h = (crop[3] - crop[1]).max(1e-6);
     let mut scale = base_scale;
-    if max_edge_px > 0 {
-        let est_w = page_w_pt * crop_frac_w * scale;
-        let est_h = page_h_pt * crop_frac_h * scale;
-        let max_est = est_w.max(est_h);
-        if max_est > max_edge_px as f64 {
-            scale *= (max_edge_px as f64) / max_est;
-        }
+    let effective_max_edge = effective_render_max_edge_px(max_edge_px);
+    let est_w = page_w_pt * crop_frac_w * scale;
+    let est_h = page_h_pt * crop_frac_h * scale;
+    let max_est = est_w.max(est_h);
+    if max_est > effective_max_edge as f64 {
+        scale *= (effective_max_edge as f64) / max_est;
     }
 
     let full_w = ((page_w_pt * scale).round() as i32).max(1);
@@ -1438,5 +1448,12 @@ mod tests {
         assert_eq!(res_ck["source"], "ocr_crop");
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn render_max_edge_px_clamps_zero_and_oversized_to_hard_cap() {
+        assert_eq!(effective_render_max_edge_px(0), 8192);
+        assert_eq!(effective_render_max_edge_px(20_000), 8192);
+        assert_eq!(effective_render_max_edge_px(1600), 1600);
     }
 }

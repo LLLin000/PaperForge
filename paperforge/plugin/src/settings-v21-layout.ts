@@ -299,7 +299,8 @@ export interface V21SettingsHost {
   getCachedCollections: () => V21ZoteroCollectionItem[];
   /** Read unified org_ops managed inbox state (pf-inbox / escalated PF-INBOX). */
   getInboxState?: () =>
-    import("./client/paperforge-client").InboxEngineStateDto | null;
+    | import("./client/paperforge-client").InboxEngineStateDto
+    | null;
   /** Trigger Zotero directory auto-detect / rescan. */
   rescanZotero: () => void;
   /** Pick folder path via native dialog if supported. */
@@ -325,6 +326,8 @@ export interface V21SettingsHost {
   renderAppearanceBody: (el: HTMLElement) => void;
   /** Render existing Storage Explorer body (`.pf-storage-tab`). */
   renderStorageBody: (el: HTMLElement) => void;
+  /** Optional unified state-driven Vault Health panel (`FS-2026-008C`). */
+  renderVaultHealthBody?: (el: HTMLElement) => void;
   /** Render optional Help / Release Notes / Support diagnostics body. */
   renderHelpBody: (el: HTMLElement) => void;
   /** Copy redacted diagnostic bundle. */
@@ -2198,7 +2201,8 @@ export function renderV21ZoteroTab(
   }) as HTMLInputElement;
   dirInput.value = s.zotero_data_dir || "";
   let triggerCollectionsReload:
-    ((hint?: string, force?: boolean) => Promise<number>) | null = null;
+    | ((hint?: string, force?: boolean) => Promise<number>)
+    | null = null;
   const commitDir = (next: string) => {
     const prev = s.zotero_data_dir || "";
     const trimmed = next.trim();
@@ -4971,18 +4975,23 @@ export function renderV21KernelStorageTab(
     },
   });
 
-  // ── Primary Section: Startup boost + Storage Explorer (single source for DB optimization & Trash) ──
+  // ── Section 1: Unified State-Driven Vault Health (`FS-2026-008C`) ──
+  if (host.renderVaultHealthBody) {
+    const vhWrap = el(panel, "div", { cls: "pf-vh-mount" });
+    host.renderVaultHealthBody(vhWrap);
+  }
+
+  // ── Section 2: Storage Space, Trash & Startup Boost (no nested disclosure box!) ──
   const stSec = createSection(
     panel,
-    isZh ? "存储与维护" : "Storage & Maintenance",
+    isZh ? "存储空间与回收站" : "Storage & Trash",
     "v21-storage-section"
   );
-  // Obsidian Vault Startup Accelerator
   const optRow = createRow(stSec, {
     label: isZh ? "Obsidian 开库加速" : "Obsidian startup boost",
     desc: isZh
-      ? "跳过解析机器文件索引"
-      : "Skip indexing generated parser artifacts",
+      ? "安全忽略机器生成的解析文件，减少开库索引耗时"
+      : "Safely ignore generated parser artifacts during vault indexing",
     testId: "v21-obsidian-ignore-row",
   });
   optRow.row.title = isZh
@@ -5021,17 +5030,12 @@ export function renderV21KernelStorageTab(
       });
   });
 
-  const explorerDisc = el(stSec, "details", {
-    cls: "pf-set-disclosure",
-    attr: { open: "true", "data-pf-testid": "v21-storage-explorer-disclosure" },
+  // Mount storage explorer directly outside `.pf-set-group` to avoid box-in-box clutter.
+  const explorerHost = el(panel, "div", {
+    cls: "pf-vh-storage-host",
+    attr: { "data-pf-testid": "v21-storage-explorer-host" },
   });
-  el(explorerDisc, "summary", {
-    text: isZh ? "空间浏览器与回收站" : "Storage explorer & trash",
-  });
-  const explorerBody = el(explorerDisc, "div", {
-    cls: "pf-set-disclosure-body",
-  });
-  host.renderStorageBody(explorerBody);
+  host.renderStorageBody(explorerHost);
 
   // ── Collapsed Advanced & Developer Options (dirs, MCP, kernel telemetry, diagnostics) ──
   const advWrapSec = createSection(
@@ -5191,7 +5195,8 @@ export function renderV21KernelStorageTab(
           );
         } else {
           const firstErr = results.find((r) => r.status === "rejected") as
-            PromiseRejectedResult | undefined;
+            | PromiseRejectedResult
+            | undefined;
           applyReactionToSlot(
             mcpStatus,
             {

@@ -1,8 +1,11 @@
 # ADR: Python Core Authority
 
+> [!WARNING]
+> **Status: SUPERSEDED by ADR-024 (Zero-Python Rust Core)** — PaperForge v2.1.11+ retired the legacy Python core runtime in favor of the native Rust `paperforge-daemon` + companion Rust binaries (`paperforge-ocr-rs`, `paperforge-embed`, `paperforge-trans`, `paperforge-fetch`). See [`docs/ARCHITECTURE.md`](../ARCHITECTURE.md) (ADR-024) and [`docs/rfcs/README.md`](../rfcs/README.md) for active architecture authority.
+
 - Date: 2026-08-09
-- Status: ACCEPTED (consolidated from Wayfinder decisions #145, #159, #137, #143, #144, #158, #148, #149; map #135)
-- Related: docs/design-python-action-contract.md, docs/design-materialization-reconciliation.md, docs/design-progress-cancellation-protocol.md, docs/design-bootstrap-adapter-lifecycle.md, docs/design-thin-client-boundaries.md, docs/design-read-model-cutover.md, docs/design-architecture-contract-enforcement.md, docs/design-implementation-handoff.md
+- Status: SUPERSEDED by ADR-024 (Zero-Python Rust Core) *(originally ACCEPTED 2026-08-09; archived design drafts moved to `docs/archive/v2.0-python-design/`)*
+- Related (archived): `docs/archive/v2.0-python-design/design-materialization-reconciliation.md`, `docs/archive/v2.0-python-design/design-progress-cancellation-protocol.md`, `docs/archive/v2.0-python-design/design-bootstrap-adapter-lifecycle.md`, `docs/archive/v2.0-python-design/design-thin-client-boundaries.md`, `docs/archive/v2.0-python-design/design-read-model-cutover.md`, `docs/archive/v2.0-python-design/design-architecture-contract-enforcement.md`, `docs/archive/v2.0-python-design/design-implementation-handoff.md`
 
 ## Context
 

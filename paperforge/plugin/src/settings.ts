@@ -15,6 +15,7 @@ import { migrateLegacySecret } from "./services/secret-storage";
 import {
   MAX_CHECKSUMS_BYTES,
   createObsidianRequestFetcher,
+  getLastNativeDaemonError,
   managedNativeDaemonPath,
   resolveNativeDaemonBinary,
   syncStableDaemonEntry,
@@ -64,6 +65,47 @@ interface InlineRenderOpts {
 }
 
 /** Translate raw provider/HTTP errors into plain beginner-friendly guidance. */
+export interface ConflictCandidateLabelInput {
+  filename: string;
+  pages: number;
+  pdf_role?: "main_candidate" | "uncertain" | "supplementary";
+  path?: string;
+  locator?: string;
+}
+
+export function extractCandidateParentTag(
+  c: Pick<ConflictCandidateLabelInput, "path" | "locator">
+): string {
+  const raw = String(c.path || c.locator || "")
+    .trim()
+    .replace(/\\/g, "/");
+  if (!raw) return "";
+  const parts = raw.split("/").filter(Boolean);
+  if (parts.length < 2) return "";
+  return parts[parts.length - 2] || "";
+}
+
+export function formatConflictCandidateOptionLabel(
+  c: ConflictCandidateLabelInput,
+  isZh: boolean,
+  disambiguateTag?: string
+): string {
+  const tag = disambiguateTag?.trim();
+  const base = tag
+    ? `${c.filename} (${c.pages}p) · [${tag}]`
+    : `${c.filename} (${c.pages}p)`;
+  switch (c.pdf_role) {
+    case "main_candidate":
+      return isZh ? `[推荐主稿] ${base}` : `[Recommended main] ${base}`;
+    case "uncertain":
+      return isZh ? `[待确认] ${base}` : `[Needs check] ${base}`;
+    case "supplementary":
+      return isZh ? `[补充材料] ${base}` : `[Supplementary] ${base}`;
+    default:
+      return base;
+  }
+}
+
 export function formatProviderConnectionError(
   rawErr: string,
   kind: "ocr" | "embed",
@@ -166,6 +208,10 @@ import type {
   VaultUpgradePlanDto,
   ZoteroDetectDto,
 } from "./client/paperforge-client";
+import {
+  renderVaultHealthBar,
+  renderVaultHealthPanel,
+} from "./views/vault-health-panel";
 import {
   invalidateV21ClientCaches,
   mapLegacyTabToV21Tab,
@@ -1081,7 +1127,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           this.plugin as unknown as {
             getBaseSnapshotCache?: () => {
               inbox_state?:
-                import("./client/paperforge-client").InboxEngineStateDto | null;
+                | import("./client/paperforge-client").InboxEngineStateDto
+                | null;
             } | null;
           }
         )?.getBaseSnapshotCache?.()?.inbox_state ?? null,
@@ -1122,6 +1169,100 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       renderOverviewBody: (el) => this._renderOverviewTab(el),
       renderAppearanceBody: (el) => this._renderAppearanceTab(el),
       renderStorageBody: (el) => this._renderStorageTab(el, true),
+      renderVaultHealthBody: (el) => {
+        const pluginAny = this.plugin as unknown as {
+          getVaultHealth?: () =>
+            | import("./client/paperforge-client").VaultHealthScanDto
+            | null;
+          setVaultHealthCache?: (
+            r: import("./client/paperforge-client").VaultHealthScanDto | null
+          ) => void;
+          getVaultHealthError?: () => {
+            code?: string;
+            message: string;
+          } | null;
+          refreshVaultHealth?: (opts?: {
+            mode?: "fast" | "deep";
+          }) => Promise<
+            import("./client/paperforge-client").VaultHealthScanDto | null
+          >;
+          getClient?: () => import("./client/paperforge-client").PaperForgeClient;
+        };
+        const panel = renderVaultHealthPanel(el, {
+          isZh: v21Host.isZh,
+          getCachedHealth: () => pluginAny.getVaultHealth?.() ?? null,
+          updateCachedHealth: (next) => {
+            pluginAny.setVaultHealthCache?.(next);
+          },
+          getLastError: () =>
+            pluginAny.getVaultHealthError?.() ??
+            pluginAny.getClient?.()?.getLastVaultHealthError?.() ??
+            null,
+          scanHealth: (mode) =>
+            pluginAny.refreshVaultHealth?.({ mode }) ?? Promise.resolve(null),
+          applyHealth: (opts) =>
+            pluginAny.getClient?.()?.vaultHealthApply(opts) ??
+            Promise.resolve(null),
+          dismissFinding: (fid, scope) =>
+            pluginAny.getClient?.()?.vaultHealthDismiss(fid, scope) ??
+            Promise.resolve(false),
+          getHistory: (limit) =>
+            pluginAny.getClient?.()?.vaultHealthHistory(limit) ??
+            Promise.resolve([]),
+          restoreTrashBatch: async (groupId: string) => {
+            const cli = pluginAny.getClient?.();
+            if (!cli || typeof cli.storageOpStart !== "function") {
+              return {
+                ok: false,
+                error: v21Host.isZh
+                  ? "当前后台服务不支持直接还原"
+                  : "Direct restore unavailable",
+              };
+            }
+            try {
+              const res = await cli.storageOpStart({
+                op: "trash_restore",
+                groupId,
+              });
+              if (res?.ok === false) {
+                const errText =
+                  typeof res.error === "string"
+                    ? res.error
+                    : v21Host.isZh
+                      ? "还原未完成"
+                      : "Restore did not complete";
+                return { ok: false, error: errText };
+              }
+              return { ok: true };
+            } catch (err) {
+              return {
+                ok: false,
+                error:
+                  err instanceof Error
+                    ? err.message
+                    : String(err ?? "Restore failed"),
+              };
+            }
+          },
+          onAfterApply: () => {
+            // Avoid full `this.display()` teardown; StorageExplorer updates live via `storage.updated` push.
+            pluginAny
+              .getClient?.()
+              ?.invalidateTags?.(["storage", "library", "ocr"]);
+          },
+          onOpenConflicts: () => {
+            this.activeTab = "ocr_embed";
+            this.display();
+          },
+          onOpenUpgrade: () => {
+            v21Host.openUpgradeModal?.();
+          },
+          notify: (msg) => new Notice(msg),
+        });
+        if (!pluginAny.getVaultHealth?.()) {
+          void panel.refresh("fast");
+        }
+      },
       renderHelpBody: (el) => this._renderHelpTab(el),
       copyDiagnostic: () => {
         this._buildAndCopyDiagnostic(this.containerEl);
@@ -1368,6 +1509,41 @@ export class PaperForgeSettingTab extends PluginSettingTab {
 
     // --- Calm degraded-only kernel alert (healthy telemetry lives in Tab 6 diagnostics) ---
     renderKernelDegradedBanner(containerEl, v21Host);
+    if (!v21Host.hasPendingUpgrade?.()) {
+      const pluginAny = this.plugin as unknown as {
+        getVaultHealth?: () =>
+          | import("./client/paperforge-client").VaultHealthScanDto
+          | null;
+        refreshVaultHealth?: (opts?: {
+          mode?: "fast" | "deep";
+        }) => Promise<
+          import("./client/paperforge-client").VaultHealthScanDto | null
+        >;
+        getClient?: () => import("./client/paperforge-client").PaperForgeClient;
+      };
+      renderVaultHealthBar(
+        containerEl,
+        {
+          isZh: v21Host.isZh,
+          getCachedHealth: () => pluginAny.getVaultHealth?.() ?? null,
+          scanHealth: (mode) =>
+            pluginAny.refreshVaultHealth?.({ mode }) ?? Promise.resolve(null),
+          applyHealth: (opts) =>
+            pluginAny.getClient?.()?.vaultHealthApply(opts) ??
+            Promise.resolve(null),
+          dismissFinding: (fid, scope) =>
+            pluginAny.getClient?.()?.vaultHealthDismiss(fid, scope) ??
+            Promise.resolve(false),
+          getHistory: (limit) =>
+            pluginAny.getClient?.()?.vaultHealthHistory(limit) ??
+            Promise.resolve([]),
+        },
+        () => {
+          this.activeTab = "kernel_storage";
+          this.display();
+        }
+      );
+    }
 
     // --- Active Tab Content Container ---
     const contentEl = containerEl.createDiv({
@@ -1846,7 +2022,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       };
       picker.addEventListener("change", () => {
         const file = picker.files?.[0] as
-          (File & { path?: string; webkitRelativePath?: string }) | undefined;
+          | (File & { path?: string; webkitRelativePath?: string })
+          | undefined;
         cleanup();
         if (!file) {
           resolve(null);
@@ -2636,7 +2813,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           this._setupOperation = "failed";
           this._setupFeedback = t("runtime_installer_failed").replace(
             "{error}",
-            "native engine binary unavailable"
+            getLastNativeDaemonError() || "native engine binary unavailable"
           );
           this.display();
         }
@@ -2669,7 +2846,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     firstPdfKey: string | null;
   } {
     const details = this._capabilityState?.library?.details as
-      Record<string, unknown> | undefined;
+      | Record<string, unknown>
+      | undefined;
     const probeImported =
       typeof details?.paper_count === "number" ? details.paper_count : null;
     const host = this.plugin as unknown as {
@@ -2864,7 +3042,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
 
     // #173 corrective: explicit SecretStorage → keyring migration bridge.
     let legacyStorage:
-      { getSecret?: (id: string) => Promise<string | null> } | undefined;
+      | { getSecret?: (id: string) => Promise<string | null> }
+      | undefined;
     try {
       legacyStorage = (
         this.app as unknown as {
@@ -3376,7 +3555,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     });
     const orphanCount = (
       this._capabilityState?.maintenance as
-        { orphan?: { count?: number } } | undefined
+        | { orphan?: { count?: number } }
+        | undefined
     )?.orphan?.count;
     const orphanRow = facts.createDiv({ cls: "pf-module-fact" });
     orphanRow.createEl("span", { text: t("md_library_orphans") });
@@ -4548,15 +4728,90 @@ export class PaperForgeSettingTab extends PluginSettingTab {
               item.conflict_kind === "pdf_selection_conflict" &&
               item.candidates.length > 0
             ) {
+              const hasUncertain = item.candidates.some(
+                (c) => c.pdf_role === "uncertain"
+              );
+              const nonSiCount = item.candidates.filter(
+                (c) => c.pdf_role !== "supplementary"
+              ).length;
+              if (hasUncertain || nonSiCount >= 2) {
+                info.createEl("div", {
+                  cls: "pf-ocr-conflict-uncertain-hint",
+                  text: isZhOcr
+                    ? "存在多个候选或待确认 PDF，建议先点「预览所选」核对首页后再设为主 PDF。"
+                    : "Multiple or uncertain PDF candidates detected — preview the selected file before setting it as the main PDF.",
+                  attr: { "data-pf-testid": "ocr-conflict-uncertain-hint" },
+                });
+              }
               const sel = actions.createEl("select", {
                 cls: "pf-ocr-conflict-select",
               }) as HTMLSelectElement;
+              const fnCounts = new Map<string, number>();
               for (const c of item.candidates) {
+                const key = String(c.filename || "").toLowerCase();
+                fnCounts.set(key, (fnCounts.get(key) ?? 0) + 1);
+              }
+              for (const c of item.candidates) {
+                const needsTag =
+                  (fnCounts.get(String(c.filename || "").toLowerCase()) ?? 0) >=
+                  2;
+                const tag = needsTag ? extractCandidateParentTag(c) : undefined;
                 sel.createEl("option", {
-                  text: `${c.filename} (${c.pages}p)`,
+                  text: formatConflictCandidateOptionLabel(c, isZhOcr, tag),
                   attr: { value: c.locator },
                 });
               }
+              const previewBtn = actions.createEl("button", {
+                cls: "pf-btn pf-btn-ghost",
+                text: isZhOcr ? "预览所选" : "Preview",
+                attr: {
+                  type: "button",
+                  "data-pf-testid": "ocr-conflict-preview-candidate",
+                },
+              });
+              previewBtn.addEventListener("click", () => {
+                const chosen = item.candidates.find(
+                  (c) => c.locator === sel.value
+                );
+                const target = (chosen?.path || chosen?.locator || "").trim();
+                if (!target) {
+                  new Notice(
+                    isZhOcr
+                      ? "未找到该候选 PDF 的路径"
+                      : "Candidate PDF path is unavailable"
+                  );
+                  return;
+                }
+                const isAbsOs =
+                  path.isAbsolute(target) || /^[a-zA-Z]:[\\/]/.test(target);
+                if (!isAbsOs) {
+                  void this.app.workspace.openLinkText(target, "", true);
+                  return;
+                }
+                const electronShell = (
+                  window as unknown as {
+                    require?: (m: string) => {
+                      shell?: { openPath?: (p: string) => Promise<string> };
+                    };
+                  }
+                )?.require?.("electron")?.shell;
+                if (typeof electronShell?.openPath === "function") {
+                  void electronShell.openPath(target).then((err) => {
+                    if (err) new Notice(formatHumanError(err));
+                  });
+                  return;
+                }
+                const openPdf = (
+                  this.plugin as unknown as {
+                    openPaperPdf?: (key: string) => void;
+                  }
+                )?.openPaperPdf;
+                if (typeof openPdf === "function") {
+                  openPdf(item.zotero_key);
+                } else {
+                  new Notice(target);
+                }
+              });
               const lockBtn = actions.createEl("button", {
                 cls: "mod-cta",
                 text: isZhOcr ? "设为主 PDF" : "Set main PDF",
@@ -4842,7 +5097,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       >;
       if ((platform || "").toLowerCase() === "opencode") {
         const mcp = parsed.mcp as
-          Record<string, Record<string, unknown>> | undefined;
+          | Record<string, Record<string, unknown>>
+          | undefined;
         const pf = mcp?.paperforge;
         if (!pf) return "not_configured";
         const cmdArr = Array.isArray(pf.command) ? pf.command : [];
@@ -4850,7 +5106,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         return bin && fs.existsSync(bin) ? "ready" : "stale_binary";
       }
       const servers = parsed.mcpServers as
-        Record<string, Record<string, unknown>> | undefined;
+        | Record<string, Record<string, unknown>>
+        | undefined;
       const pf = servers?.paperforge;
       if (!pf) return "not_configured";
       const bin = String(pf.command || "");
@@ -5712,7 +5969,9 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     }
     if (typeof this.plugin.getAgentPresence === "function") {
       const fromPlugin = this.plugin.getAgentPresence() as
-        AgentPresenceSnapshotDto | null | undefined;
+        | AgentPresenceSnapshotDto
+        | null
+        | undefined;
       if (fromPlugin && typeof fromPlugin === "object") {
         return fromPlugin;
       }
@@ -7637,7 +7896,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           const failed = failedKeys.filter(Boolean).join(", ");
           const payload = result.payload as Record<string, unknown> | null;
           const payloadError = payload?.error as
-            { message?: unknown } | undefined;
+            | { message?: unknown }
+            | undefined;
           const payloadReason =
             typeof payload?.availability_reason === "string"
               ? payload.availability_reason
@@ -7797,7 +8057,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         } else {
           const payload = result.payload as Record<string, unknown> | null;
           const payloadError = payload?.error as
-            { message?: unknown } | undefined;
+            | { message?: unknown }
+            | undefined;
           const reason =
             typeof payload?.availability_reason === "string"
               ? payload.availability_reason
@@ -8459,7 +8720,9 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         } else {
           const errObj = (
             result as
-              { error?: { code?: string; message?: string } } | null | undefined
+              | { error?: { code?: string; message?: string } }
+              | null
+              | undefined
           )?.error;
           const vaultBlock = classifyVaultUpgradeSyncError(
             errObj?.code,
@@ -8850,7 +9113,9 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     }
     try {
       const cli = this.getClient?.() as
-        { hasDaemonRpc?: () => boolean } | null | undefined;
+        | { hasDaemonRpc?: () => boolean }
+        | null
+        | undefined;
       if (cli && typeof cli.hasDaemonRpc === "function") {
         return Boolean(cli.hasDaemonRpc());
       }
@@ -8916,7 +9181,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
 
     const prevLib = this._capabilityState?.library;
     const prevLibDetails = prevLib?.details as
-      Record<string, unknown> | undefined;
+      | Record<string, unknown>
+      | undefined;
     const preserveRealLib = Boolean(
       prevLibDetails &&
       !this._probing.has("library") &&
@@ -8944,10 +9210,46 @@ export class PaperForgeSettingTab extends PluginSettingTab {
 
     const prevMem = this._capabilityState?.memory;
     const prevMemDetails = prevMem?.details as
-      Record<string, unknown> | undefined;
+      | Record<string, unknown>
+      | undefined;
+    const savedMem = (
+      this.plugin.settings?.capabilityState as
+        | Record<string, ProbeEnvelope | undefined>
+        | undefined
+    )?.memory;
+    const savedMemDetails = savedMem?.details as
+      | Record<string, unknown>
+      | undefined;
     const prevMemVec =
-      prevMemDetails?.["vector_count"] ?? prevMemDetails?.["indexed_count"];
-    const prevMemZero = typeof prevMemVec === "number" && prevMemVec === 0;
+      prevMemDetails?.["vector_count"] ??
+      prevMemDetails?.["indexed_count"] ??
+      savedMemDetails?.["vector_count"] ??
+      savedMemDetails?.["indexed_count"];
+    const prevMemZero =
+      (typeof prevMemVec === "number" && prevMemVec === 0) ||
+      prevMem?.reason?.code === "memory.not_built" ||
+      prevMem?.reason?.code === "memory.empty";
+    const snapRowsForMem = this.plugin.getBaseSnapshotCache?.()?.rows
+      ? (Object.values(this.plugin.getBaseSnapshotCache()!.rows) as Array<{
+          valid_vector_count?: number;
+        }>)
+      : null;
+    const snapHasVectors = Boolean(
+      snapRowsForMem?.some((r) => (r.valid_vector_count ?? 0) > 0)
+    );
+    const localEmbeddedCount = Number(
+      (
+        this.plugin as unknown as {
+          _lastLocalStatus?: { embedded_papers?: number };
+        }
+      )?._lastLocalStatus?.embedded_papers ?? 0
+    );
+    const cachedReadyNoZero = Boolean(
+      !prevMemZero &&
+      ((prevMem?.capability_state === "ready" &&
+        prevMem?.reason?.code !== "memory.native_ready") ||
+        savedMem?.capability_state === "ready")
+    );
     const prevMemRealNonReady = Boolean(
       prevMem &&
       prevMem.updated_at !== new Date(0).toISOString() &&
@@ -8964,7 +9266,11 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     const hasCloudEmbed = Boolean(this.plugin.settings._vector_db_configured);
     const memConfigured =
       (isLocalEmbed && Boolean(caps.embed?.available)) || hasCloudEmbed;
-    const memHasVectors = typeof prevMemVec === "number" && prevMemVec > 0;
+    const memHasVectors =
+      (typeof prevMemVec === "number" && prevMemVec > 0) ||
+      snapHasVectors ||
+      localEmbeddedCount > 0 ||
+      cachedReadyNoZero;
     const memReady = memConfigured && !prevMemRealNonReady && memHasVectors;
 
     const next: Partial<Record<CapabilityModule, ProbeEnvelope>> = {
@@ -9974,18 +10280,38 @@ export class PaperForgeSettingTab extends PluginSettingTab {
 
     const optList = cc.createDiv({ cls: "pf-cc-module-list" });
     const rustOcrReport = this.plugin?._ocrUpgradesReport ?? null;
+    const snapRowsArr = this.plugin?.getBaseSnapshotCache?.()?.rows
+      ? (Object.values(this.plugin.getBaseSnapshotCache()!.rows) as Array<{
+          has_pdf?: boolean;
+          ocr_status?: string;
+        }>)
+      : null;
+    let snapWithPdf = 0;
+    let snapNoPdf = 0;
+    let snapOcrDone = 0;
+    if (snapRowsArr && snapRowsArr.length > 0) {
+      for (const r of snapRowsArr) {
+        const hasPdf = Boolean(r.has_pdf);
+        const ocrDone = r.ocr_status === "done";
+        if (hasPdf || ocrDone) snapWithPdf += 1;
+        else snapNoPdf += 1;
+        if (ocrDone) snapOcrDone += 1;
+      }
+    }
     const ocrOnCur = Number(ocrEnv.pipeline_version_summary?.on_current ?? 0);
     const counts = ocrEnv.ocr_counts;
     const ocrTot =
       counts?.with_pdf ??
-      Math.max(
-        Number(
-          ocrEnv.asset_refresh?.total_papers ??
-            ocrEnv.pipeline_version_summary?.total ??
-            0
-        ),
-        Number(rustOcrReport?.ocr_atoms?.total ?? 0)
-      );
+      (snapRowsArr && snapRowsArr.length > 0
+        ? snapWithPdf
+        : Math.max(
+            Number(
+              ocrEnv.asset_refresh?.total_papers ??
+                ocrEnv.pipeline_version_summary?.total ??
+                0
+            ),
+            Number(rustOcrReport?.ocr_atoms?.total ?? 0)
+          ));
     const ocrLocalUp =
       counts?.local_rebuildable ??
       Math.max(
@@ -10005,14 +10331,24 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         }
       )?.historical_activity?.current ?? 0
     );
-    const ocrParsedTotal = counts
+    const hasOcrPipelineStats = Boolean(
+      ocrEnv.pipeline_version_summary &&
+      (Number(ocrEnv.pipeline_version_summary.on_current ?? 0) > 0 ||
+        Number(ocrEnv.pipeline_version_summary.total ?? 0) > 0)
+    );
+    const hasOcrHistStats = ocrHistDone > 0;
+    const ocrParsedTotal: number | null = counts
       ? counts.parsed
-      : ocrTot > 0
-        ? Math.min(
-            ocrTot,
-            Math.max(ocrOnCur + ocrLocalUp, ocrHistDone, ocrOnCur)
-          )
-        : Math.max(ocrOnCur + ocrLocalUp, ocrHistDone, ocrOnCur);
+      : snapRowsArr && snapRowsArr.length > 0
+        ? snapOcrDone
+        : hasOcrPipelineStats || hasOcrHistStats
+          ? ocrTot > 0
+            ? Math.min(
+                ocrTot,
+                Math.max(ocrOnCur + ocrLocalUp, ocrHistDone, ocrOnCur)
+              )
+            : Math.max(ocrOnCur + ocrLocalUp, ocrHistDone, ocrOnCur)
+          : null;
     const ocrConflictCount = Number(
       counts?.source_conflict ??
         (ocrEnv.reason?.code === "ocr.source_conflict"
@@ -10052,12 +10388,13 @@ export class PaperForgeSettingTab extends PluginSettingTab {
             ? `正在自动本地升级 OCR（${ocrProg.current}/${ocrProg.total} · 零 OCR 费用）…`
             : `Auto-upgrading local OCR (${ocrProg.current}/${ocrProg.total}, zero OCR cost)…`
           : ocrTot > 0 &&
+              ocrParsedTotal !== null &&
               ocrEnv.user_state === "action_required" &&
               ocrEnv.reason?.code === "ocr.incomplete"
             ? isZh
               ? `已完成 ${ocrParsedTotal}/${ocrTot} 篇 · ${Math.max(1, Number(ocrEnv.action?.primary?.scope_count ?? 1))} 篇结构产物待本地补全（零 OCR 费用）`
               : `${ocrParsedTotal}/${ocrTot} parsed · ${Math.max(1, Number(ocrEnv.action?.primary?.scope_count ?? 1))} need local repair`
-            : ocrTot > 0
+            : ocrTot > 0 && ocrParsedTotal !== null
               ? isZh
                 ? `已解析 ${ocrParsedTotal}/${ocrTot} 篇${ocrLocalUp > 0 ? ` · ${ocrLocalUp} 篇可零费用本地升级` : ""}${ocrActionReasonSuffix}`
                 : `${ocrParsedTotal}/${ocrTot} parsed${ocrLocalUp > 0 ? ` · ${ocrLocalUp} upgradable` : ""}${ocrActionReasonSuffix}`
@@ -10070,16 +10407,18 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           severity: "warning",
         }
       : ocrEnv;
+    const effNoPdfCount =
+      counts?.no_pdf ?? (snapRowsArr && snapRowsArr.length > 0 ? snapNoPdf : 0);
     this._renderOverviewNavRow(
       optList,
       "ocr",
       t("cc_module_ocr") ||
         (isZh ? "文献解析服务 (OCR)" : "Document Parsing (OCR)"),
       ocrDisplayEnv,
-      !heavyCutoverPending && counts?.no_pdf
+      !heavyCutoverPending && effNoPdfCount > 0
         ? [
             ocrSentence,
-            isZh ? `${counts.no_pdf} 篇无 PDF` : `${counts.no_pdf} without PDF`,
+            isZh ? `${effNoPdfCount} 篇无 PDF` : `${effNoPdfCount} without PDF`,
           ]
             .filter(Boolean)
             .join(" · ")
@@ -14600,7 +14939,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     // before the first `display()`.
     if (this._focusTargetId) return;
     const saved = this.plugin.settings._navMemory as
-      { destination?: string; module?: string } | undefined;
+      | { destination?: string; module?: string }
+      | undefined;
     const destination = saved?.destination;
     if (!destination || !CC_NAV_DESTINATIONS.includes(destination)) return;
     if (destination === "module-detail") {

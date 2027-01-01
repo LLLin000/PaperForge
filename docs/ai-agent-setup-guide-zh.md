@@ -1,283 +1,124 @@
-# PaperForge Headless Setup — For LLM Agents (简体中文)
+# PaperForge 安装配置指南 — 面向 LLM Agent（简体中文）
 
-> **IMPORTANT**: 直接读取此文件。不要用 WebFetch 或摘要——会丢失关键的 CLI 参数和决策逻辑。
-> 
-> 完整安装参考请见 [INSTALLATION.md](../INSTALLATION.md)。
+> **IMPORTANT**：请直接读取本文档全文，不要摘要跳过命令参数或安全红线。
+>
+> **架构基线（`v2.1.14`，ADR-024）**：PaperForge 已全面运行在 **100% Zero-Python 纯 Rust 内核**（`paperforge-daemon` + 4 个伴生二进制）之上。**严禁**执行 `pip install paperforge`、安装 `uv`/虚拟环境、要求安装 Better BibTeX，或将 API Key 明文写入 `.env`。
+>
+> 人类用户安装参考见 [INSTALLATION.md](../INSTALLATION.md)。
 
 ---
 
-## For Humans（给人类用户）
+## 给人类用户
 
-复制粘贴给你的 AI Agent：
+将下面这段指令直接复制发送给 Claude Code、Codex、Cursor 或 Windsurf：
 
 ```
-在当前的 vault 里安装 PaperForge。参考下面的文档完成安装：
+请严格按照以下指南在当前 Vault 中配置 PaperForge：
 https://raw.githubusercontent.com/LLLin000/PaperForge/master/docs/ai-agent-setup-guide-zh.md
 ```
 
 ---
 
-## For LLM Agents（给 AI Agent）
+## 给 AI Agent 的执行步骤
 
-你正在帮用户在 Obsidian Vault 里安装 PaperForge。**按顺序执行每一步，不要跳过。**每步完成后报告结果再继续。
+请按顺序逐步执行，每完成一步向用户汇报结果。**全程使用中文与用户交流。**
 
-**用中文和用户对话。**
+### Step 0：先收集必要信息（动手前必须确认）
 
----
+修改任何文件前，先向用户确认以下 4 项：
 
-### Step 0: 收集信息 — 先问清楚再动手
-
-**以下所有问题必须在执行任何命令之前问完。不能猜，不能用默认值糊弄。**
-
-**Q1: Vault 路径**
-
-> 你的 Obsidian Vault 的完整绝对路径是什么？
-> （如果不知道：打开 Obsidian → 左下角点 vault 名称 → "管理 Vault" → 右键 vault → "在系统文件管理器中显示"。把那个文件夹的完整路径发给我。）
-
-要求绝对路径，不接受相对路径。
-
-**Q2: AI Agent 平台**
-
-> 你正在使用哪个 AI Agent？
-
-展示表格让用户选：
-
-| Key | Name |
-|-----|------|
-| `opencode` | OpenCode |
-| `cursor` | Cursor |
-| `claude` | Claude Code |
-| `windsurf` | Windsurf |
-| `github_copilot` | GitHub Copilot |
-| `cline` | Cline |
-| `augment` | Augment |
-| `trae` | Trae |
-
-不回答则默认 `opencode`。
-
-**Q3: Zotero 数据目录**
-
-先尝试自动检测：
-```bash
-python -c "from pathlib import Path; d = Path.home() / 'Zotero'; print(str(d) if (d / 'zotero.sqlite').exists() else 'NOT_FOUND')"
-```
-
-把检测结果告诉用户并确认：
-
-> 我检测到 Zotero 数据目录可能在这个位置：`<path>`
-> 这个目录应该包含 zotero.sqlite 和 storage/ 文件夹。
-> — 正确就回复"对"
-> — 不对就把正确的 Zotero 数据目录完整路径发给我
-
-如果是 `NOT_FOUND`：
-
-> 未检测到 Zotero 数据目录。请把你的 Zotero 数据目录完整路径发给我。
-> （需要包含 zotero.sqlite 和 storage/ 文件夹的那个目录）
-
-**拿不到绝对路径不往下走。**
-
-**Q4: 科研计算服务 API Key（OCR / Embedding，按需可选）**
-
-> PaperForge 本身免费，跳过云端计算服务完全不影响 Zotero 同步、PDF 阅读/批注、元数据检索，以及内置的零 API 费本地语义检索（`potion-multilingual-128M`）。
-> 如需使用「建立索引（Index）」调用云端版面解析提取论文结构与图表，需要配置文献解析服务（PaddleOCR API Key，可在 https://aistudio.baidu.com/paddleocr/task 申请免费额度）；也可以在设置页随时将向量模型从内置本地模型切换为云端 Embedding 或本地 Ollama。
-> 如果现在跳过云端 OCR 配置，基础管理、PDF 阅读与本地语义检索均可正常使用，后续随时可在设置或 CLI 补配。是否先跳过？
-
-**Q5: 目录名称**
-
-解释每个目录用途，逐一确认或修改：
-
-| 参数 | 默认值 | 用途 |
-|------|--------|------|
-| 系统目录 | `.paperforge`（`--modular` 默认） | 存放 PaperForge 隐藏内部文件（SQLite 数据库、OCR 缓存、备份） |
-| 资源目录 | `Resources`(默认) | 存放文献笔记；`Literature` 嵌套其下 |
-| 文献目录 | `Literature` | 存放正式文献卡片（你的笔记） |
-| Base 目录 | `Bases`(默认) | 存放 Base 视图文件（表格化浏览文献队列） |
-
-Vault 最终结构：
-```
-<Vault>/
-├── <系统目录>/            ← 默认 .paperforge/（SQLite、OCR、备份）
-├── <资源目录>/
-│   └── <文献目录>/         ← 正式文献笔记
-└── <Base目录>/            ← Obsidian Base 视图
-```
-
-逐一确认：
-> 1. 系统目录，默认 `.paperforge`（对 Obsidian 索引隐藏），你用这个还是改？
-> 2. 资源目录，默认 `Resources`？
-> 3. 文献目录，默认 `Literature`？
-> 4. Base 目录，默认 `Bases`？
-
-用户改了的记下来，没改的用默认值。
+1. **Obsidian Vault 绝对路径（`<vault>`）**：要求提供完整绝对路径（不猜测、不接受相对路径）。
+2. **AI Agent 宿主平台（`<platform>`）**：确认接入目标：
+   - `claude`（Claude Code — `.mcp.json`）
+   - `codex`（Codex CLI — 输出 `[mcp_servers.paperforge]` TOML 配置段）
+   - `cursor`（Cursor — `.cursor/mcp.json`）
+   - `windsurf`（Windsurf — `.mcp.json`）
+   - `opencode`（OpenCode — `opencode.json`）
+   - 其他支持标识：`github_copilot`、`cline`、`augment`、`trae`
+3. **Zotero 数据目录（`<zotero_dir>`）**：检查 `~/Zotero/zotero.sqlite` 是否存在，让用户确认或提供包含 `zotero.sqlite` 与 `storage/` 的完整路径。**不再需要 Better BibTeX。**
+4. **可选 BYOK 服务**：明确告知用户——Zotero 只读同步、PaperForge Hub、7+1 开源文献抓取、PDF 阅读批注、`native_pdf` 离线提取、首日即用本地 ONNX 语义检索（`potion-multilingual-128M`）以及全部 **16 个原生 MCP 工具** 均 **100% 免费离线可用**；询问是否先跳过云端密钥（PaddleOCR / MinerU、EasyScholar `.cc`、翻译 LLM、云端向量），后续随时在 Obsidian 设置中写入系统钥匙串。
 
 ---
 
-### Step 1: 检查 Python 版本
+### Step 1：检查或部署 `paperforge-daemon`（零 Python）
+
+检查 Obsidian Express Setup 是否已将 `paperforge-daemon`（Windows 为 `.exe`）安装至 `~/.paperforge/bin/`：
 
 ```bash
-python --version
+# macOS / Linux
+~/.paperforge/bin/paperforge-daemon --version
+
+# Windows (PowerShell)
+& "$env:USERPROFILE\.paperforge\bin\paperforge-daemon.exe" --version
 ```
 
-- Python >= 3.11 → 继续 Step 2
-- Python < 3.11 或不存在 → **停止**。
-
-> PaperForge 需要 Python 3.11 或更高版本。请从 https://python.org 下载安装（勾选 "Add Python to PATH"），装好后告诉我。
-
-**等用户确认后再继续。**
+若尚未安装：
+- **推荐路径**：请用户在 Obsidian 桌面端（`>= 1.11.4`）通过 BRAT（`https://github.com/LLLin000/PaperForge`）或 [GitHub Releases](https://github.com/LLLin000/PaperForge/releases) 安装 PaperForge 插件，打开 **设置 → PaperForge → 概览** 点击 **「一键启用引擎并同步文献库」**。插件会自动下载并校验 `paperforge-daemon` 及全部 4 个纯 Rust 伴生二进制（`paperforge-ocr-rs v0.2.2`、`paperforge-trans v0.4.4`、`paperforge-fetch v0.1.7`、`paperforge-embed v0.2.0`）到 `~/.paperforge/bin/`。
+- **无头 / 纯命令行路径**：从 [GitHub Releases](https://github.com/LLLin000/PaperForge/releases) 下载对应平台的 `paperforge-daemon` 与 `checksums.txt`，核验 SHA-256 后放入 `~/.paperforge/bin/`。
 
 ---
 
-### Step 2: 安装 paperforge 包
+### Step 2：校验 Vault 初始化状态（`paperforge.json`）
+
+运行冷启动预检确认 `<vault>/paperforge.json` 就绪：
 
 ```bash
-pip install paperforge
+paperforge-daemon agent-brief --vault "<vault>"
 ```
 
-- 成功 → "paperforge 已安装"，继续 Step 3
-- 权限错误 → 重试：`pip install --user paperforge`
-- 其他错误 → 把错误信息展示给用户，**停止**
+- 若尚未生成 `paperforge.json`，请通过 Obsidian **设置 → PaperForge → Express Setup** 完成初始化（选择 `<zotero_dir>` 与导入集合），或生成 Schema v2 的 `paperforge.json`（默认 `system_dir: ".paperforge"`，绝不写入任何密钥）。
+- **目录冲突保护**：若 `<vault>/Bases` 或 `<vault>/Resources` 已包含用户原有个人笔记，PaperForge 会自动隔离到 `PaperForge/Bases` 与 `PaperForge/Resources`。
 
 ---
 
-### Step 3: 检测 Zotero
+### Step 3：安装并真实探活原生 MCP 服务端（16 个工具）
+
+按用户平台写入 MCP 配置：
 
 ```bash
-python -c "from paperforge.setup_wizard import EnvChecker; from pathlib import Path; c = EnvChecker(Path('<vault_path>')); r = c.check_zotero(); print('OK' if r.passed else 'NOT_FOUND'); print(r.detail)"
+paperforge-daemon mcp-install --vault "<vault>" --platform <platform>
 ```
 
-- `OK` → 继续 Step 4
-- `NOT_FOUND` → **停止**。
+- **Claude Code / Cursor / Windsurf / OpenCode**：无损合并写入 `.mcp.json` / `.cursor/mcp.json` / `opencode.json`，绝不覆盖用户已有其他 MCP 服务。
+- **Codex**：运行以下命令获取标准 TOML 片段：
+  ```bash
+  paperforge-daemon mcp-config --vault "<vault>" --platform codex
+  ```
+  并将输出中的 `[mcp_servers.paperforge]` 配置段写入 `~/.codex/config.toml`。
 
-> 未检测到 Zotero。请从 https://zotero.org 下载安装，装好后告诉我。
+随后执行真实 JSON-RPC 握手自检：
 
-**等用户确认后再继续。**
+```bash
+paperforge-daemon mcp-check --vault "<vault>" --platform <platform> --probe-mcp
+```
+
+确认返回 `"ok": true` 且全部 **16 个原生 MCP 工具**（包含 `paperforge_brief`、`paperforge_paper_board`、`paperforge_pull`、`paperforge_retrieve`、`paperforge_related`、`paperforge_deep_read`、`paperforge_job`）均可正常响应。
 
 ---
 
-### Step 4: 检测 Better BibTeX 插件
+### Step 4：同步零依赖离线 Agent Skills
+
+将离线 Skills 压缩包（`paperforge-skills-<tag>.tar.gz`，辅助脚本仅用标准库、零第三方依赖）同步到 Skill Hub 与本机所有 Agent 目录：
 
 ```bash
-python -c "from paperforge.setup_wizard import EnvChecker; from pathlib import Path; c = EnvChecker(Path('<vault_path>')); r = c.check_bbt(); print('OK' if r.passed else 'NOT_FOUND'); print(r.detail)"
-```
-
-- `OK` → 继续 Step 5
-- `NOT_FOUND` → **停止**。
-
-> 未检测到 Better BibTeX 插件。请安装：
-> 1. 下载：https://retorque.re/zotero-better-bibtex/
-> 2. Zotero → 工具 → 插件 → 齿轮 → Install Plugin From File
-> 3. 选择 .xpi → 重启 Zotero
-> 装好后告诉我。
-
-**等用户确认后再继续。**
-
----
-
-### Step 5: 创建目录并部署文件
-
-重要安全规则：这个安装流程必须是增量式的。如果目标 Vault 或所选目录里已经有文件，PaperForge 只能创建缺失的目录和文件，不能覆盖已有内容。
-
-把 Step 0 收集到的所有信息拼成一条命令：
-
-```bash
-paperforge --vault "<vault_path>" setup --modular \
-  --agent "<agent_key>" \
-  --zotero-data "<zotero_data_dir>" \
-  --system-dir "<system_dir>" \
-  --resources-dir "<resources_dir>" \
-  --literature-dir "<literature_dir>" \
-  --base-dir "<base_dir>" \
-  --skip-checks
-```
-
-- 用 Step 0 收集到的实际值替换每个 `<...>`
-- 如果用户在 Q4 跳过了 OCR，跳过 `paperforge auth set ocr` 即可（OCR 是 optional capability）
-- 如果用户某个目录用了默认值，就写默认值
-- `--skip-checks` 因为 Step 1-4 已经逐项检测过了
-
-**示例（Windows，全部默认值）：**
-```bash
-paperforge --vault "D:\Documents\MyVault" setup --modular --agent opencode --zotero-data "C:\Users\name\Zotero" --system-dir "System" --resources-dir "Resources" --literature-dir "Literature" --base-dir "Bases" --skip-checks
-```
-
-**期望输出：**
-```
-[*] Phase 2: Creating directories...    [OK] 10 directories ready
-[*] Phase 4: Deploying files...         [OK] worker scripts / skill files / ...
-[*] Phase 5: Creating config files...   [OK] .env / paperforge.json
-[*] Phase 6: Registering CLI...         [OK] paperforge CLI registered
-[*] Phase 7: Verifying installation...  [OK] All 12 checks passed
-```
-
-**失败退出码：**
-
-| 退出码 | 含义 | 处理 |
-|--------|------|------|
-| 1 | 找不到 paperforge 包目录 | 重新 pip install |
-| 4 | Worker 脚本缺失 | 同上 |
-| 5 | Skill 文件缺失 | 同上 |
-| 6 | 文件完整性验证失败 | 检查磁盘空间和写权限 |
-
----
-
-### Step 6: 验证安装
-
-```bash
-paperforge status
-```
-
-如果 `paperforge` 命令找不到，试：
-```bash
-python -m paperforge status
+paperforge-daemon skill sync-hub
+paperforge-daemon skill-sync-all
 ```
 
 ---
 
-### Step 7: 告诉用户下一步
+### Step 5：安全配置可选 API 密钥（仅限系统钥匙串）
 
-> 安装完成。接下来你需要做 4 件事：
->
-> **1. 配置 Zotero 自动导出 JSON（必须）**
-> PaperForge 的数据来源，不做这一步 sync 无法工作：
-> - 打开 Zotero
-> - 对要同步的文献库或分类右键 → 导出
-> - 格式选 Better BibTeX JSON
-> - 必须勾选 "保持更新"
-> - 保存到 Vault 里的 <system_dir>/PaperForge/exports/
->
-> **2. 在 Obsidian 里启用 PaperForge 插件**
-> - 设置 → 社区插件 → 已安装 → PaperForge → 启用
-> - Ctrl+P 输入 "PaperForge"，打开 Dashboard
->
-> **3. 同步文献**
-> - 在 Dashboard 中点击 `Sync Library`
->
-> **4. 若跳过了 PaddleOCR Key**
-> - 在 <system_dir>/PaperForge/.env 里添加：
->   PADDLEOCR_API_TOKEN=<你的key>
+严禁将 API Key 写入 `.env`、`paperforge.json`、命令行历史或聊天记录：
+- **推荐方式**：请用户在 Obsidian **设置 → PaperForge**（Tab 2 / Tab 3 / Tab 4）中填写可选密钥（OCR、Embedding、EasyScholar `.cc`、翻译 LLM），自动加密存入 Windows 凭据管理器、macOS 钥匙串或 Linux Secret Service。
+- **无头环境**：通过守护进程 `auth set <ocr|embed|easyscholar>` 从标准输入写入钥匙串，不通过命令行参数明文传递。
 
 ---
 
-## 常见问题
+### Step 6：最终验收汇报
 
-### 用户卡在某个步骤
-
-回到那个步骤重新检测，确认用户已完成后再继续。不要跳过。
-
-### vault 路径有空格
-
-用双引号括起来：`--vault "D:\My Documents\MyVault"`
-
-### macOS/Linux 上 pip 权限错误
-
-加 `--user`：
-```bash
-pip install --user paperforge
-```
-
-### 用户已经装过 PaperForge（升级场景）
-
-跳过 Step 0-1，直接：
-```bash
-paperforge --vault "<path>" setup --modular --agent "<key>" --skip-checks
-```
+向用户逐项确认以下 4 项均通过：
+1. `~/.paperforge/bin/paperforge-daemon --version` 正常输出 `v2.1.14`（或最新正式版）。
+2. `paperforge-daemon agent-brief --vault "<vault>"` 返回成功，库统计与模块能力正常。
+3. `paperforge-daemon mcp-check --vault "<vault>" --platform <platform> --probe-mcp` 真实 MCP 握手通过且暴露全部 16 个工具。
+4. `paperforge-daemon skill-sync-all` 同步完成，可在 Agent 中直接使用 `/pf-deep`、`/pf-paper`、`/pf-sync`、`/pf-ocr` 与 `/pf-status`。

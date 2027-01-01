@@ -255,10 +255,33 @@ describe("Living Paper Memory interactive controls & versionsResetLive", () => {
       }),
     };
 
+    const pushedToasts: Array<{
+      id?: string;
+      message: string;
+      persistent?: boolean;
+      onUndo?: () => void;
+    }> = [];
     const view = new PaperForgeStatusView({} as never);
     Object.assign(view, {
       app: {
-        plugins: { plugins: { paperforge: { getClient: () => mockClient } } },
+        plugins: {
+          plugins: {
+            paperforge: {
+              getClient: () => mockClient,
+              toastQueue: {
+                push: (input: {
+                  id?: string;
+                  message: string;
+                  persistent?: boolean;
+                  onUndo?: () => void;
+                }) => {
+                  pushedToasts.push(input);
+                  return input.id || "toast-1";
+                },
+              },
+            },
+          },
+        },
       },
     });
     view._contentEl = document.createElement("div");
@@ -348,6 +371,10 @@ describe("Living Paper Memory interactive controls & versionsResetLive", () => {
         view._contentEl.querySelector(".pf-living-memory-empty")
       ).toBeNull();
     });
+    expect(pushedToasts.length).toBeGreaterThanOrEqual(1);
+    const undoToast = pushedToasts[pushedToasts.length - 1];
+    expect(undoToast.persistent).toBe(true);
+    expect(typeof undoToast.onUndo).toBe("function");
 
     // Empty overview slot must not render verbose boilerplate text
     const ovEmpty = view._contentEl.querySelector(

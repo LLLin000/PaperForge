@@ -154,46 +154,6 @@ fn snapshot_path(vault: &Path) -> PathBuf {
         .join("org-snapshot.json")
 }
 
-fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    use std::io::Write as _;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create parent dir {}: {e}", parent.display()))?;
-    }
-    let seq = ID_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
-    {
-        let mut f = fs::File::create(&tmp)
-            .map_err(|e| format!("Failed to create temp file {}: {e}", tmp.display()))?;
-        if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
-            let _ = fs::remove_file(&tmp);
-            return Err(format!("Failed to write/sync temp file: {e}"));
-        }
-    }
-    if let Err(e) = fs::rename(&tmp, path) {
-        let windows_or_exists = cfg!(windows) || e.kind() == std::io::ErrorKind::AlreadyExists;
-        if windows_or_exists && path.exists() {
-            let _ = fs::remove_file(path);
-            if let Err(e2) = fs::rename(&tmp, path) {
-                let _ = fs::remove_file(&tmp);
-                return Err(format!(
-                    "Failed to rename {} -> {}: {e2}",
-                    tmp.display(),
-                    path.display()
-                ));
-            }
-        } else {
-            let _ = fs::remove_file(&tmp);
-            return Err(format!(
-                "Failed to rename {} -> {}: {e}",
-                tmp.display(),
-                path.display()
-            ));
-        }
-    }
-    Ok(())
-}
-
 fn quarantine_corrupt_snapshot(snap_file: &Path) {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -514,7 +474,8 @@ pub fn write_org_snapshot(conn: &Connection, vault: &Path) -> Result<(), String>
     };
     let bytes = serde_json::to_vec_pretty(&snap)
         .map_err(|e| format!("Failed to serialize org-snapshot.json: {e}"))?;
-    atomic_write_bytes(&snapshot_path(vault), &bytes)
+    crate::platform::atomic_write_bytes(&snapshot_path(vault), &bytes)
+        .map_err(|e| e.to_string())
 }
 
 fn inbox_state_logical_eq(a: &InboxEngineState, b: &InboxEngineState) -> bool {
@@ -1265,7 +1226,7 @@ pub fn ensure_managed_inbox_base(
         String::new(),
     ]
     .join("\n");
-    atomic_write_bytes(&inbox_path, content.as_bytes())
+    crate::platform::atomic_write_bytes(&inbox_path, content.as_bytes())
         .map_err(|e| format!("Failed to write managed inbox Base ({rel}): {e}"))?;
     Ok(true)
 }
@@ -1603,7 +1564,7 @@ fn project_frontmatter_for_keys(
         let Some(next_content) = update_frontmatter_projects(&raw, &proj_paths) else {
             continue;
         };
-        match atomic_write_bytes(&note_path, next_content.as_bytes()) {
+        match crate::platform::atomic_write_bytes(&note_path, next_content.as_bytes()) {
             Ok(()) => updated += 1,
             Err(e) => warnings.push(format!(
                 "{key}: failed to write note {}: {e}",
@@ -3094,5 +3055,66 @@ mod tests {
         let _ = fs::remove_dir_all(&vault_nested);
         let _ = fs::remove_dir_all(&vault_esc);
         let _ = fs::remove_dir_all(&vault_explicit);
+    }
+
+    #[test]
+    fn fault_injection_invalid_utf8_snapshot_and_note_fail_closed() {
+        let vault = make_test_vault("org-fault-inject");
+        let snap = snapshot_path(&vault);
+        fs::create_dir_all(snap.parent().unwrap()).unwrap();
+
+        // 1. Invalid UTF-8 bytes in org-snapshot.json fail closed without crashing or wiping DB.
+        fs::write(&snap, [0xff, 0xfe, b'{', 0x80, 0x81]).unwrap();
+        {
+            let (mut conn, _lock) = open_org_rw_db(&vault).unwrap();
+            let restored = maybe_restore_org_snapshot(&mut conn, &vault)
+                .expect("invalid UTF-8 snapshot must not crash restore");
+            assert!(!restored);
+        }
+
+        // 2. Live folder create + assign against an invalid UTF-8 user note:
+        //    note bytes MUST remain untouched and projection_warnings must report the failure.
+        let p2_note = vault.join("Literature").join("P2").join("P2.md");
+        let invalid_note_bytes = b"---\ntitle: Bad\n---\n\n\xff\xfeUser prose bytes";
+        fs::write(&p2_note, invalid_note_bytes).unwrap();
+
+        let created = handle_org_folder_create(&vault, &json!({ "name": "FaultTest" }));
+        assert_eq!(created["ok"], true, "{created}");
+        let fid = created["data"]["folder"]["id"].as_str().unwrap().to_string();
+
+        let assigned = handle_org_assign(
+            &vault,
+            &json!({ "folder_id": fid, "add_keys": ["P1", "P2"] }),
+        );
+        assert_eq!(assigned["ok"], true, "{assigned}");
+        assert_eq!(
+            fs::read(&p2_note).unwrap().as_slice(),
+            invalid_note_bytes.as_slice(),
+            "invalid UTF-8 user note must never be corrupted or wiped"
+        );
+        let warns = assigned["data"]["projection_warnings"]
+            .as_array()
+            .expect("projection_warnings array");
+        assert!(
+            warns.iter().any(|w| w.as_str().unwrap_or("").contains("P2")),
+            "expected projection warning for unreadable invalid UTF-8 P2.md: {assigned}"
+        );
+
+        // 3. Traversal/slash/control-char folder names fail closed with VALIDATION_ERROR without mutating existing folders.
+        for bad_name in ["../escape", "foo/bar", "bad\0name"] {
+            let r = handle_org_folder_create(&vault, &json!({ "name": bad_name }));
+            assert_eq!(r["ok"], false, "bad_name={bad_name:?} should fail: {r}");
+            assert_eq!(r["error"]["code"], "VALIDATION_ERROR", "{r}");
+        }
+
+        // Existing folder and membership remain intact after corrupt snapshot + failed projections.
+        let tree = handle_org_tree(&vault);
+        assert_eq!(tree["ok"], true, "{tree}");
+        assert_eq!(tree["data"]["folders"].as_array().unwrap().len(), 1);
+        assert_eq!(tree["data"]["folders"][0]["name"], "FaultTest");
+        assert!(tree["data"]["memberships"].get("P1").is_some());
+        assert!(tree["data"]["memberships"].get("P2").is_some());
+
+        let _ = fs::remove_dir_all(&vault);
     }
 }

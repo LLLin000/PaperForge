@@ -15,9 +15,45 @@ contracts: []
 
 # [BE] <原子后端模块名称> 活 RFC 与闭环设计文档
 
+```yaml rfc-status
+module: "<模块分组名称>"
+ceo_summary: "<一句话人话说明当前状态与剩余门槛>"
+stage: draft # draft | approved | built | ci_green | beta_verified | shipped
+rings:
+  outer: pending
+  middle: pending
+  l1: pending
+  l2: pending
+rigor:
+  six_dim: pending
+  domain: na
+open_gaps: 0
+owned_paths:
+  - "crates/paperforge-daemon/src/"
+release_gates:
+  cuj_e2e: []
+  perf_budget: "<延迟/内存/吞吐量预算>"
+  upgrade_compat: "<N-1 协议与数据格式兼容说明>"
+  rollback_safe: true
+ceo_decisions: []
+verified_commit: "pending"
+```
+
 > **使用说明**：本模板适用于纯后端（Rust Daemon 独立子系统、伴随引擎桥接、MCP/Skills 或 CLI 协议，不改动前端视图）的 T2 需求。
 > 凡跨模块共享基础设施（锁/原子 IO/调度取消/错误码规范）直接引用 `XC-2026-NNN` 契约，**严禁重复定义**。
 > 流程规范见 [docs/DEVELOPMENT-WORKFLOW.md](../../DEVELOPMENT-WORKFLOW.md)，架构底线见 [AGENTS.md](../../../AGENTS.md)。
+
+---
+
+## 0. 闭环状态总览（一眼可读）
+
+- **✅ 已完成并有自动化验证**：
+  - `<核心 Rust 模块 / 桥接能力与 cargo test / IPC 覆盖 / Preflight 实测摘要>`
+- **🔍 本轮深审发现的盲区 / 修复记录**：
+  - `<无 / 列出每项盲区、file:line 与闭环状态>`
+- **🔲 尚未完成 / 待真机验收与有意边界**：
+  - **真机物理验收项**：`[ ] <具体 OS / 外部宿主 / 真实大库验收项>`
+  - **有意不做（Non-Goals / 延后边界）**：`<明确边界及关联 RFC>`
 
 ---
 
@@ -72,6 +108,17 @@ contracts: []
 | IPC 路由覆盖 / 真实 E2E | `node scripts/check_ipc_route_coverage.mjs` | `[ ]` | `<结果>` |
 
 - **真机/外网待确认项**：`<无 / 具体项>`
+
+### 6 维边缘场景与盲区审查清单
+
+| 审查维度 | 状态 | 实证锚点与审查结论 |
+| :--- | :-: | :--- |
+| **1. 并发 / 竞态 / 重入** | `✅ / 🧪 / N/A` | `<Deferred 线程池 / 顾问锁 / 协作取消实证>` |
+| **2. 异常 / 坏数据 / 降级回退** | `✅ / 🧪 / N/A` | `<Fail-Closed / 坏 JSON 保护 / 超时回收实证>` |
+| **3. Windows 平台专项风险** | `✅ / 🧪 / N/A` | `<platform::atomic_write_bytes / CREATE_NO_WINDOW / Job Object / NTFS 大小写实证>` |
+| **4. 规模 / 内存 / 性能边界** | `✅ / 🧪 / N/A` | `<管道有界排空 / 64 MiB 帧顶 / 分批流式处理实证>` |
+| **5. UX / CJK / IME / 焦点 / 诚实文案** | `✅ / 🧪 / N/A` | `<结构化 PFResult 错误码 / 诚实探针 / UTF-8 实证>` |
+| **6. 安全 / 边界 / 隐私隔离** | `✅ / 🧪 / N/A` | `<路径穿越拦截 / `--` 参数分隔 / 凭据剥离 / 笔记主权实证>` |
 
 ---
 

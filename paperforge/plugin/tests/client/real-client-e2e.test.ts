@@ -13,7 +13,7 @@
  * parsing, NDJSON streaming error swallowing, cross-OS pipe/path/WAL locking).
  */
 
-import { execFileSync } from "child_process";
+import { execFileSync, spawn } from "child_process";
 import * as fs from "fs";
 import * as http from "http";
 import * as os from "os";
@@ -21,6 +21,7 @@ import * as path from "path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { NodeProcessTransport } from "../../src/client/node-transport";
 import { PaperForgeClient } from "../../src/client/paperforge-client";
+import type { Transport } from "../../src/client/transport";
 import { formatHumanError } from "../../src/services/feedback";
 
 const REPO_ROOT = path.resolve(__dirname, "../../../..");
@@ -801,5 +802,479 @@ describe.skipIf(!CAN_RUN)(
         legTransport.shutdownDaemon();
       }
     }, 60000);
+
+    it("7. N-1 Mixed-Version Handshake: UNKNOWN_OP on health.scan returns null and records getLastVaultHealthError()", async () => {
+      // Case A: daemon returns structured UNKNOWN_OP error envelope
+      const proxyEnvelopeTransport: Transport = {
+        execute: (argv, opts) => transport.execute(argv, opts),
+        stream: (argv, opts) => transport.stream(argv, opts),
+        rpc: async (payload, timeoutMs) => {
+          if (payload.op === "health.scan") {
+            return JSON.stringify({
+              ok: false,
+              error: {
+                code: "UNKNOWN_OP",
+                message:
+                  "UNKNOWN_OP: health.scan is not supported by this daemon version",
+              },
+            });
+          }
+          return transport.rpc(payload, timeoutMs);
+        },
+        getVaultPath: () => vaultDir,
+      };
+      const proxyClient = new PaperForgeClient({
+        transport: proxyEnvelopeTransport,
+        vaultPath: vaultDir,
+      });
+
+      const scanRes = await proxyClient.vaultHealthScan({ mode: "deep" });
+      expect(scanRes).toBeNull();
+      const recorded = proxyClient.getLastVaultHealthError();
+      expect(recorded).not.toBeNull();
+      expect(recorded?.code).toBe("UNKNOWN_OP");
+      expect(recorded?.message).toContain("UNKNOWN_OP");
+
+      // Case B: transport rejects/throws UNKNOWN_OP error string
+      const proxyThrowTransport: Transport = {
+        execute: (argv, opts) => transport.execute(argv, opts),
+        stream: (argv, opts) => transport.stream(argv, opts),
+        rpc: async (payload, timeoutMs) => {
+          if (payload.op === "health.scan") {
+            throw new Error("UNKNOWN_OP: unsupported op health.scan");
+          }
+          return transport.rpc(payload, timeoutMs);
+        },
+        getVaultPath: () => vaultDir,
+      };
+      const throwClient = new PaperForgeClient({
+        transport: proxyThrowTransport,
+        vaultPath: vaultDir,
+      });
+
+      const throwRes = await throwClient.vaultHealthScan({ mode: "fast" });
+      expect(throwRes).toBeNull();
+      const throwErr = throwClient.getLastVaultHealthError();
+      expect(throwErr).not.toBeNull();
+      expect(throwErr?.code).toBe("UNKNOWN_OP");
+      expect(throwErr?.message).toContain("health.scan");
+    }, 30000);
+
+    it("8. 3-Vault Dirty Upgrade & Recovery Matrix (Vault A legacy v1.5, Vault B dirty v2 + byte-for-byte restore, Vault C corrupt fail-closed)", async () => {
+      const waitForPath = async (
+        target: string,
+        shouldExist: boolean,
+        timeoutMs = 15000
+      ) => {
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+          if (fs.existsSync(target) === shouldExist) return true;
+          await new Promise((r) => setTimeout(r, 150));
+        }
+        return fs.existsSync(target) === shouldExist;
+      };
+
+      // ── Vault A: legacy v1.5 System/PaperForge dir -> detects layout.legacy_engine_dir with open_resolver ──
+      const vaultA = path.join(workRoot, "vault_matrix_a_legacy");
+      fs.mkdirSync(path.join(vaultA, "System", "PaperForge", "indexes"), {
+        recursive: true,
+      });
+      fs.writeFileSync(
+        path.join(
+          vaultA,
+          "System",
+          "PaperForge",
+          "indexes",
+          "formal-library.json"
+        ),
+        '{"items":[]}',
+        "utf-8"
+      );
+      fs.writeFileSync(
+        path.join(vaultA, "paperforge.json"),
+        JSON.stringify({
+          schema_version: 2,
+          vault_config: {
+            system_dir: ".paperforge",
+            resources_dir: "Resources",
+            literature_dir: "Literature",
+          },
+        }),
+        "utf-8"
+      );
+      const tA = new NodeProcessTransport({
+        vaultPath: vaultA,
+        useDaemon: true,
+        nativeDaemonPath: liveDaemon,
+      });
+      const cA = new PaperForgeClient({ transport: tA, vaultPath: vaultA });
+      try {
+        const scanA = await cA.vaultHealthScan({ mode: "fast" });
+        expect(scanA).not.toBeNull();
+        const legacyFinding = scanA?.findings.find(
+          (f) => f.check_id === "layout.legacy_engine_dir"
+        );
+        expect(legacyFinding).toBeDefined();
+        expect(legacyFinding?.action_kind).toBe("open_resolver");
+      } finally {
+        await cA.shutdownTransportAsync();
+        tA.shutdownDaemon();
+      }
+
+      // ── Vault B: dirty v2 vault (nested dir + coexisting legacy note + .tmp + unique-prose note + custom folder) ──
+      const vaultB = path.join(workRoot, "vault_matrix_b_dirty");
+      const litB = path.join(vaultB, "Resources", "Literature");
+      const nestedDir = path.join(litB, "Literature");
+      const cleanPaperDir = path.join(litB, "ABCD1234 - Clean Paper");
+      const cleanNestedChild = path.join(nestedDir, "ABCD1234 - Clean Paper");
+      const uniqPaperDir = path.join(litB, "UNIQ5678 - Unique Paper");
+      const customFolder = path.join(vaultB, "我的综述草稿");
+
+      fs.mkdirSync(path.join(vaultB, ".paperforge", "indexes"), {
+        recursive: true,
+      });
+      fs.mkdirSync(cleanPaperDir, { recursive: true });
+      fs.mkdirSync(cleanNestedChild, { recursive: true });
+      fs.mkdirSync(uniqPaperDir, { recursive: true });
+      fs.mkdirSync(customFolder, { recursive: true });
+
+      fs.writeFileSync(
+        path.join(vaultB, "paperforge.json"),
+        JSON.stringify({
+          schema_version: 2,
+          vault_config: {
+            system_dir: ".paperforge",
+            resources_dir: "Resources",
+            literature_dir: "Literature",
+          },
+        }),
+        "utf-8"
+      );
+
+      const cleanContent =
+        "---\nzotero_key: ABCD1234\ntitle: Clean Paper\n---\n\nCanonical body line for ABCD1234.\n";
+      const cleanCanonNote = path.join(cleanPaperDir, "ABCD1234.md");
+      const cleanLegacyNote = path.join(
+        cleanPaperDir,
+        "ABCD1234 - Clean Paper.md"
+      );
+      const cleanNestedNote = path.join(cleanNestedChild, "ABCD1234.md");
+      const cleanTmpFile = path.join(
+        cleanNestedChild,
+        ".paper-meta.json.abcd1234.tmp"
+      );
+      const cleanMetaFile = path.join(cleanNestedChild, "paper-meta.json");
+      fs.writeFileSync(cleanCanonNote, cleanContent, "utf-8");
+      fs.writeFileSync(cleanLegacyNote, cleanContent, "utf-8");
+      fs.writeFileSync(cleanNestedNote, cleanContent, "utf-8");
+      fs.writeFileSync(cleanTmpFile, "{}", "utf-8");
+      fs.writeFileSync(cleanMetaFile, "{}", "utf-8");
+
+      const uniqCanonNote = path.join(uniqPaperDir, "UNIQ5678.md");
+      const uniqLegacyNote = path.join(
+        uniqPaperDir,
+        "UNIQ5678 - Unique Paper.md"
+      );
+      fs.writeFileSync(
+        uniqCanonNote,
+        "---\nzotero_key: UNIQ5678\ntitle: Unique Paper\n---\n\nCanonical summary only.\n",
+        "utf-8"
+      );
+      fs.writeFileSync(
+        uniqLegacyNote,
+        "---\nzotero_key: UNIQ5678\ntitle: Unique Paper\n---\n\nCanonical summary only.\n\nHandwritten unique prose that must be strictly protected.\n",
+        "utf-8"
+      );
+
+      const customDraftPath = path.join(customFolder, "综述大纲.md");
+      fs.writeFileSync(
+        customDraftPath,
+        "# 我的综述草稿\n\n用户自定义目录内容必须 100% 保留。\n",
+        "utf-8"
+      );
+
+      const origCleanLegacyBytes = fs.readFileSync(cleanLegacyNote);
+      const origCleanNestedBytes = fs.readFileSync(cleanNestedNote);
+      const origCleanTmpBytes = fs.readFileSync(cleanTmpFile);
+      const origUniqLegacyBytes = fs.readFileSync(uniqLegacyNote);
+      const origCustomDraftBytes = fs.readFileSync(customDraftPath);
+
+      const tB = new NodeProcessTransport({
+        vaultPath: vaultB,
+        useDaemon: true,
+        nativeDaemonPath: liveDaemon,
+      });
+      const cB = new PaperForgeClient({ transport: tB, vaultPath: vaultB });
+      try {
+        const scanB = await cB.vaultHealthScan({ mode: "deep" });
+        expect(scanB).not.toBeNull();
+
+        const nestedFinding = scanB?.findings.find(
+          (f) => f.check_id === "workspace.nested_same_name_dir" && f.tier === 2
+        );
+        expect(nestedFinding).toBeDefined();
+        expect(nestedFinding?.action_kind).toBe("archive_to_trash");
+
+        const safeLegacyFinding = scanB?.findings.find(
+          (f) =>
+            f.check_id === "workspace.coexisting_legacy_note" && f.tier === 2
+        );
+        expect(safeLegacyFinding).toBeDefined();
+        expect(safeLegacyFinding?.action_kind).toBe("archive_to_trash");
+
+        const uniqLegacyFinding = scanB?.findings.find(
+          (f) =>
+            f.check_id === "workspace.coexisting_legacy_note" && f.tier === 3
+        );
+        expect(uniqLegacyFinding).toBeDefined();
+        expect(uniqLegacyFinding?.action_kind).toBe("manual_only");
+
+        const applyB = await cB.vaultHealthApply({ confirmTier2: true });
+        expect(applyB?.ok).toBe(true);
+        expect(applyB?.failed.length).toBe(0);
+        expect((applyB?.trash_batch_ids || []).length).toBeGreaterThanOrEqual(
+          1
+        );
+
+        // Clean duplicate items moved to Trash
+        expect(fs.existsSync(cleanLegacyNote)).toBe(false);
+        expect(fs.existsSync(cleanNestedNote)).toBe(false);
+
+        // Unique-prose legacy note & custom user folder 100% preserved
+        expect(
+          fs.readFileSync(uniqLegacyNote).equals(origUniqLegacyBytes)
+        ).toBe(true);
+        expect(
+          fs.readFileSync(customDraftPath).equals(origCustomDraftBytes)
+        ).toBe(true);
+
+        // Restore every archived batch via storageOpStart({ op: "trash_restore", groupId }),
+        // waiting for each async storage op to settle before launching the next batch.
+        const waitStorageIdle = async () => {
+          const deadline = Date.now() + 30_000;
+          while (Date.now() < deadline) {
+            const raw = await tB.rpc({ op: "storage.op.status" }, 5_000);
+            const st = JSON.parse(raw) as {
+              active?: boolean;
+              data?: { active?: boolean };
+            };
+            const active = st.active ?? st.data?.active ?? false;
+            if (!active) return;
+            await new Promise((r) => setTimeout(r, 80));
+          }
+          throw new Error("Timed out waiting for storage.op.status idle");
+        };
+        for (const groupId of applyB!.trash_batch_ids) {
+          await waitStorageIdle();
+          const restRes = await cB.storageOpStart({
+            op: "trash_restore",
+            groupId,
+          });
+          expect(restRes.ok).not.toBe(false);
+          await waitStorageIdle();
+        }
+
+        expect(await waitForPath(cleanLegacyNote, true)).toBe(true);
+        expect(await waitForPath(cleanNestedNote, true)).toBe(true);
+        expect(
+          fs.readFileSync(cleanLegacyNote).equals(origCleanLegacyBytes)
+        ).toBe(true);
+        expect(
+          fs.readFileSync(cleanNestedNote).equals(origCleanNestedBytes)
+        ).toBe(true);
+        expect(fs.readFileSync(cleanTmpFile).equals(origCleanTmpBytes)).toBe(
+          true
+        );
+        expect(
+          fs.readFileSync(uniqLegacyNote).equals(origUniqLegacyBytes)
+        ).toBe(true);
+        expect(
+          fs.readFileSync(customDraftPath).equals(origCustomDraftBytes)
+        ).toBe(true);
+      } finally {
+        await cB.shutdownTransportAsync();
+        tB.shutdownDaemon();
+      }
+
+      // ── Vault C: corrupt paperforge.json + garbage paperforge.db -> both escalate to Tier 3 fail-closed ──
+      const vaultC = path.join(workRoot, "vault_matrix_c_corrupt");
+      fs.mkdirSync(path.join(vaultC, ".paperforge", "indexes"), {
+        recursive: true,
+      });
+      const corruptCfgPath = path.join(vaultC, "paperforge.json");
+      const corruptDbPath = path.join(
+        vaultC,
+        ".paperforge",
+        "indexes",
+        "paperforge.db"
+      );
+      const corruptCfgBytes = Buffer.from(
+        "{corrupt paperforge json!!!",
+        "utf-8"
+      );
+      const corruptDbBytes = Buffer.from(
+        "NOT A VALID SQLITE DATABASE FILE!!!",
+        "utf-8"
+      );
+      fs.writeFileSync(corruptCfgPath, corruptCfgBytes);
+      fs.writeFileSync(
+        path.join(vaultC, ".paperforge", "indexes", "formal-library.json"),
+        '{"items":[]}',
+        "utf-8"
+      );
+      fs.writeFileSync(corruptDbPath, corruptDbBytes);
+
+      const tC = new NodeProcessTransport({
+        vaultPath: vaultC,
+        useDaemon: true,
+        nativeDaemonPath: liveDaemon,
+      });
+      const cC = new PaperForgeClient({ transport: tC, vaultPath: vaultC });
+      try {
+        const scanC = await cC.vaultHealthScan({ mode: "deep" });
+        expect(scanC).not.toBeNull();
+
+        const cfgFinding = scanC?.findings.find(
+          (f) => f.check_id === "config.schema_or_secrets"
+        );
+        expect(cfgFinding).toBeDefined();
+        expect(cfgFinding?.tier).toBe(3);
+        expect(cfgFinding?.action_kind).toBe("manual_only");
+
+        const dbFinding = scanC?.findings.find(
+          (f) => f.check_id === "index.db_integrity_or_drift"
+        );
+        expect(dbFinding).toBeDefined();
+        expect(dbFinding?.tier).toBe(3);
+        expect(dbFinding?.action_kind).toBe("manual_only");
+
+        // Zero mutation guarantee
+        expect(fs.readFileSync(corruptCfgPath).equals(corruptCfgBytes)).toBe(
+          true
+        );
+        expect(fs.readFileSync(corruptDbPath).equals(corruptDbBytes)).toBe(
+          true
+        );
+      } finally {
+        await cC.shutdownTransportAsync();
+        tC.shutdownDaemon();
+      }
+    }, 90000);
+
+    it("9. CUJ-12 Real MCP stdio JSON-RPC handshake (initialize + tools/list) against compiled paperforge-daemon", async () => {
+      const child = spawn(liveDaemon, ["--mcp", "--vault", vaultDir], {
+        stdio: ["pipe", "pipe", "pipe"],
+        env: { ...process.env },
+      });
+      let stdoutBuf = "";
+      let stderrBuf = "";
+      const messages: Array<Record<string, unknown>> = [];
+      const waiters: Array<() => void> = [];
+
+      child.stdout.setEncoding("utf-8");
+      child.stdout.on("data", (chunk: string) => {
+        stdoutBuf += chunk;
+        while (true) {
+          const nlIdx = stdoutBuf.indexOf("\n");
+          if (nlIdx < 0) break;
+          const line = stdoutBuf.slice(0, nlIdx).trim();
+          stdoutBuf = stdoutBuf.slice(nlIdx + 1);
+          if (!line) continue;
+          try {
+            const parsed = JSON.parse(line) as Record<string, unknown>;
+            messages.push(parsed);
+            while (waiters.length > 0) waiters.shift()?.();
+          } catch {
+            // ignore non-JSON debug lines if any
+          }
+        }
+      });
+      child.stderr.setEncoding("utf-8");
+      child.stderr.on("data", (chunk: string) => {
+        stderrBuf += chunk;
+      });
+
+      const waitForId = async (
+        id: number,
+        timeoutMs = 15000
+      ): Promise<Record<string, unknown>> => {
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+          const hit = messages.find((m) => m.id === id);
+          if (hit) return hit;
+          await new Promise<void>((resolve) => {
+            const timer = setTimeout(resolve, 200);
+            waiters.push(() => {
+              clearTimeout(timer);
+              resolve();
+            });
+          });
+        }
+        throw new Error(
+          `Timed out waiting for MCP response id=${id}; stderr=${stderrBuf}`
+        );
+      };
+
+      try {
+        // 1. initialize
+        child.stdin.write(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "initialize",
+            params: {
+              protocolVersion: "2024-11-05",
+              capabilities: {},
+              clientInfo: { name: "paperforge-cuj12-e2e", version: "1.0.0" },
+            },
+          }) + "\n"
+        );
+        const initResp = await waitForId(1);
+        expect(initResp.jsonrpc).toBe("2.0");
+        const initResult = initResp.result as {
+          protocolVersion?: string;
+          serverInfo?: { name?: string };
+        };
+        expect(initResult?.protocolVersion).toBeTruthy();
+        expect(
+          String(initResult?.serverInfo?.name || "").toLowerCase()
+        ).toContain("paperforge");
+
+        // 2. notifications/initialized
+        child.stdin.write(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            method: "notifications/initialized",
+          }) + "\n"
+        );
+
+        // 3. tools/list
+        child.stdin.write(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 2,
+            method: "tools/list",
+            params: {},
+          }) + "\n"
+        );
+        const toolsResp = await waitForId(2);
+        const toolsResult = toolsResp.result as {
+          tools?: Array<{ name?: string }>;
+        };
+        expect(Array.isArray(toolsResult?.tools)).toBe(true);
+        expect((toolsResult?.tools || []).length).toBeGreaterThanOrEqual(10);
+      } finally {
+        try {
+          child.stdin.end();
+        } catch {
+          // ignore
+        }
+        try {
+          child.kill();
+        } catch {
+          // ignore
+        }
+      }
+    }, 30000);
   }
 );

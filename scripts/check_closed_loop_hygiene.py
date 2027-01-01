@@ -14,8 +14,10 @@ Enforces the machine-verifiable floor of docs/DEVELOPMENT-WORKFLOW.md:
      `related_rfcs`, B MUST list A in `related_rfcs` (zero one-way or dangling
      cross-references!).
    - Stage-gate discipline: `approved`/`in_progress`/`verifying`/`shipped` RFCs
-     cannot leave `TBD` placeholders in the Outer Loop; `shipped` RFCs cannot
-     leave any `TBD` or unchecked checklist items (`[ ]`).
+     cannot leave `TBD` placeholders in the Outer Loop; `in_progress`/`verifying`/
+     `shipped` RFCs must include both `## 0. 闭环状态总览` and
+     `6 维边缘场景与盲区审查清单`; `shipped` RFCs cannot leave any `TBD` or
+     unchecked checklist items (`[ ]`).
 2. Defensive CSS Closed-Loop Guards (paperforge/plugin/styles.css):
    - Zero `!important` declarations.
    - Canonical global `.pf-is-hidden` utility remains within the last 40 lines.
@@ -73,6 +75,13 @@ FORBIDDEN_L3_TERMS = (
     "PaperForge-trans",
     "PaperForge-fetch",
     "PaperForge-ocr",
+    "PaperForge-embed",
+    "PaperForge-sdk",
+    "PaperForge-Desktop",
+    "paperforge-daemon",
+    "sqlite-vec",
+    "PyInstaller",
+    "ChromaDB",
     "margin_fallback",
     "local_query_worker",
 )
@@ -225,6 +234,8 @@ def check_rfcs(errors: list[str]) -> tuple[int, int, int]:
         if rpath.name not in readme_text:
             errors.append(f"RFC `{rel}` is not indexed in docs/rfcs/README.md.")
 
+        _validate_optional_status_card(rel, text, errors)
+
         rel_targets = set(lists.get("related_rfcs", []))
         if expected_id in rel_targets:
             errors.append(f"RFC `{rel}` must not self-reference in `related_rfcs`.")
@@ -242,6 +253,16 @@ def check_rfcs(errors: list[str]) -> tuple[int, int, int]:
             if outer_match and re.search(r"\bTBD\b", outer_match.group(1)):
                 errors.append(
                     f"RFC `{rel}` has status `{status}` but Outer Loop still contains `TBD`."
+                )
+
+        if status in {"in_progress", "verifying", "shipped"}:
+            if "## 0. 闭环状态总览" not in plain_body:
+                errors.append(
+                    f"RFC `{rel}` has status `{status}` but is missing required section `## 0. 闭环状态总览`."
+                )
+            if "6 维边缘场景与盲区审查清单" not in plain_body:
+                errors.append(
+                    f"RFC `{rel}` has status `{status}` but is missing required section `6 维边缘场景与盲区审查清单`."
                 )
 
         if status == "shipped":
@@ -280,6 +301,41 @@ def check_rfcs(errors: list[str]) -> tuple[int, int, int]:
     return template_count, len(rfc_files), edge_count // 2
 
 
+RFC_STATUS_BLOCK_RE = re.compile(
+    r"```yaml[ \t]+rfc-status[ \t]*\r?\n(.*?)```", re.DOTALL
+)
+VALID_STAGES = {"draft", "approved", "built", "ci_green", "beta_verified", "shipped"}
+REQUIRED_RELEASE_GATE_KEYS = ("cuj_e2e", "perf_budget", "upgrade_compat", "rollback_safe")
+
+
+def _validate_optional_status_card(rel: str, text: str, errors: list[str]) -> None:
+    """Validate stage / release_gates syntax when present in an rfc-status block."""
+    m = RFC_STATUS_BLOCK_RE.search(text)
+    if not m:
+        return
+    block = m.group(1)
+    stage_m = re.search(r"^stage:\s*(.+)$", block, flags=re.MULTILINE)
+    if stage_m:
+        raw_stage = stage_m.group(1).split("#", 1)[0].strip().strip('"').strip("'")
+        if raw_stage not in VALID_STAGES:
+            errors.append(
+                f"RFC `{rel}` rfc-status invalid `stage` `{raw_stage}` "
+                f"(expected one of {sorted(VALID_STAGES)})."
+            )
+    if re.search(r"^release_gates:\s*$", block, flags=re.MULTILINE):
+        rg_match = re.search(
+            r"^release_gates:\s*\r?\n((?:[ \t]+.*\r?\n?)*)",
+            block,
+            flags=re.MULTILINE,
+        )
+        rg_body = rg_match.group(1) if rg_match else ""
+        for key in REQUIRED_RELEASE_GATE_KEYS:
+            if not re.search(rf"^[ \t]+{key}:", rg_body, flags=re.MULTILINE):
+                errors.append(
+                    f"RFC `{rel}` rfc-status `release_gates` missing `{key}`."
+                )
+
+
 def _strip_css_comments(css: str) -> str:
     return re.sub(r"/\*.*?\*/", "", css, flags=re.DOTALL)
 
@@ -306,15 +362,43 @@ def check_css_closed_loop(errors: list[str]) -> None:
         )
 
     clean = _strip_css_comments(raw)
+
+    # Disallow `transition: all` (causes layout thrash & janky transitions)
+    for m in re.finditer(r"(?:^|[;\s{])transition\s*:\s*all\b", clean):
+        lineno = clean[: m.start()].count("\n") + 1
+        errors.append(
+            f"styles.css:~{lineno} uses forbidden `transition: all`; transition explicit properties instead."
+        )
+
+    # Enforce 3-tier border-radius discipline (no ad-hoc 5px/7px/8px/9px literals)
+    for m in re.finditer(r"border-radius\s*:[^;{}]*\b(?:5|7|8|9)px\b", clean):
+        lineno = clean[: m.start()].count("\n") + 1
+        errors.append(
+            f"styles.css:~{lineno} uses non-3-tier border-radius `{m.group(0).strip()}` (use radius tokens)."
+        )
+
     container_owners: dict[str, set[str]] = {}
-    for m in re.finditer(r"([^{};]+)\{([^{}]*container-name\s*:\s*([a-zA-Z0-9_-]+)[^{}]*)\}", clean):
+    for m in re.finditer(r"([^{};]+)\{([^{}]*)\}", clean):
         sel_block = m.group(1).strip()
-        cname = m.group(3).strip()
+        decl_block = m.group(2)
+        cnames: set[str] = set()
+        for nm in re.finditer(r"container-name\s*:\s*([a-zA-Z0-9_-]+)", decl_block):
+            cnames.add(nm.group(1).strip())
+        for sm in re.finditer(
+            r"(?<![a-zA-Z0-9_-])container\s*:\s*([a-zA-Z0-9_-]+)\s*(?:/|;|$)",
+            decl_block,
+        ):
+            cand = sm.group(1).strip()
+            if cand not in {"none", "normal", "inline-size", "size", "initial", "inherit", "unset"}:
+                cnames.add(cand)
+        if not cnames:
+            continue
         for sel in sel_block.split(","):
             subject = sel.strip().split()[-1] if sel.strip() else ""
             subject = subject.split(":", 1)[0]
             if subject.startswith("."):
-                container_owners.setdefault(cname, set()).add(subject)
+                for cname in cnames:
+                    container_owners.setdefault(cname, set()).add(subject)
 
     at_re = re.compile(r"@container\s+([a-zA-Z0-9_-]+)\s*\([^)]*\)\s*\{")
     for m in at_re.finditer(clean):

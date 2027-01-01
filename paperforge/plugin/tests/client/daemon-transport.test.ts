@@ -5,7 +5,8 @@
 
 import { EventEmitter } from "events";
 import * as os from "os";
-import { describe, expect, it, vi } from "vitest";
+import * as path from "path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { NodeProcessTransport } from "../../src/client/node-transport";
 import { PaperForgeClient } from "../../src/client/paperforge-client";
@@ -37,6 +38,29 @@ class MockChildProcess extends EventEmitter {
 describe("NodeProcessTransport warm daemon & scoped invalidation", () => {
   const vaultPath = "C:/mock/vault";
   const nativeDaemonPath = "/mock/bin/paperforge-daemon";
+  const prevHome = process.env.PAPERFORGE_HOME;
+  const prevNativePath = process.env.PAPERFORGE_NATIVE_DAEMON_PATH;
+  const prevAllowVault = process.env.PAPERFORGE_ALLOW_VAULT_DAEMON;
+
+  beforeEach(() => {
+    process.env.PAPERFORGE_HOME = path.join(
+      os.tmpdir(),
+      `pf-isolated-daemon-test-${process.pid}`
+    );
+    delete process.env.PAPERFORGE_NATIVE_DAEMON_PATH;
+    delete process.env.PAPERFORGE_ALLOW_VAULT_DAEMON;
+  });
+
+  afterEach(() => {
+    if (prevHome === undefined) delete process.env.PAPERFORGE_HOME;
+    else process.env.PAPERFORGE_HOME = prevHome;
+    if (prevNativePath === undefined)
+      delete process.env.PAPERFORGE_NATIVE_DAEMON_PATH;
+    else process.env.PAPERFORGE_NATIVE_DAEMON_PATH = prevNativePath;
+    if (prevAllowVault === undefined)
+      delete process.env.PAPERFORGE_ALLOW_VAULT_DAEMON;
+    else process.env.PAPERFORGE_ALLOW_VAULT_DAEMON = prevAllowVault;
+  });
 
   it("reuses a single warm native daemon across sequential execute calls with tmpdir cwd", async () => {
     const daemonChild = new MockChildProcess();

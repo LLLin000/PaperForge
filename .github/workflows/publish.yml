@@ -26,6 +26,11 @@ on:
           - auto
           - "true"
           - "false"
+      skip_beta_gate:
+        description: "Emergency override only: skip requiring a prior prerelease/beta for the same X.Y.Z base version before publishing Stable"
+        required: false
+        default: false
+        type: boolean
 
 permissions: {}
 
@@ -465,6 +470,63 @@ jobs:
               *) echo "::error::version sync did not produce a valid release kind"; exit 1 ;;
             esac ;;
           esac
+
+      - name: Checkout repository for Stable Release Readiness Gate
+        if: steps.release_type.outputs.prerelease != 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: _repo
+          persist-credentials: false
+
+      - name: Set up Python for Stable Release Readiness Gate
+        if: steps.release_type.outputs.prerelease != 'true'
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.11"
+
+      - name: Stable Release Readiness Gate
+        if: steps.release_type.outputs.prerelease != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.stage-candidate.outputs.release_tag }}
+          SKIP_BETA_GATE: ${{ inputs.skip_beta_gate || false }}
+        run: |
+          set -euo pipefail
+          (cd _repo && python -I scripts/check_cuj_and_drift.py --check-readme --require-stable-ready)
+          if [ "$SKIP_BETA_GATE" = "true" ]; then
+            echo "::warning::skip_beta_gate=true emergency override enabled — skipping prior beta/prerelease check for ${RELEASE_TAG}."
+            exit 0
+          fi
+          RELEASES_JSON=$(gh release list --repo "$GH_REPO" --limit 100 --json tagName,isPrerelease)
+          python -I - "$RELEASE_TAG" "$RELEASES_JSON" <<'PY'
+          import json
+          import re
+          import sys
+
+          tag = sys.argv[1].strip()
+          releases = json.loads(sys.argv[2])
+          base_match = re.match(r"^v?(\d+\.\d+\.\d+)", tag)
+          if base_match is None:
+              raise SystemExit(
+                  f"::error::Stable Release Readiness Gate: cannot parse X.Y.Z base version from tag '{tag}'."
+              )
+          base = base_match.group(1)
+          pattern = re.compile(rf"^v?{re.escape(base)}-[0-9A-Za-z.-]+$")
+          matches = [
+              r.get("tagName", "")
+              for r in releases
+              if r.get("isPrerelease") is True and pattern.fullmatch(str(r.get("tagName", "")))
+          ]
+          if not matches:
+              raise SystemExit(
+                  f"::error::Stable Release Readiness Gate failed: no prior prerelease/beta release "
+                  f"(e.g. {base}-beta.1) found for base version '{base}' in GitHub Releases. "
+                  f"Publish and verify a prerelease first, or re-run workflow_dispatch with "
+                  f"skip_beta_gate=true only for an approved emergency override."
+              )
+          print(f"Stable beta gate passed for {base}: found prior prerelease(s) {sorted(matches)}")
+          PY
 
       - name: Create or update GitHub Release (fail-closed checksums, no --clobber)
         env:

@@ -519,17 +519,62 @@ fn resolve_paper_context(
     }
 
     let ws_rel = paper_root.replace('\\', "/").trim_end_matches('/').to_string();
-    let ws_dir = ws_rel
-        .split('/')
-        .filter(|seg| !seg.is_empty())
-        .fold(vault_root.clone(), |acc, seg| acc.join(seg));
+    if ws_rel.is_empty() || ws_rel.starts_with('/') {
+        return Err((
+            "VALIDATION_ERROR",
+            format!("Invalid paper workspace path for '{paper_key}'"),
+        ));
+    }
+    let mut ws_dir = vault_root.clone();
+    let mut comp_count = 0usize;
+    for comp in Path::new(&ws_rel).components() {
+        match comp {
+            std::path::Component::Normal(seg) => {
+                comp_count += 1;
+                ws_dir = ws_dir.join(seg);
+                if ws_dir.exists() && is_symlink_or_reparse(&ws_dir) {
+                    return Err((
+                        "VALIDATION_ERROR",
+                        format!("Paper workspace contains a symlink or reparse point for '{paper_key}'"),
+                    ));
+                }
+            }
+            _ => {
+                return Err((
+                    "VALIDATION_ERROR",
+                    format!("Paper workspace escapes vault boundary for '{paper_key}'"),
+                ));
+            }
+        }
+    }
+    if comp_count == 0 {
+        return Err((
+            "VALIDATION_ERROR",
+            format!("Invalid paper workspace path for '{paper_key}'"),
+        ));
+    }
     if is_symlink_or_reparse(&ws_dir) {
         return Err((
             "VALIDATION_ERROR",
             format!("Paper workspace is a symlink or reparse point for '{paper_key}'"),
         ));
     }
-    if ws_dir.exists() && canonical_inside_root(&ws_dir, &vault_root).is_none() {
+    let mut anc: Option<&Path> = Some(ws_dir.as_path());
+    let mut checked_ancestor = false;
+    while let Some(p) = anc {
+        if fs::symlink_metadata(p).is_ok() {
+            if is_symlink_or_reparse(p) || canonical_inside_root(p, &vault_root).is_none() {
+                return Err((
+                    "VALIDATION_ERROR",
+                    format!("Paper workspace escapes vault boundary for '{paper_key}'"),
+                ));
+            }
+            checked_ancestor = true;
+            break;
+        }
+        anc = p.parent();
+    }
+    if !checked_ancestor {
         return Err((
             "VALIDATION_ERROR",
             format!("Paper workspace escapes vault boundary for '{paper_key}'"),
@@ -2062,6 +2107,150 @@ mod tests {
         assert_eq!(rc_m, 1);
         let vm: Value = serde_json::from_str(&out_m).unwrap();
         assert_eq!(vm["error"]["code"], "PAPER_NOT_FOUND", "{vm}");
+
+        let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn resolve_paper_context_rejects_traversal_even_when_ws_dir_missing() {
+        let vault = std::env::temp_dir().join(format!("pf-ann-trav-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&vault);
+        let idx_dir = vault.join(".paperforge").join("indexes");
+        fs::create_dir_all(&idx_dir).unwrap();
+        fs::write(
+            vault.join("paperforge.json"),
+            json!({ "schema_version": 2, "vault_config": { "system_dir": ".paperforge" } })
+                .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            idx_dir.join("formal-library.json"),
+            json!({
+                "items": [{
+                    "zotero_key": "EVIL01",
+                    "paper_root": "../../nonexistent_outside_dir",
+                    "pdf_path": ""
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let err = resolve_paper_context(&vault, "EVIL01")
+            .err()
+            .expect("traversal paper_root must be rejected even when dir does not exist");
+        assert_eq!(err.0, "VALIDATION_ERROR");
+        let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn fault_injection_corrupt_jsonl_invalid_utf8_and_traversal_fail_closed() {
+        let (vault, ws) = mk_vault_with_paper("fault_inject", false);
+        let jsonl = ws.join("annotations.jsonl");
+
+        // 1. Seed valid annotation + corrupt JSON line + raw invalid UTF-8 bytes.
+        let valid_line = serde_json::to_string(&json!({
+            "op": "add",
+            "ann_id": "ann_valid0000001",
+            "record": {
+                "ann_id": "ann_valid0000001",
+                "paper_id": "KEY1",
+                "page": 1,
+                "kind": "highlight",
+                "color": "yellow",
+                "intent": "evidence",
+                "author": "user",
+                "exact_text": "Surviving annotation",
+                "comment": "",
+                "tags": [],
+                "rects": [[0.1, 0.1, 0.5, 0.2]],
+                "style": {},
+                "pdf_sha256": "",
+                "created_at": "2026-12-21T00:00:00+00:00",
+                "updated_at": "2026-12-21T00:00:00+00:00"
+            }
+        }))
+        .unwrap();
+        let mut raw_bytes = Vec::new();
+        raw_bytes.extend_from_slice(valid_line.as_bytes());
+        raw_bytes.push(b'\n');
+        raw_bytes.extend_from_slice(b"{broken-json-line\n");
+        raw_bytes.extend_from_slice(&[0xff, 0xfe, 0xfd, b'\n']);
+        fs::write(&jsonl, &raw_bytes).unwrap();
+
+        let (state, _total_lines, has_corrupt) =
+            scan_jsonl_state(&jsonl).expect("scan must not panic on invalid UTF-8 / corrupt JSONL");
+        assert!(has_corrupt, "corrupt JSONL and invalid UTF-8 must set has_corrupt=true");
+        assert!(
+            state.contains_key("ann_valid0000001"),
+            "valid annotation must still be recovered alongside corrupt lines"
+        );
+
+        // 2. Append under bloat threshold with has_corrupt=true: MUST refuse compaction
+        //    so original corrupt/invalid-UTF-8 bytes are preserved rather than silently wiped.
+        let extra_ev = json!({
+            "op": "add",
+            "ann_id": "ann_extra0000002",
+            "record": {
+                "ann_id": "ann_extra0000002",
+                "paper_id": "KEY1",
+                "page": 1,
+                "kind": "note",
+                "color": "blue",
+                "intent": "general",
+                "author": "user",
+                "exact_text": "After corrupt",
+                "comment": "",
+                "tags": [],
+                "rects": [[0.2, 0.2, 0.4, 0.3]],
+                "style": {},
+                "pdf_sha256": "",
+                "created_at": "2026-12-22T00:00:00+00:00",
+                "updated_at": "2026-12-22T00:00:00+00:00"
+            }
+        });
+        write_jsonl_events_atomic(
+            &jsonl,
+            &[extra_ev],
+            Some(&state),
+            COMPACT_MIN_LINES + 50,
+            has_corrupt,
+        )
+        .expect("append must succeed without compacting corrupt log");
+        let after_bytes = fs::read(&jsonl).unwrap();
+        assert!(
+            after_bytes.starts_with(&raw_bytes),
+            "existing bytes (including invalid UTF-8 & corrupt line) must remain intact when has_corrupt=true"
+        );
+        let (state2, _, has_corrupt2) = scan_jsonl_state(&jsonl).unwrap();
+        assert!(has_corrupt2);
+        assert!(state2.contains_key("ann_valid0000001"));
+        assert!(state2.contains_key("ann_extra0000002"));
+
+        // 3. Path traversal / separator / null-byte keys fail closed with VALIDATION_ERROR.
+        for bad_key in ["..", "../outside", "a/b", "a\\b", "bad\0key"] {
+            let err = validate_paper_key(bad_key)
+                .err()
+                .expect("invalid key must be rejected");
+            assert_eq!(err.0, "VALIDATION_ERROR", "bad_key={bad_key:?}");
+        }
+        let (rc, out, _) = try_handle_annotations_cli(
+            &vault,
+            &[
+                "annotations".into(),
+                "add".into(),
+                "..\\escape".into(),
+                "--page".into(),
+                "1".into(),
+                "--rects-json".into(),
+                "[[0.1,0.1,0.2,0.2]]".into(),
+                "--json".into(),
+            ],
+        )
+        .expect("traversal add must return structured VALIDATION_ERROR");
+        assert_eq!(rc, 1);
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["error"]["code"], "VALIDATION_ERROR", "{v}");
 
         let _ = fs::remove_dir_all(&vault);
     }

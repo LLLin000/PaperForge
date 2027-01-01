@@ -195,7 +195,11 @@ export type AnnotationColor =
   | "gray"
   | "transparent";
 export type AnnotationIntent =
-  "evidence" | "question" | "method" | "quote" | "general";
+  | "evidence"
+  | "question"
+  | "method"
+  | "quote"
+  | "general";
 
 export interface LinkedAnnotationAnchorDto {
   page: number;
@@ -222,7 +226,11 @@ export interface AnnotationStyleDto {
   anchor_kind?: string;
   block_id?: string;
   verification_status?:
-    "exact" | "ambiguous" | "unmatched" | "margin_fallback" | string;
+    | "exact"
+    | "ambiguous"
+    | "unmatched"
+    | "margin_fallback"
+    | string;
 }
 
 export interface PdfAnnotationDto {
@@ -391,7 +399,12 @@ export interface KernelStateDto {
   vault: string | null;
   config_state: {
     status:
-      "ok" | "migration_required" | "missing" | "corrupt" | "no_vault" | string;
+      | "ok"
+      | "migration_required"
+      | "missing"
+      | "corrupt"
+      | "no_vault"
+      | string;
     code?: string;
     legacy_keys?: string[];
     schema_version?: number;
@@ -618,7 +631,12 @@ export interface NativeTransPdfDto {
 }
 
 export type NativeTransPaperStatusState =
-  "none" | "queued" | "translating" | "done" | "failed" | "stale";
+  | "none"
+  | "queued"
+  | "translating"
+  | "done"
+  | "failed"
+  | "stale";
 
 export interface NativeTransPaperStatusDto {
   status: NativeTransPaperStatusState;
@@ -1338,6 +1356,69 @@ export interface VaultReconcileResultDto {
   [key: string]: unknown;
 }
 
+export interface VaultHealthFindingDto {
+  finding_id: string;
+  check_id: string;
+  category: string;
+  tier: 0 | 1 | 2 | 3;
+  title_zh: string;
+  title_en: string;
+  summary_zh: string;
+  summary_en: string;
+  affected_count: number;
+  reclaimable_bytes: number;
+  safety_evidence: Record<string, unknown>;
+  samples: string[];
+  action_kind: string;
+  reversible: boolean;
+  barrier_required: boolean;
+  dismissed: boolean;
+  blocker?: string | null;
+}
+
+export interface VaultHealthScanDto {
+  scan_id: string;
+  mode: "fast" | "deep";
+  scanned_at: string;
+  elapsed_ms: number;
+  counts: {
+    tier0: number;
+    tier1: number;
+    tier2: number;
+    tier3: number;
+    total: number;
+    actionable: number;
+  };
+  findings: VaultHealthFindingDto[];
+  blocked_reason: string | null;
+  vault_state_seq: number;
+}
+
+export interface VaultHealthApplyDto {
+  ok: boolean;
+  dry_run: boolean;
+  applied: Array<Record<string, unknown>>;
+  skipped: Array<Record<string, unknown>>;
+  failed: Array<Record<string, unknown>>;
+  trash_batch_ids: string[];
+  audit_event_ids: string[];
+  rescan_summary: Record<string, unknown>;
+}
+
+export interface VaultHealthAuditEventDto {
+  event_id: string;
+  timestamp: string;
+  action: string;
+  check_id: string;
+  finding_id: string;
+  tier: number;
+  affected_count: number;
+  status: string;
+  summary: string;
+  trash_batch_id?: string | null;
+  rollback_kind?: string | null;
+}
+
 export interface VaultUpgradePlanDto {
   fast_summary?: boolean;
   vault: string;
@@ -1561,10 +1642,26 @@ export interface PaperVersionInfoDTO {
   total_size: number;
 }
 
+export interface VersionSidecarImpactDTO {
+  scope: string;
+  annotations: {
+    total: number;
+    human: number;
+    ai: number;
+    verified: number;
+    changed: number;
+    unknown: number;
+  };
+  memory_card_facets: number;
+  drift_warning: boolean;
+}
+
 export interface VersionShowDTO {
   versions: VersionEntryDTO[];
   current_label: string;
   current_path: string;
+  restored_pinned?: boolean;
+  sidecar_impact?: VersionSidecarImpactDTO;
 }
 
 export interface VersionPathsDTO {
@@ -2027,7 +2124,13 @@ function ocrRowsFromPayload(payload: unknown): OcrPaperRow[] {
 }
 
 export type OperationLane =
-  "read" | "sync" | "ocr" | "embed" | "storage" | "runtime" | "maintenance";
+  | "read"
+  | "sync"
+  | "ocr"
+  | "embed"
+  | "storage"
+  | "runtime"
+  | "maintenance";
 
 export function resolveOperationLane(
   operationId: string,
@@ -2446,7 +2549,10 @@ export interface LocalEmbedStatusDto {
 }
 
 export type EvidenceLocalizationTier =
-  "L3_exact" | "L2_page" | "L1_section" | "L0_unresolved";
+  | "L3_exact"
+  | "L2_page"
+  | "L1_section"
+  | "L0_unresolved";
 
 export type EvidenceType = "body" | "figure" | "table" | "object";
 
@@ -2481,11 +2587,21 @@ export interface EvidenceQualityStatusDto {
 /** Capability facts reported by the runtime that actually served a retrieve.
  * `runtime` is absent on pre-2.0.37 runtimes; absence is treated as
  * unsupported (not a normal zero-result search). */
+export interface RetrievalCoverageDto {
+  totalPapers: number;
+  ocrIndexedPapers: number;
+  vectorIndexedPapers: number;
+  unindexedPapers: number;
+  complete: boolean;
+}
+
 export interface RetrievalMetaDto {
   runtimeVersion?: string;
   crosslingualRetrieval: boolean;
+  crosslingualEffective?: boolean;
   degraded: boolean;
   degradedReason?: string;
+  coverage?: RetrievalCoverageDto;
 }
 
 export function parseRetrievalMeta(raw: unknown): RetrievalMetaDto {
@@ -2508,12 +2624,13 @@ export function parseRetrievalMeta(raw: unknown): RetrievalMetaDto {
       ? (obj.route_explanation as Record<string, unknown>)
       : null;
   const modeStr = String(
-    obj.mode_effective ?? obj.mode ?? route?.mode ?? ""
+    obj.mode_effective ?? obj.mode ?? route?.mode_effective ?? route?.mode ?? ""
   ).toLowerCase();
   const isFtsFallback =
     obj.fallback === true ||
     route?.fallback === true ||
-    modeStr === "fts_fallback";
+    modeStr === "fts_fallback" ||
+    modeStr === "bm25";
   const reason = route?.degraded_reason ?? obj.degraded_reason;
   const trimmedReason =
     typeof reason === "string" && reason.trim()
@@ -2521,6 +2638,54 @@ export function parseRetrievalMeta(raw: unknown): RetrievalMetaDto {
       : isFtsFallback
         ? "fts_fallback"
         : undefined;
+  const degraded = route?.degraded === true || isFtsFallback;
+  const crosslingualRetrieval =
+    !isFtsFallback && caps?.crosslingual_retrieval === true;
+  const crosslingualEffective =
+    typeof route?.crosslingual_effective === "boolean"
+      ? route.crosslingual_effective
+      : !degraded && crosslingualRetrieval;
+  let coverage: RetrievalCoverageDto | undefined;
+  const covRaw =
+    obj.coverage &&
+    typeof obj.coverage === "object" &&
+    !Array.isArray(obj.coverage)
+      ? (obj.coverage as Record<string, unknown>)
+      : null;
+  if (
+    covRaw &&
+    typeof covRaw.total_papers === "number" &&
+    Number.isFinite(covRaw.total_papers) &&
+    covRaw.total_papers >= 0
+  ) {
+    const totalPapers = Math.trunc(covRaw.total_papers);
+    const ocrIndexedPapers =
+      typeof covRaw.ocr_indexed_papers === "number" &&
+      Number.isFinite(covRaw.ocr_indexed_papers)
+        ? Math.max(0, Math.trunc(covRaw.ocr_indexed_papers))
+        : 0;
+    const vectorIndexedPapers =
+      typeof covRaw.vector_indexed_papers === "number" &&
+      Number.isFinite(covRaw.vector_indexed_papers)
+        ? Math.max(0, Math.trunc(covRaw.vector_indexed_papers))
+        : 0;
+    const unindexedPapers =
+      typeof covRaw.unindexed_papers === "number" &&
+      Number.isFinite(covRaw.unindexed_papers)
+        ? Math.max(0, Math.trunc(covRaw.unindexed_papers))
+        : Math.max(0, totalPapers - ocrIndexedPapers);
+    const complete =
+      typeof covRaw.complete === "boolean"
+        ? covRaw.complete
+        : totalPapers === 0 || unindexedPapers === 0;
+    coverage = {
+      totalPapers,
+      ocrIndexedPapers,
+      vectorIndexedPapers,
+      unindexedPapers,
+      complete,
+    };
+  }
   return {
     runtimeVersion:
       typeof runtime?.package_version === "string" && runtime.package_version
@@ -2528,10 +2693,11 @@ export function parseRetrievalMeta(raw: unknown): RetrievalMetaDto {
         : typeof obj.version === "string" && obj.version && runtime !== null
           ? obj.version
           : undefined,
-    crosslingualRetrieval:
-      !isFtsFallback && caps?.crosslingual_retrieval === true,
-    degraded: route?.degraded === true || isFtsFallback,
+    crosslingualRetrieval,
+    crosslingualEffective,
+    degraded,
     degradedReason: trimmedReason,
+    coverage,
   };
 }
 
@@ -2701,6 +2867,8 @@ export class PaperForgeClient {
 
   readonly operationQueue = new OperationQueue();
   private _lastRetrievalMeta: RetrievalMetaDto | null = null;
+  private _lastVaultHealthError: { code?: string; message: string } | null =
+    null;
 
   private readonly _syncBlockReason?: () => string | null;
 
@@ -2844,7 +3012,8 @@ export class PaperForgeClient {
 
     // 2. Check in-flight read
     const inFlight = this._inFlightReads.get(key) as
-      InFlightRead<T> | undefined;
+      | InFlightRead<T>
+      | undefined;
     if (
       inFlight &&
       this._isEntryFresh(inFlight.globalEpoch, inFlight.tagEpochs)
@@ -3716,6 +3885,169 @@ export class PaperForgeClient {
     return this.storageReport(refresh);
   }
 
+  getLastVaultHealthError(): { code?: string; message: string } | null {
+    return this._lastVaultHealthError;
+  }
+
+  async vaultHealthScan(
+    opts: { mode?: "fast" | "deep"; categories?: string[] } = {}
+  ): Promise<VaultHealthScanDto | null> {
+    if (typeof this._transport.rpc !== "function") {
+      this._lastVaultHealthError = {
+        code: "DAEMON_OFFLINE",
+        message: "Native daemon RPC unavailable",
+      };
+      return null;
+    }
+    try {
+      const mode = opts.mode === "deep" ? "deep" : "fast";
+      const raw = await this._transport.rpc(
+        {
+          op: "health.scan",
+          mode,
+          ...(opts.categories?.length ? { categories: opts.categories } : {}),
+        },
+        mode === "deep" ? 120000 : 15000
+      );
+      const parsed = JSON.parse(raw) as {
+        ok?: boolean;
+        data?: VaultHealthScanDto;
+        error?: { code?: string; message?: string } | string;
+      } | null;
+      if (parsed?.ok && parsed.data && Array.isArray(parsed.data.findings)) {
+        this._lastVaultHealthError = null;
+        return parsed.data;
+      }
+      const errObj =
+        parsed?.error && typeof parsed.error === "object"
+          ? parsed.error
+          : undefined;
+      const errMsg =
+        errObj?.message ??
+        (typeof parsed?.error === "string"
+          ? parsed.error
+          : "Unexpected response from daemon");
+      this._lastVaultHealthError = {
+        ...(errObj?.code ? { code: errObj.code } : {}),
+        message: errMsg,
+      };
+      return null;
+    } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : String(err ?? "");
+      const code = /UNKNOWN_OP|METHOD_NOT_FOUND|unsupported/i.test(rawMsg)
+        ? "UNKNOWN_OP"
+        : /timeout|timed out/i.test(rawMsg)
+          ? "TIMEOUT"
+          : /offline|not running|unavailable|ENOENT|ECONNREFUSED/i.test(rawMsg)
+            ? "DAEMON_OFFLINE"
+            : undefined;
+      this._lastVaultHealthError = {
+        ...(code ? { code } : {}),
+        message: rawMsg || "Health check request failed",
+      };
+      return null;
+    }
+  }
+
+  async vaultHealthApply(
+    opts: {
+      findingIds?: string[];
+      checkIds?: string[];
+      dryRun?: boolean;
+      confirmTier2?: boolean;
+    } = {}
+  ): Promise<VaultHealthApplyDto | null> {
+    if (typeof this._transport.rpc !== "function") {
+      this._lastVaultHealthError = {
+        code: "DAEMON_OFFLINE",
+        message: "Native daemon RPC unavailable",
+      };
+      return null;
+    }
+    try {
+      const raw = await this._transport.rpc(
+        {
+          op: "health.apply",
+          dry_run: Boolean(opts.dryRun),
+          confirm_tier2: Boolean(opts.confirmTier2),
+          ...(opts.findingIds?.length ? { finding_ids: opts.findingIds } : {}),
+          ...(opts.checkIds?.length ? { check_ids: opts.checkIds } : {}),
+        },
+        180000
+      );
+      const parsed = JSON.parse(raw) as {
+        ok?: boolean;
+        data?: Omit<VaultHealthApplyDto, "ok">;
+        error?: { code?: string; message?: string } | string;
+      } | null;
+      if (parsed?.ok && parsed.data) {
+        this._lastVaultHealthError = null;
+        if (!opts.dryRun) {
+          this.invalidateTags(["storage", "library", "ocr"]);
+        }
+        return { ok: true, ...parsed.data };
+      }
+      const errObj =
+        parsed?.error && typeof parsed.error === "object"
+          ? parsed.error
+          : undefined;
+      const errMsg =
+        errObj?.message ??
+        (typeof parsed?.error === "string"
+          ? parsed.error
+          : "Health repair did not complete");
+      this._lastVaultHealthError = {
+        ...(errObj?.code ? { code: errObj.code } : {}),
+        message: errMsg,
+      };
+      return null;
+    } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : String(err ?? "");
+      this._lastVaultHealthError = {
+        ...(/UNKNOWN_OP|METHOD_NOT_FOUND/i.test(rawMsg)
+          ? { code: "UNKNOWN_OP" }
+          : {}),
+        message: rawMsg || "Health repair request failed",
+      };
+      return null;
+    }
+  }
+
+  async vaultHealthDismiss(
+    findingId: string,
+    scope: "session" | "until_changed" = "until_changed",
+    reason = ""
+  ): Promise<boolean> {
+    if (typeof this._transport.rpc !== "function") return false;
+    try {
+      const raw = await this._transport.rpc(
+        { op: "health.dismiss", finding_id: findingId, scope, reason },
+        10000
+      );
+      const parsed = JSON.parse(raw) as { ok?: boolean } | null;
+      return Boolean(parsed?.ok);
+    } catch {
+      return false;
+    }
+  }
+
+  async vaultHealthHistory(limit = 30): Promise<VaultHealthAuditEventDto[]> {
+    if (typeof this._transport.rpc !== "function") return [];
+    try {
+      const raw = await this._transport.rpc(
+        { op: "health.history", limit },
+        15000
+      );
+      const parsed = JSON.parse(raw) as {
+        ok?: boolean;
+        data?: { events?: VaultHealthAuditEventDto[] };
+      } | null;
+      return Array.isArray(parsed?.data?.events) ? parsed!.data!.events! : [];
+    } catch {
+      return [];
+    }
+  }
+
   async storageBrowse(
     params: {
       path?: string;
@@ -4071,6 +4403,10 @@ export class PaperForgeClient {
       versions: Array.isArray(data?.versions) ? data.versions : [],
       current_label: data?.current_label ?? "",
       current_path: data?.current_path ?? "",
+      ...(typeof data?.restored_pinned === "boolean"
+        ? { restored_pinned: data.restored_pinned }
+        : {}),
+      ...(data?.sidecar_impact ? { sidecar_impact: data.sidecar_impact } : {}),
     };
   }
 
@@ -4622,7 +4958,8 @@ export class PaperForgeClient {
         }
         if (!outcome.ok) {
           const errObj = payload?.error as
-            { message?: string; code?: string } | undefined;
+            | { message?: string; code?: string }
+            | undefined;
           throw new Error(
             errObj?.message ||
               outcome.protocolFailure ||
@@ -7772,7 +8109,9 @@ export class PaperForgeClient {
       zotero_key: string;
       title: string;
       conflict_kind:
-        "pdf_selection_conflict" | "fingerprint_drift" | "content_mismatch";
+        | "pdf_selection_conflict"
+        | "fingerprint_drift"
+        | "content_mismatch";
       current_pdf_name: string;
       current_pdf_path: string;
       current_pages: number;
@@ -7780,7 +8119,16 @@ export class PaperForgeClient {
       recorded_pages: number;
       note_path: string;
       recommended_action: "accept_existing" | "lock_pdf" | "re_ocr";
-      candidates: Array<{ locator: string; filename: string; pages: number }>;
+      candidates: Array<{
+        locator: string;
+        filename: string;
+        pages: number;
+        path?: string;
+        pdf_role?: "main_candidate" | "uncertain" | "supplementary";
+        is_supplementary?: boolean;
+        role_confidence?: number;
+        role_model_version?: string;
+      }>;
     }>;
   }> {
     const argv = ["ocr", "conflicts"];

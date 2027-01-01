@@ -21,6 +21,8 @@ import { getActiveLang } from "../i18n";
 import { LAYER_PRIORITY, type LayerStack } from "../uikit/layer-stack";
 import { extractPageImagePreserveRects } from "./pdf-dark-mode";
 
+const MAX_CACHED_DOCS = 4;
+
 export type LiveTransMode = "original" | "translated" | "side_by_side";
 
 export const LIVE_TRANS_MODES: ReadonlyArray<{
@@ -109,7 +111,12 @@ export interface TransPdfResultLike {
 }
 
 export type TransPaperStatusState =
-  "none" | "queued" | "translating" | "done" | "failed" | "stale";
+  | "none"
+  | "queued"
+  | "translating"
+  | "done"
+  | "failed"
+  | "stale";
 
 export interface TransPaperStatusLike {
   status: TransPaperStatusState;
@@ -370,7 +377,9 @@ export function buildTransConfirmModel(
       actions: [a("start", "重试翻译", "Retry", true), s],
     };
   const p = st.page_count ?? opts.pageCount;
-  const rawLang = String(st.target_lang ?? "zh").trim().toLowerCase();
+  const rawLang = String(st.target_lang ?? "zh")
+    .trim()
+    .toLowerCase();
   const langNames: Record<string, { zh: string; en: string }> = {
     zh: { zh: "中文", en: "Chinese" },
     "zh-cn": { zh: "中文", en: "Chinese" },
@@ -385,7 +394,11 @@ export function buildTransConfirmModel(
     es: { zh: "西班牙文", en: "Spanish" },
   };
   const mapped = langNames[rawLang];
-  const langZh = mapped ? mapped.zh : rawLang ? rawLang.toUpperCase() : "目标语言";
+  const langZh = mapped
+    ? mapped.zh
+    : rawLang
+      ? rawLang.toUpperCase()
+      : "目标语言";
   const langEn = mapped ? mapped.en : rawLang ? rawLang.toUpperCase() : "";
   return {
     msg: z
@@ -705,11 +718,13 @@ export class PdfLiveTranslationController {
         const sr = stage.getBoundingClientRect();
         const wr = wrap.getBoundingClientRect();
         const relX =
-          typeof origin.pageRelX === "number" && Number.isFinite(origin.pageRelX)
+          typeof origin.pageRelX === "number" &&
+          Number.isFinite(origin.pageRelX)
             ? Math.max(0, Math.min(1, origin.pageRelX))
             : 0.5;
         const relY =
-          typeof origin.pageRelY === "number" && Number.isFinite(origin.pageRelY)
+          typeof origin.pageRelY === "number" &&
+          Number.isFinite(origin.pageRelY)
             ? Math.max(0, Math.min(1, origin.pageRelY))
             : 0.5;
         if (sr.width > 0 && sr.height > 0 && wr.width > 0 && wr.height > 0) {
@@ -885,7 +900,10 @@ export class PdfLiveTranslationController {
     this._syncR();
   }
 
-  private _pagesAlreadyRenderedAtScale(pages: number[], scale: number): boolean {
+  private _pagesAlreadyRenderedAtScale(
+    pages: number[],
+    scale: number
+  ): boolean {
     const cachePrefix = this._cacheKey();
     if (this._mode === "translated") {
       const targetSig = `${cachePrefix}@${this._scaleKey(scale)}`;
@@ -896,9 +914,9 @@ export class PdfLiveTranslationController {
         );
         return Boolean(
           canvas &&
-            canvas.width > 0 &&
-            canvas.height > 0 &&
-            this._ov.get(p) === targetSig
+          canvas.width > 0 &&
+          canvas.height > 0 &&
+          this._ov.get(p) === targetSig
         );
       });
     }
@@ -912,9 +930,9 @@ export class PdfLiveTranslationController {
         );
         return Boolean(
           canvas &&
-            canvas.width > 0 &&
-            canvas.height > 0 &&
-            this._sb.get(p) === targetSig
+          canvas.width > 0 &&
+          canvas.height > 0 &&
+          this._sb.get(p) === targetSig
         );
       });
     }
@@ -1106,7 +1124,7 @@ export class PdfLiveTranslationController {
     }
     const key = this._cacheKey();
     const epoch = this._ep;
-    let entry = this._dc.get(key) ?? null;
+    let entry = this._getCachedDoc(key);
 
     if (!entry) {
       let pending = this._df.get(key);
@@ -1128,7 +1146,7 @@ export class PdfLiveTranslationController {
               pdfPath: res.pdfPath,
               doc: res.doc,
             };
-            this._dc.set(key, cached);
+            this._putCachedDoc(key, cached);
             return cached;
           })
           .catch(() => null)
@@ -1213,7 +1231,7 @@ export class PdfLiveTranslationController {
   public async getTranslatedPage(
     pageNumber: number
   ): Promise<TransPdfPageLike | null> {
-    const entry = this._dc.get(this._cacheKey());
+    const entry = this._getCachedDoc(this._cacheKey());
     if (!entry || pageNumber < 1 || pageNumber > entry.doc.numPages) {
       return null;
     }
@@ -1271,7 +1289,7 @@ export class PdfLiveTranslationController {
     if (this._mode === "original") return;
     const renderScale =
       Number.isFinite(scale) && scale > 0 ? scale : this._scale;
-    const entry = this._dc.get(this._cacheKey());
+    const entry = this._getCachedDoc(this._cacheKey());
     if (!entry) return;
     if (this._mode === "translated") {
       void this._ov1(entry.doc, pageNumber, renderScale);
@@ -1284,7 +1302,7 @@ export class PdfLiveTranslationController {
     this._cAll();
     this._ov.clear();
     this._sb.clear();
-    const entry = this._dc.get(this._cacheKey());
+    const entry = this._getCachedDoc(this._cacheKey());
     const keepSet = new Set(
       entry ? this._exp(visiblePages, entry.doc.numPages) : visiblePages
     );
@@ -1327,7 +1345,47 @@ export class PdfLiveTranslationController {
     doc: TransPdfDocumentLike
   ): void {
     const key = this._cacheKey(paperKey, targetLang);
-    this._dc.set(key, { pdfPath, doc });
+    this._putCachedDoc(key, { pdfPath, doc });
+  }
+
+  private _getCachedDoc(key: string): CachedTransDocEntry | null {
+    const entry = this._dc.get(key);
+    if (!entry) return null;
+    // Touch LRU order: move hit to most-recently-used tail
+    this._dc.delete(key);
+    this._dc.set(key, entry);
+    return entry;
+  }
+
+  private _putCachedDoc(key: string, entry: CachedTransDocEntry): void {
+    if (this._dc.has(key)) {
+      this._dc.delete(key);
+    }
+    this._dc.set(key, entry);
+    const activeKey = this._cacheKey();
+    while (this._dc.size > MAX_CACHED_DOCS) {
+      let evictKey: string | null = null;
+      for (const candidateKey of this._dc.keys()) {
+        if (candidateKey !== activeKey && candidateKey !== key) {
+          evictKey = candidateKey;
+          break;
+        }
+      }
+      if (!evictKey) break;
+      const old = this._dc.get(evictKey);
+      this._dc.delete(evictKey);
+      try {
+        void old?.doc?.destroy?.();
+      } catch {
+        // Ignore pdf.js teardown errors on evicted docs
+      }
+      const prefix = `${evictKey}#`;
+      for (const imgKey of Array.from(this._trImgRects.keys())) {
+        if (imgKey.startsWith(prefix)) {
+          this._trImgRects.delete(imgKey);
+        }
+      }
+    }
   }
 
   private _syncR(): void {
@@ -2199,7 +2257,8 @@ export class PdfLiveTranslationController {
       const fromTop = from.scrollTop;
       const fromRect = from.getBoundingClientRect();
       const firstFrom = fromPages.values().next().value as
-        HTMLElement | undefined;
+        | HTMLElement
+        | undefined;
       const firstTo = toPages.values().next().value as HTMLElement | undefined;
       const hasLayout =
         Boolean(

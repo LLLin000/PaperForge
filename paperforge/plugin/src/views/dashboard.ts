@@ -685,7 +685,8 @@ export class PaperForgeStatusView extends ItemView {
     });
     hubAction.addEventListener("click", () => {
       const pf = this._pf() as
-        { openLiteratureBase?: () => Promise<void> } | undefined;
+        | { openLiteratureBase?: () => Promise<void> }
+        | undefined;
       void pf?.openLiteratureBase?.();
     });
     const refreshBtn = createPfIconBtn(navActions, {
@@ -1477,7 +1478,8 @@ export class PaperForgeStatusView extends ItemView {
     const leafFile =
       (
         leaf?.view as
-          { file?: { path: string; extension?: string } | null } | undefined
+          | { file?: { path: string; extension?: string } | null }
+          | undefined
       )?.file ?? null;
     return this._resolveModeForFile(
       leafFile ?? this.app.workspace.getActiveFile()
@@ -1663,7 +1665,8 @@ export class PaperForgeStatusView extends ItemView {
         action: isZh ? "运行 →" : "Run →",
         onClick: () => {
           const pf = this._pf() as
-            { requestOcrRun?: (scope?: unknown) => void } | undefined;
+            | { requestOcrRun?: (scope?: unknown) => void }
+            | undefined;
           pf?.requestOcrRun?.({ kind: "pending" });
         },
       });
@@ -1808,7 +1811,8 @@ export class PaperForgeStatusView extends ItemView {
           }
           btn.addEventListener("click", () => {
             const pf = this._pf() as
-              { openPaperPdf?: (k: string) => Promise<void> } | undefined;
+              | { openPaperPdf?: (k: string) => Promise<void> }
+              | undefined;
             if (itemKey && typeof pf?.openPaperPdf === "function") {
               void pf.openPaperPdf(itemKey);
             }
@@ -2338,7 +2342,8 @@ export class PaperForgeStatusView extends ItemView {
     });
     btn.addEventListener("click", () => {
       const plugin = this._pf() as
-        Pick<IPluginRef, "openSetupJourney"> | undefined;
+        | Pick<IPluginRef, "openSetupJourney">
+        | undefined;
       if (!plugin?.openSetupJourney?.()) {
         new Notice(t("dash_setup_unavailable"), 6000);
       }
@@ -3232,6 +3237,10 @@ export class PaperForgeStatusView extends ItemView {
             typeof client.versionsResetLive === "function"
               ? () => client.versionsResetLive(k)
               : undefined;
+          const modalOpts = {
+            isRestored: show.restored_pinned,
+            sidecarImpact: show.sidecar_impact,
+          };
           if (show.versions.length > 0) {
             new VersionRestoreModal(
               this.app,
@@ -3241,7 +3250,9 @@ export class PaperForgeStatusView extends ItemView {
               show.current_path,
               (label) => client.versionsRestore(k, label),
               onRestored,
-              resetLive
+              resetLive,
+              undefined,
+              modalOpts
             ).open();
             return;
           }
@@ -3255,7 +3266,9 @@ export class PaperForgeStatusView extends ItemView {
               show.current_path,
               (label) => client.versionsRestore(k, label),
               onRestored,
-              resetLive
+              resetLive,
+              undefined,
+              modalOpts
             ).open();
           } else {
             new Notice(
@@ -3414,7 +3427,8 @@ export class PaperForgeStatusView extends ItemView {
       .then((board) => {
         // Canonical Rust daemon PaperBoardDto path: tier1_inventory.structure_tree.nodes
         const rawNodes = board?.tier1_inventory?.structure_tree?.nodes as
-          RawOutlineNode[] | undefined;
+          | RawOutlineNode[]
+          | undefined;
         const parsed = parseOutlineNodes(rawNodes);
         this._setBoundedCache(this._companionOutlineCache, key, parsed, 40);
         if (
@@ -3971,7 +3985,9 @@ export class PaperForgeStatusView extends ItemView {
     const img = doc.createElement("img");
     img.className = "pf-reconstruct-lightbox-img";
     img.src = cleanSrc;
-    img.alt = opts.caption || "Figure";
+    img.alt =
+      opts.caption ||
+      (opts.isTable ? (isZh ? "表格" : "Table") : isZh ? "图表" : "Figure");
     img.setAttribute("data-pf-testid", "companion-figure-lightbox-img");
 
     const applyZoom = (next: number) => {
@@ -4096,9 +4112,22 @@ export class PaperForgeStatusView extends ItemView {
         backdrop.classList.remove("is-preloading");
       }
     };
+    const showBrokenPlaceholder = () => {
+      if (imgWrap.querySelector(".pf-reconstruct-lightbox-error")) return;
+      img.classList.add("pf-is-hidden");
+      const errEl = doc.createElement("div");
+      errEl.className = "pf-reconstruct-lightbox-error";
+      errEl.setAttribute("role", "status");
+      errEl.setAttribute("data-pf-testid", "companion-lightbox-img-error");
+      errEl.textContent = isZh
+        ? "图片加载失败或资源文件不存在"
+        : "Failed to load image";
+      imgWrap.appendChild(errEl);
+      reveal();
+    };
+    img.addEventListener("error", showBrokenPlaceholder, { once: true });
     if (!alreadyReady) {
       img.addEventListener("load", reveal, { once: true });
-      img.addEventListener("error", reveal, { once: true });
       if (typeof img.decode === "function") {
         void img.decode().then(reveal, reveal);
       }
@@ -5050,6 +5079,58 @@ export class PaperForgeStatusView extends ItemView {
       new Notice(msg);
       return;
     }
+    const pfPlugin = (
+      this.app as unknown as {
+        plugins?: {
+          plugins?: Record<
+            string,
+            {
+              toastQueue?: {
+                push?: (input: {
+                  id?: string;
+                  tone?: "info" | "success" | "warning" | "danger";
+                  message: string;
+                  undoLabel?: string;
+                  onUndo?: () => void;
+                  persistent?: boolean;
+                }) => string;
+              };
+            }
+          >;
+        };
+      }
+    )?.plugins?.plugins?.paperforge;
+    const toastQueue = pfPlugin?.toastQueue;
+    const restoreFacet = () =>
+      client.refineMemoryCard!(paperKey, facet, previousContent)
+        .then((restored) => {
+          this._setBoundedCache(this._memoryCardCache, paperKey, restored);
+          if (bodyHost.isConnected) {
+            this._renderLivingMemoryBody(bodyHost, restored, paperKey);
+          }
+        })
+        .catch((err: unknown) => {
+          new Notice(
+            t("dash_mem_save_failed").replace(
+              "{detail}",
+              formatHumanError(err)
+            ),
+            5000
+          );
+        });
+    if (typeof toastQueue?.push === "function") {
+      toastQueue.push({
+        id: `memory-facet-undo-${paperKey}-${facet}`,
+        tone: "info",
+        message: msg,
+        undoLabel: isZh ? "撤销" : "Undo",
+        persistent: true,
+        onUndo: () => {
+          void restoreFacet();
+        },
+      });
+      return;
+    }
     try {
       const doc = bodyHost.ownerDocument || document;
       const frag = doc.createDocumentFragment();
@@ -5065,29 +5146,19 @@ export class PaperForgeStatusView extends ItemView {
       undoBtn.textContent = isZh ? "撤销" : "Undo";
       wrap.appendChild(undoBtn);
       frag.appendChild(wrap);
-      const notice = new Notice(frag as unknown as string, 6500) as Notice & {
+      const notice = new Notice(frag as unknown as string, 0) as Notice & {
         hide?: () => void;
       };
       undoBtn.addEventListener("click", () => {
         undoBtn.disabled = true;
-        void client.refineMemoryCard!(paperKey, facet, previousContent)
-          .then((restored) => {
-            this._setBoundedCache(this._memoryCardCache, paperKey, restored);
-            if (bodyHost.isConnected) {
-              this._renderLivingMemoryBody(bodyHost, restored, paperKey);
-            }
+        void restoreFacet().then(
+          () => {
             notice.hide?.();
-          })
-          .catch((err: unknown) => {
+          },
+          () => {
             undoBtn.disabled = false;
-            new Notice(
-              t("dash_mem_save_failed").replace(
-                "{detail}",
-                formatHumanError(err)
-              ),
-              5000
-            );
-          });
+          }
+        );
       });
     } catch {
       new Notice(msg);
@@ -7799,7 +7870,8 @@ export class PaperForgeStatusView extends ItemView {
             ".paperforge-search-result-card"
           );
           const selectedCard = cards?.[this._searchActiveIndex] as
-            HTMLElement | undefined;
+            | HTMLElement
+            | undefined;
           if (selectedCard) {
             selectedCard.click();
             return;
@@ -8071,6 +8143,9 @@ export class PaperForgeStatusView extends ItemView {
               : "retrieval_empty_tips"
           ),
         });
+        if (this._searchDeep) {
+          this._renderCoverageNotice(this._searchResultsEl);
+        }
         break;
       }
       case "runtime-unsupported": {
@@ -8752,6 +8827,25 @@ export class PaperForgeStatusView extends ItemView {
     return resolvedPath;
   }
 
+  _renderCoverageNotice(host: HTMLElement) {
+    if (this._searchScopePaperOnly) return;
+    const cov = this._searchRetrievalMeta?.coverage;
+    if (!cov || cov.complete || cov.unindexedPapers <= 0) return;
+    const notice = host.createDiv({
+      cls: "paperforge-search-state-card pf-ev-coverage-notice",
+      attr: {
+        role: "status",
+        "data-pf-testid": "dash-search-coverage-notice",
+      },
+    });
+    notice.createSpan({
+      text: t("retrieval_coverage_partial")
+        .replace("{indexed}", String(cov.ocrIndexedPapers))
+        .replace("{total}", String(cov.totalPapers))
+        .replace("{unindexed}", String(cov.unindexedPapers)),
+    });
+  }
+
   _renderSearchResultsList(results: unknown[], isDeep: boolean) {
     if (!this._searchResultsEl) return;
     if (this._searchResultsHeadingEl) {
@@ -8767,6 +8861,7 @@ export class PaperForgeStatusView extends ItemView {
         ""
       ).trim();
 
+      this._renderCoverageNotice(this._searchResultsEl);
       if (this._searchRetrievalMeta?.degraded && results.length > 0) {
         const isZh = this._zh();
         const notice = this._searchResultsEl.createDiv({
@@ -9633,7 +9728,8 @@ export class PaperForgeStatusView extends ItemView {
       return false;
     }
     const leafEl = this.containerEl.closest?.(".workspace-leaf") as
-      (HTMLElement & { style?: CSSStyleDeclaration }) | null;
+      | (HTMLElement & { style?: CSSStyleDeclaration })
+      | null;
     if (leafEl?.style?.display === "none") {
       return false;
     }

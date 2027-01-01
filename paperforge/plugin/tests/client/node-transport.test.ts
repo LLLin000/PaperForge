@@ -6,7 +6,7 @@
  * handling, and sanitized PATH enrichment.
  */
 
-import { describe, it, expect, vi } from "vitest";
+import { afterEach, beforeEach, describe, it, expect, vi } from "vitest";
 import { EventEmitter } from "events";
 import * as os from "os";
 import * as path from "path";
@@ -41,6 +41,29 @@ class MockChildProcess extends EventEmitter {
 describe("NodeProcessTransport", () => {
   const vaultPath = "C:/mock/vault";
   const nativeDaemonPath = "/mock/bin/paperforge-daemon";
+  const prevHome = process.env.PAPERFORGE_HOME;
+  const prevNativePath = process.env.PAPERFORGE_NATIVE_DAEMON_PATH;
+  const prevAllowVault = process.env.PAPERFORGE_ALLOW_VAULT_DAEMON;
+
+  beforeEach(() => {
+    process.env.PAPERFORGE_HOME = path.join(
+      os.tmpdir(),
+      `pf-isolated-node-transport-test-${process.pid}`
+    );
+    delete process.env.PAPERFORGE_NATIVE_DAEMON_PATH;
+    delete process.env.PAPERFORGE_ALLOW_VAULT_DAEMON;
+  });
+
+  afterEach(() => {
+    if (prevHome === undefined) delete process.env.PAPERFORGE_HOME;
+    else process.env.PAPERFORGE_HOME = prevHome;
+    if (prevNativePath === undefined)
+      delete process.env.PAPERFORGE_NATIVE_DAEMON_PATH;
+    else process.env.PAPERFORGE_NATIVE_DAEMON_PATH = prevNativePath;
+    if (prevAllowVault === undefined)
+      delete process.env.PAPERFORGE_ALLOW_VAULT_DAEMON;
+    else process.env.PAPERFORGE_ALLOW_VAULT_DAEMON = prevAllowVault;
+  });
 
   describe("native daemon resolution", () => {
     it("fails closed with NO_NATIVE_DAEMON when native daemon binary is absent", async () => {

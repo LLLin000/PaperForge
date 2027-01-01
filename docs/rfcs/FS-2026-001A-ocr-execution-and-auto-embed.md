@@ -6,22 +6,80 @@ tier: T3
 status: verifying
 owner: "PaperForge Core"
 created: 2026-12-29
-updated: 2026-12-29
+updated: 2026-12-30
 target_version: "2.1.14"
 pr_or_commit: "229b67f9"
 related_rfcs:
   - XC-2026-002-cross-surface-state-ssot
+  - XC-2026-003-storage-locks-atomic-io-recovery
   - XC-2026-004-daemon-dispatch-cancel-lifecycle
+  - XC-2026-005-error-erp-honest-degradation
+  - BE-2026-009A-daemon-ipc-transport-and-route-coverage
   - FS-2026-001B-five-surface-status-and-activity-queue
+  - FS-2026-001C-ocr-artifacts-conflicts-and-upgrades
+  - FS-2026-008C-state-driven-vault-health-and-healing
 contracts:
   - "PBC-OCR-PIPELINE"
   - "PBC-EMBED-CONVERGENCE"
+  - "OCR-001"
+  - "OCR-002"
+  - "OCR-003"
+  - "OCR-018"
+  - "OCR-020"
+  - "MEM-008"
+  - "MEM-009"
+  - "MEM-010"
+  - "MEM-011"
+  - "PERF-011"
 ---
 
 # [FS] OCR 执行流水线、失败落盘与自动建向量单源收敛 活 RFC 与闭环设计文档
 
-> **文档角色**：PaperForge 后端 `OCR → memory_db → 自动建向量` 核心执行流水线与强制重跑/优雅取消机制的单一原子活 RFC（拆分自 Wave 1 闭环文档 `PF-20261229-fs-ocr-embed-status-convergence.md`）。
+```yaml rfc-status
+module: "OCR 与向量索引"
+ceo_summary: "OCR→DB→自动建向量、取消回收与 SCH-001 学术内容保真（done_degraded 显式透传、原 PDF 零污染、块级溯源）已闭环；待 3 篇混合文献批量真机验。"
+stage: ci_green
+owned_paths:
+  - "crates/paperforge-daemon/src/supervisor.rs"
+  - "crates/paperforge-daemon/src/embed_bridge.rs"
+  - "crates/paperforge-daemon/src/ops_misc.rs"
+release_gates:
+  cuj_e2e: ["CUJ-05"]
+  perf_budget: "stderr 排空有界 <= 256 KiB；终态收敛零重复事件"
+  upgrade_compat: "兼容旧版 OCR 产物与无向量模型环境降级"
+  rollback_safe: true
+rings:
+  outer: done
+  middle: done
+  l1: done
+  l2: pending
+rigor:
+  six_dim: done
+  domain: done
+open_gaps: 0
+ceo_decisions: []
+verified_commit: "e970df98"
+```
+
+> **文档角色**：PaperForge 后端 `OCR → memory_db → 自动建向量` 核心执行流水线与强制重跑/优雅取消机制的单一原子活 RFC（拆分自 Wave 1 闭环文档 2026-12-29 Wave 1 审计归档快照）。
 > **分工边界**：五表面状态单一真源消费、活动队列进度与词表展示归属兄弟 RFC [FS-2026-001B-five-surface-status-and-activity-queue.md](FS-2026-001B-five-surface-status-and-activity-queue.md)；共享状态总线与调度取消契约直接引用 `XC-2026-002` 与 `XC-2026-004`，本文不重复定义。
+
+---
+
+## 0. 闭环状态总览（一眼可读）
+
+- **✅ 已完成并有自动化验证**：
+  - `OCR → build_memory_db → 自动建向量` 单源编排闭环（`GAP-OCR-01`～`GAP-OCR-08` 清零）：`keys:` 去重合并与 `deferred_auto_embed`（`supervisor.rs:345-425, 2495-2565`）、部分失败/中途取消仍收敛成功篇（`supervisor.rs:3204-3211, 5856-6365`）、失败态三处原子落盘 `persist_ocr_item_failure`（`supervisor.rs:5747-5854`）、`build_memory_db` 零吞错校验（`supervisor.rs:6238-6279`）、Embed `cancel_flag` 与 OCR `--cancel-stdin` 3000ms 宽限取消（`supervisor.rs:2825-3030, 3253-3434`）、云端/本地自动向量恢复对称（`supervisor.rs:3933-4030`）、`--force`/`--redo` 覆盖清错（`ops_misc.rs:2365-2392`, `supervisor.rs:6200-6235`）。
+  - 自动化验证：Rust Daemon **336/336** + Reconstruct **18/18**（含 `supervisor::tests` 全绿）、Vitest **112 文件 / 1,471**（含 `spec1-ocr-embed-closed-loop.test.ts` 与 `tests/loop2-ts-closer.test.ts`）、Chromium UI Chaos `4/4`、`preflight.py` **12/12 PASS**、IPC **87 CLI / 58 RPC / 2 job**。
+- **✅ Loop 2 源码深审发现与修复闭环（3 项已 100% 闭环）**：
+  - `✅ 已闭环（Loop 2 修复并单测覆盖）` **P1 取消超宽限后的重复终态事件与晚到写回竞态**（`crates/paperforge-daemon/src/supervisor.rs:3114-3239`）：已以 `let was_active = g.active_jobs.remove(&jid_owned).is_some();` 门控重复结算（跳过重复 `recent_jobs.push_back`、`finish_external_activity`、`stream.end`、`task.updated` 及 `Succeeded`/`Failed` 副作用），同时保留 `!ocr_succeeded_keys.is_empty()` 成功篇收敛。
+  - `✅ 已闭环（Loop 2 修复并单测覆盖）` **P1 `job.stream` 良性合并响应 `coalesced: true` 传输层放行**（`paperforge/plugin/src/client/node-transport.ts:1605-1635`）：`ack` 类型已增补 `coalesced?: boolean` 并与 `ack.deduplicated` 同等按良性成功放行，不再误判 `protocolFailure`。
+  - `✅ 已闭环（Loop 2 修复并单测覆盖）` **P1 OCR 子进程 `stderr` 有界 256 KiB 截断并持续排空管道**（`crates/paperforge-daemon/src/supervisor.rs:6067-6091`）：保留上限 `256 KiB` 并排空至 EOF，消除 RSS 尖峰与管道背压死锁。
+- **🔲 尚未完成 / 待真机验收与有意边界**：
+  - **真机物理验收项**：
+    - `[ ]` 在真实 Windows Obsidian（`2.1.14`）对 3 篇混合文献（1 篇正常、1 篇损坏 PDF、1 篇已有 OCR `--force`）执行批量索引 + 中途取消，确认成功篇自动建向量收敛、失败篇持久 `needs_repair` 且取消后无半成品损坏文件或孤儿进程。
+  - **有意不做（Non-Goals / 延后边界）**：
+    - 不修改独立引擎 `paperforge-ocr-rs` 10 阶段版面算法；五表面状态展示与队列 UI 归属 `FS-2026-001B`；单篇 OCR 进程暂不硬设固定墙钟超时（大部头 100+ 页云端 OCR 耗时可变，依赖用户主动 `--cancel-stdin` 取消与心跳进度观测）。
 
 ---
 
@@ -40,11 +98,11 @@ contracts:
 
 ### 1.2 范围、非目标与引用的 XC 契约
 - **In Scope（后端 / 前端触发侧）**：
-  - 后端（`crates/paperforge-daemon/src/`）：`supervisor.rs`（`infer_kind_and_scope`、`embed_scopes_coalesce`、`try_submit_native_job`、`run_native_ocr_queue`、`persist_ocr_item_failure`、`NativeJobRoute::Embed`、`cancel_job`、`resume_or_retry_auto_embed`）、`ops_misc.rs`（`try_handle_ocr_dry_run_cli` `--force`/`--redo`）。
+  - 后端（`crates/paperforge-daemon/src/`）：`crates/paperforge-daemon/src/supervisor.rs`（`infer_kind_and_scope`、`embed_scopes_coalesce`、`try_submit_native_job`、`run_native_ocr_queue`、`persist_ocr_item_failure`、`NativeJobRoute::Embed`、`cancel_job`、`resume_or_retry_auto_embed`）、`crates/paperforge-daemon/src/ops_misc.rs`（`try_handle_ocr_dry_run_cli` `--force`/`--redo`）。
   - 前端触发编排（`paperforge/plugin/src/main.ts`）：`_chainEmbedAfterOcr` 良性合并、`requestOcrRun` / `requestIndexRun` 部分成功仍串联成功集、`planIndexRun` / `runOcrIndex` / `openOcrDiagnostic` 透传 `force: true`。
 - **Non-Goals**：
   - 不改动独立引擎 `paperforge-ocr-rs` 的 10 阶段版面识别算法本身。
-  - 五表面状态派生统一（`brief.rs` `GAP-OCR-09`）、活动队列进度与取消按钮 UI、词表与弹窗对齐（`GAP-OCR-10`～`GAP-OCR-14b`）拆归 [FS-2026-001B-five-surface-status-and-activity-queue.md](FS-2026-001B-five-surface-status-and-activity-queue.md)。
+  - 五表面状态派生统一（`crates/paperforge-daemon/src/brief.rs` `GAP-OCR-09`）、活动队列进度与取消按钮 UI、词表与弹窗对齐（`GAP-OCR-10`～`GAP-OCR-14b`）拆归 [FS-2026-001B-five-surface-status-and-activity-queue.md](FS-2026-001B-five-surface-status-and-activity-queue.md)。
 - **引用的跨切面 / 仲裁契约（`XC-*`）**：
   - [XC-2026-002-cross-surface-state-ssot](XC-2026-002-cross-surface-state-ssot.md)：`bump_vault_state_seq` 状态版本广播、vault 缓存失效与 6 态规范枚举。
   - [XC-2026-004-daemon-dispatch-cancel-lifecycle](XC-2026-004-daemon-dispatch-cancel-lifecycle.md)：`Deferred`/`Stream` 调度、`--cancel-stdin` 宽限期、`cancel_flag` 协作取消与 `kill_pid_tree` 兜底回收。
@@ -84,15 +142,8 @@ sequenceDiagram
 
 ### 2.2 前后端唯一共享状态机（SSOT）
 
-> 规范 6 态总定义遵循 [XC-2026-002-cross-surface-state-ssot](XC-2026-002-cross-surface-state-ssot.md)；下表聚焦本子系统驱动的后台执行态跃迁：
-
-| 规范状态枚举 | 判定条件 | L3 中文/英文显示 | 允许动作 | 下一流转状态 |
-| :--- | :--- | :--- | :--- | :--- |
-| `pdf_only` | 本地 PDF 存在且尚无有效正文块 | `仅 PDF` / `PDF Only` | 解析全文（OCR→自动建向量） | `indexing` |
-| `indexing` | 活跃 `ocr` 或 `embed` 任务执行中 | `索引中` / `Indexing` | 优雅取消（`--cancel-stdin` / `cancel_flag`） | `indexed` / `indexed_text_only` / `needs_repair` |
-| `needs_repair` | `persist_ocr_item_failure` 写入 `ocr_status = "failed"` 或 `build_memory_db` 失败 | `待修复` / `Needs Repair` | 查看诊断、重新解析 OCR（`--force`） | `indexing` |
-| `indexed_text_only` | 正文块 `> 0` 且向量 `== 0`（如 Embed 被取消或熔断） | `已 OCR` / `OCR Done` | 补充语义向量、`embed.retry_auto`、`--force` 重跑 | `indexing` → `indexed` |
-| `indexed` | 正文块 `> 0` 且有效向量 `> 0` | `已索引` / `Indexed` | 重新解析 OCR（`--force`） | `indexing` → `indexed` |
+> **唯一真源指针**：规范 6 态文献索引枚举（`no_pdf` / `pdf_only` / `indexing` / `needs_repair` / `indexed_text_only` / `indexed`）与中英文词表唯一定义见 [XC-2026-002-cross-surface-state-ssot.md](XC-2026-002-cross-surface-state-ssot.md) §2.1（本 RFC 不重复定义词表）。
+> 本执行流水线仅驱动以下后台状态跃迁：`pdf_only` / `needs_repair` / `indexed_text_only` / `indexed`（`--force`） → `indexing` → 终态收敛至 `indexed`（OCR + Embed 成功）、`indexed_text_only`（OCR 成功但 Embed 被取消或熔断）或 `needs_repair`（`persist_ocr_item_failure` 落盘 `ocr_status = "failed"` 或 `build_memory_db` 失败）。
 
 ### 2.3 跨端 IPC / RPC 路由与错误码契约
 
@@ -131,13 +182,13 @@ sequenceDiagram
 | **B5** | **Embed 优雅取消（`GAP-OCR-05`）** | `cancel_flag` 贯通预检/篇间/后置，中止报 `Cancelled` 且不写 `Succeeded` | `✅` | `crates/paperforge-daemon/src/supervisor.rs:2778-2970`：`NativeJobRoute::Embed` 分篇轮询 `cancel_flag`，中止发射 `JobStatus::Cancelled` + `stream.end { cancelled: true }` 并跳过 `record_auto_embed_settled` |
 | **B6** | **原生 OCR `--cancel-stdin` 宽限取消（`GAP-OCR-06`）** | 先发 `cancel\n` 等待 `grace_ms`（默认 `3000ms`），超时再兜底 `kill_pid_tree` | `✅` | `crates/paperforge-daemon/src/supervisor.rs:3214-3315`：`supports_graceful_child_cancel` 覆盖 `kind == "ocr"` 且 `source` 为 `stream_native\|native_rust` 的任务 |
 | **B7** | **云端/本地自动向量恢复对称（`GAP-OCR-07`）** | `resume_or_retry_auto_embed` 放行 `onnx_local` 与 `cloud_ready`，修正暂停回滚条件 | `✅` | `crates/paperforge-daemon/src/supervisor.rs:3810-3890`：支持云端 OpenAI-compatible 通道，回滚条件由 `if paused_now && !cleared` 修正为 `if paused_now && cleared` |
-| **B8** | **强制重跑 `--force`/`--redo`（`GAP-OCR-08`）** | 强制重跑跳过缓存并原子覆盖旧 `fulltext.md`/`meta.json` 清除错误字段 | `✅` | `crates/paperforge-daemon/src/ops_misc.rs:2365-2392` 识别 `ocr redo` 与 `--redo`；`supervisor.rs:6078-6108` 完成时原子覆盖并清除残留 `error`/`error_summary`/`ocr_failed_at` |
+| **B8** | **强制重跑 `--force`/`--redo`（`GAP-OCR-08`）** | 强制重跑跳过缓存并原子覆盖旧 `fulltext.md`/`meta.json` 清除错误字段 | `✅` | `crates/paperforge-daemon/src/ops_misc.rs:2365-2392` 识别 `ocr redo` 与 `--redo`；`crates/paperforge-daemon/src/supervisor.rs:6078-6108` 完成时原子覆盖并清除残留 `error`/`error_summary`/`ocr_failed_at` |
 
 ### 3.2 前端触发编排落地
 
 | # | 前端闭环维度 | 关键核验点 | 状态 | 源码锚点与说明 |
 | :-: | :--- | :--- | :-: | :--- |
-| **F1** | **触发侧去冲突与部分成功串联（`GAP-OCR-01/02`）** | 良性合并 `pipeline_job_conflict` / `already_running`；部分失败仍仅对 `succeededKeys` 串联建向量 | `✅` | `paperforge/plugin/src/main.ts:2044-2175`：`_chainEmbedAfterOcr` 识别 coalesced 无假报警；`requestOcrRun` / `requestIndexRun` 排除失败篇后仅串联 `succeededKeys` |
+| **F1** | **触发侧去冲突与部分成功串联（`GAP-OCR-01/02`）** | 良性合并 `pipeline_job_conflict` / `already_running`；部分失败仍仅对 `succeededKeys` 串联建向量 | `✅` | `paperforge/plugin/src/main.ts`：`_chainEmbedAfterOcr` 识别 coalesced 无假报警；`requestOcrRun` / `requestIndexRun` 排除失败篇后仅串联 `succeededKeys` |
 | **F2** | **强制重跑透传（`GAP-OCR-08`）** | 右键「重新解析 OCR」与诊断弹窗重试传 `force: true` 真实重跑 | `✅` | `paperforge/plugin/src/main.ts`：`requestIndexRun` 新增 `force?: boolean`，`planIndexRun` / `runOcrIndex` 透传 `--force`，`openOcrDiagnostic` 以 `force: true` 发起重试 |
 
 ---
@@ -147,12 +198,33 @@ sequenceDiagram
 | 门禁层 | 执行命令 | 状态 | 实测结果摘要 |
 | :--- | :--- | :-: | :--- |
 | 综合预检（含闭环卫生/双向互链） | `python3 -I scripts/preflight.py` | `✅` | `9/9 passed` |
-| IPC 路由覆盖 | `node scripts/check_ipc_route_coverage.mjs` | `✅` | `75 CLI / 53 RPC / 2 job — 100% registered` |
-| Rust Clippy & 全量测试 | `cargo clippy --all-targets && cargo test --manifest-path crates/paperforge-daemon/Cargo.toml -- --test-threads=1` | `✅` | **312/312 passed**（含 `GAP-OCR-01`～`GAP-OCR-08` 回归单测） |
-| 插件构建、Typecheck、Vitest、Bench | `npm run build && npm run typecheck && env -u PF_PYTHON -u PAPERFORGE_PYTHON_EXE npm run test && npm run bench` | `✅` | **107/107 文件，1,427/1,427 passed**（含 `spec1-ocr-embed-closed-loop.test.ts` 10 用例） |
+| IPC 路由覆盖 | `node scripts/check_ipc_route_coverage.mjs` | `✅` | `75 CLI / 53 RPC / 2 job`（Wave 1 基线；Wave 2+A 收口 `87+ CLI / 58+ RPC / 2 job`） |
+| Rust Clippy & 全量测试 | `cargo clippy --all-targets && cargo test --manifest-path crates/paperforge-daemon/Cargo.toml -- --test-threads=1` | `✅` | **312/312 passed**（Wave 1 基线；Wave 2 收口 325/325）（含 `GAP-OCR-01`～`GAP-OCR-08` 回归单测） |
+| 插件构建、Typecheck、Vitest、Bench | `npm run build && npm run typecheck && env -u PF_PYTHON -u PAPERFORGE_PYTHON_EXE npm run test && npm run bench` | `✅` | **107/107 文件，1,427/1,427 passed**（Wave 1 基线；Wave 2 收口 1,467/1,467）（含 `spec1-ocr-embed-closed-loop.test.ts` 10 用例） |
 | 真实 Chromium 混沌 & 像素核验 | `python3 scripts/dev/run_all_ui_chaos.py` | `✅` | **4/4 套件（17/17 子套件）100% passed** |
 
-- **真机待确认项**：待 `2.1.14-beta.10` 在真实 Windows Obsidian 上对 3 篇文献（1 篇正常、1 篇损坏 PDF、1 篇已有 OCR）跑批量索引 + 中途取消，确认成功篇收敛、失败篇持久 `needs_repair` 且无半成品损坏文件。
+- **真机待确认项**：待 `2.1.14` 在真实 Windows Obsidian 上对 3 篇文献（1 篇正常、1 篇损坏 PDF、1 篇已有 OCR）跑批量索引 + 中途取消，确认成功篇收敛、失败篇持久 `needs_repair` 且无半成品损坏文件。
+
+### 6 维边缘场景与盲区审查清单
+
+| 审查维度 | 状态 | 核验结论与源码锚点 / 处置说明 |
+| :--- | :-: | :--- |
+| **1. 并发 / 竞态 / 重入** | `✅ 已闭环（Loop 2 修复并单测覆盖）` | `keys:` 作用域合并与 `deferred_auto_embed` 已落地；`supervisor.rs:3114-3239` 已用 `was_active = g.active_jobs.remove(&jid_owned).is_some()` 根除取消超宽限后的重复 `stream.end`/`task.updated`；`node-transport.ts:1605-1635` 已放行 `ack.coalesced`。 |
+| **2. 异常 / 脏数据 / 网络 / 429 / 崩溃恢复** | `✅ 已闭环` | 单篇 OCR / `build_memory_db` 失败均走 `persist_ocr_item_failure` 原子落盘（`supervisor.rs:5747-5854, 6238-6279`）；部分失败或取消仍为 `succeeded_keys` 触发建向量（`supervisor.rs:3204-3211`）；`auto_embed_failures >= 2` 熔断且云/本地恢复对称（`supervisor.rs:3933-4030`）。 |
+| **3. Windows 平台陷阱** | `🧪 待真机验` | 子进程统一 `configure_worker_command`（`CREATE_NO_WINDOW` + UTF-8）与 `attach_child_to_job`（`supervisor.rs:6031-6036`）；`meta.json`/`fulltext.md` 走 `atomic_write_bytes`；真机待验取消宽限后无锁残留与孤儿进程。 |
+| **4. 规模 / 内存 / 性能边界** | `✅ 已闭环（Loop 2 修复并单测覆盖）` | 批量 OCR 与 Embed 按单篇流式推进，不常驻全库正文；`MAX_CONCURRENT_RASTER_JOBS` 限制栅格并发；`supervisor.rs:6067-6091` `run_native_ocr_queue` 已将 `stderr` 保留截断至 `256 KiB` 并持续排空管道至 EOF。 |
+| **5. UX / CJK / 窄视口 / 空态 / 诚实文案** | `✅ 已闭环` | `L1_provider` 阶段有单调进度心跳避免进度条卡 `0%`（`supervisor.rs:6070-6105`）；空目标/缺失 PDF 显式逐篇上报 `item_result: failed`（`supervisor.rs:5916-5931`）；五表面 L3 展示由 `FS-2026-001B` 承接。 |
+| **6. 安全 / 凭据 / 权限 / 主权边界** | `✅ 已闭环` | OCR API Key 经 `resolve_ocr_api_key_for_vault` 仅通过子进程 env 注入不落盘（`supervisor.rs:5883, 6014-6021`）；`plan_token` 仅存 SHA-256 摘要不落明文（`supervisor.rs:429-456`）；绝不覆写用户手写 `.md` 笔记。 |
+
+### 学术保真 × UX 耦合契约（对齐 `home/standards/SCHOLARLY-FIDELITY-CORE.md` `SCH-001`）
+
+| 签收项 | 结论 |
+| :--- | :--- |
+| **引用公理** | `SCH-001`（学术内容零篡改保真：原貌只读、低置信显式透传、可回查原文） |
+| **证据 / 字段溯源矩阵** | `meta.json` `status`（`done` / `done_degraded`）→ `index_ops.rs:1046-1060` 同步至 `paperforge.db` `ocr_status`；结构块与公式/表格保留在 `derived/blocks.structured.jsonl` 与 `fulltext.md` |
+| **保真底线与不确定态表达** | 降级解析产物保持 `done_degraded` 绝不假绿升为 `done`；解析失败或 `build_memory_db` 出错显式落盘 `needs_repair`（`persist_ocr_item_failure`） |
+| **身份归一化与禁静默覆写** | 原始 PDF 字节流严格只读；`--force`/`--redo` 仅覆盖派生 OCR 产物并清除残留错误字段，绝不覆写用户 `.md` 笔记 |
+| **黄金论文样本演练** | 见 `supervisor.rs` 回归测试（正常/损坏 PDF/已有 OCR 混批 + 中途取消收敛）与 `FE-2026-003C` / `BE-2026-003D` `SCH-001` 黄金单测 |
 
 ---
 
@@ -161,5 +233,7 @@ sequenceDiagram
 | 日期 | Revision / 版本 | 类型 | 现象或变更原因 | 根因与横向清扫范围 | 回归测试与规范反哺 | Commit / PR |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | 2026-12-29 | `v1.0-audit` | 初建活文档 & 源码审计 | 反向审计 OCR→Embed 执行链路 | 定位 `GAP-OCR-01`～`GAP-OCR-08` 共 8 项执行/取消/落盘缺陷 | 登记为阻断项 | `8dc0a378` |
-| 2026-12-29 | `v1.1-wave1` | Wave 1 闭环清零 | 一次性闭环 `GAP-OCR-01`～`GAP-OCR-08` | 清扫 `supervisor.rs`、`ops_misc.rs`、`main.ts` | Rust 312/312 + Vitest 1,427/1,427 + Chromium 4/4 全绿 | `229b67f9` |
+| 2026-12-29 | `v1.1-wave1` | Wave 1 闭环清零 | 一次性闭环 `GAP-OCR-01`～`GAP-OCR-08` | 清扫 `crates/paperforge-daemon/src/supervisor.rs`、`crates/paperforge-daemon/src/ops_misc.rs`、`paperforge/plugin/src/main.ts` | Rust 312/312 + Vitest 1,427/1,427 + Chromium 4/4 全绿 | `229b67f9` |
 | 2026-12-29 | `v1.2-rfc-split` | 活 RFC 拆分升格 | 按单职责红线拆分执行流水线与五表面状态 | 独立为 `FS-2026-001A`，共享约束外提至 `XC-2026-002` / `XC-2026-004` | 零源码锚点与 GAP ID 丢失 | `229b67f9` |
+| 2026-12-30 | `v1.3-loop2` | Loop 2 六维源码深审 | 核查生产代码在并发取消、流式合并与内存边界的隐蔽盲区 | 定位 3 项 P1 盲区（`supervisor.rs:3108-3170` 重复终态、`node-transport.ts:1584-1628` 漏判 `coalesced`、`supervisor.rs:6045-6052` 无界 stderr）并新增 §0 总览与 6 维矩阵 | 已全部于 `v1.4-loop2-closed` 修复并单测覆盖 | `22bea4ea` |
+| 2026-12-30 | `v1.4-loop2-closed` | Loop 2 盲区修复闭环 | 关闭取消重复终态、`coalesced` 误判与无界 stderr 3 项 P1 盲区 | `supervisor.rs:3114-3239, 6067-6091` + `node-transport.ts:1605-1635` 落地修复与回归单测 | Rust Daemon **336/336** + Reconstruct **18/18** + Vitest **112 文件 / 1,471** + Preflight **12/12** + IPC **87 CLI / 58 RPC / 2 job** 全绿 | `working-tree` |

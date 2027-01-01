@@ -12,6 +12,7 @@ Declaration locations checked:
 5. paperforge/plugin/package.json
 6. package.json (root)
 7. paperforge/plugin/main.js (version fallback strings, when built)
+8. Companion binary pins (`companion-bins.ts` <-> `AGENTS.md` <-> `ocr_upgrade_eval.rs` & `ocr-engine.lock.json`)
 
 Exit code: 0 if all match, 1 if any mismatch.
 """
@@ -119,6 +120,88 @@ def check_main_js(canonical: str) -> list[str]:
     return errors
 
 
+def check_companion_pins() -> list[str]:
+    """Verify companion-bins.ts defaultTags stay synced with AGENTS.md and ocr_upgrade_eval.rs."""
+    errors: list[str] = []
+    companion_ts = REPO_ROOT / "paperforge" / "plugin" / "src" / "services" / "companion-bins.ts"
+    if not companion_ts.exists():
+        return ["  paperforge/plugin/src/services/companion-bins.ts: not found"]
+
+    ts_text = companion_ts.read_text(encoding="utf-8")
+    companion_tags: dict[str, str] = {}
+    for name in ("paperforge-embed", "paperforge-ocr-rs", "paperforge-fetch", "paperforge-trans"):
+        m = re.search(
+            rf'"{re.escape(name)}"\s*:\s*\{{.*?defaultTag\s*:\s*"(v\d+\.\d+\.\d+[^"]*)"',
+            ts_text,
+            flags=re.DOTALL,
+        )
+        if not m:
+            errors.append(
+                f"  companion-bins.ts: missing defaultTag for {name}"
+            )
+        else:
+            companion_tags[name] = m.group(1)
+
+    ocr_tag = companion_tags.get("paperforge-ocr-rs")
+    if ocr_tag:
+        expected_ocr_ver = ocr_tag.lstrip("v")
+        ocr_eval_rs = REPO_ROOT / "crates" / "paperforge-daemon" / "src" / "ocr_upgrade_eval.rs"
+        if not ocr_eval_rs.exists():
+            errors.append("  crates/paperforge-daemon/src/ocr_upgrade_eval.rs: not found")
+        else:
+            rs_text = ocr_eval_rs.read_text(encoding="utf-8")
+            m = re.search(
+                r'const\s+CURRENT_OCR_ENGINE_VERSION\s*:\s*&str\s*=\s*"([^"]+)"',
+                rs_text,
+            )
+            if not m:
+                errors.append(
+                    "  crates/paperforge-daemon/src/ocr_upgrade_eval.rs: missing CURRENT_OCR_ENGINE_VERSION"
+                )
+            elif m.group(1) != expected_ocr_ver:
+                errors.append(
+                    f'  crates/paperforge-daemon/src/ocr_upgrade_eval.rs: CURRENT_OCR_ENGINE_VERSION = "{m.group(1)}" '
+                    f'(expected "{expected_ocr_ver}" from companion-bins.ts {ocr_tag})'
+                )
+
+        lock_json = REPO_ROOT / "paperforge" / "integrations" / "pfocr" / "ocr-engine.lock.json"
+        if lock_json.exists():
+            try:
+                lock_data = json.loads(lock_json.read_text(encoding="utf-8"))
+                lock_ver = lock_data.get("version") if isinstance(lock_data, dict) else None
+                if lock_ver != expected_ocr_ver:
+                    errors.append(
+                        f'  paperforge/integrations/pfocr/ocr-engine.lock.json: version = "{lock_ver}" '
+                        f'(expected "{expected_ocr_ver}" from companion-bins.ts {ocr_tag})'
+                    )
+            except (json.JSONDecodeError, OSError) as exc:
+                errors.append(f"  paperforge/integrations/pfocr/ocr-engine.lock.json: failed to read — {exc}")
+
+    agents_md = REPO_ROOT / "AGENTS.md"
+    if not agents_md.exists():
+        errors.append("  AGENTS.md: not found")
+    else:
+        agents_text = agents_md.read_text(encoding="utf-8")
+        for name, expected_tag in companion_tags.items():
+            matches = list(
+                re.finditer(rf"\b{re.escape(name)}\s+(v\d+\.\d+\.\d+[^\s`\),;]*)", agents_text)
+            )
+            if not matches:
+                errors.append(
+                    f"  AGENTS.md: missing pinned version reference for `{name} {expected_tag}`"
+                )
+                continue
+            for m in matches:
+                found_tag = m.group(1)
+                if found_tag != expected_tag:
+                    lineno = agents_text[: m.start()].count("\n") + 1
+                    errors.append(
+                        f"  AGENTS.md:{lineno}: `{name} {found_tag}` disagrees with companion-bins.ts `{expected_tag}`"
+                    )
+
+    return errors
+
+
 def main() -> int:
     canonical = get_canonical_version()
     print(f"Canonical version: {canonical}")
@@ -132,6 +215,7 @@ def main() -> int:
         ("paperforge/plugin/package.json", check_json_version("paperforge/plugin/package.json", canonical)),
         ("package.json", check_json_version("package.json", canonical)),
         ("paperforge/plugin/main.js (fallback strings)", check_main_js(canonical)),
+        ("Companion pins (companion-bins.ts / AGENTS.md / ocr_upgrade_eval.rs)", check_companion_pins()),
     ]
 
     total_errors = 0

@@ -1057,6 +1057,60 @@ impl VaultWorldManager {
         snap
     }
 
+    /// Rescan `TrashIndex` immediately so `storage.snapshot(refresh: false)`
+    /// never returns a stale Trash list after `health.apply`, while pushing
+    /// checkpoint persistence, DB/arena recomputation, and push notifications
+    /// onto a background thread so `health.apply` returns sub-second.
+    pub fn refresh_trash_and_emit(&self, daemon: &NativeControlDaemon, vault: &Path) {
+        let vkey = vault.to_string_lossy().into_owned();
+        let st_opt = {
+            let map = self.vaults.lock_recover();
+            map.get(&vkey).cloned()
+        };
+        let eng_p = resolve_engine_and_lit(vault).0;
+        let new_trash = TrashIndex::scan(&eng_p);
+        let Some(st_arc) = st_opt else {
+            thread::spawn(move || {
+                new_trash.save_checkpoint(&eng_p);
+            });
+            return;
+        };
+        {
+            let mut st = st_arc.lock_recover();
+            st.trash = new_trash.clone();
+            st.revision += 1;
+        }
+        let d_bg = daemon.clone();
+        let art_bg = self.activity_runtime.clone();
+        thread::spawn(move || {
+            new_trash.save_checkpoint(&eng_p);
+            let (vault_p, lit_p) = {
+                let st = st_arc.lock_recover();
+                (st.vault_path.clone(), st.literature_dir.clone())
+            };
+            let disk = disk_space_stats(&eng_p);
+            let snap = {
+                let mut st = st_arc.lock_recover();
+                if let Some((av, tot)) = disk {
+                    st.disk_available = Some(av);
+                    st.disk_total = Some(tot);
+                }
+                let (db, papers, titles) =
+                    read_db_and_papers(&vault_p, &eng_p, lit_p.as_deref(), &st.arena);
+                st.db_stats = db;
+                st.papers = papers;
+                st.paper_titles = titles;
+                st.recompute_backups_from_arena();
+                st.recompute_paper_storage_from_arena();
+                st.revision += 1;
+                let b = d_bg.has_exclusive_barrier(&vault_p);
+                st.snapshot_json(&art_bg, b.as_deref())
+            };
+            d_bg.emit_push("storage.updated", Some(&vkey), snap.clone());
+            d_bg.emit_push("vault.delta", Some(&vkey), snap);
+        });
+    }
+
     pub fn browse(&self, vault: &Path, req: &Value, daemon: &NativeControlDaemon) -> Value {
         let st_arc = self.get_or_create(vault);
         {
@@ -1295,7 +1349,8 @@ impl VaultWorldManager {
                     suppressor.end_bulk(suppress_prefix);
                 }
                 "backups_quarantine" => {
-                    if let Some(reason) = backups_cleanup_blocked_reason(&eng_p, None) {
+                    let barrier = d_bg.has_exclusive_barrier(&vault_bg);
+                    if let Some(reason) = backups_cleanup_blocked_reason(&eng_p, barrier.as_deref()) {
                         failed_total = 1;
                         errs_total.push(format!("backups_cleanup_blocked:{reason}"));
                     } else {
@@ -1306,7 +1361,9 @@ impl VaultWorldManager {
                         if let Ok(rd) = fs::read_dir(&bdir) {
                             for ent in rd.flatten() {
                                 let name = ent.file_name().to_string_lossy().into_owned();
-                                if is_os_junk_name(&name) || name == "legacy-conflicts" {
+                                if is_os_junk_name(&name)
+                                    || name.eq_ignore_ascii_case("legacy-conflicts")
+                                {
                                     continue;
                                 }
                                 let p = ent.path();
@@ -1374,31 +1431,58 @@ impl VaultWorldManager {
                                 .collect()
                         })
                         .unwrap_or_default();
+                    let is_protected_engine_rel = |parts: &[String]| -> bool {
+                        if parts.is_empty() {
+                            return true;
+                        }
+                        let lower: Vec<String> =
+                            parts.iter().map(|p| p.to_ascii_lowercase()).collect();
+                        let top = lower[0].as_str();
+                        let last = lower.last().map(String::as_str).unwrap_or("");
+                        let is_protected_parent = lower.len() == 1
+                            && matches!(
+                                top,
+                                "indexes" | "ocr" | "backups" | "trash" | "logs" | "state"
+                            );
+                        let is_protected_paper_dir = top == "ocr" && lower.len() == 2;
+                        top == "trash"
+                            || is_protected_parent
+                            || is_protected_paper_dir
+                            || (lower.len() == 1 && top == "vault-manifest.json")
+                            || (top == "backups"
+                                && lower.get(1).map(String::as_str) == Some("legacy-conflicts"))
+                            || (top == "ocr"
+                                && lower
+                                    .get(2)
+                                    .map(|s| matches!(s.as_str(), "raw" | "canonical" | "json"))
+                                    .unwrap_or(false))
+                            || (top == "indexes"
+                                && (last.starts_with("annotations.db")
+                                    || (last.starts_with("paperforge.db")
+                                        && !last.contains(".bak"))
+                                    || (last.starts_with("embed.db") && !last.contains(".bak"))
+                                    || last == "formal-library.json"))
+                    };
                     let canon_eng = fs::canonicalize(&eng_p).ok();
                     let mut targets: Vec<(PathBuf, String, u64, String)> = Vec::new();
+                    let mut pre_failed: u64 = 0;
+                    let mut pre_errs: Vec<String> = Vec::new();
                     for rp in raw_paths {
                         let parts = split_rel(&rp);
                         if parts.is_empty() {
+                            pre_failed += 1;
+                            if pre_errs.len() < 10 {
+                                pre_errs.push(format!("UNSAFE_PATH: empty path refused: {rp}"));
+                            }
                             continue;
                         }
-                        let top = parts[0].as_str();
-                        let last = parts.last().map(String::as_str).unwrap_or("");
-                        // Protect core engine parent directories, active SQLite DBs, manifest, and OCR raw/canonical.
-                        let is_protected_parent = parts.len() == 1
-                            && matches!(top, "indexes" | "ocr" | "backups" | "trash" | "logs" | "state");
-                        let is_protected_paper_dir = top == "ocr" && parts.len() == 2;
-                        if top == "trash"
-                            || is_protected_parent
-                            || is_protected_paper_dir
-                            || (parts.len() == 1 && top == "vault-manifest.json")
-                            || (top == "backups" && parts.get(1).map(|s| s.as_str()) == Some("legacy-conflicts"))
-                            || (top == "ocr"
-                                && parts.get(2).map(|s| matches!(s.as_str(), "raw" | "canonical" | "json")).unwrap_or(false))
-                            || (top == "indexes"
-                                && (last.starts_with("annotations.db")
-                                    || (last.starts_with("paperforge.db") && !last.contains(".bak"))
-                                    || last == "formal-library.json"))
-                        {
+                        if is_protected_engine_rel(&parts) {
+                            pre_failed += 1;
+                            if pre_errs.len() < 10 {
+                                pre_errs.push(format!(
+                                    "UNSAFE_PATH: protected engine path refused: {rp}"
+                                ));
+                            }
                             continue;
                         }
                         let mut safe_ok = true;
@@ -1412,19 +1496,67 @@ impl VaultWorldManager {
                                 break;
                             }
                             abs = abs.join(part);
+                            if let Ok(md) = fs::symlink_metadata(&abs) {
+                                if is_reparse_or_symlink(&abs, &md) {
+                                    safe_ok = false;
+                                    break;
+                                }
+                            }
                         }
                         if !safe_ok {
+                            pre_failed += 1;
+                            if pre_errs.len() < 10 {
+                                pre_errs.push(format!(
+                                    "UNSAFE_PATH: symlink/reparse or invalid segment refused: {rp}"
+                                ));
+                            }
                             continue;
                         }
-                        if let (Some(ce), Ok(ca)) = (&canon_eng, fs::canonicalize(&abs)) {
-                            if ca != *ce && ca.starts_with(ce) {
-                                let pkey = if top == "ocr" {
-                                    parts.get(1).cloned().unwrap_or_default()
+                        match (&canon_eng, fs::canonicalize(&abs)) {
+                            (Some(ce), Ok(ca)) if ca != *ce && ca.starts_with(ce) => {
+                                let Ok(rel_canon) = ca.strip_prefix(ce) else {
+                                    pre_failed += 1;
+                                    if pre_errs.len() < 10 {
+                                        pre_errs.push(format!(
+                                            "UNSAFE_PATH: failed to resolve relative path: {rp}"
+                                        ));
+                                    }
+                                    continue;
+                                };
+                                let canon_parts: Vec<String> = rel_canon
+                                    .components()
+                                    .filter_map(|c| match c {
+                                        Component::Normal(os) => {
+                                            Some(os.to_string_lossy().into_owned())
+                                        }
+                                        _ => None,
+                                    })
+                                    .collect();
+                                if canon_parts.is_empty() || is_protected_engine_rel(&canon_parts) {
+                                    pre_failed += 1;
+                                    if pre_errs.len() < 10 {
+                                        pre_errs.push(format!(
+                                            "UNSAFE_PATH: canonical target is protected: {rp}"
+                                        ));
+                                    }
+                                    continue;
+                                }
+                                let top_lower = canon_parts[0].to_ascii_lowercase();
+                                let pkey = if top_lower == "ocr" {
+                                    canon_parts.get(1).cloned().unwrap_or_default()
                                 } else {
                                     String::new()
                                 };
                                 let sz = dir_disk_bytes(&ca);
-                                targets.push((ca, pkey, sz, parts.join("/")));
+                                targets.push((ca, pkey, sz, canon_parts.join("/")));
+                            }
+                            _ => {
+                                pre_failed += 1;
+                                if pre_errs.len() < 10 {
+                                    pre_errs.push(format!(
+                                        "UNSAFE_PATH: path escapes engine root or does not exist: {rp}"
+                                    ));
+                                }
                             }
                         }
                     }
@@ -1442,8 +1574,13 @@ impl VaultWorldManager {
                         },
                     );
                     moved_total = mv;
-                    failed_total = fl;
-                    errs_total = errs;
+                    failed_total = fl + pre_failed;
+                    errs_total = pre_errs;
+                    for e in errs {
+                        if errs_total.len() < 10 {
+                            errs_total.push(e);
+                        }
+                    }
                     let moved_rels: Vec<String> = targets
                         .into_iter()
                         .filter(|(p, _, _, _)| !p.exists())
@@ -1463,9 +1600,8 @@ impl VaultWorldManager {
                         .and_then(|v| v.as_array())
                         .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect())
                         .unwrap_or_default();
-                    let items: Vec<TrashEntryItem> = {
-                        let st = st_bg.lock_recover();
-                        st.trash
+                    let collect_restore_items = |trash: &TrashIndex| -> Vec<TrashEntryItem> {
+                        trash
                             .groups
                             .iter()
                             .flat_map(|g| g.items.iter())
@@ -1483,6 +1619,16 @@ impl VaultWorldManager {
                             .cloned()
                             .collect()
                     };
+                    let (mut items, was_scanning) = {
+                        let st = st_bg.lock_recover();
+                        (collect_restore_items(&st.trash), st.scanning)
+                    };
+                    if was_scanning || items.is_empty() {
+                        let fresh = TrashIndex::scan(&eng_p);
+                        items = collect_restore_items(&fresh);
+                        let mut st = st_bg.lock_recover();
+                        st.trash = fresh;
+                    }
                     suppressor.begin_bulk("trash");
                     let (mv, fl, errs) = restore_entries(&eng_p, items, &cancel, |df, tf, db, tb, cur, m, f| {
                         emit_prog(df, tf, db, tb, cur, m, f, 0, Vec::new());
@@ -1504,55 +1650,68 @@ impl VaultWorldManager {
                         .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect())
                         .unwrap_or_default();
 
-                    let (targets, batch_entries): (Vec<PurgeTarget>, HashMap<String, HashSet<String>>) = {
-                        let st = st_bg.lock_recover();
-                        let mut out = Vec::new();
-                        let mut bentries: HashMap<String, HashSet<String>> = HashMap::new();
-                        for g in &st.trash.groups {
-                            let match_group = purge_all
-                                || (!group_id.is_empty() && g.group_id == group_id)
-                                || (!cat.is_empty() && cat != "all" && g.category == cat);
-                            if ids.is_empty() && match_group {
-                                if g.is_batch {
-                                    if let Some(ref bdir) = g.batch_dir {
-                                        out.push(PurgeTarget::BatchDir(
-                                            bdir.clone(),
-                                            g.total_bytes,
-                                            g.display_name.clone(),
-                                        ));
-                                    }
-                                } else {
-                                    for it in &g.items {
-                                        if let Some(ref mdir) = it.manifest_dir {
-                                            out.push(PurgeTarget::LegacyItem {
-                                                manifest_dir: mdir.clone(),
-                                                bytes: it.bytes,
-                                                label: it.display_name.clone(),
-                                            });
+                    let collect_purge_targets =
+                        |trash: &TrashIndex| -> (Vec<PurgeTarget>, HashMap<String, HashSet<String>>) {
+                            let mut out = Vec::new();
+                            let mut bentries: HashMap<String, HashSet<String>> = HashMap::new();
+                            for g in &trash.groups {
+                                let match_group = purge_all
+                                    || (!group_id.is_empty() && g.group_id == group_id)
+                                    || (!cat.is_empty() && cat != "all" && g.category == cat);
+                                if ids.is_empty() && match_group {
+                                    if g.is_batch {
+                                        if let Some(ref bdir) = g.batch_dir {
+                                            out.push(PurgeTarget::BatchDir(
+                                                bdir.clone(),
+                                                g.total_bytes,
+                                                g.display_name.clone(),
+                                            ));
+                                        }
+                                    } else {
+                                        for it in &g.items {
+                                            if let Some(ref mdir) = it.manifest_dir {
+                                                out.push(PurgeTarget::LegacyItem {
+                                                    manifest_dir: mdir.clone(),
+                                                    bytes: it.bytes,
+                                                    label: it.display_name.clone(),
+                                                });
+                                            }
                                         }
                                     }
-                                }
-                            } else if !ids.is_empty() {
-                                for it in &g.items {
-                                    if ids.contains(&it.trash_id) {
-                                        if it.is_batch_entry {
-                                            bentries
-                                                .entry(g.group_id.clone())
-                                                .or_default()
-                                                .insert(it.trash_id.clone());
-                                        } else if let Some(ref mdir) = it.manifest_dir {
-                                            out.push(PurgeTarget::LegacyItem {
-                                                manifest_dir: mdir.clone(),
-                                                bytes: it.bytes,
-                                                label: it.display_name.clone(),
-                                            });
+                                } else if !ids.is_empty() {
+                                    for it in &g.items {
+                                        if ids.contains(&it.trash_id) {
+                                            if it.is_batch_entry {
+                                                bentries
+                                                    .entry(g.group_id.clone())
+                                                    .or_default()
+                                                    .insert(it.trash_id.clone());
+                                            } else if let Some(ref mdir) = it.manifest_dir {
+                                                out.push(PurgeTarget::LegacyItem {
+                                                    manifest_dir: mdir.clone(),
+                                                    bytes: it.bytes,
+                                                    label: it.display_name.clone(),
+                                                });
+                                            }
                                         }
                                     }
                                 }
                             }
-                        }
-                        (out, bentries)
+                            (out, bentries)
+                        };
+
+                    let ((mut targets, mut batch_entries), was_scanning) = {
+                        let st = st_bg.lock_recover();
+                        (collect_purge_targets(&st.trash), st.scanning)
                     };
+                    if was_scanning || (targets.is_empty() && batch_entries.is_empty()) {
+                        let fresh = TrashIndex::scan(&eng_p);
+                        let (t2, b2) = collect_purge_targets(&fresh);
+                        targets = t2;
+                        batch_entries = b2;
+                        let mut st = st_bg.lock_recover();
+                        st.trash = fresh;
+                    }
 
                     suppressor.begin_bulk("trash");
                     let (mut mv, mut fl, mut freed, mut errs) =
@@ -1753,6 +1912,56 @@ mod tests {
         assert_eq!(rec.ocr_state, "searchable");
         assert_eq!(rec.embed_status, "indexed");
         assert_eq!(rec.text_units, 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trash_move_blocks_case_insensitive_protected_paths_and_embed_db() {
+        let dir = std::env::temp_dir().join(format!("pf-vw-protect-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let eng = dir.join(".paperforge");
+        let idx = eng.join("indexes");
+        fs::create_dir_all(&idx).unwrap();
+        fs::write(idx.join("embed.db"), b"sqlite").unwrap();
+        fs::write(idx.join("paperforge.db"), b"sqlite").unwrap();
+        fs::create_dir_all(eng.join("backups").join("legacy-conflicts")).unwrap();
+
+        let daemon = NativeControlDaemon::new(None, None);
+        let art = daemon.activity_runtime().clone();
+        let world = VaultWorldManager::new(art);
+        let res = world.op_start(
+            &dir,
+            &json!({
+                "action": "trash_move",
+                "paths": [
+                    "INDEXES/EMBED.DB",
+                    "Indexes/PaperForge.db",
+                    "Backups/Legacy-Conflicts",
+                    "../escape.txt"
+                ]
+            }),
+            &daemon,
+        );
+        assert_eq!(res["ok"], true, "{res}");
+        // Wait briefly for the background op to settle
+        let jid = res["job_id"].as_str().unwrap_or("").to_string();
+        for _ in 0..80 {
+            let snap = daemon.activity_runtime().list_json(None);
+            let still_active = snap["active"]
+                .as_array()
+                .map(|a| a.iter().any(|x| x["id"].as_str() == Some(jid.as_str())))
+                .unwrap_or(false);
+            if !still_active {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(idx.join("embed.db").is_file(), "embed.db must remain protected");
+        assert!(idx.join("paperforge.db").is_file(), "paperforge.db must remain protected");
+        assert!(
+            eng.join("backups").join("legacy-conflicts").is_dir(),
+            "legacy-conflicts must remain protected"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

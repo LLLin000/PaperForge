@@ -131,7 +131,7 @@ fn to_unicode_subscript(s: &str) -> Option<String> {
             '8' => '₈',
             '9' => '₉',
             '+' => '₊',
-            '-' => '₋',
+            '-' | '−' => '₋',
             '=' => '₌',
             '(' => '₍',
             ')' => '₎',
@@ -160,7 +160,7 @@ fn to_unicode_superscript(s: &str) -> Option<String> {
             '8' => '⁸',
             '9' => '⁹',
             '+' => '⁺',
-            '-' => '⁻',
+            '-' | '−' => '⁻',
             '=' => '⁼',
             '(' => '⁽',
             ')' => '⁾',
@@ -202,9 +202,152 @@ fn looks_like_inline_latex(inner: &str) -> bool {
         || t.contains('>')
 }
 
+fn find_matching_brace(s: &str, open_idx: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.get(open_idx) != Some(&b'{') {
+        return None;
+    }
+    let mut depth = 0usize;
+    for (i, ch) in s[open_idx..].char_indices() {
+        if ch == '{' {
+            depth += 1;
+        } else if ch == '}' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(open_idx + i);
+            }
+        }
+    }
+    None
+}
+
+fn unwrap_latex_wrapper(s: &str, wrapper: &str) -> String {
+    let mut out = s.to_string();
+    while let Some(pos) = out.find(wrapper) {
+        let open_idx = pos + wrapper.len() - 1;
+        let Some(close_idx) = find_matching_brace(&out, open_idx) else {
+            break;
+        };
+        let content = out[open_idx + 1..close_idx].to_string();
+        out.replace_range(pos..close_idx + 1, &content);
+    }
+    out
+}
+
+fn unwrap_latex_frac(s: &str) -> String {
+    let mut out = s.to_string();
+    let pat = "\\frac{";
+    while let Some(pos) = out.find(pat) {
+        let num_open = pos + pat.len() - 1;
+        let Some(num_close) = find_matching_brace(&out, num_open) else {
+            break;
+        };
+        let mut den_open = num_close + 1;
+        while out
+            .as_bytes()
+            .get(den_open)
+            .is_some_and(|b| b.is_ascii_whitespace())
+        {
+            den_open += 1;
+        }
+        let Some(den_close) = find_matching_brace(&out, den_open) else {
+            break;
+        };
+        let num = out[num_open + 1..num_close].trim();
+        let den = out[den_open + 1..den_close].trim();
+        let simple = |t: &str| {
+            !t.is_empty()
+                && t.chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '^' | '{' | '}'))
+        };
+        let replacement = if simple(num) && simple(den) {
+            format!("{num}/{den}")
+        } else {
+            format!("({num})/({den})")
+        };
+        out.replace_range(pos..den_close + 1, &replacement);
+    }
+    out
+}
+
+fn replace_latex_cmd(s: &str, cmd: &str, rep: &str) -> String {
+    if !s.contains(cmd) {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(pos) = rest.find(cmd) {
+        out.push_str(&rest[..pos]);
+        let after_idx = pos + cmd.len();
+        let next_is_alpha = rest[after_idx..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic());
+        if next_is_alpha {
+            out.push_str(cmd);
+        } else {
+            out.push_str(rep);
+        }
+        rest = &rest[after_idx..];
+    }
+    out.push_str(rest);
+    out
+}
+
 fn format_latex_math_body(inner: &str) -> String {
     let mut s = inner.trim().to_string();
-    // Unwrap common text/roman wrappers: `\mathrm{Fe}` -> `Fe`, `\text{...}` -> `...`
+    // Replace LaTeX commands BEFORE unwrapping `\mathrm{...}` / `\text{...}` so
+    // `\mu\mathrm{M}` sees the backslash boundary (`\` after `\mu`) and turns
+    // cleanly into `μM` instead of `\muM`.
+    s = unwrap_latex_frac(&s);
+    // Replace LaTeX commands with strict ASCII-word-boundary matching so
+    // `\left(` never corrupts into `≤ft(` and `\neg` never corrupts into `≠g`.
+    for (pat, rep) in [
+        ("^{\\circ}", "°"),
+        ("^\\circ", "°"),
+        ("\\left", ""),
+        ("\\right", ""),
+        ("\\leqslant", "≤"),
+        ("\\geqslant", "≥"),
+        ("\\textmu", "μ"),
+        ("\\micro", "μ"),
+        ("\\approx", "≈"),
+        ("\\simeq", "≃"),
+        ("\\infty", "∞"),
+        ("\\alpha", "α"),
+        ("\\delta", "δ"),
+        ("\\Delta", "Δ"),
+        ("\\lambda", "λ"),
+        ("\\omega", "ω"),
+        ("\\Omega", "Ω"),
+        ("\\sigma", "σ"),
+        ("\\gamma", "γ"),
+        ("\\times", "×"),
+        ("\\cdot", "·"),
+        ("\\circ", "°"),
+        ("\\beta", "β"),
+        ("\\leq", "≤"),
+        ("\\geq", "≥"),
+        ("\\neq", "≠"),
+        ("\\sim", "~"),
+        ("\\tau", "τ"),
+        ("\\pm", "±"),
+        ("\\mp", "∓"),
+        ("\\mu", "μ"),
+        ("\\pi", "π"),
+        ("\\le", "≤"),
+        ("\\ge", "≥"),
+        ("\\ne", "≠"),
+    ] {
+        if pat.starts_with('^') {
+            if s.contains(pat) {
+                s = s.replace(pat, rep);
+            }
+        } else {
+            s = replace_latex_cmd(&s, pat, rep);
+        }
+    }
+    // Unwrap balanced text/roman wrappers: `\text{IC_{50}}` -> `IC_{50}`
     for wrapper in [
         "\\mathrm{",
         "\\text{",
@@ -212,50 +355,9 @@ fn format_latex_math_body(inner: &str) -> String {
         "\\mathit{",
         "\\operatorname{",
     ] {
-        while let Some(pos) = s.find(wrapper) {
-            let after = pos + wrapper.len();
-            if let Some(rel_end) = s[after..].find('}') {
-                let content = s[after..after + rel_end].to_string();
-                s.replace_range(pos..after + rel_end + 1, &content);
-            } else {
-                break;
-            }
-        }
+        s = unwrap_latex_wrapper(&s, wrapper);
     }
-    // Replace common LaTeX symbols cleanly
-    for (pat, rep) in [
-        ("^{\\circ}", "°"),
-        ("^\\circ", "°"),
-        ("\\circ", "°"),
-        ("\\pm", "±"),
-        ("\\times", "×"),
-        ("\\cdot", "·"),
-        ("\\leq", "≤"),
-        ("\\le", "≤"),
-        ("\\geq", "≥"),
-        ("\\ge", "≥"),
-        ("\\neq", "≠"),
-        ("\\ne", "≠"),
-        ("\\approx", "≈"),
-        ("\\sim", "~"),
-        ("\\infty", "∞"),
-        ("\\alpha", "α"),
-        ("\\beta", "β"),
-        ("\\gamma", "γ"),
-        ("\\delta", "δ"),
-        ("\\Delta", "Δ"),
-        ("\\lambda", "λ"),
-        ("\\mu", "μ"),
-        ("\\omega", "ω"),
-        ("\\Omega", "Ω"),
-        ("\\sigma", "σ"),
-        ("\\tau", "τ"),
-        ("\\pi", "π"),
-        ("\\,", " "),
-        ("\\;", " "),
-        ("\\:", " "),
-        ("\\ ", " "),
-    ] {
+    for (pat, rep) in [("\\,", " "), ("\\;", " "), ("\\:", " "), ("\\ ", " ")] {
         if s.contains(pat) {
             s = s.replace(pat, rep);
         }
@@ -286,6 +388,16 @@ fn format_latex_math_body(inner: &str) -> String {
                 } else {
                     (chars[i + 1].to_string(), i + 2)
                 }
+            } else if matches!(chars[i + 1], '-' | '+' | '−')
+                && i + 2 < chars.len()
+                && chars[i + 2].is_ascii_digit()
+            {
+                let mut j = i + 2;
+                while j < chars.len() && chars[j].is_ascii_digit() {
+                    j += 1;
+                }
+                let signed_arg: String = chars[i + 1..j].iter().collect();
+                (signed_arg, j)
             } else {
                 (chars[i + 1].to_string(), i + 2)
             };
@@ -332,11 +444,23 @@ pub(crate) fn render_inline_text(s: &str) -> String {
     let mut i = 0usize;
     while i < bytes.len() {
         if bytes[i] == b'$' {
-            // Skip `$$` display delimiter pairs or escaped `\$`.
+            // Skip escaped `\$`.
             if i > 0 && bytes[i - 1] == b'\\' {
                 out.push('$');
                 i += 1;
                 continue;
+            }
+            // Support display math `$$ ... $$` without leaving stray `$` delimiters.
+            if i + 1 < bytes.len() && bytes[i + 1] == b'$' {
+                if let Some(rel_end) = s[i + 2..].find("$$") {
+                    let end = i + 2 + rel_end;
+                    let inner = s[i + 2..end].trim();
+                    if !inner.is_empty() && !inner.contains("\n\n") {
+                        out.push_str(&format_latex_math_body(inner));
+                        i = end + 2;
+                        continue;
+                    }
+                }
             }
             if let Some(rel_end) = s[i + 1..].find('$') {
                 let end = i + 1 + rel_end;
@@ -456,8 +580,13 @@ fn emit_table_html(out: &mut String, tbl: &TableNode) {
     let csv_zh = table_to_csv(tbl, true);
     let md_zh = table_to_markdown(tbl, true);
 
+    let fidelity_attr = if tbl.low_confidence {
+        " data-fidelity=\"fallback\""
+    } else {
+        ""
+    };
     out.push_str(&format!(
-        "<figure class=\"pf-table-wrap\" id=\"{}\" data-page=\"{}\" data-blocks=\"{}\">\n",
+        "<figure class=\"pf-table-wrap\" id=\"{}\" data-page=\"{}\" data-blocks=\"{}\"{fidelity_attr}>\n",
         esc_html(&tbl.id),
         tbl.provenance.page,
         esc_html(&tbl.provenance.block_ids.join(","))
@@ -566,6 +695,11 @@ fn emit_table_html(out: &mut String, tbl: &TableNode) {
             "  <div class=\"pf-table-foot\">{}</div>\n",
             emit_bilingual_inline(fn_txt)
         ));
+    }
+    if tbl.low_confidence {
+        out.push_str(
+            "  <div class=\"pf-table-foot pf-table-fidelity-note\"><span class=\"pf-zh\">原始 PDF 表格结构坐标缺失，已完整保留原文，请对照原 PDF 核对数值。</span><span class=\"pf-en\">Source PDF table geometry unavailable; raw text preserved — verify values against source PDF.</span></div>\n",
+        );
     }
     out.push_str("</figure>\n");
 }
@@ -1712,5 +1846,28 @@ mod tests {
         assert!(html.contains(r#"[data-hl-color="red"]"#));
         assert!(html.contains(r#"[data-hl-color="ink"]"#));
         assert!(html.contains(r#"[data-hl-color="gray"]"#));
+    }
+
+    #[test]
+    fn test_sch001_latex_word_boundary_and_display_math() {
+        assert_eq!(
+            render_inline_text(r#"$\left( p < 0.001 \right)$"#),
+            "( p &lt; 0.001 )"
+        );
+        assert!(
+            !render_inline_text(r#"$\left( p < 0.001 \right)$"#).contains('≤'),
+            "must never corrupt \\left into ≤ft"
+        );
+        assert_eq!(
+            render_inline_text(r#"$$10^{-6}\ \mathrm{\mu M}$$"#),
+            "10⁻⁶ μ M"
+        );
+        assert_eq!(render_inline_text(r#"$10^-6$"#), "10⁻⁶");
+        assert_eq!(
+            render_inline_text(r#"$\text{IC_{50}} = 2.5 \pm 0.3\ \mu\mathrm{M}$"#),
+            "IC₅₀ = 2.5 ± 0.3 μM"
+        );
+        assert_eq!(render_inline_text(r#"$\frac{a}{b}$"#), "a/b");
+        assert_eq!(render_inline_text(r#"$50 to $100"#), "$50 to $100");
     }
 }

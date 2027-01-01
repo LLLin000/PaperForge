@@ -15,9 +15,45 @@ contracts: []
 
 # [FE] <原子功能 / 子组件名称> 活 RFC 与闭环设计文档
 
+```yaml rfc-status
+module: "<模块分组名称>"
+ceo_summary: "<一句话人话说明当前状态与剩余门槛>"
+stage: draft # draft | approved | built | ci_green | beta_verified | shipped
+rings:
+  outer: pending
+  middle: pending
+  l1: pending
+  l2: pending
+rigor:
+  six_dim: pending
+  domain: na
+open_gaps: 0
+owned_paths:
+  - "paperforge/plugin/src/views/"
+release_gates:
+  cuj_e2e: []
+  perf_budget: "<首屏渲染/交互帧率/内存预算>"
+  upgrade_compat: "<配置/UI 向后兼容说明>"
+  rollback_safe: true
+ceo_decisions: []
+verified_commit: "pending"
+```
+
 > **使用说明**：本模板适用于纯前端（单一原子视图、组件或子引擎，不改动跨端 IPC）的 T2 需求。
 > 凡跨 ≥2 个表面的共享机制（`LayerStack`/焦点/灯箱/状态总线/错误降级）直接引用对应 `XC-2026-NNN` 契约，**严禁在本文中重复定义**。
 > 流程规范见 [docs/DEVELOPMENT-WORKFLOW.md](../../DEVELOPMENT-WORKFLOW.md)，设计系统见 [docs/DESIGN-SYSTEM.md](../../DESIGN-SYSTEM.md)。
+
+---
+
+## 0. 闭环状态总览（一眼可读）
+
+- **✅ 已完成并有自动化验证**：
+  - `<核心视图/组件能力与 Vitest / Chromium Chaos / Preflight 实测摘要>`
+- **🔍 本轮深审发现的盲区 / 修复记录**：
+  - `<无 / 列出每项盲区、file:line 与闭环状态>`
+- **🔲 尚未完成 / 待真机验收与有意边界**：
+  - **真机物理验收项**：`[ ] <具体 Windows/macOS Electron / IME / 视口验收项>`
+  - **有意不做（Non-Goals / 延后边界）**：`<明确边界及关联 RFC>`
 
 ---
 
@@ -84,6 +120,17 @@ contracts: []
 
 ### 4.3 真机待确认项
 - `<如无写“无”，否则诚实列出>`
+
+### 4.4 6 维边缘场景与盲区审查清单
+
+| 审查维度 | 状态 | 实证锚点与审查结论 |
+| :--- | :-: | :--- |
+| **1. 并发 / 竞态 / 重入** | `✅ / 🧪 / N/A` | `<generation token / AbortController / 防重入锁实证>` |
+| **2. 异常 / 坏数据 / 降级回退** | `✅ / 🧪 / N/A` | `<ERP 错误态 / 断图占位 / 离线回退实证>` |
+| **3. Windows 平台专项风险** | `✅ / 🧪 / N/A` | `<反斜杠路径 / 滚轮触控板 / CRLF / Popout 实证>` |
+| **4. 规模 / 内存 / 性能边界** | `✅ / 🧪 / N/A` | `<虚拟列表 / LRU 缓存 / 卸载清理实证>` |
+| **5. UX / CJK / IME / 窄屏 / 焦点 / A11y** | `✅ / 🧪 / N/A` | `<LayerStack / IME 守卫 / @container 窄屏 / 归焦实证>` |
+| **6. 安全 / XSS / 净化 / 笔记主权** | `✅ / 🧪 / N/A` | `<纯 DOM 构建 / SVG 或 URL 净化 / 不碰用户 .md 实证>` |
 
 ---
 

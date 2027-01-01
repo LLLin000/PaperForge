@@ -31,7 +31,16 @@ const PLUGIN_SRC = path.join(REPO_ROOT, "paperforge", "plugin", "src");
 const MANIFEST_PATH = path.join(REPO_ROOT, "tests", "ipc_route_manifest.json");
 
 const require = createRequire(import.meta.url);
-const ts = require(path.join(REPO_ROOT, "paperforge", "plugin", "node_modules", "typescript"));
+let ts;
+try {
+  ts = require(path.join(REPO_ROOT, "paperforge", "plugin", "node_modules", "typescript"));
+} catch {
+  console.error(
+    "[FAIL] Missing TypeScript compiler under paperforge/plugin/node_modules/typescript.\n" +
+      "Run: npm --prefix paperforge/plugin ci"
+  );
+  process.exit(1);
+}
 
 function walkTsFiles(dir) {
   const out = [];
@@ -136,7 +145,7 @@ export function discoverPluginIpcRoutes() {
       }
 
       if (ts.isCallExpression(node)) {
-        const expr = node.expression.getText(sf);
+        const expr = node.expression.getText(sf).replace(/!$/, "");
 
         // 1. Direct transport.rpc({ op: "..." }) or payload var
         if (expr.endsWith(".rpc")) {
@@ -147,8 +156,12 @@ export function discoverPluginIpcRoutes() {
           if (op) add(rpcOps, op, locOf(node));
         }
 
-        // 2. Helper _rpcData("op", ...) or similar RPC wrappers
-        if (expr.endsWith("._rpcData")) {
+        // 2. Helper _rpcData("op", ...), _rpcDataWithError("op", ...), _transRpc("op", ...)
+        if (
+          expr.endsWith("._rpcData") ||
+          expr.endsWith("._rpcDataWithError") ||
+          expr.endsWith("._transRpc")
+        ) {
           const a0 = node.arguments[0];
           if (a0 && (ts.isStringLiteral(a0) || ts.isNoSubstitutionTemplateLiteral(a0))) {
             add(rpcOps, a0.text.trim(), locOf(node));
@@ -363,7 +376,21 @@ async function main() {
   const args = process.argv.slice(2);
   const dump = args.includes("--dump-discovered");
   const verifyIdx = args.indexOf("--verify-daemon");
-  const daemonBin = verifyIdx !== -1 ? args[verifyIdx + 1] : null;
+  const hasVerifyFlag = verifyIdx !== -1;
+  const daemonBin = hasVerifyFlag ? args[verifyIdx + 1] : null;
+  if (hasVerifyFlag) {
+    if (!daemonBin || daemonBin.startsWith("-")) {
+      console.error(
+        "[FAIL] --verify-daemon requires a path to the compiled paperforge-daemon binary.\n" +
+          "Usage: node scripts/check_ipc_route_coverage.mjs --verify-daemon <path-to-paperforge-daemon>"
+      );
+      process.exit(2);
+    }
+    if (!fs.existsSync(daemonBin)) {
+      console.error(`[FAIL] --verify-daemon binary not found: ${daemonBin}`);
+      process.exit(2);
+    }
+  }
 
   const discovered = discoverPluginIpcRoutes();
   if (dump) {

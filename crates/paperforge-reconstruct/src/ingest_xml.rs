@@ -1582,6 +1582,7 @@ fn parse_table_wrap(
         footnote,
         col_count,
         rows,
+        low_confidence: false,
         provenance: prov,
     }
 }
@@ -1642,9 +1643,7 @@ fn parse_fig(
     let image_path = elem
         .find_first("graphic")
         .and_then(|g| g.attr("xlink:href").or_else(|| g.attr("href")))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from);
+        .and_then(sanitize_xml_asset_url);
 
     let prov = provenance_from_elem(elem, &mut ctx.max_page);
     FigureNode {
@@ -1653,6 +1652,33 @@ fn parse_fig(
         caption,
         image_path,
         provenance: prov,
+    }
+}
+
+fn sanitize_xml_asset_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let scheme_probe: String = trimmed
+        .chars()
+        .filter(|c| !c.is_ascii_control() && !c.is_ascii_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if scheme_probe.starts_with("javascript:")
+        || scheme_probe.starts_with("vbscript:")
+        || scheme_probe.starts_with("data:text/html")
+    {
+        return None;
+    }
+    if scheme_probe.starts_with("http://")
+        || scheme_probe.starts_with("https://")
+        || scheme_probe.starts_with("data:")
+        || scheme_probe.starts_with("mailto:")
+    {
+        Some(trimmed.to_string())
+    } else {
+        Some(trimmed.replace('\\', "/"))
     }
 }
 
@@ -2059,5 +2085,20 @@ mod tests {
         assert_eq!(doc.figures.len(), 1);
         assert_eq!(doc.figures[0].image_path.as_deref(), Some("scheme.jpg"));
         assert!(doc.sections.len() >= 2);
+    }
+
+    #[test]
+    fn sanitize_xml_asset_url_rejects_unsafe_schemes_and_normalizes_backslashes() {
+        assert_eq!(sanitize_xml_asset_url("javascript:alert(1)"), None);
+        assert_eq!(sanitize_xml_asset_url("VbScRiPt:foo"), None);
+        assert_eq!(sanitize_xml_asset_url("data:text/html;base64,abc"), None);
+        assert_eq!(
+            sanitize_xml_asset_url(r"media\fig1_km.png"),
+            Some("media/fig1_km.png".to_string())
+        );
+        assert_eq!(
+            sanitize_xml_asset_url("https://cdn.example.org/fig.png"),
+            Some("https://cdn.example.org/fig.png".to_string())
+        );
     }
 }

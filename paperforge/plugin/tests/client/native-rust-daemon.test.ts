@@ -258,6 +258,17 @@ describe("Native Rust Sidecar (`paperforge-daemon`)", () => {
         vaultPath: tmpVault,
         useDaemon: true,
         nativeDaemonPath: LOCAL_RUST_BIN,
+        spawnFn: ((cmd: string, args: readonly string[], opts?: any) =>
+          spawn(cmd, args, {
+            ...opts,
+            env: {
+              ...process.env,
+              ...(opts?.env ?? {}),
+              HOME: tmpVault,
+              USERPROFILE: tmpVault,
+              PAPERFORGE_OCR_BIN: path.join(tmpVault, "missing-ocr-rs"),
+            },
+          })) as typeof spawn,
       });
       const client = new PaperForgeClient({ transport });
       const pushed: Array<{ event: string; data?: Record<string, unknown> }> =
@@ -352,6 +363,17 @@ describe("Native Rust Sidecar (`paperforge-daemon`)", () => {
         vaultPath: tmpVault,
         useDaemon: true,
         nativeDaemonPath: LOCAL_RUST_BIN,
+        spawnFn: ((cmd: string, args: readonly string[], opts?: any) =>
+          spawn(cmd, args, {
+            ...opts,
+            env: {
+              ...process.env,
+              ...(opts?.env ?? {}),
+              HOME: tmpVault,
+              USERPROFILE: tmpVault,
+              PAPERFORGE_OCR_BIN: path.join(tmpVault, "missing-ocr-rs"),
+            },
+          })) as typeof spawn,
       });
       const client = new PaperForgeClient({ transport });
 
@@ -449,6 +471,17 @@ describe("Native Rust Sidecar (`paperforge-daemon`)", () => {
         vaultPath: tmpVault,
         useDaemon: true,
         nativeDaemonPath: LOCAL_RUST_BIN,
+        spawnFn: ((cmd: string, args: readonly string[], opts?: any) =>
+          spawn(cmd, args, {
+            ...opts,
+            env: {
+              ...process.env,
+              ...(opts?.env ?? {}),
+              HOME: tmpVault,
+              USERPROFILE: tmpVault,
+              PAPERFORGE_OCR_BIN: path.join(tmpVault, "missing-ocr-rs"),
+            },
+          })) as typeof spawn,
       });
       const client = new PaperForgeClient({ transport });
 

@@ -958,6 +958,13 @@ pub fn build_doctor(
         "Recommended: `paperforge sync` to ensure index is current"
     };
 
+    let health_fast = crate::vault_health::scan_vault_health(vault, "fast", None);
+    let health_summary = health_fast
+        .get("data")
+        .and_then(|d| d.get("counts"))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+
     let payload = json!({
         "ok": !has_fail,
         "command": "doctor",
@@ -971,6 +978,7 @@ pub fn build_doctor(
                 "fail": fail_cnt,
                 "info": info_cnt,
             },
+            "health_summary": health_summary,
             "verdict": verdict,
             "next_action": next_action,
             "python_worker_available": false,

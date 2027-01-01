@@ -103,7 +103,7 @@ describe("ui-reaction-registry", () => {
     expect(r.suggestedAction?.id).toBe("runtime.install_optional");
   });
 
-  it("maps auth.* and keyring.* errors to save-stage error messages", () => {
+  it("wraps auth.* and keyring.* errors in err_secret_save_failed only when stage === 'save' and emits credential suggestedActions", () => {
     const r1 = resolveUiReaction({
       code: "auth.backend_error",
       stage: "general",
@@ -111,7 +111,7 @@ describe("ui-reaction-registry", () => {
       rawMessage: "win32 cred write failed",
     });
     expect(r1.severity).toBe("error");
-    expect(r1.humanMessage).toMatch(/保存密钥失败|Failed to save API key/);
+    expect(r1.humanMessage).not.toMatch(/保存密钥失败|Failed to save API key/);
 
     const r2 = resolveUiReaction({
       code: "keyring.locked",
@@ -122,6 +122,35 @@ describe("ui-reaction-registry", () => {
     expect(r2.severity).toBe("error");
     expect(r2.showToast).toBe(true);
     expect(r2.humanMessage).toMatch(/保存密钥失败|Failed to save API key/);
+
+    const rMissing = resolveUiReaction({
+      code: "credential.missing",
+      stage: "test",
+      hasInlineSlot: true,
+    });
+    expect(rMissing.suggestedAction?.id).toBe("credential.focus_input");
+    expect(rMissing.humanMessage).not.toMatch(
+      /保存密钥失败|Failed to save API key/
+    );
+
+    const rInputReq = resolveUiReaction({
+      code: "credential.input_required",
+      stage: "save",
+      hasInlineSlot: true,
+    });
+    expect(rInputReq.suggestedAction?.id).toBe("credential.focus_input");
+    expect(rInputReq.humanMessage).toMatch(
+      /保存密钥失败|Failed to save API key/
+    );
+
+    const rUnavailable = resolveUiReaction({
+      code: "credential.backend_unavailable",
+      stage: "general",
+      hasInlineSlot: true,
+    });
+    expect(rUnavailable.suggestedAction?.id).toBe(
+      "credential.copy_libsecret_cmd"
+    );
   });
 
   it("PaperForgeClient.kernelState calls kernel.state RPC with vault and falls back to null on error", async () => {

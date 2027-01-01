@@ -6,12 +6,14 @@ tier: T2
 status: verifying
 owner: "PaperForge Core"
 created: 2026-12-29
-updated: 2026-12-29
+updated: 2026-12-30
 target_version: "2.1.14"
-pr_or_commit: "pending-closure"
+pr_or_commit: "22bea4ea"
 related_rfcs:
   - XC-2026-001-layerstack-focus-lightbox
+  - XC-2026-008-uikit-primitives-theme-and-vault-store
   - FS-2026-005A-settings-v21-tabs-and-config-mirror
+  - FS-2026-005C-credentials-keyring-and-companion-updater
 contracts:
   - "RT-001"
   - "RT-003"
@@ -21,9 +23,51 @@ contracts:
 
 # [FE] 首次启动 WelcomeModal、Express 引导代理恢复与 SetupWizardModal 活 RFC 与闭环设计文档
 
+```yaml rfc-status
+module: "设置与安装向导"
+ceo_summary: "欢迎授权、代理重试引导与老用户重进向导已闭环；待断直连填代理拉取守护进程与双主题真机验。"
+stage: ci_green
+owned_paths:
+  - "paperforge/plugin/src/views/welcome-modal.ts"
+  - "paperforge/plugin/src/views/modals.ts"
+release_gates:
+  cuj_e2e: ["CUJ-01"]
+  perf_budget: "向导首屏渲染 < 300ms；冷启动不阻塞 UI"
+  upgrade_compat: "老用户重入向导不清空已完成态与已有配置"
+  rollback_safe: true
+rings:
+  outer: done
+  middle: done
+  l1: done
+  l2: pending
+rigor:
+  six_dim: done
+  domain: na
+open_gaps: 0
+ceo_decisions: []
+verified_commit: "e970df98"
+```
+
 > **使用说明**：本 RFC 聚焦纯前端首次开箱引导链路——`PaperForgeWelcomeModal` 下载授权门禁、Express Setup 与代理重试恢复、密钥草稿防护及 `PaperForgeSetupWizardModal` 焦点/忙态守卫（T2）。
 > `LayerStack` Esc 退栈、快捷键与焦点归位统一引用 [XC-2026-001-layerstack-focus-lightbox.md](XC-2026-001-layerstack-focus-lightbox.md)；Settings V2.1 六标签页与 `persistConfigField` 配置落盘路径见 [FS-2026-005A-settings-v21-tabs-and-config-mirror.md](FS-2026-005A-settings-v21-tabs-and-config-mirror.md)。
 > 流程规范见 [docs/DEVELOPMENT-WORKFLOW.md](../DEVELOPMENT-WORKFLOW.md)，设计系统见 [docs/DESIGN-SYSTEM.md](../DESIGN-SYSTEM.md)。
+
+---
+
+## 0. 闭环状态总览（一眼可读）
+
+- **✅ 已完成并有自动化验证**：
+  - `PaperForgeWelcomeModal` 同意复选框严格门控主按钮（`welcome-modal.ts:122-137`），`_startSetupJourney` 不再提前抹除 `_setup_complete`（`settings.ts:1759-1780`），Express Setup `!rtReady` 禁用密钥保存并在保存后清空 `_expressAiDraftKeys`；
+  - `PaperForgeSetupWizardModal` 已接入忙态 `canClose`、`LayerStack` priority `50` 与重绘选区/焦点保留（`modals.ts:1183-1289`），`.pf-express-ai-tabs` 已支持窄窗折行；
+  - 自动化验证：Vitest **112 文件 / 1,471**（含 `wave2-settings-upgrade-closed-loop.test.ts`、`wave2-client-services-closed-loop.test.ts`、`tests/loop2-ts-closer.test.ts`）、Rust Daemon **336/336** + Reconstruct **18/18**、Chromium UI 混沌 **4/4**、Preflight **12/12 PASS**。
+- **✅ Loop 2 源码深审发现与修复闭环（2 项已 100% 闭环）**：
+  - `✅ 已闭环（Loop 2 修复并单测覆盖）` **P1 · Express Setup 显式 `proxyUrl` 绕过 `fetchBuffer` 走代理通道 + 透出真实下载诊断**（`paperforge/plugin/src/services/native-daemon.ts:1037-1138`、`paperforge/plugin/src/services/companion-bins.ts:1910-2066`、`paperforge/plugin/src/settings.ts:18, 2640`）：`proxyUrl` 非空时强制绕过 `opts.fetchBuffer` 使用尊重 `httpEnv`/`proxyUrl` 的 Node HTTPS 通道，且 `settings.ts:2640` 现已接入 `getLastNativeDaemonError() || "native engine binary unavailable"`。
+  - `✅ 已闭环（Loop 2 修复并单测覆盖）` **P1 · 老用户重进 `PaperForgeSetupWizardModal` 不自闭 + 关窗清草稿 + `WelcomeModal` 接入 `LayerStack`**（`paperforge/plugin/src/views/modals.ts:1229-1290`、`paperforge/plugin/src/views/welcome-modal.ts:141-156`）：自动关窗门控已修正为 `(currentSettings?._setup_complete === true && !tabAny._setupJourneyExplicitlyOpened) || tabAny._setupJourneyDismissedForSession === true`、`onClose()` 同步清理 `_setupJourneyExplicitlyOpened` 与 `_expressAiDraftKeys`；`PaperForgeWelcomeModal` 已向 `installA11y` 注册 `layerId: "welcome-modal"`, `layerPriority: LAYER_PRIORITY.modal`。
+- **🔲 尚未完成 / 待真机验收与有意边界**：
+  - **真机物理验收项**：
+    - [ ] Windows 断直连后在 Express Setup 输入 `http://127.0.0.1:7890` 点击「使用代理重试安装」，验证真实通过代理拉取守护进程与伴随二进制；
+    - [ ] 真机 Obsidian 桌面下复核老用户重开 `SetupWizardModal` 全流程及 540px/680px 双主题视觉。
+  - **有意不做（Non-Goals / 延后边界）**：Settings V2.1 六标签页主体归 [FS-2026-005A](FS-2026-005A-settings-v21-tabs-and-config-mirror.md)；二进制校验和/流式下载/Windows 锁免疫归 [FS-2026-005C](FS-2026-005C-credentials-keyring-and-companion-updater.md)。
 
 ---
 
@@ -55,7 +99,7 @@ contracts:
 | 所在表面（Place） | 交互触点（Affordance） | 触发 / 禁用条件 | 执行中反馈 | 终态去向（Connection） | 异常出口（ERP） |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `PaperForgeWelcomeModal` | 同意下载复选框 +「开始引导设置」 | 未勾选同意时**无论 `engineInstalled` 真假均禁用主按钮** | 持久化 `engine_download_consented=true` | 关闭欢迎窗并进入 Express Setup | 写盘失败保留弹窗并提示重试 |
-| Express Setup 引擎准备区 | 代理输入框 +「使用代理重试安装」 | 首次下载失败后展示；代理 URL 非空或留空走系统代理 | 真实透传 `_setupProxyUrl` 至 `_downloadNativeEngine` 与 `main.ts` 下载器 | 安装成功推进至 Zotero/AI 步骤 | 显示非空诊断原因，保留输入代理草稿 |
+| Express Setup 引擎准备区 | 代理输入框 +「使用代理重试安装」 | 首次下载失败后展示；代理 URL 非空或留空走系统代理 | 真实透传 `_setupProxyUrl` 至 `_downloadNativeEngine` 与 `paperforge/plugin/src/main.ts` 下载器 | 安装成功推进至 Zotero/AI 步骤 | 显示非空诊断原因，保留输入代理草稿 |
 | Express Setup AI 标签区 | OCR / Embed 密钥框 +「保存密钥」 | `!rtReady` 时禁用保存按钮并提示先完成引擎准备 | 保存中禁用按钮防双击 | 成功后清空 `_expressAiDraftKeys.ocr/.embed` 并调用 `syncC2Header()` | 失败保留草稿并渲染 ERP 槽 |
 | Express Setup 主 CTA | 「完成并连接文献库」 | Zotero 路径与集合已选定且引擎就绪 | 依次收敛 `config init/set`（复用 005A `persistConfigField`）→ 同步 → `_setup_complete = true` | 进入主控制中心与 Base 总表 | 任一步失败保留草稿与错误细节原地重试 |
 | `PaperForgeSetupWizardModal` | 上一步/下一步/完成/`Esc` | 忙态期间锁定 `canClose=false` 阻断 `Esc`/遮罩误关 | 重绘 `_renderBody()` 时仅在切步时聚焦首控件，不抢输入焦点 | 关闭并按 `XC-2026-001` 归位焦点 | 失败保留当前步输入与错误提示 |
@@ -76,12 +120,12 @@ contracts:
 
 | # | 闭环维度 | 关键核验点 | 状态 | 源码落地锚点与说明 |
 | :-: | :--- | :--- | :-: | :--- |
-| **1** | **数据与状态闭环** | 代理重试真实透传、`_setup_complete` 仅在提交成功后置位、显式重装仍可进入向导、主 CTA 与 Tab 2 共用配置写路 | `[x]` | ✅ **GAP-SET-04 (已闭合)**：`paperforge/plugin/src/settings.ts:2601-2620` 与 `paperforge/plugin/src/main.ts:3800-3825` 将 `_setupProxyUrl` 经 `_downloadNativeEngine` → `grantEngineDownloadConsent({ triggerDownload: true, proxyUrl })` 透传至 `ensureNativeDaemonDownloaded`（`native-daemon.ts:899,952` `envWithProxyOverride`）。<br>✅ **GAP-SET-10 ④ (已闭合)**：`settings.ts:1768-1781` 移除 `_startSetupJourney` 内提前落盘 `_setup_complete = false`；Coordinator 补齐 `settings.ts:980-984` `_setupJourneyExplicitlyOpened` 门控（`this.plugin.settings._setup_complete === false \|\| this._setupJourneyExplicitlyOpened`），确保显式重装可打开 Setup Journey 而不清除 `_setup_complete`。<br>✅ **GAP-SET-18 (已闭合)**：Tab 2 已统一经 `cli.configSet` 双写对齐（见 [FS-2026-005A-settings-v21-tabs-and-config-mirror.md](FS-2026-005A-settings-v21-tabs-and-config-mirror.md)）。回归：`wave2-client-services-closed-loop.test.ts`。 |
-| **2** | **交互与焦点闭环** | 忙态 `canClose` + `LayerStack`、重绘不抢焦点、Consent 门禁严格一致 | `[x]` | ✅ 基类 `PaperForgeModal` 焦点陷阱：`paperforge/plugin/src/views/modals.ts:64-211`。<br>✅ **GAP-SET-10 ①⑤⑥ (已闭合)**：① `settings.ts:12213-12255,12618-12660,12719-12735` 保存 OCR/Embed 密钥后清空 `_expressAiDraftKeys.ocr/.embed` 并调用 `syncC2Header()`，`!rtReady` 时禁用保存按钮；⑤ `modals.ts:166-182,1070-1210` `PaperForgeSetupWizardModal` 增加忙态 `canClose`、`LayerStack` priority `50`（忙态被拦时自动重新入栈）并在 `_renderBody()` 重绘时保留输入焦点与选区；⑥ `welcome-modal.ts:122-137` 无论 `engineInstalled` 真假复选框均保持可交互并门控主按钮。回归：`wave2-settings-upgrade-closed-loop.test.ts`。 |
-| **3** | **防御式布局闭环** | Express AI 标签栏窄宽零溢出、0 `!important` | `[x]` | ✅ **GAP-SET-11 ③ (已闭合)**：`paperforge/plugin/styles.css:14538-14545,24497-24505` 为两处 `.pf-express-ai-tabs` 补齐 `flex-wrap: wrap; max-width: 100%; min-width: 0;`。回归：`check_closed_loop_hygiene.py` + `npm run lint:css` PASS。 |
-| **4** | **错误与恢复闭环** | 下载失败显真实诊断、保留代理输入草稿、禁用必败动作 | `[x]` | ✅ 代理透传（`GAP-SET-04`）、`!rtReady` 禁用（`GAP-SET-10 ①`）与底层下载诊断保留（`native-daemon.ts:916` `getLastNativeDaemonError()` / [FS-2026-005C-credentials-keyring-and-companion-updater.md](FS-2026-005C-credentials-keyring-and-companion-updater.md) `GAP-SET-08`）均已闭合。 |
-| **5** | **文案与认知闭环** | L3 ≤14 字、双语 `i18n.ts`、0 黑话/0 UI Emoji | `[x]` | ✅ `python3 -I scripts/check_closed_loop_hygiene.py` 校验 `i18n=0-jargon` 通过。 |
-| **6** | **生命周期清理** | 关闭/切步清空明文草稿、释放监听与 `LayerStack` | `[x]` | ✅ `settings.ts:14580` `hide()` 清空 `_expressAiDraftKeys`；`PaperForgeSetupWizardModal` 关闭时释放 `LayerStack`。 |
+| **1** | **数据与状态闭环** | 代理重试真实透传、`_setup_complete` 仅在提交成功后置位、显式重装仍可进入向导、主 CTA 与 Tab 2 共用配置写路 | `[x]` | ✅ **GAP-SET-04 (已闭合)**：`paperforge/plugin/src/settings.ts` 与 `paperforge/plugin/src/main.ts` 将 `_setupProxyUrl` 经 `_downloadNativeEngine` → `grantEngineDownloadConsent({ triggerDownload: true, proxyUrl })` 透传至 `ensureNativeDaemonDownloaded`（`paperforge/plugin/src/services/native-daemon.ts` `envWithProxyOverride`）。<br>✅ **GAP-SET-10 ④ (已闭合)**：`paperforge/plugin/src/settings.ts` 移除 `_startSetupJourney` 内提前落盘 `_setup_complete = false`；Coordinator 补齐 `paperforge/plugin/src/settings.ts` `_setupJourneyExplicitlyOpened` 门控（`this.plugin.settings._setup_complete === false \|\| this._setupJourneyExplicitlyOpened`），确保显式重装可打开 Setup Journey 而不清除 `_setup_complete`。<br>✅ **GAP-SET-18 (已闭合)**：Tab 2 已统一经 `cli.configSet` 双写对齐（见 [FS-2026-005A-settings-v21-tabs-and-config-mirror.md](FS-2026-005A-settings-v21-tabs-and-config-mirror.md)）。回归：`wave2-client-services-closed-loop.test.ts`。 |
+| **2** | **交互与焦点闭环** | 忙态 `canClose` + `LayerStack`、重绘不抢焦点、Consent 门禁严格一致 | `[x]` | ✅ 基类 `PaperForgeModal` 焦点陷阱：`paperforge/plugin/src/views/modals.ts:64-211`。<br>✅ **GAP-SET-10 ①⑤⑥ (已闭合)**：① `paperforge/plugin/src/settings.ts` 保存 OCR/Embed 密钥后清空 `_expressAiDraftKeys.ocr/.embed` 并调用 `syncC2Header()`，`!rtReady` 时禁用保存按钮；⑤ `paperforge/plugin/src/views/modals.ts:166-182,1070-1210` `PaperForgeSetupWizardModal` 增加忙态 `canClose`、`LayerStack` priority `50`（忙态被拦时自动重新入栈）并在 `_renderBody()` 重绘时保留输入焦点与选区；⑥ `paperforge/plugin/src/views/welcome-modal.ts:122-137` 无论 `engineInstalled` 真假复选框均保持可交互并门控主按钮。回归：`wave2-settings-upgrade-closed-loop.test.ts`。 |
+| **3** | **防御式布局闭环** | Express AI 标签栏窄宽零溢出、0 `!important` | `[x]` | ✅ **GAP-SET-11 ③ (已闭合)**：`paperforge/plugin/styles.css` 为两处 `.pf-express-ai-tabs` 补齐 `flex-wrap: wrap; max-width: 100%; min-width: 0;`。回归：`check_closed_loop_hygiene.py` + `npm run lint:css` PASS。 |
+| **4** | **错误与恢复闭环** | 下载失败显真实诊断、保留代理输入草稿、禁用必败动作 | `[x]` | ✅ 代理透传（`GAP-SET-04`）、`!rtReady` 禁用（`GAP-SET-10 ①`）与底层下载诊断保留（`paperforge/plugin/src/services/native-daemon.ts` `getLastNativeDaemonError()` / [FS-2026-005C-credentials-keyring-and-companion-updater.md](FS-2026-005C-credentials-keyring-and-companion-updater.md) `GAP-SET-08`）均已闭合。 |
+| **5** | **文案与认知闭环** | L3 ≤14 字、双语 `paperforge/plugin/src/i18n.ts`、0 黑话/0 UI Emoji | `[x]` | ✅ `python3 -I scripts/check_closed_loop_hygiene.py` 校验 `i18n=0-jargon` 通过。 |
+| **6** | **生命周期清理** | 关闭/切步清空明文草稿、释放监听与 `LayerStack` | `[x]` | ✅ `paperforge/plugin/src/settings.ts` `hide()` 清空 `_expressAiDraftKeys`；`PaperForgeSetupWizardModal` 关闭时释放 `LayerStack`。 |
 | **7** | **横向兄弟对齐** | 与 `setup-decision-tree.ts` 16 态及 005A 对齐 | `[x]` | ✅ 复用 `setup-decision-tree.ts:209-675`，与 [FS-2026-005A-settings-v21-tabs-and-config-mirror.md](FS-2026-005A-settings-v21-tabs-and-config-mirror.md) 同步推进至 `verifying`。 |
 
 ---
@@ -102,6 +146,18 @@ contracts:
 
 ### 4.3 真机待确认项
 - [ ] Windows 断直连后在 Express Setup 输入 `http://127.0.0.1:7890` 点击「使用代理重试安装」，验证真实通过代理拉取守护进程与伴随二进制。
+- [ ] 真机 Obsidian 桌面复核老用户重开 `SetupWizardModal` 全流程与 540px/680px 深浅双主题排版。
+
+### 6 维边缘场景与盲区审查清单
+
+| 审查维度 | 状态 | 实测锚点 / 盲区与处置说明 |
+| :--- | :-: | :--- |
+| **1. 并发 / 竞态 / 重入** | `✅ 已闭环（Loop 2 修复并单测覆盖）` | `_downloadNativeEngine`（`settings.ts:2598`）具备 `_nativeEngineDownloading` 防重入锁；`modals.ts:1229-1290` 已修复老用户显式重开 `PaperForgeSetupWizardModal`（`_setupJourneyExplicitlyOpened`）误判 `_setup_complete === true` 自闭的竞态。 |
+| **2. 异常 / 坏数据 / 代理 / 崩溃恢复** | `✅ 已闭环（Loop 2 修复并单测覆盖）` | `native-daemon.ts:1037-1138` 在 `proxyUrl` 非空时绕过 `opts.fetchBuffer` 走显式代理通道；`settings.ts:18, 2640` 已透出 `getLastNativeDaemonError()` 真实下载诊断。 |
+| **3. Windows 平台特性与句柄锁** | 🧪 待真机验 | Windows 断直连代理重试拉取 `.exe` 与系统代理回退链路待真机验收；向导层不直接操作 OS 文件锁（由 `FS-2026-005C` 负责）。 |
+| **4. 规模 / 内存 / 性能边界** | ✅ 已闭环 | 纯前端轻量引导弹窗，无大数组/长驻定时轮询；`hide()` 清理草稿与会话状态。 |
+| **5. UX / CJK / IME / 窄窗 / 焦点 / 诚实文案** | `✅ 已闭环（Loop 2 修复并单测覆盖）` | `modals.ts:120-128` 已守卫 IME `isComposing`/`keyCode===229`、`.pf-express-ai-tabs` 已折行、`SetupWizardModal` 保留焦点与选区；`welcome-modal.ts:141-156` 已接入 `layerStack`（`layerId: "welcome-modal"`, `LAYER_PRIORITY.modal`）。 |
+| **6. 安全 / 凭据卫生 / 供应链完整性** | `✅ 已闭环（Loop 2 修复并单测覆盖）` | `settings.ts:14637` 在 Settings `hide()` 与 `PaperForgeSetupWizardModal.onClose()`（`modals.ts:1229-1290`）均同步清空内存明文草稿 `_expressAiDraftKeys` 与 `_setupJourneyExplicitlyOpened`；`welcome-modal.ts:122` 强制显式下载授权。 |
 
 ---
 
@@ -109,5 +165,7 @@ contracts:
 
 | 日期 | Revision / 版本 | 类型 | 现象或变更原因 | 根因与横向清扫范围 | 回归测试与规范反哺 | Commit / PR |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| 2026-12-29 | `v1.0-audit` | 拆分自总 Spec & 源码审计建档 | 从 `PF-20261229-fs-settings-onboarding-credentials-runtime` 拆出原子 RFC `FE-2026-005B` | 完整承接 `GAP-SET-04`、`GAP-SET-10 ①④⑤⑥`、`GAP-SET-11 ③` 及 `GAP-SET-18` 引导侧锚点，双向互链 `XC-2026-001` 与 `FS-2026-005A` | 待补 Vitest 与 Chromium 窄宽回归 assertions | `pending-closure` |
-| 2026-12-29 | `v1.1-wave2` | Wave 2 闭环修复与验证 | 闭合 `GAP-SET-04`、`GAP-SET-10 ①④⑤⑥`、`GAP-SET-11 ③`、`GAP-SET-18` 并补 Coordinator `settings.ts:980` 显式开启门控 | 覆盖 `settings.ts`（含 `980` `_setupJourneyExplicitlyOpened` 门控）、`main.ts`、`modals.ts`、`welcome-modal.ts`、`styles.css`；`status` 推进至 `verifying`，保留 Windows 真机代理实测 `[ ]` | `325/325` Rust、`1,467/1,467` Vitest（含 `wave2-settings-upgrade-closed-loop.test.ts`、`wave2-client-services-closed-loop.test.ts`）、`4/4` Chromium UI chaos、`87 CLI / 50 RPC / 2 job` IPC 门禁 PASS | `working-tree-wave2` |
+| 2026-12-29 | `v1.0-audit` | 拆分自总 Spec & 源码审计建档 | 从 2026-12-29 Wave 1 审计归档快照 拆出原子 RFC `FE-2026-005B` | 完整承接 `GAP-SET-04`、`GAP-SET-10 ①④⑤⑥`、`GAP-SET-11 ③` 及 `GAP-SET-18` 引导侧锚点，双向互链 `XC-2026-001` 与 `FS-2026-005A` | 待补 Vitest 与 Chromium 窄宽回归 assertions | `22bea4ea` |
+| 2026-12-29 | `v1.1-wave2` | Wave 2 闭环修复与验证 | 闭合 `GAP-SET-04`、`GAP-SET-10 ①④⑤⑥`、`GAP-SET-11 ③`、`GAP-SET-18` 并补 Coordinator `paperforge/plugin/src/settings.ts` 显式开启门控 | 覆盖 `paperforge/plugin/src/settings.ts`（含 `980` `_setupJourneyExplicitlyOpened` 门控）、`paperforge/plugin/src/main.ts`、`paperforge/plugin/src/views/modals.ts`、`paperforge/plugin/src/views/welcome-modal.ts`、`paperforge/plugin/styles.css`；`status` 推进至 `verifying`，保留 Windows 真机代理实测 `[ ]` | `325/325` Rust、`1,467/1,467` Vitest（含 `wave2-settings-upgrade-closed-loop.test.ts`、`wave2-client-services-closed-loop.test.ts`）、`4/4` Chromium UI chaos、`87 CLI / 50 RPC / 2 job` IPC 门禁 PASS | `22bea4ea` |
+| 2026-12-30 | `v1.2-loop2` | Loop 2 源码深审与 6 维盲区盘点 | 补齐「§0 闭环状态总览」与「6 维边缘场景审查清单」，逐行核查代理透传与引导弹窗生命周期 | 发现 2 项真实 P1 盲区：① `main.ts:4013-4024`/`native-daemon.ts:1089-1097` `fetchBuffer` 绕过 `proxyUrl` + `settings.ts:2635` 漏读 `getLastNativeDaemonError()`；② `modals.ts:1255-1267,1291` 老用户重进向导自闭与草稿漏清 + `welcome-modal.ts:139` 漏接 `layerStack` | 已全部于 `v1.3-loop2-closed` 修复并单测覆盖 | `22bea4ea` |
+| 2026-12-30 | `v1.3-loop2-closed` | Loop 2 盲区修复闭环 | 关闭代理绕过、诊断丢失、老用户向导自闭与 `WelcomeModal` `LayerStack` 2 项 P1 盲区 | `native-daemon.ts:1037-1138`、`settings.ts:18,2640`、`modals.ts:1229-1290`、`welcome-modal.ts:141-156` 落地修复并补单测 | Vitest **112 文件 / 1,471**（含 `tests/loop2-ts-closer.test.ts`）+ Rust Daemon **336/336** + Preflight **12/12** 全绿 | `working-tree` |

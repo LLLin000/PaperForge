@@ -2409,56 +2409,54 @@ fn reingest_sidecars_into_db(
         // 1. Re-ingest <ws>/annotations.jsonl
         if has_ann && ws_dir.join("annotations.jsonl").is_file() {
             let active = crate::query_ops::replay_active_annotations(&ws_dir, "");
-            if !active.is_empty() {
-                let _ = conn.execute("DELETE FROM paper_annotations WHERE paper_id = ?1", [&key]);
-                for rec in active {
-                    let ann_id = rec.get("ann_id").and_then(Value::as_str).unwrap_or("");
-                    if ann_id.is_empty() {
-                        continue;
-                    }
-                    let rects_json = serde_json::to_string(rec.get("rects").unwrap_or(&json!([])))
-                        .unwrap_or_else(|_| "[]".to_string());
-                    let tags_json = serde_json::to_string(rec.get("tags").unwrap_or(&json!([])))
-                        .unwrap_or_else(|_| "[]".to_string());
-                    let style_json = serde_json::to_string(rec.get("style").unwrap_or(&json!({})))
-                        .unwrap_or_else(|_| "{}".to_string());
-                    if conn
-                        .execute(
-                            "INSERT OR REPLACE INTO paper_annotations (
-                                ann_id, paper_id, page, kind, color, intent, author, lens,
-                                grounding_tier, exact_text, comment, section_path, block_id,
-                                figure_id, rects_json, crop_asset_rel, embed_wikilink,
-                                tags_json, style_json, pdf_sha256, created_at, updated_at
-                            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
-                            params![
-                                ann_id,
-                                key,
-                                rec.get("page").and_then(Value::as_i64).unwrap_or(1),
-                                rec.get("kind").and_then(Value::as_str).unwrap_or("highlight"),
-                                rec.get("color").and_then(Value::as_str).unwrap_or("yellow"),
-                                rec.get("intent").and_then(Value::as_str).unwrap_or("general"),
-                                rec.get("author").and_then(Value::as_str).unwrap_or("user"),
-                                rec.get("lens").and_then(Value::as_str).unwrap_or(""),
-                                rec.get("grounding_tier").and_then(Value::as_str).unwrap_or("manual"),
-                                rec.get("exact_text").and_then(Value::as_str).unwrap_or(""),
-                                rec.get("comment").and_then(Value::as_str).unwrap_or(""),
-                                rec.get("section_path").and_then(Value::as_str).unwrap_or(""),
-                                rec.get("block_id").and_then(Value::as_str).unwrap_or(""),
-                                rec.get("figure_id").and_then(Value::as_str).unwrap_or(""),
-                                rects_json,
-                                rec.get("crop_asset_rel").and_then(Value::as_str).unwrap_or(""),
-                                rec.get("embed_wikilink").and_then(Value::as_str).unwrap_or(""),
-                                tags_json,
-                                style_json,
-                                rec.get("pdf_sha256").and_then(Value::as_str).unwrap_or(""),
-                                rec.get("created_at").and_then(Value::as_str).unwrap_or(""),
-                                rec.get("updated_at").and_then(Value::as_str).unwrap_or(""),
-                            ],
-                        )
-                        .is_ok()
-                    {
-                        ann_cnt += 1;
-                    }
+            let _ = conn.execute("DELETE FROM paper_annotations WHERE paper_id = ?1", [&key]);
+            for rec in active {
+                let ann_id = rec.get("ann_id").and_then(Value::as_str).unwrap_or("");
+                if ann_id.is_empty() {
+                    continue;
+                }
+                let rects_json = serde_json::to_string(rec.get("rects").unwrap_or(&json!([])))
+                    .unwrap_or_else(|_| "[]".to_string());
+                let tags_json = serde_json::to_string(rec.get("tags").unwrap_or(&json!([])))
+                    .unwrap_or_else(|_| "[]".to_string());
+                let style_json = serde_json::to_string(rec.get("style").unwrap_or(&json!({})))
+                    .unwrap_or_else(|_| "{}".to_string());
+                if conn
+                    .execute(
+                        "INSERT OR REPLACE INTO paper_annotations (
+                            ann_id, paper_id, page, kind, color, intent, author, lens,
+                            grounding_tier, exact_text, comment, section_path, block_id,
+                            figure_id, rects_json, crop_asset_rel, embed_wikilink,
+                            tags_json, style_json, pdf_sha256, created_at, updated_at
+                        ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
+                        params![
+                            ann_id,
+                            key,
+                            rec.get("page").and_then(Value::as_i64).unwrap_or(1),
+                            rec.get("kind").and_then(Value::as_str).unwrap_or("highlight"),
+                            rec.get("color").and_then(Value::as_str).unwrap_or("yellow"),
+                            rec.get("intent").and_then(Value::as_str).unwrap_or("general"),
+                            rec.get("author").and_then(Value::as_str).unwrap_or("user"),
+                            rec.get("lens").and_then(Value::as_str).unwrap_or(""),
+                            rec.get("grounding_tier").and_then(Value::as_str).unwrap_or("manual"),
+                            rec.get("exact_text").and_then(Value::as_str).unwrap_or(""),
+                            rec.get("comment").and_then(Value::as_str).unwrap_or(""),
+                            rec.get("section_path").and_then(Value::as_str).unwrap_or(""),
+                            rec.get("block_id").and_then(Value::as_str).unwrap_or(""),
+                            rec.get("figure_id").and_then(Value::as_str).unwrap_or(""),
+                            rects_json,
+                            rec.get("crop_asset_rel").and_then(Value::as_str).unwrap_or(""),
+                            rec.get("embed_wikilink").and_then(Value::as_str).unwrap_or(""),
+                            tags_json,
+                            style_json,
+                            rec.get("pdf_sha256").and_then(Value::as_str).unwrap_or(""),
+                            rec.get("created_at").and_then(Value::as_str).unwrap_or(""),
+                            rec.get("updated_at").and_then(Value::as_str).unwrap_or(""),
+                        ],
+                    )
+                    .is_ok()
+                {
+                    ann_cnt += 1;
                 }
             }
         }
@@ -2468,6 +2466,10 @@ fn reingest_sidecars_into_db(
         if has_mem && card_path.is_file() {
             if let Ok(bytes) = fs::read(&card_path) {
                 if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+                    let _ = conn.execute(
+                        "DELETE FROM paper_memory_cards WHERE zotero_key = ?1",
+                        [&key],
+                    );
                     let facets: Vec<Value> = match val.get("facets") {
                         Some(Value::Array(arr)) => arr.clone(),
                         Some(Value::Object(obj)) => obj.values().cloned().collect(),
@@ -3655,6 +3657,57 @@ mod tests {
             "org-snapshot.json should be refreshed without pruned orphan key"
         );
 
+        let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn reingest_sidecars_clears_ghost_annotations_and_memory_cards_when_emptied() {
+        let vault = std::env::temp_dir().join(format!("pf-reingest-empty-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&vault);
+        let ws = vault.join("Resources").join("Literature").join("P1");
+        fs::create_dir_all(ws.join("ai")).unwrap();
+        let idx_dir = vault.join(".paperforge").join("indexes");
+        fs::create_dir_all(&idx_dir).unwrap();
+        let db_path = idx_dir.join("paperforge.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE paper_annotations (
+                ann_id TEXT PRIMARY KEY, paper_id TEXT, page INTEGER, kind TEXT, color TEXT,
+                intent TEXT, author TEXT, lens TEXT, grounding_tier TEXT, exact_text TEXT,
+                comment TEXT, section_path TEXT, block_id TEXT, figure_id TEXT, rects_json TEXT,
+                crop_asset_rel TEXT, embed_wikilink TEXT, tags_json TEXT, style_json TEXT,
+                pdf_sha256 TEXT, created_at TEXT, updated_at TEXT
+            );
+            CREATE TABLE paper_memory_cards (
+                zotero_key TEXT, facet TEXT, content TEXT, revision INTEGER, updated_at TEXT,
+                PRIMARY KEY (zotero_key, facet)
+            );
+            INSERT INTO paper_annotations (ann_id, paper_id, page) VALUES ('a1', 'P1', 1);
+            INSERT INTO paper_memory_cards VALUES ('P1', 'summary', 'old ghost', 1, '');",
+        )
+        .unwrap();
+
+        // Sidecar files exist but contain 0 active items (e.g. after deleting all items)
+        fs::write(ws.join("annotations.jsonl"), "").unwrap();
+        fs::write(ws.join("ai").join("memory-card.json"), r#"{"facets":[]}"#).unwrap();
+
+        let items = vec![json!({
+            "zotero_key": "P1",
+            "paper_root": "Resources/Literature/P1"
+        })];
+        let (ann_cnt, mem_cnt, _, _) =
+            reingest_sidecars_into_db(&conn, &vault, &vault.join(".paperforge"), &items, false);
+        assert_eq!(ann_cnt, 0);
+        assert_eq!(mem_cnt, 0);
+        let rem_ann: i64 = conn
+            .query_row("SELECT COUNT(*) FROM paper_annotations WHERE paper_id='P1'", [], |r| r.get(0))
+            .unwrap();
+        let rem_mem: i64 = conn
+            .query_row("SELECT COUNT(*) FROM paper_memory_cards WHERE zotero_key='P1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rem_ann, 0, "ghost annotation row must be deleted");
+        assert_eq!(rem_mem, 0, "ghost memory card row must be deleted");
+        drop(conn);
         let _ = fs::remove_dir_all(&vault);
     }
 }

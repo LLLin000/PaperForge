@@ -1,6 +1,7 @@
 import { App } from "obsidian";
 import { getActiveLang } from "../i18n";
-import { PaperForgeModal } from "./modals";
+import { LAYER_PRIORITY } from "../uikit/layer-stack";
+import { PaperForgeModal, type ModalLayerStackLike } from "./modals";
 
 export interface WelcomeModalOptions {
   /** Whether the local helper engine is already installed on disk. */
@@ -135,10 +136,23 @@ export class PaperForgeWelcomeModal extends PaperForgeModal {
       this.opts.onStartSetup?.({ consentDownload });
     });
 
+    const appPlugin = ((
+      this.app as unknown as {
+        plugins?: {
+          plugins?: Record<string, { layerStack?: ModalLayerStackLike }>;
+        };
+      }
+    )?.plugins?.plugins ?? {})["paperforge"];
+    const layerStack = appPlugin?.layerStack ?? null;
+
     this.installA11y({
       role: "dialog",
       titleId: "pf-welcome-modal-title",
       initialFocusEl: this.opts.engineInstalled ? startBtn : consentCheckbox,
+      layerStack,
+      layerId: "welcome-modal",
+      layerPriority: LAYER_PRIORITY.modal,
+      onLayerDismiss: () => this.close(),
     });
   }
 

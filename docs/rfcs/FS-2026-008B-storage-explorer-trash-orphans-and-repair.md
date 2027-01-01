@@ -6,14 +6,17 @@ tier: T3
 status: verifying
 owner: "PaperForge Core"
 created: 2026-12-29
-updated: 2026-12-29
+updated: 2026-12-30
 target_version: "2.1.14"
 pr_or_commit: "36ab6249"
 related_rfcs:
   - XC-2026-003-storage-locks-atomic-io-recovery
+  - XC-2026-004-daemon-dispatch-cancel-lifecycle
   - XC-2026-005-error-erp-honest-degradation
   - XC-2026-007-human-sovereign-notes-and-zotero-boundary
+  - BE-2026-009A-daemon-ipc-transport-and-route-coverage
   - FS-2026-008A-vault-migration-barrier-and-rollback
+  - FS-2026-008C-state-driven-vault-health-and-healing
 contracts:
   - "MEM-018"
   - "STO-001"
@@ -23,12 +26,57 @@ contracts:
   - "STO-005"
   - "STO-007"
   - "STO-014"
+  - "UI-009"
+  - "UI-010"
 ---
 
 # [FS] 存储浏览器 × 原子回收站 × 孤儿清理与诊断修复 活 RFC 与闭环设计文档
 
+```yaml rfc-status
+module: "升级与存储管理"
+ceo_summary: "存储浏览器、原子回收站与保护红线（含 embed.db）已闭环；待 500+ 篇真实库回收还原全链路实机验。"
+stage: ci_green
+owned_paths:
+  - "crates/paperforge-daemon/src/trash_engine.rs"
+  - "crates/paperforge-daemon/src/health_ops.rs"
+  - "crates/paperforge-daemon/src/probe_ops.rs"
+release_gates:
+  cuj_e2e: ["CUJ-10"]
+  perf_budget: "1,000 篇归档→缓存新鲜→还原 < 15s（SHA-256 零失配）"
+  upgrade_compat: "跨盘/symlink 拦截，TrashBatch 支持整批还原"
+  rollback_safe: true
+rings:
+  outer: done
+  middle: done
+  l1: done
+  l2: pending
+rigor:
+  six_dim: done
+  domain: na
+open_gaps: 0
+ceo_decisions: []
+verified_commit: "e970df98"
+```
+
 > **文档角色**：PaperForge 孤儿文献检测与可恢复剪枝（`probe lineage` / `library.prune`）、Apple Storage 风格存储浏览器、`TrashBatch` 原子回收站、SQLite 安全影子压缩、`doctor`/`repair`/`reconcile` 诊断修复与 Settings Tab 6 维护面板的唯一权威原子 RFC。
-> 流程规范见 [docs/DEVELOPMENT-WORKFLOW.md](../DEVELOPMENT-WORKFLOW.md)；源审计快照见 `PF-20261229-fs-vault-upgrade-storage-maintenance.md`（基线 `8dc0a378`）。
+> 流程规范见 [docs/DEVELOPMENT-WORKFLOW.md](../DEVELOPMENT-WORKFLOW.md)；源审计快照见 2026-12-29 Wave 1 审计归档快照（基线 `8dc0a378`）。
+
+---
+
+## 0. 闭环状态总览（一眼可读）
+
+- **✅ 已完成并有自动化验证**：
+  - 孤儿检测规范路径（`probe_ops.rs:2886-2925`）与原生 `action run library.prune` 入 `TrashBatch`；`VaultWorld` 实时快照 + `TrashIndex` 统一读取 `TrashBatch` 与旧平铺清单；`db_compact` 路由至 `db_compact_native`（写锁 + `VACUUM INTO` + 完整性与行数 100% 校验 + 失败回滚）；`repair --fix` 诚实成功码与 `doctor` `PRAGMA quick_check`；
+  - 前端 Tab 6 DB 优化行恢复可见与 `>=8 MiB && >=3%` 阈值对齐、`opBusy` 复位、`db_compact` 隐藏取消键、`VirtualList` 卸载全清理、`PaperForgeOrphanModal`/`PaperForgeConfirmModal` 防卡死与脱敏正则加固；自动化门禁：Rust Daemon **336/336** + Reconstruct **18/18**、Vitest **112 文件 / 1,471**、Chromium UI chaos `4/4`、Preflight **12/12 PASS**、IPC **87 CLI / 58 RPC / 2 job** 全绿。
+- **✅ Loop 2 源码深审发现与修复闭环（2 P0 + 3 P1 已 100% 闭环）**：
+  - `✅ 已闭环（Loop 2 修复并单测覆盖）` **[P0]** `crates/paperforge-daemon/src/vault_world.rs:1380-1522`：`trash_move` 已新增大小写不敏感 `is_protected_engine_rel`（同步保护 `indexes/embed.db*`、`paperforge.db*`、`legacy-conflicts`）、在 `canonicalize` 前逐段拦截 `is_reparse_or_symlink` 并复核规范路径，对被拒路径递增 `failed_total` 并上报 `UNSAFE_PATH`。
+  - `✅ 已闭环（Loop 2 修复并单测覆盖）` **[P0]** `paperforge/plugin/src/views/storage-explorer.ts:246, 254, 332, 1808-1848, 2446-2465`：前端已改为 `const barrierActive = Boolean(rep.barrier_active)` 激活升级期只读降级横幅与禁写按钮，并全量将 `.is-hidden` 统一为规范 `.pf-is-hidden`。
+  - `✅ 已闭环（Loop 2 修复并单测覆盖）` **[P1]** `crates/paperforge-daemon/src/vault_world.rs:1298-1309, 1525-1645`：`backups_quarantine` 已接入 `d_bg.has_exclusive_barrier(&vault_bg)`；`trash_restore` / `trash_purge` 在 `st.scanning` 或选中项为空时先触发实时 `TrashIndex::scan(&eng_p)`，根除 checkpoint-only 态空转。
+  - `✅ 已闭环（Loop 2 修复并单测覆盖）` **[P1]** `crates/paperforge-daemon/src/ops_misc.rs:1141-1228`：`library.prune` 现已按篇追踪移动成功态避免部分失败状态分裂，并在 SQLite 清理连接开启 `PRAGMA foreign_keys = ON` 级联清除关联子表。
+  - `✅ 已闭环（Loop 2 修复并单测覆盖）` **[P1]** `crates/paperforge-daemon/src/trash_engine.rs:552-558, 795-813, 1086-1135, 1217-1263`：`save_checkpoint`、`quarantine_into_batch`、`restore_entries`、`purge_batch_entries` 全部切至 `crate::platform::atomic_write_bytes` 并把 `entries.ndjson`/`batch.json` 写错上报 `errs`。
+- **🔲 尚未完成 / 待真机验收与有意边界**：
+  - `[ ] 真机物理验收项`：500+ 篇真实库中执行页面缓存入回收站 → 重新扫描与重开 Settings 确认 `TrashBatch` 仍在 → CLI `paperforge trash list` 与 UI 数量一致 → 整批还原验证文件与 PDF 阅读完好。
+  - **有意不做（Non-Goals / 延后边界）**：不删除或修改用户手写 Markdown 笔记正文、人工批注（`annotations.db*`）、Zotero 外部附件库或 `backups/legacy-conflicts/`；Vault 升级迁移与回滚编排归属 `FS-2026-008A`。
 
 ---
 
@@ -43,8 +91,8 @@ contracts:
 
 ### 1.2 范围、非目标与引用的 XC 契约
 - **In Scope（前端 / 后端）**：
-  - 后端（`crates/paperforge-daemon/src/`）：`probe_ops.rs`（`probe lineage`）、`ops_misc.rs`（`action run library.prune`、`repair`、`reconcile`）、`vault_world.rs`、`storage_ops.rs`、`trash_engine.rs`、`fs_arena.rs`、`activity_runtime.rs`、`health_ops.rs`（`doctor`、`runtime-health`）、`main.rs`（action fallback）。
-  - 前端（`paperforge/plugin/src/`）：`views/storage-explorer.ts`、`views/modals.ts`（`PaperForgeModal`、`PaperForgeConfirmModal`、`PaperForgeOrphanModal`、`PaperForgeIssueDraftModal`）、`settings-v21-layout.ts`（Tab 6 维护面板）、`settings.ts`（`destroy()` 清理）、`views/virtual-list.ts`、`client/paperforge-client.ts`（`storageSnapshot`、`repair`）、`styles.css`。
+  - 后端（`crates/paperforge-daemon/src/`）：`crates/paperforge-daemon/src/probe_ops.rs`（`probe lineage`）、`crates/paperforge-daemon/src/ops_misc.rs`（`action run library.prune`、`repair`、`reconcile`）、`crates/paperforge-daemon/src/vault_world.rs`、`crates/paperforge-daemon/src/storage_ops.rs`、`crates/paperforge-daemon/src/trash_engine.rs`、`fs_arena.rs`、`activity_runtime.rs`、`crates/paperforge-daemon/src/health_ops.rs`（`doctor`、`runtime-health`）、`crates/paperforge-daemon/src/main.rs`（action fallback）。
+  - 前端（`paperforge/plugin/src/`）：`views/storage-explorer.ts`、`views/modals.ts`（`PaperForgeModal`、`PaperForgeConfirmModal`、`PaperForgeOrphanModal`、`PaperForgeIssueDraftModal`）、`paperforge/plugin/src/settings-v21-layout.ts`（Tab 6 维护面板）、`paperforge/plugin/src/settings.ts`（`destroy()` 清理）、`views/virtual-list.ts`、`client/paperforge-client.ts`（`storageSnapshot`、`repair`）、`paperforge/plugin/styles.css`。
 - **Non-Goals**：
   - Vault 老库升级迁移、`exclusive_barrier` 编排、大库切分与时光机回滚拆归 [FS-2026-008A](FS-2026-008A-vault-migration-barrier-and-rollback.md)。
   - 不删除或修改用户手写 Markdown 笔记正文、人工批注（`annotations.db*`）、Zotero 外部附件库或 `backups/legacy-conflicts/`。
@@ -109,7 +157,7 @@ sequenceDiagram
 | RPC / CLI 路由 | 调度模型（遵守 `XC-2026-004`） | 请求 / 响应 Schema | 注册状态 |
 | :--- | :--- | :--- | :-: |
 | `probe lineage --json` | Immediate | 无 → `{ module: "lineage", state, severity, reason_code, residuals: { papers: [{ key, title, citation_key?, has_pdf?, authors?, year?, collection_path? }] } }` | `[x]` |
-| `action run library.prune` | Immediate | `--scope papers --key K... --confirm library.prune --json` → `{ ok, data: { deleted: string[], failed_keys: string[], trash_batch_id?: string, errors[] } }` | `[x]`（`tests/ipc_route_manifest.json:7` + `ops_misc.rs` 原生 handler） |
+| `action run library.prune` | Immediate | `--scope papers --key K... --confirm library.prune --json` → `{ ok, data: { deleted: string[], failed_keys: string[], trash_batch_id?: string, errors[] } }` | `[x]`（`tests/ipc_route_manifest.json:7` + `crates/paperforge-daemon/src/ops_misc.rs` 原生 handler） |
 | `storage.snapshot` / `storage report` | Immediate | `{ refresh?: boolean }` → `{ engine: "rust_native", native_engine: true, revision, scanning, watcher_active, barrier_active, total_bytes, buckets, components[], page_cache, database, backups_cleanup, papers, trash, active_op }` | `[x]` |
 | `storage.browse` | Immediate | `{ path, sort_by, sort_dir, query, safety, offset, limit }` → `{ path, breadcrumbs[], total_entries, total_bytes, entries[] }` | `[x]` |
 | `storage.trash.items` | Immediate | `{ group_id, query, offset, limit }` → `{ group_id, total, offset, limit, items[] }` | `[x]` |
@@ -129,7 +177,7 @@ sequenceDiagram
   - **存储**：`db_compact` 在空闲空间 `≥ 8 MiB` 且 `≥ 3%`（或手动 `--force`）时回收，`VACUUM INTO` 临时副本最大瞬时占用 `≤ 1×` DB 大小并在完成/失败后立即清理。
   - **内存**：目录浏览（`limit <= 200`）与回收站明细（`limit <= 100`）走 `VirtualList` 分页（工作集 `≤ 40 MB`），卸载时必须销毁全部实例。
   - **耗时**：`storage.snapshot` 命中 checkpoint `< 30ms`；`doctor --json` `< 50ms`。
-  - **横向兄弟影响**：`PaperForgeModal`、`PaperForgeConfirmModal`、`PaperForgeOrphanModal`、`PaperForgeIssueDraftModal`、`views/virtual-list.ts`、`styles.css` 尾部唯一 `.pf-is-hidden`。
+  - **横向兄弟影响**：`PaperForgeModal`、`PaperForgeConfirmModal`、`PaperForgeOrphanModal`、`PaperForgeIssueDraftModal`、`views/virtual-list.ts`、`paperforge/plugin/styles.css` 尾部唯一 `.pf-is-hidden`。
 
 ---
 
@@ -140,16 +188,16 @@ sequenceDiagram
 ### 3.1 后端与跨端契约落地
 | # | 后端/契约维度 | 关键核验点 | 状态 | 源码锚点与说明 |
 | :-: | :--- | :--- | :-: | :--- |
-| **B1** | **孤儿检测（`probe lineage`）与安全剪枝（`library.prune`）** | 读规范索引与 SQLite `papers`；返回完整元数据；实现 `library.prune` 入 `TrashBatch` | `[x]` | ✅ **GAP-UPG-04a / b 已闭环**：`probe_ops.rs:2886-2925` `probe_lineage_native` 优先读取 `indexes/formal-library.json`（保留旧路径回退；单测 `probe_lineage_native_v2_path_detects_orphans` PASS）；`ops_misc.rs` 新增原生 `library.prune` 将孤儿 OCR 目录移入 `TrashBatch`（`tests/ipc_route_manifest.json:7`）。 |
-| **B2** | **存储快照真源、`TrashBatch` 统一、`db_compact` 安全替换与路径白名单** | `storageSnapshot` 命中 `vault_world`；CLI/UI 共读 `TrashBatch`；`db_compact` 影子校验回滚；严守路径保护与部分失败语义 | `[x]` | ✅ **GAP-UPG-05 / 06 / 07 / 09 已闭环**：`vault_world.rs` 输出 `engine: "rust_native"` 且 `paperforge-client.ts:3680` 兼容实时 `vault_world` 快照；`storage_ops.rs:562` `read_trash_records` 统一解析 `TrashBatch` 与历史平铺清单；`vault_world.rs` `db_compact` 路由至 `storage_ops.rs:2998` `db_compact_native`；`vault_world.rs:54` `backups_cleanup_blocked_reason` 同时在快照与执行层强制校验；`trash_move` 保护核心 DB/manifest/父目录并用 `!p.exists()` 替换 `take(mv)`；`trash_engine.rs:115-132, 565` 限制 copy+remove 仅用于 `EXDEV`、还原 `batch_dir`、`restore_entries` 强化 Vault 边界 + `symlink_metadata` + manifest 写回报错。 |
-| **B3** | **`doctor` / `repair` / `reconcile` 诊断与修复契约** | `repair --fix` 修完返回 `ok: true, rc: 0`；`doctor` 检 SQLite 完整性与升级状态且不暴露绝对路径 | `[x]` | ✅ **GAP-UPG-10 已闭环**：`ops_misc.rs` `repair --fix` 在全部问题修复后返回 `ok: true` / exit `0` 并诚实记录锁/写/SQL 错误；`health_ops.rs:34-62, 807-824` `resolve_obsidian_config_dir` 兼容自定义 configDir 并为 `doctor` 补齐 `PRAGMA quick_check`（`325/325` Rust 单测通过）。 |
+| **B1** | **孤儿检测（`probe lineage`）与安全剪枝（`library.prune`）** | 读规范索引与 SQLite `papers`；返回完整元数据；实现 `library.prune` 入 `TrashBatch` | `[x]` | ✅ **GAP-UPG-04a / b 已闭环**：`crates/paperforge-daemon/src/probe_ops.rs:2886-2925` `probe_lineage_native` 优先读取 `indexes/formal-library.json`（保留旧路径回退；单测 `probe_lineage_native_v2_path_detects_orphans` PASS）；`crates/paperforge-daemon/src/ops_misc.rs` 新增原生 `library.prune` 将孤儿 OCR 目录移入 `TrashBatch`（`tests/ipc_route_manifest.json:7`）。 |
+| **B2** | **存储快照真源、`TrashBatch` 统一、`db_compact` 安全替换与路径白名单** | `storageSnapshot` 命中 `vault_world`；CLI/UI 共读 `TrashBatch`；`db_compact` 影子校验回滚；严守路径保护与部分失败语义 | `[x]` | ✅ **GAP-UPG-05 / 06 / 07 / 09 已闭环**：`crates/paperforge-daemon/src/vault_world.rs` 输出 `engine: "rust_native"` 且 `paperforge/plugin/src/client/paperforge-client.ts` 兼容实时 `vault_world` 快照；`crates/paperforge-daemon/src/storage_ops.rs:562` `read_trash_records` 统一解析 `TrashBatch` 与历史平铺清单；`crates/paperforge-daemon/src/vault_world.rs` `db_compact` 路由至 `crates/paperforge-daemon/src/storage_ops.rs:2998` `db_compact_native`；`crates/paperforge-daemon/src/vault_world.rs:54` `backups_cleanup_blocked_reason` 同时在快照与执行层强制校验；`trash_move` 保护核心 DB/manifest/父目录并用 `!p.exists()` 替换 `take(mv)`；`crates/paperforge-daemon/src/trash_engine.rs:115-132, 565` 限制 copy+remove 仅用于 `EXDEV`、还原 `batch_dir`、`restore_entries` 强化 Vault 边界 + `symlink_metadata` + manifest 写回报错。 |
+| **B3** | **`doctor` / `repair` / `reconcile` 诊断与修复契约** | `repair --fix` 修完返回 `ok: true, rc: 0`；`doctor` 检 SQLite 完整性与升级状态且不暴露绝对路径 | `[x]` | ✅ **GAP-UPG-10 已闭环**：`crates/paperforge-daemon/src/ops_misc.rs` `repair --fix` 在全部问题修复后返回 `ok: true` / exit `0` 并诚实记录锁/写/SQL 错误；`crates/paperforge-daemon/src/health_ops.rs:34-62, 807-824` `resolve_obsidian_config_dir` 兼容自定义 configDir 并为 `doctor` 补齐 `PRAGMA quick_check`（`325/325` Rust 单测通过）。 |
 
 ### 3.2 前端七维组件完备契约落地
 | # | 前端闭环维度 | 关键核验点 | 状态 | 源码锚点与说明 |
 | :-: | :--- | :--- | :-: | :--- |
-| **F1** | **存储状态闭环、`opBusy` 与 `barrier_active` 只读降级** | 不死锁 `opBusy`；不可取消项隐藏取消键；不拿局部 delta 归零整页；消费 `barrier_active` | `[x]` | ✅ **GAP-UPG-11 已闭环**：`storage-explorer.ts:594, 679, 1808, 2463` 确保 `opBusy` 在 `{ ok: false }`/缺 `job_id` 时于 `finally` 复位、对 `db_compact`/`cancellable === false` 隐藏取消按钮、`storage-updated` 忽略局部 CLI delta 改为刷新、消费 `rep.barrier_active`（`wave2-settings-upgrade-closed-loop.test.ts`）。 |
-| **F2** | **弹窗防卡死、脱敏反馈与无障碍键位** | 忙态禁关；0 孤儿给正向提示；`ConfirmModal` 抛错不卡死；脱敏正则不误伤 | `[x]` | ✅ **GAP-UPG-12 / 14 已闭环**：`modals.ts:279-315, 349, 387-470, 568-645, 781-788, 1042` 忙态禁用「保留全部」、补 `_closed` 守卫、部分失败更新标题数、成功刷新、0 孤儿/缺 client 诚实 Notice、保留 `has_pdf`/`citation_key`/`authors`/`year`、`ConfirmModal` 捕获错误并在 `finally` 关闭、收紧 Base64 正则并校验 `https://github.com/` URL；`storage-explorer.ts:1891` `.pf-storage-seg` 补键盘 A11y。 |
-| **F3** | **防御式布局、`.pf-is-hidden`、文案诚实性与 `VirtualList` 清理** | DB 优化行可见；统一 `.pf-is-hidden`；窄屏堆叠；文案与回收站/阈值一致；销毁全部 `VirtualList` | `[x]` | ✅ **GAP-UPG-04 / 06b / 13 / 14 已闭环**：`styles.css:25922-25925` 移除隐藏 DB 优化行的 `display: none`；`16749-16755` 在 `@container pfstorage (max-width: 560px)` 下为 `.pf-storage-opt-row` 与 `.pf-trash-group-row` 补窄屏折行；`storage-explorer.ts:2192-2198` 对齐 DB 压缩阈值（`>= 8 MiB && >= 3%`，兼容 `size_bytes`/`file_bytes` 与 `pct_reclaimable`/`reclaimable_pct`）；`modals.ts:349` 孤儿确认文案改为可恢复 Trash；`storage-explorer.ts:280, 327, 1071-1145, 1493, 2503` 统一 `.pf-is-hidden` 并在卸载时销毁全部 `VirtualList`（`browserVList` + Trash 展开明细）。 |
+| **F1** | **存储状态闭环、`opBusy` 与 `barrier_active` 只读降级** | 不死锁 `opBusy`；不可取消项隐藏取消键；不拿局部 delta 归零整页；消费 `barrier_active` | `[x]` | ✅ **GAP-UPG-11 已闭环**：`paperforge/plugin/src/views/storage-explorer.ts:594, 679, 1808, 2463` 确保 `opBusy` 在 `{ ok: false }`/缺 `job_id` 时于 `finally` 复位、对 `db_compact`/`cancellable === false` 隐藏取消按钮、`storage-updated` 忽略局部 CLI delta 改为刷新、消费 `rep.barrier_active`（`wave2-settings-upgrade-closed-loop.test.ts`）。 |
+| **F2** | **弹窗防卡死、脱敏反馈与无障碍键位** | 忙态禁关；0 孤儿给正向提示；`ConfirmModal` 抛错不卡死；脱敏正则不误伤 | `[x]` | ✅ **GAP-UPG-12 / 14 已闭环**：`paperforge/plugin/src/views/modals.ts:279-315, 349, 387-470, 568-645, 781-788, 1042` 忙态禁用「保留全部」、补 `_closed` 守卫、部分失败更新标题数、成功刷新、0 孤儿/缺 client 诚实 Notice、保留 `has_pdf`/`citation_key`/`authors`/`year`、`ConfirmModal` 捕获错误并在 `finally` 关闭、收紧 Base64 正则并校验 `https://github.com/` URL；`paperforge/plugin/src/views/storage-explorer.ts:1891` `.pf-storage-seg` 补键盘 A11y。 |
+| **F3** | **防御式布局、`.pf-is-hidden`、文案诚实性与 `VirtualList` 清理** | DB 优化行可见；统一 `.pf-is-hidden`；窄屏堆叠；文案与回收站/阈值一致；销毁全部 `VirtualList` | `[x]` | ✅ **GAP-UPG-04 / 06b / 13 / 14 已闭环**：`paperforge/plugin/styles.css` 移除隐藏 DB 优化行的 `display: none`；`16749-16755` 在 `@container pfstorage (max-width: 560px)` 下为 `.pf-storage-opt-row` 与 `.pf-trash-group-row` 补窄屏折行；`paperforge/plugin/src/views/storage-explorer.ts:2192-2198` 对齐 DB 压缩阈值（`>= 8 MiB && >= 3%`，兼容 `size_bytes`/`file_bytes` 与 `pct_reclaimable`/`reclaimable_pct`）；`paperforge/plugin/src/views/modals.ts:349` 孤儿确认文案改为可恢复 Trash；`paperforge/plugin/src/views/storage-explorer.ts:280, 327, 1071-1145, 1493, 2503` 统一 `.pf-is-hidden` 并在卸载时销毁全部 `VirtualList`（`browserVList` + Trash 展开明细）。 |
 
 ---
 
@@ -165,11 +213,24 @@ sequenceDiagram
 
 - **真机待确认项**（保持 `[ ]` 未在真机完成）：`[ ]` 500+ 篇真实库中执行页面缓存入回收站 → 重新扫描与重开 Settings 确认 `TrashBatch` 仍在 → CLI `paperforge trash list` 与 UI 数量一致 → 整批还原验证文件与 PDF 阅读完好。
 
+### 6 维边缘场景与盲区审查清单
+
+| 审查维度 | 状态 | 实证锚点与审查结论 |
+| :--- | :-: | :--- |
+| **1. 并发 / 竞态 / 重入** | `✅ 已闭环（Loop 2 修复并单测覆盖）` | `ActivityRuntime` 单写互斥与 `main.rs:669` 入口屏障已就位；`storage-explorer.ts:1808-1848` 已改 `Boolean(rep.barrier_active)`、`vault_world.rs:1298-1309, 1525-1645` 已接入实时屏障检查与 checkpoint 态 `TrashIndex::scan` 刷新。 |
+| **2. 异常 / 坏数据 / 降级回退** | `✅ 已闭环（Loop 2 修复并单测覆盖）` | `db_compact_native` 影子校验回滚与 `repair --fix` 诚实返回码已闭环；`ops_misc.rs:1141-1228` `library.prune` 已按篇追踪并启 `PRAGMA foreign_keys = ON`；`trash_engine.rs:552-558, 795-813, 1086-1135, 1217-1263` 全部切至 `atomic_write_bytes`。 |
+| **3. Windows 平台专项风险** | `✅ 已闭环（Loop 2 修复并单测覆盖）` | `trash_engine.rs:108-145` 仅限 `EXDEV`(err 17/18) 走 copy+verify+remove 且跳过 OS 垃圾文件；`vault_world.rs:1380-1522` 已落大小写不敏感 `is_protected_engine_rel` 封堵 NTFS 大写路径绕过。 |
+| **4. 规模 / 内存 / 性能边界** | 🧪 待真机验 | `VirtualList` 分页（目录 `<=200` / 回收站 `<=100`）与 4 线程并行 `purge_targets_parallel` 已闭环；500+ 篇真实库端到端 `TrashBatch` 往返待真机验证。 |
+| **5. UX / CJK / IME / 键盘 / 诚实文案** | `✅ 已闭环（Loop 2 修复并单测覆盖）` | 孤儿确认诚实可恢复文案、`.pf-storage-seg` 键盘 A11y 与窄屏容器查询已闭环；`storage-explorer.ts:246, 254, 332, 1808-1848, 2446-2465` 已全量清除 `.is-hidden` 统一为 `.pf-is-hidden`。 |
+| **6. 安全 / 边界 / 隐私隔离** | `✅ 已闭环（Loop 2 修复并单测覆盖）` | `restore_entries` 校验 Vault 边界与防 symlink；`vault_world.rs:1380-1522` `trash_move` 已保护 `embed.db*`、在 `canonicalize` 前逐段拒 symlink 并对被拒路径上报 `UNSAFE_PATH`。 |
+
 ---
 
 ## 五、迭代与问题溯源日志（Stage 4 · Living Revision & PDCA Log）
 
 | 日期 | Revision / 版本 | 类型 | 现象或变更原因 | 根因与横向清扫范围 | 回归测试与规范反哺 | Commit / PR |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| 2026-12-29 | `v1.0` | 初建活 RFC（拆自 `PF-20261229-fs-vault-upgrade-storage-maintenance`） | 按单一原子职责将存储浏览器、`TrashBatch` 回收站、孤儿清理与诊断修复拆出为独立 `FS-2026-008B` | 完整继承 `8dc0a378` 审计中的对应切片（`GAP-UPG-04/05/06/07/09/10/11/12/13/14`）与全部 `file:line` 锚点 | 待实现切片认领并补齐 Rust / Vitest / Chromium / E2E 回归 | `pending-closure` |
+| 2026-12-29 | `v1.0` | 初建活 RFC（拆自 2026-12-29 Wave 1 审计归档快照） | 按单一原子职责将存储浏览器、`TrashBatch` 回收站、孤儿清理与诊断修复拆出为独立 `FS-2026-008B` | 完整继承 `8dc0a378` 审计中的对应切片（`GAP-UPG-04/05/06/07/09/10/11/12/13/14`）与全部 `file:line` 锚点 | 待实现切片认领并补齐 Rust / Vitest / Chromium / E2E 回归 | `22bea4ea` |
 | 2026-12-29 | `v1.1-wave2` | Wave 2 闭环收口（`in_progress` → `verifying`） | 关闭全部 10 项存储浏览器/回收站/孤儿清理/诊断修复缺口（`GAP-UPG-04/05/06/06b/07/09/10/11/12/13/14`） | 后端补规范路径 `probe lineage`、`library.prune`、`engine: "rust_native"`、`TrashBatch` 互通、`db_compact_native`、路径白名单、`EXDEV` 限制与 `repair --fix` 成功码；前端补 `opBusy` 复位、`.pf-is-hidden`、DB 优化行显形、`>=8 MiB && >=3%` 阈值、`VirtualList` 全卸载与孤儿/确认弹窗加固 | `325/325` Rust 单测、`1,467/1,467` Vitest、`4/4` Chromium UI 混沌、`87 CLI / 50 RPC / 2 job` IPC 门禁；真机 500+ 篇 TrashBatch 项保留 `[ ]` | `36ab6249` |
+| 2026-12-30 | `v1.2-loop2` | Loop 2 源码深审与盲区建档 | 逐行安全与并发审计 `vault_world.rs`/`trash_engine.rs`/`ops_misc.rs`/`storage-explorer.ts` | 新增 `## 0` 闭环总览与 6 维审查清单；定位 P0 `trash_move` Windows 大小写/`embed.db`/symlink 绕过（`vault_world.rs:1388-1444`）、P0 `storage-explorer.ts:1808` `barrier_active === true` 恒假与 `.is-hidden` 残留，以及 P1 `backups_quarantine`/checkpoint 态还原、`library.prune` 部分失败/FK 与 `trash_engine.rs` 非原子清单重写 | 已全部于 `v1.3-loop2-closed` 修复并单测覆盖 | `36ab6249` |
+| 2026-12-30 | `v1.3-loop2-closed` | Loop 2 盲区修复闭环 | 关闭 2 项 P0 + 3 项 P1 存储浏览器/回收站/剪枝盲区 | `vault_world.rs:1298-1309,1380-1645`、`ops_misc.rs:1141-1228`、`trash_engine.rs:552-558,795-813,1086-1135,1217-1263`、`storage-explorer.ts:246,254,332,1808-1848,2446-2465` 落地修复并补单测 | Rust Daemon **336/336** + Reconstruct **18/18** + Vitest **112 文件 / 1,471** + Preflight **12/12** + IPC **87 CLI / 58 RPC / 2 job** 全绿 | `working-tree` |

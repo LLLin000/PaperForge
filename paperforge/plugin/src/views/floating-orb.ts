@@ -223,7 +223,11 @@ export interface OrbTranslationSnapshot {
   openSettings: () => void;
 }
 export type OrbStatusTone =
-  "ready" | "active" | "warning" | "error" | "complete";
+  | "ready"
+  | "active"
+  | "warning"
+  | "error"
+  | "complete";
 
 export interface OrbHaloGeometry {
   clampedPct: number;
@@ -3700,13 +3704,20 @@ export class PaperForgeFloatingOrb {
     this._renderFetchQueueRows();
     this.update();
 
-    const { key, res } = await this._executeSingleFetchItem(
-      item,
-      inboxCollection,
-      targetProjectId
-    );
-    this._fetchBatchDone += 1;
-    this._fetchRunningCount = Math.max(0, this._fetchRunningCount - 1);
+    let key: string | null = null;
+    let res: NativeFetchRunDto | null = null;
+    try {
+      const out = await this._executeSingleFetchItem(
+        item,
+        inboxCollection,
+        targetProjectId
+      );
+      key = out.key;
+      res = out.res;
+    } finally {
+      this._fetchBatchDone += 1;
+      this._fetchRunningCount = Math.max(0, this._fetchRunningCount - 1);
+    }
     if (this._destroyed) return;
 
     this._renderFetchQueueRows();
@@ -4006,8 +4017,12 @@ export class PaperForgeFloatingOrb {
     }));
 
     this._fetchCancelled = false;
-    this._fetchBatchTotal = items.length;
-    this._fetchBatchDone = 0;
+    if (this._fetchRunningCount === 0) {
+      this._fetchBatchTotal = items.length;
+      this._fetchBatchDone = 0;
+    } else {
+      this._fetchBatchTotal += items.length;
+    }
     this._activeFetchBatchItems = items;
     const maxQueue = Math.max(20, items.length);
     const combined = [...items, ...this._fetchQueue];
@@ -4039,7 +4054,14 @@ export class PaperForgeFloatingOrb {
 
     for (let i = 0; i < items.length; i += 1) {
       const item = items[i];
-      if (this._destroyed) break;
+      if (this._destroyed) {
+        const remaining = items.length - i;
+        this._fetchRunningCount = Math.max(
+          0,
+          this._fetchRunningCount - remaining
+        );
+        break;
+      }
       if (this._fetchCancelled) {
         for (let j = i; j < items.length; j += 1) {
           if (items[j].stage === "searching") {
@@ -4053,15 +4075,30 @@ export class PaperForgeFloatingOrb {
         break;
       }
 
-      const { key, res } = await this._executeSingleFetchItem(
-        item,
-        inboxCollection,
-        targetProjectId
-      );
-      if (this._destroyed) break;
-
-      this._fetchBatchDone += 1;
-      this._fetchRunningCount = Math.max(0, this._fetchRunningCount - 1);
+      let key: string | null = null;
+      let res: NativeFetchRunDto | null = null;
+      try {
+        const out = await this._executeSingleFetchItem(
+          item,
+          inboxCollection,
+          targetProjectId
+        );
+        key = out.key;
+        res = out.res;
+      } finally {
+        this._fetchBatchDone += 1;
+        this._fetchRunningCount = Math.max(0, this._fetchRunningCount - 1);
+      }
+      if (this._destroyed) {
+        const remaining = items.length - (i + 1);
+        if (remaining > 0) {
+          this._fetchRunningCount = Math.max(
+            0,
+            this._fetchRunningCount - remaining
+          );
+        }
+        break;
+      }
       if (res && item.stage === "done") {
         if (key && !resolvedKeys.includes(key)) {
           resolvedKeys.push(key);

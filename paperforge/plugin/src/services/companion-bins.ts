@@ -38,10 +38,14 @@ import {
   openProxyTunnel,
   parseChecksumForAsset,
   preferCnGithubMirrors,
+  renamePathWithRetry,
+  replaceFileAtomicWithRetry,
   resolveProxyForUrl,
   sha256FileAsync,
   unlinkQuiet,
 } from "./native-daemon";
+
+export { replaceFileAtomicWithRetry };
 
 export type CompanionBinaryName =
   | "paperforge-embed"
@@ -327,7 +331,7 @@ function writeMetaAtomic(metaFile: string, meta: CompanionBinaryMeta): void {
   const tmp = `${metaFile}.${process.pid}.${Date.now()}.tmp`;
   try {
     fs.writeFileSync(tmp, JSON.stringify(meta, null, 2), "utf-8");
-    fs.renameSync(tmp, metaFile);
+    replaceFileAtomicWithRetry(tmp, metaFile);
   } finally {
     unlinkQuiet(tmp);
   }
@@ -335,93 +339,6 @@ function writeMetaAtomic(metaFile: string, meta: CompanionBinaryMeta): void {
 
 function normalizeCompanionTag(raw: string): string {
   return String(raw || "").trim();
-}
-
-function isRetryableReplaceError(err: unknown): boolean {
-  const code =
-    err && typeof err === "object" && "code" in err
-      ? String((err as { code?: unknown }).code ?? "")
-      : "";
-  return code === "EPERM" || code === "EBUSY" || code === "EACCES";
-}
-
-function sleepSyncMs(ms: number): void {
-  if (ms <= 0) return;
-  try {
-    const arr = new Int32Array(new SharedArrayBuffer(4));
-    Atomics.wait(arr, 0, 0, ms);
-  } catch {
-    const end = Date.now() + ms;
-    while (Date.now() < end) {
-      // Fallback busy-wait for environments without SharedArrayBuffer
-    }
-  }
-}
-
-/**
- * Atomically replace `destPath` with `srcTmp`, safely handling Windows
- * `EPERM`/`EBUSY`/`EACCES` locks by renaming the live target aside to a `.old`
- * sibling (which Windows permits on running `.exe`/`.dll` images) before
- * swapping the staged file into place.
- */
-export function replaceFileAtomicWithRetry(
-  srcTmp: string,
-  destPath: string,
-  opts?: {
-    maxRetries?: number;
-    retryDelayMs?: number;
-    renameFn?: (oldPath: string, newPath: string) => void;
-  }
-): void {
-  const maxRetries = Math.max(0, opts?.maxRetries ?? 3);
-  const retryDelayMs = Math.max(0, opts?.retryDelayMs ?? 30);
-  const rename =
-    opts?.renameFn ?? ((a: string, b: string) => fs.renameSync(a, b));
-  let lastErr: unknown = null;
-
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    try {
-      rename(srcTmp, destPath);
-      return;
-    } catch (err) {
-      lastErr = err;
-      if (!isRetryableReplaceError(err)) {
-        throw err;
-      }
-      if (fs.existsSync(destPath)) {
-        const backupOld = `${destPath}.${process.pid}.${Date.now()}.${attempt}.old`;
-        let movedAside = false;
-        try {
-          rename(destPath, backupOld);
-          movedAside = true;
-          rename(srcTmp, destPath);
-          unlinkQuiet(backupOld);
-          return;
-        } catch (swapErr) {
-          lastErr = swapErr;
-          if (
-            movedAside &&
-            !fs.existsSync(destPath) &&
-            fs.existsSync(backupOld)
-          ) {
-            try {
-              rename(backupOld, destPath);
-            } catch {
-              // Preserve backupOld for manual/next-pass recovery if rollback fails
-            }
-          }
-          if (!isRetryableReplaceError(swapErr)) {
-            throw swapErr;
-          }
-        }
-      }
-      if (attempt < maxRetries) {
-        sleepSyncMs(retryDelayMs * (attempt + 1));
-      }
-    }
-  }
-
-  throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
 }
 
 export function sweepStaleCompanionTempFiles(
@@ -1263,6 +1180,8 @@ function hasRequiredBundleAssets(
   return true;
 }
 
+const _inFlightCompanionDownloads = new Map<string, Promise<string | null>>();
+
 /**
  * Ensure a pinned companion Rust binary is installed in `~/.paperforge/bin/`
  * right next to `paperforge-daemon`, verified via SHA-256 against the official
@@ -1280,6 +1199,31 @@ export async function ensureCompanionBinary(
     log("warn", `companion-bins: unknown binary '${String(name)}'`);
     return null;
   }
+  const plat = opts.platform ?? process.platform;
+  const arch = opts.arch ?? process.arch;
+  const wantTag = normalizeCompanionTag(opts.tag ?? spec.defaultTag);
+  const inFlightKey = `${opts.home ?? ""}::${name}::${plat}-${arch}::${wantTag}::${opts.forceCheck ? "1" : "0"}`;
+  const existingInFlight = _inFlightCompanionDownloads.get(inFlightKey);
+  if (existingInFlight) {
+    return existingInFlight;
+  }
+  const run = _ensureCompanionBinaryImpl(name, spec, opts);
+  _inFlightCompanionDownloads.set(inFlightKey, run);
+  try {
+    return await run;
+  } finally {
+    if (_inFlightCompanionDownloads.get(inFlightKey) === run) {
+      _inFlightCompanionDownloads.delete(inFlightKey);
+    }
+  }
+}
+
+async function _ensureCompanionBinaryImpl(
+  name: CompanionBinaryName,
+  spec: CompanionBinarySpec,
+  opts: EnsureCompanionBinaryOptions
+): Promise<string | null> {
+  const log = opts.logger ?? defaultLogger;
   _lastCompanionErrors.delete(name);
   const recordDiagnostic = (msg: string) => {
     _lastCompanionErrors.set(name, msg);
@@ -1963,6 +1907,11 @@ async function extractSkillsBundleTarGz(
   return fileCount;
 }
 
+const _inFlightSkillsDownloads = new Map<
+  string,
+  Promise<EnsureSkillsBundleResult>
+>();
+
 /**
  * Download, SHA-256 verify (PF-SEC-001: official `github.com` checksums only),
  * and atomically extract `paperforge-skills-<tag>.tar.gz` into
@@ -1974,9 +1923,7 @@ export async function ensureSkillsBundleDownloaded(
   version: string,
   opts: EnsureSkillsBundleOptions = {}
 ): Promise<EnsureSkillsBundleResult> {
-  const log = opts.logger ?? defaultLogger;
   const plat = opts.platform ?? process.platform;
-  const home = opts.home;
   const tag = normalizeSkillsTag(version);
   if (!tag) {
     return {
@@ -1988,6 +1935,31 @@ export async function ensureSkillsBundleDownloaded(
       error: "Missing release version tag for skills bundle download",
     };
   }
+  const proxyTrimmed =
+    typeof opts.proxyUrl === "string" ? opts.proxyUrl.trim() : "";
+  const inFlightKey = `${opts.home ?? ""}::${plat}::${tag}::${opts.force ? "1" : "0"}::${proxyTrimmed}`;
+  const existingInFlight = _inFlightSkillsDownloads.get(inFlightKey);
+  if (existingInFlight) {
+    return existingInFlight;
+  }
+  const run = _ensureSkillsBundleDownloadedImpl(tag, opts);
+  _inFlightSkillsDownloads.set(inFlightKey, run);
+  try {
+    return await run;
+  } finally {
+    if (_inFlightSkillsDownloads.get(inFlightKey) === run) {
+      _inFlightSkillsDownloads.delete(inFlightKey);
+    }
+  }
+}
+
+async function _ensureSkillsBundleDownloadedImpl(
+  tag: string,
+  opts: EnsureSkillsBundleOptions = {}
+): Promise<EnsureSkillsBundleResult> {
+  const log = opts.logger ?? defaultLogger;
+  const plat = opts.platform ?? process.platform;
+  const home = opts.home;
 
   const targetDir = skillsBundleDir(home, plat);
   const metaFile = skillsBundleMetaFile(home, plat);
@@ -2027,11 +1999,13 @@ export async function ensureSkillsBundleDownloaded(
   const bases = preferCnGithubMirrors()
     ? [...cnMirrors, baseRelease]
     : [baseRelease, ...cnMirrors];
+  const hasProxyOverride = Boolean(opts.proxyUrl?.trim());
   const httpEnv = envWithProxyOverride(process.env, opts.proxyUrl);
+  const effectiveFetchBuffer = hasProxyOverride ? undefined : opts.fetchBuffer;
 
   const checksumFetcher =
     opts.fetchChecksumBuffer ??
-    opts.fetchBuffer ??
+    effectiveFetchBuffer ??
     ((u: string) => httpsGetBuffer(u, 5, 10000, MAX_CHECKSUMS_BYTES, httpEnv));
 
   let expectedSha: string | null = null;
@@ -2086,8 +2060,8 @@ export async function ensureSkillsBundleDownloaded(
         actualSha = (
           await opts.downloadToFile(url, tmpArchive, MAX_SKILLS_ARCHIVE_BYTES)
         ).toLowerCase();
-      } else if (opts.fetchBuffer) {
-        const buf = await opts.fetchBuffer(url);
+      } else if (effectiveFetchBuffer) {
+        const buf = await effectiveFetchBuffer(url);
         if (buf.length === 0) {
           lastError = `Empty skills archive from ${base}`;
           continue;
@@ -2142,10 +2116,10 @@ export async function ensureSkillsBundleDownloaded(
           skillsParent,
           `.paperforge-old-${process.pid}-${Date.now()}`
         );
-        fs.renameSync(targetDir, backupDir);
+        renamePathWithRetry(targetDir, backupDir);
       }
       try {
-        fs.renameSync(stageDir, targetDir);
+        renamePathWithRetry(stageDir, targetDir);
         stageDir = null;
       } catch (swapErr) {
         if (
@@ -2154,7 +2128,7 @@ export async function ensureSkillsBundleDownloaded(
           !fs.existsSync(targetDir)
         ) {
           try {
-            fs.renameSync(backupDir, targetDir);
+            renamePathWithRetry(backupDir, targetDir);
           } catch {
             // Preserve backupDir if rollback fails
           }

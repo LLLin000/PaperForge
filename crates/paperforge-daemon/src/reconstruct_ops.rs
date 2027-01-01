@@ -882,7 +882,10 @@ fn maybe_materialize_translation_alignment(
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     crate::tool_bridges::inject_trans_companion_env(&mut cmd, &bin);
-    let ok = cmd.status().map(|s| s.success()).unwrap_or(false);
+    let ok = matches!(
+        crate::tool_bridges::run_command_with_timeout(&mut cmd, std::time::Duration::from_secs(15)),
+        Ok(crate::tool_bridges::BoundedCommandResult::Exited { status, .. }) if status.success()
+    );
     let out_tr = tmp_dir.join("translation.json");
     if ok && out_tr.is_file() && fs::metadata(&out_tr).map(|m| m.len() > 20).unwrap_or(false) {
         if let Ok(bytes) = fs::read(&out_tr) {
@@ -942,6 +945,7 @@ fn build_tables_json(doc: &DocumentIr) -> Vec<Value> {
                 "page": tbl.provenance.page,
                 "row_count": tbl.rows.len(),
                 "col_count": tbl.col_count,
+                "low_confidence": tbl.low_confidence,
             })
         })
         .collect()

@@ -36,8 +36,7 @@ pub const CACHE_TTL_SECONDS: f64 = 90.0 * 86_400.0;
 pub const MISS_CACHE_TTL_SECONDS: f64 = 7.0 * 86_400.0;
 pub const EASYSCHOLAR_MISS_SOURCE: &str = "easyscholar_miss";
 
-pub const DEFAULT_EASYSCHOLAR_ENDPOINT: &str =
-    "https://www.easyscholar.cc/open/getPublicationRank";
+pub const DEFAULT_EASYSCHOLAR_ENDPOINT: &str = "https://www.easyscholar.cc/open/getPublicationRank";
 pub const DEFAULT_EASYSCHOLAR_MIN_INTERVAL_S: f64 = 0.35;
 pub const DEFAULT_EASYSCHOLAR_MAX_PER_SYNC: usize = 25;
 pub const DEFAULT_EASYSCHOLAR_MAX_CONSECUTIVE_ERRORS: usize = 3;
@@ -96,12 +95,23 @@ const MDPI_ISSN_PREFIXES: &[&str] = &[
     "2075", "2076", "2079", "2227", "2306", "2223", "2073", "2071", "1424", "1660",
 ];
 
-/// Resolved journal impact factor, provenance source, and partition string.
+/// Resolved journal impact factor, provenance source, year, and partition string.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct JournalMetric {
     pub impact_factor: String,
     pub impact_factor_source: String,
+    pub impact_factor_year: String,
     pub journal_partition: String,
+}
+
+fn utc_year_from_unix_secs(secs: f64) -> String {
+    if secs > 0.0 && secs.is_finite() {
+        let iso = crate::mcp::format_unix_iso_utc(secs as u64);
+        if iso.len() >= 4 && iso.as_bytes()[..4].iter().all(u8::is_ascii_digit) {
+            return iso[..4].to_string();
+        }
+    }
+    String::new()
 }
 
 impl JournalMetric {
@@ -126,7 +136,7 @@ pub struct EasyScholarGuardStats {
 struct CacheState {
     inmem_hits: HashMap<(String, String), (JournalMetric, f64)>,
     inmem_miss_offline: HashSet<(String, String)>,
-    inmem_miss_network: HashSet<(String, String)>,
+    inmem_miss_network: HashMap<(String, String), f64>,
 }
 
 #[derive(Debug, Default)]
@@ -154,7 +164,10 @@ fn guard_lock() -> &'static Mutex<GuardState> {
 }
 
 fn real_mono_secs() -> f64 {
-    MONO_ORIGIN.get_or_init(Instant::now).elapsed().as_secs_f64()
+    MONO_ORIGIN
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_secs_f64()
 }
 
 /// Normalize a journal name to lowercase Unicode alphanumeric tokens separated by single spaces.
@@ -440,10 +453,9 @@ pub fn parse_extra_journal_metric(extra: &str) -> JournalMetric {
                 continue;
             }
             if if_val.is_empty() {
-                if let Some(val) = extract_labeled_number(
-                    seg,
-                    &["影响因子", "sci影响因子", "sci", "if"],
-                ) {
+                if let Some(val) =
+                    extract_labeled_number(seg, &["影响因子", "sci影响因子", "sci", "if"])
+                {
                     if_val = val;
                 }
             }
@@ -475,6 +487,7 @@ pub fn parse_extra_journal_metric(extra: &str) -> JournalMetric {
             "extra".to_string()
         },
         impact_factor: if_val,
+        impact_factor_year: String::new(),
         journal_partition: parts.join(" · "),
     }
 }
@@ -529,25 +542,34 @@ fn extract_labeled_number(seg: &str, prefixes: &[&str]) -> Option<String> {
 fn extract_labeled_jcr_quartile(seg: &str) -> Option<String> {
     let rest = find_colon_after_prefix(seg, &["jcr分区", "jcr"])?;
     let bytes = rest.as_bytes();
-    if bytes.len() >= 2
-        && matches!(bytes[0], b'Q' | b'q')
-        && matches!(bytes[1], b'1'..=b'4')
-    {
+    if bytes.len() >= 2 && matches!(bytes[0], b'Q' | b'q') && matches!(bytes[1], b'1'..=b'4') {
         return Some(format!("Q{}", bytes[1] as char));
     }
     None
 }
 
+fn clean_partition_piece(raw: &str) -> String {
+    raw.trim()
+        .trim_end_matches(['。', '.', '；', ';', '，', ','])
+        .trim()
+        .to_string()
+}
+
 fn extract_labeled_cas(seg: &str) -> Option<String> {
     let rest = find_colon_after_prefix(
         seg,
-        &["中科院分区升级版", "中科院分区基础版", "中科院分区", "中科院"],
+        &[
+            "中科院分区升级版",
+            "中科院分区基础版",
+            "中科院分区",
+            "中科院",
+        ],
     )?;
-    let val = rest.trim();
+    let val = clean_partition_piece(rest);
     if val.is_empty() {
         None
     } else {
-        Some(val.to_string())
+        Some(val)
     }
 }
 
@@ -605,10 +627,7 @@ fn lookup_local_zoterostyle(
         let Some(Value::Object(obj)) = entry else {
             continue;
         };
-        let rank = obj
-            .get("rank")
-            .and_then(Value::as_object)
-            .unwrap_or(obj);
+        let rank = obj.get("rank").and_then(Value::as_object).unwrap_or(obj);
         let sciif = {
             let a = value_as_non_empty_str(rank.get("sciif"));
             if !a.is_empty() {
@@ -636,10 +655,14 @@ fn lookup_local_zoterostyle(
                 value_as_non_empty_str(rank.get("cas"))
             }
         };
-        let parts: Vec<String> = [jcr, cas].into_iter().filter(|s| !s.is_empty()).collect();
+        let parts: Vec<String> = [clean_partition_piece(&jcr), clean_partition_piece(&cas)]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect();
         return Some(JournalMetric {
             impact_factor: sciif,
             impact_factor_source: "zotero_plugin".to_string(),
+            impact_factor_year: String::new(),
             journal_partition: parts.join(" · "),
         });
     }
@@ -647,7 +670,9 @@ fn lookup_local_zoterostyle(
 }
 
 fn paperforge_db_path(vault: &Path) -> PathBuf {
-    resolve_engine_dir(vault).join("indexes").join("paperforge.db")
+    resolve_engine_dir(vault)
+        .join("indexes")
+        .join("paperforge.db")
 }
 
 fn read_sqlite_cache_at(
@@ -693,6 +718,11 @@ fn read_sqlite_cache_at(
     }
     Some((
         JournalMetric {
+            impact_factor_year: if !impact_factor.is_empty() && source != EASYSCHOLAR_MISS_SOURCE {
+                utc_year_from_unix_secs(fetched_at)
+            } else {
+                String::new()
+            },
             impact_factor,
             impact_factor_source: source,
             journal_partition: partition,
@@ -830,27 +860,63 @@ fn lookup_inmem_hit(
     None
 }
 
-fn is_inmem_miss(network: bool, vault_key: &str, cache_key: &str, norm_name: &str) -> bool {
-    let c = cache_lock().lock_recover();
-    let set = if network {
-        &c.inmem_miss_network
+fn is_inmem_miss(
+    network: bool,
+    vault_key: &str,
+    cache_key: &str,
+    norm_name: &str,
+    now_wall: f64,
+) -> bool {
+    let mut c = cache_lock().lock_recover();
+    if network {
+        let k1 = (vault_key.to_string(), cache_key.to_string());
+        if let Some(&ts) = c.inmem_miss_network.get(&k1) {
+            if now_wall - ts <= MISS_CACHE_TTL_SECONDS {
+                return true;
+            }
+            c.inmem_miss_network.remove(&k1);
+        }
+        if !norm_name.is_empty() {
+            let k2 = (vault_key.to_string(), norm_name.to_string());
+            if let Some(&ts) = c.inmem_miss_network.get(&k2) {
+                if now_wall - ts <= MISS_CACHE_TTL_SECONDS {
+                    return true;
+                }
+                c.inmem_miss_network.remove(&k2);
+            }
+        }
+        false
     } else {
-        &c.inmem_miss_offline
-    };
-    set.contains(&(vault_key.to_string(), cache_key.to_string()))
-        || (!norm_name.is_empty() && set.contains(&(vault_key.to_string(), norm_name.to_string())))
+        c.inmem_miss_offline
+            .contains(&(vault_key.to_string(), cache_key.to_string()))
+            || (!norm_name.is_empty()
+                && c.inmem_miss_offline
+                    .contains(&(vault_key.to_string(), norm_name.to_string())))
+    }
 }
 
-fn record_inmem_miss(network: bool, vault_key: &str, cache_key: &str, norm_name: &str) {
+fn record_inmem_miss(
+    network: bool,
+    vault_key: &str,
+    cache_key: &str,
+    norm_name: &str,
+    now_wall: f64,
+) {
     let mut c = cache_lock().lock_recover();
-    let set = if network {
-        &mut c.inmem_miss_network
+    if network {
+        c.inmem_miss_network
+            .insert((vault_key.to_string(), cache_key.to_string()), now_wall);
+        if !norm_name.is_empty() {
+            c.inmem_miss_network
+                .insert((vault_key.to_string(), norm_name.to_string()), now_wall);
+        }
     } else {
-        &mut c.inmem_miss_offline
-    };
-    set.insert((vault_key.to_string(), cache_key.to_string()));
-    if !norm_name.is_empty() {
-        set.insert((vault_key.to_string(), norm_name.to_string()));
+        c.inmem_miss_offline
+            .insert((vault_key.to_string(), cache_key.to_string()));
+        if !norm_name.is_empty() {
+            c.inmem_miss_offline
+                .insert((vault_key.to_string(), norm_name.to_string()));
+        }
     }
 }
 
@@ -1050,13 +1116,12 @@ fn fetch_easyscholar_once_with(
                 .get("data")
                 .and_then(|d| d.get("officialRank"))
                 .and_then(Value::as_object);
-            let all_rank = official
-                .and_then(|o| {
-                    o.get("all")
-                        .and_then(Value::as_object)
-                        .filter(|m| !m.is_empty())
-                        .or_else(|| o.get("select").and_then(Value::as_object))
-                });
+            let all_rank = official.and_then(|o| {
+                o.get("all")
+                    .and_then(Value::as_object)
+                    .filter(|m| !m.is_empty())
+                    .or_else(|| o.get("select").and_then(Value::as_object))
+            });
             let Some(rank) = all_rank else {
                 return (None, FetchStatus::NotFound);
             };
@@ -1093,18 +1158,31 @@ fn fetch_easyscholar_once_with(
                 }
             };
             let cas_fmt = if !cas.is_empty() && !cas.contains('区') {
-                format!("中科院{cas}")
+                format!("中科院{}", clean_partition_piece(&cas))
             } else {
-                cas
+                clean_partition_piece(&cas)
             };
-            let parts: Vec<String> = [jcr, cas_fmt]
+            let parts: Vec<String> = [clean_partition_piece(&jcr), cas_fmt]
                 .into_iter()
                 .filter(|s| !s.is_empty())
                 .collect();
+            let metric_year = {
+                let explicit = value_as_non_empty_str(
+                    rank.get("sciif_year")
+                        .or_else(|| rank.get("year"))
+                        .or_else(|| rank.get("data_year")),
+                );
+                if !explicit.is_empty() {
+                    explicit
+                } else {
+                    utc_year_from_unix_secs(hooks.now_wall_secs())
+                }
+            };
             (
                 Some(JournalMetric {
                     impact_factor: if_val,
                     impact_factor_source: "jcr".to_string(),
+                    impact_factor_year: metric_year,
                     journal_partition: parts.join(" · "),
                 }),
                 FetchStatus::Ok,
@@ -1220,7 +1298,7 @@ fn lookup_journal_metric_with(
                 return hit;
             }
         }
-        if !is_inmem_miss(true, &vault_key, &cache_key, &norm_name) {
+        if !is_inmem_miss(true, &vault_key, &cache_key, &norm_name, now_wall) {
             let cached_es = get_sqlite_once();
             if let Some((m, fetched_at)) = cached_es {
                 if m.impact_factor_source == EASYSCHOLAR_MISS_SOURCE {
@@ -1231,11 +1309,10 @@ fn lookup_journal_metric_with(
                 }
             }
             if es_negative_cached {
-                record_inmem_miss(true, &vault_key, &cache_key, &norm_name);
+                record_inmem_miss(true, &vault_key, &cache_key, &norm_name, now_wall);
             } else if allow_network {
                 es_attempted = true;
-                let (es_opt, es_status) =
-                    fetch_easyscholar_guarded_with(journal_name, issn, hooks);
+                let (es_opt, es_status) = fetch_easyscholar_guarded_with(journal_name, issn, hooks);
                 if let Some(es) = es_opt.filter(JournalMetric::is_hit) {
                     cache_inmem_hit(&vault_key, &cache_key, &norm_name, &issns, &es, now_wall);
                     write_sqlite_cache_at(vault, &cache_key, journal_name, issn, &es, now_wall);
@@ -1243,7 +1320,7 @@ fn lookup_journal_metric_with(
                 }
                 if es_status == FetchStatus::NotFound {
                     es_negative_cached = true;
-                    record_inmem_miss(true, &vault_key, &cache_key, &norm_name);
+                    record_inmem_miss(true, &vault_key, &cache_key, &norm_name, now_wall);
                     write_sqlite_cache_at(
                         vault,
                         &cache_key,
@@ -1252,6 +1329,7 @@ fn lookup_journal_metric_with(
                         &JournalMetric {
                             impact_factor: String::new(),
                             impact_factor_source: EASYSCHOLAR_MISS_SOURCE.to_string(),
+                            impact_factor_year: String::new(),
                             journal_partition: String::new(),
                         },
                         now_wall,
@@ -1282,8 +1360,9 @@ fn lookup_journal_metric_with(
     }
 
     let effective_network = allow_network && mode != "local_only";
-    if (effective_network && is_inmem_miss(true, &vault_key, &cache_key, &norm_name))
-        || (!effective_network && is_inmem_miss(false, &vault_key, &cache_key, &norm_name))
+    if (effective_network && is_inmem_miss(true, &vault_key, &cache_key, &norm_name, now_wall))
+        || (!effective_network
+            && is_inmem_miss(false, &vault_key, &cache_key, &norm_name, now_wall))
     {
         return empty;
     }
@@ -1291,15 +1370,10 @@ fn lookup_journal_metric_with(
     if let Some((cached, fetched_at)) = get_sqlite_once() {
         if cached.impact_factor_source == EASYSCHOLAR_MISS_SOURCE {
             es_negative_cached = true;
-            record_inmem_miss(true, &vault_key, &cache_key, &norm_name);
+            record_inmem_miss(true, &vault_key, &cache_key, &norm_name, fetched_at);
         } else if cached.is_hit() {
             cache_inmem_hit(
-                &vault_key,
-                &cache_key,
-                &norm_name,
-                &issns,
-                &cached,
-                fetched_at,
+                &vault_key, &cache_key, &norm_name, &issns, &cached, fetched_at,
             );
             return cached;
         }
@@ -1308,12 +1382,12 @@ fn lookup_journal_metric_with(
     if mode == "local_only" {
         // Record ONLY local/offline miss — never poison `inmem_miss_network` so switching
         // to `mode == "easyscholar"` later works immediately without a daemon restart.
-        record_inmem_miss(false, &vault_key, &cache_key, &norm_name);
+        record_inmem_miss(false, &vault_key, &cache_key, &norm_name, now_wall);
         return empty;
     }
 
     if !allow_network {
-        record_inmem_miss(false, &vault_key, &cache_key, &norm_name);
+        record_inmem_miss(false, &vault_key, &cache_key, &norm_name, now_wall);
         return empty;
     }
 
@@ -1326,7 +1400,7 @@ fn lookup_journal_metric_with(
             return es;
         }
         if es_status == FetchStatus::NotFound {
-            record_inmem_miss(true, &vault_key, &cache_key, &norm_name);
+            record_inmem_miss(true, &vault_key, &cache_key, &norm_name, now_wall);
             write_sqlite_cache_at(
                 vault,
                 &cache_key,
@@ -1335,6 +1409,7 @@ fn lookup_journal_metric_with(
                 &JournalMetric {
                     impact_factor: String::new(),
                     impact_factor_source: EASYSCHOLAR_MISS_SOURCE.to_string(),
+                    impact_factor_year: String::new(),
                     journal_partition: String::new(),
                 },
                 now_wall,
@@ -1378,10 +1453,8 @@ mod tests {
 
     fn temp_vault(label: &str) -> PathBuf {
         let id = JM_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "pf_jm_test_{label}_{}_{id}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("pf_jm_test_{label}_{}_{id}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join(".paperforge").join("indexes")).unwrap();
         dir
@@ -1774,7 +1847,11 @@ mod tests {
 
         {
             let _batch = begin_easyscholar_sync_batch();
-            for name in ["Throttle Journal A", "Throttle Journal B", "Throttle Journal C"] {
+            for name in [
+                "Throttle Journal A",
+                "Throttle Journal B",
+                "Throttle Journal C",
+            ] {
                 let r = lookup_journal_metric_with(
                     name,
                     "",
@@ -1914,7 +1991,11 @@ mod tests {
                 );
                 assert_eq!(r, JournalMetric::default());
             }
-            assert_eq!(hooks.calls.borrow().len(), 1, "cooldown must persist on {label}");
+            assert_eq!(
+                hooks.calls.borrow().len(),
+                1,
+                "cooldown must persist on {label}"
+            );
 
             // Rate-limited journals must NOT be poisoned into SQLite as easyscholar_miss
             assert!(!paperforge_db_path(&vault).is_file());
@@ -1934,7 +2015,11 @@ mod tests {
                     &hooks,
                 );
             }
-            assert_eq!(hooks.calls.borrow().len(), 2, "should resume after cooldown on {label}");
+            assert_eq!(
+                hooks.calls.borrow().len(),
+                2,
+                "should resume after cooldown on {label}"
+            );
 
             let _ = fs::remove_dir_all(&vault);
         }
@@ -2041,7 +2126,10 @@ mod tests {
         );
         assert_eq!(norm_journal_name("Nature Medicine"), "nature medicine");
         assert_eq!(norm_journal_name("Life-Basel"), "life basel");
-        assert_eq!(normalize_journal_key("中华肝脏病杂志", ""), "中华肝脏病杂志");
+        assert_eq!(
+            normalize_journal_key("中华肝脏病杂志", ""),
+            "中华肝脏病杂志"
+        );
         assert_ne!(
             normalize_journal_key("中华肝脏病杂志", ""),
             normalize_journal_key("中华骨科杂志", "")
@@ -2145,7 +2233,11 @@ mod tests {
             false,
             &hooks,
         );
-        assert_eq!(b1, JournalMetric::default(), "inmem_hits must be scoped by vault");
+        assert_eq!(
+            b1,
+            JournalMetric::default(),
+            "inmem_hits must be scoped by vault"
+        );
 
         // Advance wall clock past 90-day TTL -> vault_a's inmem_hits must expire and re-fetch!
         *hooks.wall_s.borrow_mut() = 1_800_000_000.0 + CACHE_TTL_SECONDS + 10.0;
@@ -2159,7 +2251,10 @@ mod tests {
             true,
             &hooks,
         );
-        assert_eq!(a2.impact_factor, "20.5", "expired inmem hit must re-fetch updated metric");
+        assert_eq!(
+            a2.impact_factor, "20.5",
+            "expired inmem hit must re-fetch updated metric"
+        );
         assert_eq!(hooks.calls.borrow().len(), 2);
 
         let _ = fs::remove_dir_all(&vault_a);
@@ -2214,5 +2309,96 @@ mod tests {
         assert_eq!(st.capped_journals, 0);
 
         let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn inmem_miss_network_expires_after_miss_cache_ttl() {
+        reset_all();
+        let t0 = 1_800_000_000.0;
+        record_inmem_miss(true, "vault-ttl", "k_journal", "journal norm", t0);
+        assert!(is_inmem_miss(
+            true,
+            "vault-ttl",
+            "k_journal",
+            "journal norm",
+            t0 + MISS_CACHE_TTL_SECONDS - 10.0
+        ));
+        assert!(!is_inmem_miss(
+            true,
+            "vault-ttl",
+            "k_journal",
+            "journal norm",
+            t0 + MISS_CACHE_TTL_SECONDS + 1.0
+        ));
+    }
+
+    #[test]
+    fn test_sch004_easyscholar_metric_carries_year_and_source() {
+        reset_all();
+        // 1. Explicit year in EasyScholar payload
+        let hooks_explicit = MockHooks::new(Some("sec-key"), 1_767_225_600.0, |_url, _| {
+            HttpOutcome::Response {
+                status: 200,
+                body: serde_json::json!({
+                    "code": 200,
+                    "data": {
+                        "officialRank": {
+                            "all": {
+                                "sciif": "12.5",
+                                "sci": "Q1",
+                                "sciUp": "医学1区",
+                                "year": 2025
+                            }
+                        }
+                    }
+                })
+                .to_string(),
+            }
+        });
+        let (m1, st1) = fetch_easyscholar_once_with("Nature Test", "sec-key", &hooks_explicit);
+        assert_eq!(st1, FetchStatus::Ok);
+        let m1 = m1.unwrap();
+        assert_eq!(m1.impact_factor, "12.5");
+        assert_eq!(m1.impact_factor_source, "jcr");
+        assert_eq!(m1.impact_factor_year, "2025");
+
+        // 2. Fallback to fetch timestamp UTC year when payload omits year
+        let hooks_fallback = MockHooks::new(Some("sec-key"), 1_767_225_600.0, |_url, _| {
+            HttpOutcome::Response {
+                status: 200,
+                body: serde_json::json!({
+                    "code": 200,
+                    "data": {
+                        "officialRank": {
+                            "all": {
+                                "sciif": "12.5",
+                                "sci": "Q1"
+                            }
+                        }
+                    }
+                })
+                .to_string(),
+            }
+        });
+        let (m2, st2) = fetch_easyscholar_once_with("Nature Test", "sec-key", &hooks_fallback);
+        assert_eq!(st2, FetchStatus::Ok);
+        let m2 = m2.unwrap();
+        assert_eq!(m2.impact_factor, "12.5");
+        assert_eq!(m2.impact_factor_source, "jcr");
+        assert_eq!(m2.impact_factor_year, "2026");
+    }
+
+    #[test]
+    fn clean_partition_piece_strips_trailing_punctuation() {
+        assert_eq!(
+            clean_partition_piece("生物学2区 · 微生物学2区。"),
+            "生物学2区 · 微生物学2区"
+        );
+        assert_eq!(clean_partition_piece(" 医学1区； "), "医学1区");
+        assert_eq!(clean_partition_piece("Q1."), "Q1");
+        assert_eq!(
+            extract_labeled_cas("中科院分区: 医学1区。"),
+            Some("医学1区".to_string())
+        );
     }
 }

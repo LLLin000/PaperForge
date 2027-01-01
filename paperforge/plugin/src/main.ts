@@ -7,7 +7,6 @@ import { createHash } from "crypto";
 import {
   Plugin,
   Notice,
-  Modal,
   Scope,
   Setting,
   App,
@@ -16,36 +15,6 @@ import {
   WorkspaceLeaf,
   requestUrl,
 } from "obsidian";
-
-/** Thin confirm modal for the one-time plugin-assisted config migration. */
-class ConfirmMigrationModal extends Modal {
-  constructor(
-    app: App,
-    summary: string,
-    private readonly onConfirm: () => Promise<void>
-  ) {
-    super(app);
-    this.setTitle(t("migrate_modal_title"));
-    this.contentEl.createEl("p", {
-      text: t("migrate_modal_intro"),
-    });
-    const pre = this.contentEl.createEl("pre", { cls: "pf-migration-summary" });
-    pre.setText(summary);
-    this.contentEl.createEl("p", {
-      text: t("migrate_modal_rules"),
-      cls: "setting-item-description",
-    });
-    const actions = this.contentEl.createDiv({ cls: "pf-modal-actions" });
-    const cancel = actions.createEl("button", {
-      text: t("migrate_modal_cancel"),
-    });
-    cancel.addEventListener("click", () => this.close());
-    const go = actions.createEl("button", { text: t("migrate_modal_confirm") });
-    go.addEventListener("click", () => {
-      void this.onConfirm().finally(() => this.close());
-    });
-  }
-}
 import {
   VIEW_TYPE_PAPERFORGE,
   VIEW_TYPE_PAPERFORGE_PDF,
@@ -56,6 +25,21 @@ import {
   DEFAULT_SETTINGS,
   PaperForgeSettings,
 } from "./constants";
+
+const LEGACY_PLAINTEXT_SECRET_KEYS: ReadonlySet<string> = new Set([
+  "paddleocr_token",
+  "paddleocr_api_key",
+  "easyscholar_key",
+  "trans_api_key",
+  "mineru_api_key",
+  "openai_api_key",
+  "vector_db_api_key",
+  "deepseek_api_key",
+  "siliconflow_api_key",
+  "anthropic_api_key",
+  "mistral_api_key",
+  "zotero_api_key",
+]);
 import { t, setLanguage, getActiveLang } from "./i18n";
 import {
   classifyVaultUpgradeSyncError,
@@ -118,11 +102,12 @@ import {
 } from "./views/pdf-annotator";
 import {
   PaperForgeConfirmModal,
+  PaperForgeModal,
   PaperForgeSetupWizardModal,
   checkOrphanState,
 } from "./views/modals";
 import { CommandRegistry } from "./uikit/commands";
-import { LayerStack } from "./uikit/layer-stack";
+import { LAYER_PRIORITY, LayerStack } from "./uikit/layer-stack";
 import { ToastQueue } from "./uikit/toast";
 import { VaultStateStore } from "./state/vault-store";
 import { PaperForgeUpgradeModal } from "./views/upgrade-modal";
@@ -151,6 +136,72 @@ import {
   type OrgTreeDto,
 } from "./client";
 import { dumpTrace, setTraceEnabled } from "./client/trace";
+
+/** Thin confirm modal for the one-time plugin-assisted config migration. */
+class ConfirmMigrationModal extends PaperForgeModal {
+  private readonly _layerId = "pf-confirm-migration-modal";
+  private _busy = false;
+
+  constructor(
+    app: App,
+    private readonly summary: string,
+    private readonly onConfirm: () => Promise<void>,
+    private readonly layerStack?: LayerStack | null
+  ) {
+    super(app);
+  }
+
+  onOpen(): void {
+    const { contentEl } = this;
+    contentEl.empty();
+    this.setTitle(t("migrate_modal_title"));
+    contentEl.createEl("p", {
+      text: t("migrate_modal_intro"),
+    });
+    const pre = contentEl.createEl("pre", { cls: "pf-migration-summary" });
+    pre.setText(this.summary);
+    contentEl.createEl("p", {
+      text: t("migrate_modal_rules"),
+      cls: "setting-item-description",
+    });
+    const actions = contentEl.createDiv({ cls: "pf-modal-actions" });
+    const cancel = actions.createEl("button", {
+      text: t("migrate_modal_cancel"),
+    });
+    cancel.type = "button";
+    cancel.addEventListener("click", () => {
+      if (!this._busy) this.close();
+    });
+    const go = actions.createEl("button", { text: t("migrate_modal_confirm") });
+    go.type = "button";
+    go.addEventListener("click", () => {
+      if (this._busy) return;
+      this._busy = true;
+      cancel.disabled = true;
+      go.disabled = true;
+      void this.onConfirm().finally(() => {
+        this._busy = false;
+        this.close();
+      });
+    });
+    this.installA11y({
+      role: "alertdialog",
+      initialFocusEl: cancel,
+      canClose: () => !this._busy,
+      layerStack: this.layerStack ?? null,
+      layerId: this._layerId,
+      layerPriority: LAYER_PRIORITY.modal,
+      onLayerDismiss: () => {
+        if (!this._busy) this.close();
+      },
+    });
+  }
+
+  onClose(): void {
+    this.cleanupA11y();
+    this.contentEl.empty();
+  }
+}
 
 /** Deterministic SHA-256 across all files in a skill directory (SKILL.md,
  * scripts/, molecules/, atoms/, etc.). Returns null if the directory is absent. */
@@ -434,7 +485,8 @@ export default class PaperForgePlugin extends Plugin {
   private _lastSyncTime: string | null = null;
   private _pollTimer: ReturnType<typeof setInterval> | null = null;
   private _lastLocalStatus:
-    import("./client/paperforge-client").LocalEmbedStatusDto | null = null;
+    | import("./client/paperforge-client").LocalEmbedStatusDto
+    | null = null;
   private _embedReadGeneration = 0;
   private _embedProgress = { current: 0, total: 0, key: "" };
   private _embedStderr = "";
@@ -464,6 +516,7 @@ export default class PaperForgePlugin extends Plugin {
   private _settingTab: PaperForgeSettingTab | null = null;
   private _baseSnapshotCache: BaseTableSnapshotDto | null = null;
   private _unknownSettingsExtras: Record<string, unknown> = {};
+  private _saveSettingsChain: Promise<void> = Promise.resolve();
   private _searchItemsMemo: {
     snap: BaseTableSnapshotDto | null;
     seq: number;
@@ -499,7 +552,8 @@ export default class PaperForgePlugin extends Plugin {
   private _snapshotRefreshQueuedPromise: Promise<BaseTableSnapshotDto | null> | null =
     null;
   private _snapshotRefreshQueuedResolve:
-    ((value: BaseTableSnapshotDto | null) => void) | null = null;
+    | ((value: BaseTableSnapshotDto | null) => void)
+    | null = null;
   private _lastBackgroundError: {
     scope: string;
     message: string;
@@ -532,6 +586,10 @@ export default class PaperForgePlugin extends Plugin {
   private _bgAssetRefreshHasRun = false;
   private _postUpgradeSyncAttempted = false;
   private _upgradeBannerDismissedForSession = false;
+  private _vaultHealthCache:
+    | import("./client/paperforge-client").VaultHealthScanDto
+    | null = null;
+  private _vaultHealthError: { code?: string; message: string } | null = null;
   private _quarantinedBinDir: string | null = null;
   private _upgradeModalOpen = false;
   private _lastAutoSyncError: { message: string; at: number } | null = null;
@@ -930,9 +988,11 @@ export default class PaperForgePlugin extends Plugin {
                 .catch((err) =>
                   logBackgroundError(this, "refreshUpgradePlan", err)
                 );
+              void this.refreshVaultHealth?.({ mode: "fast" }).catch(() => {});
               const vb = (
                 this.app?.vault?.adapter as unknown as
-                  { basePath?: string } | undefined
+                  | { basePath?: string }
+                  | undefined
               )?.basePath;
               if (vb && !isConfigHydrated()) {
                 void this._hydrateConfigMirrors(vb).catch((err) =>
@@ -954,7 +1014,8 @@ export default class PaperForgePlugin extends Plugin {
         } else if (job.kind === "upgrade.heal") {
           const currentVault = (
             this.app?.vault?.adapter as unknown as
-              { basePath?: string } | undefined
+              | { basePath?: string }
+              | undefined
           )?.basePath;
           if (
             job.vault &&
@@ -1160,6 +1221,55 @@ export default class PaperForgePlugin extends Plugin {
       return process.platform === "win32" ? resolved.toLowerCase() : resolved;
     };
     return norm(a) === norm(b);
+  }
+
+  getVaultHealth():
+    | import("./client/paperforge-client").VaultHealthScanDto
+    | null {
+    return this._vaultHealthCache;
+  }
+
+  setVaultHealthCache(
+    report: import("./client/paperforge-client").VaultHealthScanDto | null
+  ): void {
+    this._vaultHealthCache = report;
+    if (report) {
+      this._vaultHealthError = null;
+    }
+    this._emitStateChanged();
+  }
+
+  getVaultHealthError(): { code?: string; message: string } | null {
+    return this._vaultHealthError;
+  }
+
+  async refreshVaultHealth(opts?: {
+    mode?: "fast" | "deep";
+  }): Promise<import("./client/paperforge-client").VaultHealthScanDto | null> {
+    if (this._unloaded) return this._vaultHealthCache;
+    try {
+      const cli = this.getClient();
+      const report = await cli.vaultHealthScan({
+        mode: opts?.mode ?? "fast",
+      });
+      if (report) {
+        this._vaultHealthCache = report;
+        this._vaultHealthError = null;
+        this._emitStateChanged();
+        return report;
+      }
+      this._vaultHealthError = cli.getLastVaultHealthError?.() ?? {
+        message: "Health check returned no data",
+      };
+      this._emitStateChanged();
+      return null;
+    } catch (err) {
+      this._vaultHealthError = {
+        message: err instanceof Error ? err.message : String(err ?? ""),
+      };
+      this._emitStateChanged();
+      return null;
+    }
   }
 
   async refreshUpgradePlan(opts?: {
@@ -1593,7 +1703,8 @@ export default class PaperForgePlugin extends Plugin {
     const cachedWorkspaces = Number(
       (
         this._upgradePlanCache?.census as
-          { pf_canonical?: { workspaces?: number } } | undefined
+          | { pf_canonical?: { workspaces?: number } }
+          | undefined
       )?.pf_canonical?.workspaces ?? 0
     );
     const cachedCleanupCount =
@@ -2087,7 +2198,8 @@ export default class PaperForgePlugin extends Plugin {
         } else {
           const payload = result.payload as Record<string, unknown> | null;
           const payloadError = payload?.error as
-            { message?: unknown } | undefined;
+            | { message?: unknown }
+            | undefined;
           const failedList = Array.isArray(
             (payload?.data as { failed?: unknown } | undefined)?.failed
           )
@@ -2567,7 +2679,8 @@ export default class PaperForgePlugin extends Plugin {
           },
         });
         const data = result.payload?.data as
-          Record<string, unknown> | undefined;
+          | Record<string, unknown>
+          | undefined;
         const changed =
           data && typeof data === "object"
             ? Array.isArray(data.succeeded)
@@ -2620,7 +2733,8 @@ export default class PaperForgePlugin extends Plugin {
         } else {
           const payload = result.payload as Record<string, unknown> | null;
           const payloadErr = payload?.error as
-            { message?: unknown } | undefined;
+            | { message?: unknown }
+            | undefined;
           const detail =
             (typeof payloadErr?.message === "string"
               ? payloadErr.message
@@ -3361,22 +3475,15 @@ export default class PaperForgePlugin extends Plugin {
           void (async () => {
             try {
               if (shouldRefreshHub) {
-                const bundleDir = skillsBundleDir(pfHome);
-                if (!fs.existsSync(path.join(bundleDir, "SKILL.md"))) {
-                  await ensureSkillsBundleDownloaded(pluginVersion, {
-                    home: pfHome,
-                    fetchBuffer:
-                      typeof requestUrl === "function"
-                        ? createObsidianRequestFetcher(requestUrl)
-                        : undefined,
-                  }).catch((err) =>
-                    logBackgroundError(
-                      this,
-                      "ensureSkillsBundleDownloaded",
-                      err
-                    )
-                  );
-                }
+                await ensureSkillsBundleDownloaded(pluginVersion, {
+                  home: pfHome,
+                  fetchBuffer:
+                    typeof requestUrl === "function"
+                      ? createObsidianRequestFetcher(requestUrl)
+                      : undefined,
+                }).catch((err) =>
+                  logBackgroundError(this, "ensureSkillsBundleDownloaded", err)
+                );
                 const hubRes = await this.getClient()
                   .skillSyncHub()
                   .catch((err) => {
@@ -3607,48 +3714,53 @@ export default class PaperForgePlugin extends Plugin {
         dry && dry.warnings?.length
           ? dry.warnings.join("\n")
           : "No conflicts; legacy path keys will move under vault_config.";
-      new ConfirmMigrationModal(this.app, summary, async () => {
-        try {
-          await this.getClient().configMigrate(false);
-        } catch (e) {
-          // A failed migrate must not fall through to the success path
-          // (re-hydrate, clear the flag, "configuration migrated").
-          new Notice(
-            t("main_config_migrate_failed").replace(
-              "{detail}",
-              formatHumanError(e)
-            ),
-            10000
-          );
-          return;
-        }
-        // Re-hydrate mirrors from the canonical config, then purge the
-        // legacy domain values from data.json (#142 §12 step 4/5).
-        try {
-          const list = await this.getClient().configList();
-          applyPathConfigFromList(this.settings, list.fields);
-          const pick = (key: string) =>
-            list.fields.find((f) => f.key === key)?.value;
-          const apiBase = String(pick("vector_db_api_base") ?? "");
-          const apiModel = String(pick("vector_db_api_model") ?? "");
-          const providerType = String(pick("vector_db_provider_type") ?? "");
-          const ocrJobUrl = String(pick("paddleocr_job_url") ?? "");
-          const ocrModel = String(pick("paddleocr_model") ?? "");
-          const agentPlatform = String(pick("agent_platform") ?? "");
-          if (apiBase) this.settings.vector_db_api_base = apiBase;
-          if (apiModel) this.settings.vector_db_api_model = apiModel;
-          if (providerType)
-            this.settings.vector_db_provider_type = providerType;
-          if (ocrJobUrl) this.settings.paddleocr_job_url = ocrJobUrl;
-          if (ocrModel) this.settings.paddleocr_model = ocrModel;
-          if (agentPlatform) this.settings.agent_platform = agentPlatform;
-        } catch {
-          /* mirrors keep prior values; canonical file is authoritative */
-        }
-        this._needsConfigMigration = false;
-        await this.saveSettings();
-        new Notice(t("main_config_migrated"));
-      }).open();
+      new ConfirmMigrationModal(
+        this.app,
+        summary,
+        async () => {
+          try {
+            await this.getClient().configMigrate(false);
+          } catch (e) {
+            // A failed migrate must not fall through to the success path
+            // (re-hydrate, clear the flag, "configuration migrated").
+            new Notice(
+              t("main_config_migrate_failed").replace(
+                "{detail}",
+                formatHumanError(e)
+              ),
+              10000
+            );
+            return;
+          }
+          // Re-hydrate mirrors from the canonical config, then purge the
+          // legacy domain values from data.json (#142 §12 step 4/5).
+          try {
+            const list = await this.getClient().configList();
+            applyPathConfigFromList(this.settings, list.fields);
+            const pick = (key: string) =>
+              list.fields.find((f) => f.key === key)?.value;
+            const apiBase = String(pick("vector_db_api_base") ?? "");
+            const apiModel = String(pick("vector_db_api_model") ?? "");
+            const providerType = String(pick("vector_db_provider_type") ?? "");
+            const ocrJobUrl = String(pick("paddleocr_job_url") ?? "");
+            const ocrModel = String(pick("paddleocr_model") ?? "");
+            const agentPlatform = String(pick("agent_platform") ?? "");
+            if (apiBase) this.settings.vector_db_api_base = apiBase;
+            if (apiModel) this.settings.vector_db_api_model = apiModel;
+            if (providerType)
+              this.settings.vector_db_provider_type = providerType;
+            if (ocrJobUrl) this.settings.paddleocr_job_url = ocrJobUrl;
+            if (ocrModel) this.settings.paddleocr_model = ocrModel;
+            if (agentPlatform) this.settings.agent_platform = agentPlatform;
+          } catch {
+            /* mirrors keep prior values; canonical file is authoritative */
+          }
+          this._needsConfigMigration = false;
+          await this.saveSettings();
+          new Notice(t("main_config_migrated"));
+        },
+        this.layerStack
+      ).open();
     })();
   }
 
@@ -4050,7 +4162,8 @@ export default class PaperForgePlugin extends Plugin {
     );
     const existing = pdfLeaves.find((leaf) => {
       const st = leaf.getViewState().state as
-        Partial<PdfAnnotatorOpenState> | undefined;
+        | Partial<PdfAnnotatorOpenState>
+        | undefined;
       return st?.paperKey === paperKey;
     });
     const reusableSplitPdf =
@@ -4233,7 +4346,8 @@ export default class PaperForgePlugin extends Plugin {
         : [];
     const existingPdfBefore = pdfLeavesBefore.find((leaf) => {
       const st = leaf.getViewState().state as
-        Partial<PdfAnnotatorOpenState> | undefined;
+        | Partial<PdfAnnotatorOpenState>
+        | undefined;
       return st?.paperKey === paperKey;
     });
     const reusablePdfBefore =
@@ -5738,7 +5852,8 @@ export default class PaperForgePlugin extends Plugin {
       } | null
     )?._capabilityState;
     const savedCapState = this.settings?.capabilityState as
-      Record<string, ProbeEnvelope> | undefined;
+      | Record<string, ProbeEnvelope>
+      | undefined;
     const capState = settingCapState ?? savedCapState;
     const libPaperCount = capState?.library?.details?.paper_count;
     const paperCount = this._baseSnapshotCache?.rows
@@ -6216,7 +6331,8 @@ export default class PaperForgePlugin extends Plugin {
   private _isOrbSidebarLeaf(leaf: WorkspaceLeaf | null | undefined): boolean {
     if (!leaf) return false;
     const ws = this.app?.workspace as unknown as
-      { leftSplit?: unknown; rightSplit?: unknown } | undefined;
+      | { leftSplit?: unknown; rightSplit?: unknown }
+      | undefined;
     const root = (leaf as unknown as { getRoot?: () => unknown }).getRoot?.();
     if (root && (root === ws?.leftSplit || root === ws?.rightSplit)) {
       return true;
@@ -6369,7 +6485,8 @@ export default class PaperForgePlugin extends Plugin {
       const leafFile =
         (
           panelLeaf?.view as
-            { file?: { path?: string; extension?: string } | null } | undefined
+            | { file?: { path?: string; extension?: string } | null }
+            | undefined
         )?.file ?? null;
       const activeFile = panelLeaf ? leafFile : (ws?.getActiveFile?.() ?? null);
       const ext = String(activeFile?.extension ?? "").toLowerCase();
@@ -6386,7 +6503,8 @@ export default class PaperForgePlugin extends Plugin {
         ) as TFile | null;
         const fm = af
           ? (this.app.metadataCache?.getFileCache?.(af)?.frontmatter as
-              Record<string, unknown> | undefined)
+              | Record<string, unknown>
+              | undefined)
           : undefined;
         const fmKey = String(
           fm?.zotero_key ?? fm?.paperforge_key ?? fm?.pf_key ?? ""
@@ -7934,18 +8052,47 @@ export default class PaperForgePlugin extends Plugin {
     const client = this.getClient();
     try {
       const info = await client.versionsShow(paperKey);
-      new VersionRestoreModal(
-        this.app,
-        paperKey,
-        info.versions,
-        info.current_label,
-        info.current_path,
-        (label) => client.versionsRestore(paperKey, label),
-        () => this._emitStateChanged(),
-        () => client.versionsResetLive(paperKey)
-      ).open();
+      const modalOpts = {
+        isRestored: info.restored_pinned,
+        layerStack: this.layerStack,
+        sidecarImpact: info.sidecar_impact,
+      };
+      if (info.versions.length > 0) {
+        new VersionRestoreModal(
+          this.app,
+          paperKey,
+          info.versions,
+          info.current_label,
+          info.current_path,
+          (label) => client.versionsRestore(paperKey, label),
+          () => this._emitStateChanged(),
+          () => client.versionsResetLive(paperKey),
+          undefined,
+          modalOpts
+        ).open();
+        return;
+      }
+      const backups = await client.versionsBackups(paperKey);
+      if (backups.length > 0) {
+        new VersionRestoreModal(
+          this.app,
+          paperKey,
+          backups,
+          "",
+          info.current_path,
+          (label) => client.versionsRestore(paperKey, label),
+          () => this._emitStateChanged(),
+          () => client.versionsResetLive(paperKey),
+          undefined,
+          modalOpts
+        ).open();
+      } else {
+        new Notice(
+          t("ocr_ws_restore_unavailable") || "No backup versions available"
+        );
+      }
     } catch (err: unknown) {
-      new Notice(err instanceof Error ? err.message : String(err), 4000);
+      new Notice(formatHumanError(err), 4000);
     }
   }
 
@@ -8415,7 +8562,8 @@ export default class PaperForgePlugin extends Plugin {
         } else {
           const payload = result.payload as Record<string, unknown> | null;
           const payloadError = payload?.error as
-            { message?: unknown } | undefined;
+            | { message?: unknown }
+            | undefined;
           const reason =
             typeof payload?.availability_reason === "string"
               ? payload.availability_reason
@@ -9044,14 +9192,20 @@ export default class PaperForgePlugin extends Plugin {
     const restoredFromBackup = backupSnapshot !== null;
     const effectiveSaved = validSavedSnapshot ?? backupSnapshot ?? saved;
     this._unknownSettingsExtras = {};
+    const sanitizedSaved: Record<string, unknown> = {};
     if (effectiveSaved && typeof effectiveSaved === "object") {
       for (const [k, v] of Object.entries(effectiveSaved)) {
+        if (LEGACY_PLAINTEXT_SECRET_KEYS.has(k)) {
+          continue;
+        }
+        sanitizedSaved[k] = v;
         if (!(k in DEFAULT_SETTINGS)) {
           this._unknownSettingsExtras[k] = v;
         }
       }
     }
-    this.settings = Object.assign({}, DEFAULT_SETTINGS, effectiveSaved);
+    this.settings = Object.assign({}, DEFAULT_SETTINGS, sanitizedSaved);
+    this.settings.vector_db_api_key = "";
     if (this.settings.features && DEFAULT_SETTINGS.features) {
       this.settings.features = Object.assign(
         {},
@@ -9233,32 +9387,42 @@ export default class PaperForgePlugin extends Plugin {
     }
   }
 
-  async saveSettings() {
-    const dataToSave: Record<string, unknown> = {};
-    if (!this.settings || typeof this.settings !== "object") {
-      return;
-    }
-    // Preserve unknown/future/legacy keys already present in data.json so upgrades/rollbacks never drop them.
-    for (const [k, v] of Object.entries(this._unknownSettingsExtras ?? {})) {
-      if (!(k in DEFAULT_SETTINGS)) {
-        dataToSave[k] = v;
+  async saveSettings(): Promise<void> {
+    const run = async (): Promise<void> => {
+      const dataToSave: Record<string, unknown> = {};
+      if (!this.settings || typeof this.settings !== "object") {
+        return;
       }
-    }
-    for (const k of Object.keys(this.settings)) {
-      if (!(k in DEFAULT_SETTINGS)) {
-        dataToSave[k] = this.settings[k];
+      // Preserve unknown/future/legacy keys already present in data.json so upgrades/rollbacks never drop them,
+      // while stripping any legacy plaintext secret keys from persisted plugin data.
+      for (const [k, v] of Object.entries(this._unknownSettingsExtras ?? {})) {
+        if (LEGACY_PLAINTEXT_SECRET_KEYS.has(k)) continue;
+        if (!(k in DEFAULT_SETTINGS)) {
+          dataToSave[k] = v;
+        }
       }
-    }
-    for (const key of Object.keys(DEFAULT_SETTINGS)) {
-      if (key in this.settings) {
-        dataToSave[key] = this.settings[key];
+      for (const k of Object.keys(this.settings)) {
+        if (LEGACY_PLAINTEXT_SECRET_KEYS.has(k)) continue;
+        if (!(k in DEFAULT_SETTINGS)) {
+          dataToSave[k] = this.settings[k];
+        }
       }
-    }
-    if (!this._validSettingsSnapshot(dataToSave)) {
-      return;
-    }
-    await this.saveData(dataToSave);
-    this._writeSettingsBackup(dataToSave);
+      for (const key of Object.keys(DEFAULT_SETTINGS)) {
+        if (key in this.settings) {
+          dataToSave[key] = this.settings[key];
+        }
+      }
+      if (!this._validSettingsSnapshot(dataToSave)) {
+        return;
+      }
+      dataToSave.vector_db_api_key = "";
+      await this.saveData(dataToSave);
+      this._writeSettingsBackup(dataToSave);
+    };
+    const baseChain = this._saveSettingsChain ?? Promise.resolve();
+    const next = baseChain.then(run, run);
+    this._saveSettingsChain = next.catch(() => undefined);
+    return next;
   }
 
   private _checkReleaseNotes() {
@@ -9281,15 +9445,19 @@ export default class PaperForgePlugin extends Plugin {
       (v: any) => v.version === currentVersion
     );
 
-    class ReleaseNotesModal extends Modal {
+    const pluginLayerStack = this.layerStack;
+
+    class ReleaseNotesModal extends PaperForgeModal {
       private _entry: any;
+      private readonly _layerId = "pf-release-notes-modal";
       constructor(app: any, entry: any) {
         super(app);
         this._entry = entry;
       }
       onOpen() {
         const { contentEl } = this;
-        contentEl.createEl("h2", {
+        contentEl.empty();
+        const headingEl = contentEl.createEl("h2", {
           text: t("main_release_modal_title").replace(
             "{version}",
             currentVersion
@@ -9366,8 +9534,17 @@ export default class PaperForgePlugin extends Plugin {
               this.close();
             })
         );
+        if (!headingEl.id) headingEl.id = "pf-release-notes-title";
+        this.installA11y({
+          titleId: headingEl.id,
+          layerStack: pluginLayerStack,
+          layerId: this._layerId,
+          layerPriority: LAYER_PRIORITY.modal,
+          onLayerDismiss: () => this.close(),
+        });
       }
       onClose() {
+        this.cleanupA11y();
         const { contentEl } = this;
         contentEl.empty();
       }

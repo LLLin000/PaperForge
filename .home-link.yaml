@@ -1,0 +1,10 @@
+schema_version: 1
+family_id: paperforge
+role: primary
+home_repo: LLLin000/home
+home_ref: main
+standards_version: 1.0.3
+standards_sha256: 604853da86441aefb5c1174e5ed76494e5c0316d9158b56ad5ae984cb78d4b71
+design_profile: obsidian-css
+rfc_dir: docs/rfcs
+rfc_format: yaml-v1

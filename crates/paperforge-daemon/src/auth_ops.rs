@@ -112,11 +112,25 @@ fn canonical_env_value(kind: &str, profile: &str) -> Option<String> {
 }
 
 fn test_keyring_file_path() -> Option<PathBuf> {
-    env::var(TEST_KEYRING_FILE_ENV)
+    if let Some(p) = env::var(TEST_KEYRING_FILE_ENV)
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
+    {
+        return Some(p);
+    }
+    #[cfg(test)]
+    {
+        Some(env::temp_dir().join(format!(
+            "paperforge-default-test-keyring-{}.json",
+            std::process::id()
+        )))
+    }
+    #[cfg(not(test))]
+    {
+        None
+    }
 }
 
 fn backend_name() -> &'static str {

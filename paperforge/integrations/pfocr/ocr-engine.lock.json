@@ -1,13 +1,11 @@
 {
-  "package": "paperforge-ocr",
-  "version": "0.1.5",
+  "package": "paperforge-ocr-rs",
+  "version": "0.2.2",
   "repo": "LLLin000/PaperForge-ocr",
-  "tag": "v0.1.5",
-  "commit_sha": "0fc41181af8b7a8e0d410ee682dc27bd896d01dd",
-  "wheel_filename": "paperforge_ocr-0.1.5-py3-none-any.whl",
+  "tag": "v0.2.2",
+  "runtime": "rust-native",
   "compat_protocol": "v2",
   "model_bundle_version": "2026.12.11-v7-voe-unified",
-  "wheel_sha256": "028c529a32c3690a57c2f911f13aa5c7e16abd185e39c1a4bcdcf7b0dccb44ea",
   "manifest_schema_version": 1,
   "stage_versions": {
     "raw_ingest": 1,

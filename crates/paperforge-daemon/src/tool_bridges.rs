@@ -273,6 +273,79 @@ fn resolve_canonical_string(vault: Option<&Path>, key: &str, fallback: &str) -> 
     }
 }
 
+pub(crate) fn sanitize_sensitive_tokens(text: &str) -> String {
+    let mut s = text.to_string();
+    // 1. Header-style prefixes (`cookie:`, `set-cookie:`, `authorization:`)
+    for header in ["set-cookie:", "cookie:", "authorization:"] {
+        let mut out = String::with_capacity(s.len());
+        let mut pos = 0usize;
+        while pos < s.len() {
+            let lower_tail = s[pos..].to_ascii_lowercase();
+            if let Some(rel) = lower_tail.find(header) {
+                let start = pos + rel;
+                let before_ok = start == 0
+                    || !s[..start]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '-');
+                if !before_ok {
+                    out.push_str(&s[pos..start + header.len()]);
+                    pos = start + header.len();
+                    continue;
+                }
+                let val_start = start + header.len();
+                out.push_str(&s[pos..val_start]);
+                out.push_str(" [REDACTED]");
+                let rest = &s[val_start..];
+                let end_rel = rest
+                    .find(|c: char| c == '\r' || c == '\n' || c == ')')
+                    .unwrap_or(rest.len());
+                pos = val_start + end_rel;
+            } else {
+                out.push_str(&s[pos..]);
+                break;
+            }
+        }
+        s = out;
+    }
+    // 2. Key-value tokens (`wengine_vpn_ticket=`, `jsessionid=`, etc.)
+    for key in [
+        "wengine_vpn_ticket=",
+        "jsessionid=",
+        "phpsessid=",
+        "password=",
+        "passwd=",
+        "secret_key=",
+        "api_key=",
+        "access_token=",
+    ] {
+        let mut out = String::with_capacity(s.len());
+        let mut pos = 0usize;
+        while pos < s.len() {
+            let lower_tail = s[pos..].to_ascii_lowercase();
+            if let Some(rel) = lower_tail.find(key) {
+                let start = pos + rel;
+                let val_start = start + key.len();
+                out.push_str(&s[pos..val_start]);
+                out.push_str("[REDACTED]");
+                let rest = &s[val_start..];
+                let end_rel = rest
+                    .find(|c: char| {
+                        c.is_whitespace()
+                            || matches!(c, ';' | '&' | ',' | '"' | '\'' | ')' | ']' | '}')
+                    })
+                    .unwrap_or(rest.len());
+                pos = val_start + end_rel;
+            } else {
+                out.push_str(&s[pos..]);
+                break;
+            }
+        }
+        s = out;
+    }
+    s
+}
+
 fn summarize_stderr(stderr: &[u8], exit_code: i32) -> String {
     let text = String::from_utf8_lossy(stderr);
     let lines: Vec<&str> = text
@@ -281,31 +354,32 @@ fn summarize_stderr(stderr: &[u8], exit_code: i32) -> String {
         .filter(|l| !l.is_empty())
         .collect();
     // 1. Prefer lines starting with `error:` / `Error:` / `fatal:` (e.g. clap or anyhow primary cause).
-    if let Some(line) = lines.iter().find(|l| {
+    let chosen = if let Some(line) = lines.iter().find(|l| {
         let low = l.to_ascii_lowercase();
         low.starts_with("error:") || low.starts_with("fatal:")
     }) {
-        return line.chars().take(240).collect();
-    }
-    // 2. Next prefer any line containing `error:` / `Error:`.
-    if let Some(line) = lines
+        line.to_string()
+    } else if let Some(line) = lines
         .iter()
         .rev()
         .find(|l| l.contains("error:") || l.contains("Error:") || l.contains("ERROR:"))
     {
-        return line.chars().take(240).collect();
-    }
-    // 3. Otherwise fall back to the last non-help-hint line, then the final non-empty line.
-    let is_help_hint = |l: &str| {
-        l.starts_with("For more information") || l.starts_with("Usage:") || l.starts_with("Try '")
+        // 2. Next prefer any line containing `error:` / `Error:`.
+        line.to_string()
+    } else {
+        // 3. Otherwise fall back to the last non-help-hint line, then the final non-empty line.
+        let is_help_hint = |l: &str| {
+            l.starts_with("For more information") || l.starts_with("Usage:") || l.starts_with("Try '")
+        };
+        lines
+            .iter()
+            .rev()
+            .find(|l| !is_help_hint(l))
+            .or_else(|| lines.last())
+            .map(|l| (*l).to_string())
+            .unwrap_or_else(|| format!("exit code {exit_code}"))
     };
-    lines
-        .iter()
-        .rev()
-        .find(|l| !is_help_hint(l))
-        .or_else(|| lines.last())
-        .map(|l| l.chars().take(240).collect())
-        .unwrap_or_else(|| format!("exit code {exit_code}"))
+    sanitize_sensitive_tokens(&chosen).chars().take(240).collect()
 }
 
 fn parse_last_jsonl_object(stdout: &[u8]) -> Option<Value> {
@@ -2050,7 +2124,7 @@ fn get_env_map_or_proc(cfg_map: &BTreeMap<String, String>, names: &[&str]) -> Op
     None
 }
 
-enum BoundedCommandResult {
+pub(crate) enum BoundedCommandResult {
     Exited {
         status: ExitStatus,
         stdout: Vec<u8>,
@@ -2105,13 +2179,41 @@ fn resolve_widget_lang(params: &Value) -> String {
     "zh".to_string()
 }
 
-/// Spawn `cmd` with piped stdout/stderr drained concurrently and wait up to `timeout`.
+const MAX_BOUNDED_STDOUT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_BOUNDED_STDERR_BYTES: usize = 512 * 1024;
+
+fn read_bounded_to_eof<R: Read>(mut reader: R, limit: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if out.len() < limit {
+                    let take = (limit - out.len()).min(n);
+                    out.extend_from_slice(&chunk[..take]);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    out
+}
+
+/// Spawn `cmd` with piped stdout/stderr drained concurrently (bounded capture, drained to EOF)
+/// and wait up to `timeout`.
 /// If the deadline expires, terminates the entire child process tree and reaps the child
 /// so no zombie or orphaned process remains.
-fn run_command_with_timeout(
+pub(crate) fn run_command_with_timeout(
     cmd: &mut Command,
     timeout: Duration,
 ) -> std::io::Result<BoundedCommandResult> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
     let mut child = cmd.spawn()?;
     attach_child_to_job(&child);
     let pid = child.id();
@@ -2119,18 +2221,18 @@ fn run_command_with_timeout(
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
     let stdout_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut p) = stdout_pipe {
-            let _ = p.read_to_end(&mut buf);
+        if let Some(p) = stdout_pipe {
+            read_bounded_to_eof(p, MAX_BOUNDED_STDOUT_BYTES)
+        } else {
+            Vec::new()
         }
-        buf
     });
     let stderr_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut p) = stderr_pipe {
-            let _ = p.read_to_end(&mut buf);
+        if let Some(p) = stderr_pipe {
+            read_bounded_to_eof(p, MAX_BOUNDED_STDERR_BYTES)
+        } else {
+            Vec::new()
         }
-        buf
     });
 
     let deadline = Instant::now() + timeout;
@@ -2817,7 +2919,141 @@ fn lookup_zotero_key_by_pmid(vault: &Path, pmid_raw: &str) -> Option<String> {
     None
 }
 
-fn lookup_zotero_key_by_title(vault: &Path, title_raw: &str) -> Option<String> {
+fn detect_rejected_non_pdf_candidate(fetch_val: &Value, output_dir: &Path) -> bool {
+    let mut raw_cands: Vec<&str> = Vec::new();
+    if let Some(s) = fetch_val
+        .get("format_info")
+        .and_then(|f| f.get("synthesized_pdf_path"))
+        .and_then(Value::as_str)
+    {
+        raw_cands.push(s);
+    }
+    for k in ["pdf_path", "file_path", "saved_path", "output_path", "path"] {
+        if let Some(s) = fetch_val.get(k).and_then(Value::as_str) {
+            raw_cands.push(s);
+        }
+    }
+    if let Some(s) = fetch_val
+        .get("artifact")
+        .and_then(|a| a.get("path"))
+        .and_then(Value::as_str)
+    {
+        raw_cands.push(s);
+    }
+    for raw in raw_cands {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let p = PathBuf::from(trimmed);
+        let resolved = if p.is_absolute() {
+            p
+        } else {
+            output_dir.join(&p)
+        };
+        if resolved.is_file()
+            && resolved
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+            && !is_verified_pdf_file(&resolved)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn normalize_arxiv_for_lookup(raw: &str) -> Option<String> {
+    let mut s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return None;
+    }
+    for prefix in [
+        "https://arxiv.org/abs/",
+        "http://arxiv.org/abs/",
+        "https://arxiv.org/pdf/",
+        "http://arxiv.org/pdf/",
+        "https://doi.org/10.48550/arxiv.",
+        "http://doi.org/10.48550/arxiv.",
+        "10.48550/arxiv.",
+        "arxiv:",
+    ] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim().to_string();
+            break;
+        }
+    }
+    if let Some(stripped) = s.strip_suffix(".pdf") {
+        s = stripped.to_string();
+    }
+    // Strip trailing version suffix `v1`, `v2`, ...
+    if let Some(vpos) = s.rfind('v') {
+        let tail = &s[vpos + 1..];
+        if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) {
+            s.truncate(vpos);
+        }
+    }
+    let Some((yymm, num)) = s.split_once('.') else {
+        return None;
+    };
+    if yymm.len() == 4
+        && yymm.bytes().all(|b| b.is_ascii_digit())
+        && (4..=5).contains(&num.len())
+        && num.bytes().all(|b| b.is_ascii_digit())
+    {
+        Some(format!("{yymm}.{num}"))
+    } else {
+        None
+    }
+}
+
+fn lookup_zotero_key_by_arxiv(vault: &Path, arxiv_raw: &str) -> Option<String> {
+    let target = normalize_arxiv_for_lookup(arxiv_raw)?;
+    let db_path = resolve_engine_dir(vault)
+        .join("indexes")
+        .join("paperforge.db");
+    let conn = crate::query_ops::open_readonly_db(&db_path)?;
+    if !crate::query_ops::table_exists(&conn, "papers") {
+        return None;
+    }
+    let cols = crate::query_ops::table_columns(&conn, "papers");
+    let has_doi = cols.iter().any(|c| c == "doi");
+    let has_url = cols.iter().any(|c| c == "url");
+    if !has_doi && !has_url {
+        return None;
+    }
+    let doi_expr = if has_doi { "COALESCE(doi, '')" } else { "''" };
+    let url_expr = if has_url { "COALESCE(url, '')" } else { "''" };
+    let sql = format!("SELECT zotero_key, {doi_expr}, {url_expr} FROM papers");
+    let mut stmt = conn.prepare(&sql).ok()?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })
+        .ok()?;
+    for (k, d, u) in rows.flatten() {
+        if normalize_arxiv_for_lookup(&d).as_deref() == Some(target.as_str())
+            || normalize_arxiv_for_lookup(&u).as_deref() == Some(target.as_str())
+        {
+            let trimmed = k.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn lookup_zotero_key_by_title(
+    vault: &Path,
+    title_raw: &str,
+    expected_doi: Option<&str>,
+) -> Option<String> {
     let target = normalize_title_for_lookup(title_raw)?;
     let db_path = resolve_engine_dir(vault)
         .join("indexes")
@@ -2826,27 +3062,51 @@ fn lookup_zotero_key_by_title(vault: &Path, title_raw: &str) -> Option<String> {
     if !crate::query_ops::table_exists(&conn, "papers") {
         return None;
     }
-    if !crate::query_ops::table_columns(&conn, "papers")
-        .iter()
-        .any(|c| c == "title")
-    {
+    let cols = crate::query_ops::table_columns(&conn, "papers");
+    if !cols.iter().any(|c| c == "title") {
         return None;
     }
-    let mut stmt = conn
-        .prepare("SELECT zotero_key, COALESCE(title, '') FROM papers WHERE title IS NOT NULL AND title <> ''")
-        .ok()?;
+    let doi_expr = if cols.iter().any(|c| c == "doi") {
+        "COALESCE(doi, '')"
+    } else {
+        "''"
+    };
+    let sql = format!(
+        "SELECT zotero_key, COALESCE(title, ''), {doi_expr} FROM papers WHERE title IS NOT NULL AND title <> ''"
+    );
+    let mut stmt = conn.prepare(&sql).ok()?;
     let rows = stmt
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })
         .ok()?;
-    for (k, t) in rows.flatten() {
+    let mut matches: Vec<(String, String)> = Vec::new();
+    let mut seen_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (k, t, d) in rows.flatten() {
         if normalize_title_for_lookup(&t).as_deref() == Some(target.as_str()) {
-            let trimmed = k.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
+            let trimmed = k.trim().to_string();
+            if !trimmed.is_empty() && seen_keys.insert(trimmed.clone()) {
+                matches.push((trimmed, d));
             }
         }
     }
-    None
+    // Refuse ambiguous multi-paper title merges (SCH-004.1).
+    if matches.len() != 1 {
+        return None;
+    }
+    let (only_key, row_doi_raw) = matches.remove(0);
+    if let Some(edoi) = expected_doi {
+        if let Some(row_doi) = normalize_doi_for_lookup(&row_doi_raw) {
+            if row_doi != edoi {
+                return None;
+            }
+        }
+    }
+    Some(only_key)
 }
 
 /// Companion bridge for `paperforge-fetch` Chrome-backed acquisition -> Zotero -> auto sync.
@@ -3108,6 +3368,10 @@ impl FetchBridge {
             }
         }
 
+        let invalid_pdf_rejected = zotero_offline
+            && local_pdf_path.is_none()
+            && detect_rejected_non_pdf_candidate(&fetch_val, &output_dir);
+
         let (synced, sync_val) = if proc_ok && auto_sync {
             if let Some(vp) = vault {
                 let sync_argv = vec!["sync".to_string(), "--json".to_string()];
@@ -3175,6 +3439,8 @@ impl FetchBridge {
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
+                let expected_doi =
+                    normalize_doi_for_lookup(doi_cand).or_else(|| normalize_doi_for_lookup(query));
                 lookup_zotero_key_by_doi(vp, doi_cand)
                     .or_else(|| lookup_zotero_key_by_doi(vp, query))
                     .or_else(|| {
@@ -3183,8 +3449,13 @@ impl FetchBridge {
                             .and_then(|p| lookup_zotero_key_by_pmid(vp, p))
                     })
                     .or_else(|| lookup_zotero_key_by_pmid(vp, query))
-                    .or_else(|| title_cand.and_then(|t| lookup_zotero_key_by_title(vp, t)))
-                    .or_else(|| lookup_zotero_key_by_title(vp, query))
+                    .or_else(|| lookup_zotero_key_by_arxiv(vp, doi_cand))
+                    .or_else(|| lookup_zotero_key_by_arxiv(vp, query))
+                    .or_else(|| {
+                        title_cand
+                            .and_then(|t| lookup_zotero_key_by_title(vp, t, expected_doi.as_deref()))
+                    })
+                    .or_else(|| lookup_zotero_key_by_title(vp, query, expected_doi.as_deref()))
             });
 
         let mut assigned_folder_id: Option<String> = None;
@@ -3220,26 +3491,33 @@ impl FetchBridge {
             inbox_state_opt
         };
 
-        pf_ok(
-            "native.fetch.run",
-            json!({
-                "query": query,
-                "output_dir": output_dir.to_string_lossy().into_owned(),
-                "zotero_collection": zotero_collection,
-                "inbox_state": bound_inbox_state,
-                "auto_sync": auto_sync,
-                "synced": synced,
-                "resolved_zotero_key": resolved_zotero_key,
-                "zotero_status": zotero_status,
-                "zotero_offline": zotero_offline,
-                "local_pdf_archived": local_pdf_archived,
-                "local_pdf_path": local_pdf_path,
-                "assigned_folder_id": assigned_folder_id,
-                "exit_code": proc_exit_code,
-                "fetch": fetch_val,
-                "sync": sync_val,
-            }),
-        )
+        let mut data = json!({
+            "query": query,
+            "output_dir": output_dir.to_string_lossy().into_owned(),
+            "zotero_collection": zotero_collection,
+            "inbox_state": bound_inbox_state,
+            "auto_sync": auto_sync,
+            "synced": synced,
+            "resolved_zotero_key": resolved_zotero_key,
+            "zotero_status": zotero_status,
+            "zotero_offline": zotero_offline,
+            "local_pdf_archived": local_pdf_archived,
+            "local_pdf_path": local_pdf_path,
+            "assigned_folder_id": assigned_folder_id,
+            "exit_code": proc_exit_code,
+            "fetch": fetch_val,
+            "sync": sync_val,
+        });
+        if invalid_pdf_rejected {
+            if let Some(obj) = data.as_object_mut() {
+                obj.insert("invalid_pdf_rejected".to_string(), json!(true));
+                obj.insert(
+                    "invalid_pdf_reason".to_string(),
+                    json!("non_pdf_magic_header"),
+                );
+            }
+        }
+        pf_ok("native.fetch.run", data)
     }
 
     /// Handle `native.fetch.schools`:
@@ -4007,7 +4285,6 @@ impl FetchBridge {
         let unpaywall_email = resolve_canonical_string(vault, "fetch_unpaywall_email", "");
         let mut cmd = Command::new(&bin);
         cmd.arg("search")
-            .arg(query)
             .arg("--limit")
             .arg(limit.to_string());
         if let Some(src) = sources {
@@ -4026,6 +4303,7 @@ impl FetchBridge {
         if let Some(s) = sort {
             cmd.arg("--sort").arg(s);
         }
+        cmd.arg("--").arg(query);
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -7158,7 +7436,7 @@ mod tests {
             Some("PM8KEY01")
         );
         assert_eq!(
-            lookup_zotero_key_by_title(&vault, "Deep Learning for Lumbar Disc Herniation!")
+            lookup_zotero_key_by_title(&vault, "Deep Learning for Lumbar Disc Herniation!", None)
                 .as_deref(),
             Some("TT8KEY02")
         );
@@ -7438,7 +7716,7 @@ mod tests {
         assert_eq!(ok_unlock["data"]["launched"], true);
 
         let logged = fs::read_to_string(&log_file).unwrap_or_default();
-        assert!(logged.contains("search Disrupting Biofilm Tolerance --limit 5 --json --oa"), "logged={logged}");
+        assert!(logged.contains("search --limit 5 --json --oa -- Disrupting Biofilm Tolerance"), "logged={logged}");
         assert!(!logged.contains("--sources openalex,crossref,europepmc"), "default search must not truncate to 3 sources: logged={logged}");
         assert!(logged.contains("unlock --url https://onlinelibrary.wiley.com/doi/10.1002/adma.202501234 --doi 10.1002/adma.202501234"), "logged={logged}");
 
@@ -7449,7 +7727,7 @@ mod tests {
         );
         assert_eq!(res_explicit["ok"], true, "res_explicit={res_explicit}");
         let logged2 = fs::read_to_string(&log_file).unwrap_or_default();
-        assert!(logged2.contains("search Custom Sources --limit 3 --sources openalex,pubmed --json"), "logged2={logged2}");
+        assert!(logged2.contains("search --limit 3 --sources openalex,pubmed --json -- Custom Sources"), "logged2={logged2}");
 
         if let Some(v) = old_fetch {
             env::set_var("PAPERFORGE_FETCH_BIN", v);
@@ -7583,6 +7861,106 @@ mod tests {
         assert!(detect_chrome_session_ready_in_dir(&root));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_bounded_to_eof_caps_capture_and_drains_all_bytes() {
+        let payload = vec![b'x'; 25_000];
+        let mut cursor = std::io::Cursor::new(payload.as_slice());
+        let captured = read_bounded_to_eof(&mut cursor, 4096);
+        assert_eq!(captured.len(), 4096);
+        assert_eq!(cursor.position() as usize, payload.len());
+    }
+
+    #[test]
+    fn test_sch004_sch005_fetch_dedup_rejects_ambiguous_title_and_conflicting_doi_and_non_pdf() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let vault = std::env::temp_dir().join(format!("pf_fetch_sch004_{nanos}"));
+        let idx_dir = vault.join(".paperforge").join("indexes");
+        fs::create_dir_all(&idx_dir).unwrap();
+        let db_path = idx_dir.join("paperforge.db");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE papers (
+                zotero_key TEXT PRIMARY KEY,
+                title TEXT,
+                doi TEXT,
+                url TEXT
+            );
+            INSERT INTO papers VALUES
+              ('ARX00001', 'Unique Arxiv Paper', '10.48550/arXiv.2401.12345', ''),
+              ('DUP00001', 'Shared Duplicate Title Study', '10.1000/dup.a', ''),
+              ('DUP00002', 'Shared Duplicate Title Study', '10.1000/dup.b', ''),
+              ('ONE00001', 'Distinct Single Title Paper', '10.1000/real.2024', '');",
+        )
+        .unwrap();
+        drop(conn);
+
+        // 1. arXiv normalization & lookup
+        assert_eq!(
+            normalize_arxiv_for_lookup("arXiv:2401.12345v2").as_deref(),
+            Some("2401.12345")
+        );
+        assert_eq!(
+            lookup_zotero_key_by_arxiv(&vault, "arXiv:2401.12345v2").as_deref(),
+            Some("ARX00001")
+        );
+
+        // 2. Ambiguous multi-paper title MUST return None
+        assert_eq!(
+            lookup_zotero_key_by_title(&vault, "Shared Duplicate Title Study", None),
+            None
+        );
+
+        // 3. Conflicting DOI on single title match MUST return None
+        assert_eq!(
+            lookup_zotero_key_by_title(
+                &vault,
+                "Distinct Single Title Paper",
+                Some("10.1000/other.2025")
+            ),
+            None
+        );
+        assert_eq!(
+            lookup_zotero_key_by_title(
+                &vault,
+                "Distinct Single Title Paper",
+                Some("10.1000/real.2024")
+            )
+            .as_deref(),
+            Some("ONE00001")
+        );
+
+        // 4. HTML login wall saved as `.pdf` MUST fail verification & flag rejection
+        let out_dir = vault.join("out");
+        fs::create_dir_all(&out_dir).unwrap();
+        let fake_pdf = out_dir.join("fake.pdf");
+        fs::write(&fake_pdf, b"<!DOCTYPE html><html><body>Login</body></html>").unwrap();
+        assert!(!is_verified_pdf_file(&fake_pdf));
+        assert!(detect_rejected_non_pdf_candidate(
+            &json!({ "pdf_path": fake_pdf.to_string_lossy() }),
+            &out_dir
+        ));
+
+        let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn test_sch005_webvpn_stderr_sanitizes_cookies_tickets_and_auth_headers() {
+        let s1 = summarize_stderr(
+            b"error: 403 (Cookie: wengine_vpn_ticket=secret999; JSESSIONID=sess123)\n",
+            1,
+        );
+        assert!(!s1.contains("secret999"), "leaked ticket: {s1}");
+        assert!(!s1.contains("sess123"), "leaked jsessionid: {s1}");
+        assert!(s1.contains("[REDACTED]"), "missing redaction marker: {s1}");
+
+        let s2 = summarize_stderr(b"error: auth failed Authorization: Bearer tok_abc123\n", 1);
+        assert!(!s2.contains("tok_abc123"), "leaked bearer token: {s2}");
+        assert!(s2.contains("[REDACTED]"), "missing redaction marker: {s2}");
     }
 }
 

@@ -15,9 +15,46 @@ contracts: []
 
 # [FS] <前后端融合原子功能名称> 活 RFC 与闭环设计文档
 
+```yaml rfc-status
+module: "<模块分组名称>"
+ceo_summary: "<一句话人话说明当前状态与剩余门槛>"
+stage: draft # draft | approved | built | ci_green | beta_verified | shipped
+rings:
+  outer: pending
+  middle: pending
+  l1: pending
+  l2: pending
+rigor:
+  six_dim: pending
+  domain: na
+open_gaps: 0
+owned_paths:
+  - "crates/paperforge-daemon/src/"
+  - "paperforge/plugin/src/"
+release_gates:
+  cuj_e2e: []
+  perf_budget: "<端到端耗时与内存预算>"
+  upgrade_compat: "<老库/N-1 daemon 兼容说明>"
+  rollback_safe: true
+ceo_decisions: []
+verified_commit: "pending"
+```
+
 > **使用说明**：本模板适用于同时涉及 Rust Daemon + Obsidian 插件的**单一原子核心功能**（T3）。
 > 严禁把多个独立成熟度周期的子系统硬塞进一份文档；共享机制与控制权冲突一律引用对应 `XC-2026-NNN` 契约并双向互链。
 > 流程规范见 [docs/DEVELOPMENT-WORKFLOW.md](../../DEVELOPMENT-WORKFLOW.md)。
+
+---
+
+## 0. 闭环状态总览（一眼可读）
+
+- **✅ 已完成并有自动化验证**：
+  - `<端到端前后端闭环能力与 Rust / Vitest / Chromium Chaos / IPC / Preflight 实测摘要>`
+- **🔍 本轮深审发现的盲区 / 修复记录**：
+  - `<无 / 列出每项盲区、file:line 与闭环状态>`
+- **🔲 尚未完成 / 待真机验收与有意边界**：
+  - **真机物理验收项**：`[ ] <具体 Windows/macOS/Linux 真机端到端验收项>`
+  - **有意不做（Non-Goals / 延后边界）**：`<明确边界及关联 RFC>`
 
 ---
 
@@ -81,6 +118,17 @@ contracts: []
 | 真实 Chromium 混沌 & 像素核验 | `python3 scripts/dev/run_all_ui_chaos.py` | `[ ]` | `<结果>` |
 
 - **真机待确认项**：`<无 / 具体项>`
+
+### 6 维边缘场景与盲区审查清单
+
+| 审查维度 | 状态 | 实证锚点与审查结论 |
+| :--- | :-: | :--- |
+| **1. 并发 / 竞态 / 重入** | `✅ / 🧪 / N/A` | `<后端锁与 Deferred 调度 / 前端竞态守卫与防重入实证>` |
+| **2. 异常 / 坏数据 / 降级回退** | `✅ / 🧪 / N/A` | `<Fail-Closed / 诚实降级 / ERP 错误恢复实证>` |
+| **3. Windows 平台专项风险** | `✅ / 🧪 / N/A` | `<原子写 / 长路径 / BOM & CRLF / 句柄锁与黑框防护实证>` |
+| **4. 规模 / 内存 / 性能边界** | `✅ / 🧪 / N/A` | `<有界缓存 / 分页 / 虚拟滚动 / 流式读写实证>` |
+| **5. UX / CJK / IME / 窄屏 / 焦点 / 诚实文案** | `✅ / 🧪 / N/A` | `<LayerStack / IME / @container 窄屏 / L3 零黑话实证>` |
+| **6. 安全 / 边界 / 隐私隔离** | `✅ / 🧪 / N/A` | `<路径越界与 symlink 拦截 / XSS 净化 / 凭据隔离 / 笔记主权实证>` |
 
 ---
 

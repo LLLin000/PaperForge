@@ -17,23 +17,161 @@ function resolveMarkdownRenderer(): typeof obsidian.MarkdownRenderer | null {
   return null;
 }
 
-const DISALLOWED_SVG_TAGS_RE =
-  /<\s*(script|foreignObject|iframe|object|embed|link|meta|base|form)\b[^>]*>[\s\S]*?<\s*\/\s*\1\s*>|<\s*(script|foreignObject|iframe|object|embed|link|meta|base|form)\b[^>]*\/?\s*>/gi;
+const DISALLOWED_SVG_ELEMENTS = new Set([
+  "script",
+  "foreignobject",
+  "iframe",
+  "object",
+  "embed",
+  "link",
+  "meta",
+  "base",
+  "form",
+  "style",
+  "animate",
+  "animatetransform",
+  "animatemotion",
+  "set",
+  "handler",
+  "feimage",
+]);
 
-const INLINE_EVENT_ATTR_RE = /\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi;
-
-const DANGEROUS_URI_ATTR_RE =
-  /(\s(?:href|xlink:href|src|action|formaction)\s*=\s*)(["'])\s*(?:javascript:|vbscript:|data\s*:\s*text\/html)[^"']*\2/gi;
-
-const SVG_CSS_EXPR_RE = /expression\s*\([^)]*\)|javascript\s*:/gi;
+const SAFE_LOCAL_FRAGMENT_RE = /^#[A-Za-z_][A-Za-z0-9_.:-]*$/;
+const URI_ATTR_NAMES = new Set([
+  "href",
+  "xlink:href",
+  "src",
+  "action",
+  "formaction",
+]);
+const DANGEROUS_STYLE_RE =
+  /url\s*\([^)]*\)|expression\s*\([^)]*\)|javascript\s*:|vbscript\s*:|data\s*:\s*image\/svg\+xml|@import\b[^;]*/gi;
 
 const SVG_FENCE_RE = /```svg\s*\r?\n([\s\S]*?)```/gi;
 const RICH_SYNTAX_RE =
   /```(?:mermaid|svg)\b|\$\$[\s\S]+?\$\$|\n\|[^\n]+\|\r?\n\|\s*[:\-| ]+\|/i;
 
+function resolveDomParserCtor(): typeof DOMParser | null {
+  if (typeof DOMParser === "function") return DOMParser;
+  if (
+    typeof window !== "undefined" &&
+    typeof (window as unknown as { DOMParser?: typeof DOMParser }).DOMParser ===
+      "function"
+  ) {
+    return (window as unknown as { DOMParser: typeof DOMParser }).DOMParser;
+  }
+  return null;
+}
+
+function resolveXmlSerializerCtor(): typeof XMLSerializer | null {
+  if (typeof XMLSerializer === "function") return XMLSerializer;
+  if (
+    typeof window !== "undefined" &&
+    typeof (window as unknown as { XMLSerializer?: typeof XMLSerializer })
+      .XMLSerializer === "function"
+  ) {
+    return (window as unknown as { XMLSerializer: typeof XMLSerializer })
+      .XMLSerializer;
+  }
+  return null;
+}
+
+function compactSchemeValue(raw: string): string {
+  let out = "";
+  for (let i = 0; i < raw.length; i += 1) {
+    if (raw.charCodeAt(i) > 0x20) out += raw[i];
+  }
+  return out.toLowerCase();
+}
+
+function isSafeLocalFragment(val: string): boolean {
+  const normalized = val.trim();
+  return SAFE_LOCAL_FRAGMENT_RE.test(normalized);
+}
+
+function sanitizeSvgStyleAttr(rawStyle: string): string {
+  // Collapse CSS escapes so obfuscated `url(...)` / `javascript:` cannot bypass checks.
+  const withoutEscapes = rawStyle.replace(/\\[0-9a-fA-F]{1,6}\s?|\\./g, "");
+  return withoutEscapes
+    .replace(DANGEROUS_STYLE_RE, "")
+    .replace(/;\s*;/g, ";")
+    .trim();
+}
+
+function sanitizeSvgTree(svgEl: Element): void {
+  const walk = (el: Element): void => {
+    const children = Array.from(el.children);
+    for (const child of children) {
+      const tag = (child.localName || child.nodeName).toLowerCase();
+      if (DISALLOWED_SVG_ELEMENTS.has(tag)) {
+        child.remove();
+        continue;
+      }
+      if (tag === "a") {
+        const hrefAttr =
+          child.getAttribute("href") ??
+          child.getAttribute("xlink:href") ??
+          child.getAttributeNS("http://www.w3.org/1999/xlink", "href");
+        if (hrefAttr !== null && !isSafeLocalFragment(hrefAttr)) {
+          child.remove();
+          continue;
+        }
+      }
+      if (tag === "use") {
+        const hrefAttr =
+          child.getAttribute("href") ??
+          child.getAttribute("xlink:href") ??
+          child.getAttributeNS("http://www.w3.org/1999/xlink", "href");
+        if (hrefAttr !== null && !isSafeLocalFragment(hrefAttr)) {
+          child.remove();
+          continue;
+        }
+      }
+      walk(child);
+    }
+
+    for (const attr of Array.from(el.attributes)) {
+      const rawName = attr.name.toLowerCase();
+      const localName = (attr.localName || rawName).toLowerCase();
+      if (rawName.startsWith("on") || localName.startsWith("on")) {
+        el.removeAttributeNode(attr);
+        continue;
+      }
+      if (URI_ATTR_NAMES.has(rawName) || URI_ATTR_NAMES.has(localName)) {
+        if (!isSafeLocalFragment(attr.value)) {
+          el.removeAttributeNode(attr);
+        }
+        continue;
+      }
+      if (rawName === "style" || localName === "style") {
+        const cleanedStyle = sanitizeSvgStyleAttr(attr.value);
+        if (cleanedStyle) {
+          attr.value = cleanedStyle;
+        } else {
+          el.removeAttributeNode(attr);
+        }
+        continue;
+      }
+      // Block embedded dangerous URI schemes in arbitrary attributes (e.g. values/from/to)
+      const valNormalized = compactSchemeValue(attr.value);
+      if (
+        valNormalized.startsWith("javascript:") ||
+        valNormalized.startsWith("vbscript:") ||
+        valNormalized.startsWith("data:image/svg+xml") ||
+        valNormalized.startsWith("data:text/html")
+      ) {
+        el.removeAttributeNode(attr);
+      }
+    }
+  };
+  walk(svgEl);
+}
+
 /**
  * Sanitize inline SVG emitted by an Agent or Markdown note so diagrams render
- * safely inside Obsidian without scripts, event handlers, or foreign HTML.
+ * safely inside Obsidian without scripts, event handlers, animation hijacks,
+ * external references, or foreign HTML. Uses strict DOMParser XML tree walk
+ * and fails closed on parse errors.
  */
 export function sanitizeInlineSvg(rawSvg: string): string {
   const src = String(rawSvg || "").trim();
@@ -41,24 +179,71 @@ export function sanitizeInlineSvg(rawSvg: string): string {
   const startIdx = src.search(/<svg\b/i);
   if (startIdx < 0) return "";
   const endIdx = src.toLowerCase().lastIndexOf("</svg>");
-  const trimmed =
+  let trimmed =
     endIdx > startIdx ? src.slice(startIdx, endIdx + 6) : src.slice(startIdx);
 
-  let cleaned = trimmed
-    .replace(/<!DOCTYPE[^>]*>/gi, "")
-    .replace(DISALLOWED_SVG_TAGS_RE, "")
-    .replace(INLINE_EVENT_ATTR_RE, "")
-    .replace(DANGEROUS_URI_ATTR_RE, "$1$2#$2")
-    .replace(SVG_CSS_EXPR_RE, "");
+  // Strip DOCTYPE / ENTITY / processing instructions before XML parsing (fail-closed against XXE).
+  trimmed = trimmed
+    .replace(/<!DOCTYPE[\s\S]*?>/gi, "")
+    .replace(/<!ENTITY[\s\S]*?>/gi, "")
+    .replace(/<\?[\s\S]*?\?>/g, "");
 
-  // Ensure XML-safe responsive scaling when Agent omits explicit viewBox/sizing helpers
-  if (!/<svg\b[^>]*\bxmlns\s*=/i.test(cleaned)) {
-    cleaned = cleaned.replace(
+  // Ensure XML-safe SVG namespace when Agent omits xmlns on <svg>
+  if (!/<svg\b[^>]*\bxmlns\s*=/i.test(trimmed)) {
+    trimmed = trimmed.replace(
       /<svg\b/i,
       '<svg xmlns="http://www.w3.org/2000/svg"'
     );
   }
-  return cleaned;
+  if (
+    /\bxlink:/i.test(trimmed) &&
+    !/<svg\b[^>]*\bxmlns:xlink\s*=/i.test(trimmed)
+  ) {
+    trimmed = trimmed.replace(
+      /<svg\b/i,
+      '<svg xmlns:xlink="http://www.w3.org/1999/xlink"'
+    );
+  }
+
+  const ParserCtor = resolveDomParserCtor();
+  if (!ParserCtor) return "";
+
+  let parsed: Document;
+  try {
+    parsed = new ParserCtor().parseFromString(trimmed, "image/svg+xml");
+  } catch {
+    return "";
+  }
+  if (!parsed || parsed.querySelector("parsererror")) {
+    return "";
+  }
+  const svgEl = parsed.documentElement;
+  if (!svgEl || (svgEl.localName || svgEl.nodeName).toLowerCase() !== "svg") {
+    return "";
+  }
+
+  sanitizeSvgTree(svgEl);
+
+  if (!svgEl.getAttribute("xmlns")) {
+    svgEl.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+  }
+
+  const SerializerCtor = resolveXmlSerializerCtor();
+  let serialized = "";
+  if (SerializerCtor) {
+    serialized = new SerializerCtor().serializeToString(svgEl);
+  } else if (typeof svgEl.outerHTML === "string") {
+    serialized = svgEl.outerHTML;
+  } else {
+    return "";
+  }
+  if (!/<svg\b[^>]*\bxmlns\s*=/i.test(serialized)) {
+    serialized = serialized.replace(
+      /<svg\b/i,
+      '<svg xmlns="http://www.w3.org/2000/svg"'
+    );
+  }
+  return serialized;
 }
 
 /** Detect Mermaid, inline SVG, block math, or pipe tables in annotation text. */

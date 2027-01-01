@@ -1142,7 +1142,7 @@ pub fn try_handle_action_cli(
                     let mut targets: Vec<(PathBuf, String, u64)> = Vec::new();
                     let mut failed_keys: Vec<String> = Vec::new();
                     let mut errors_out: Vec<String> = Vec::new();
-                    let mut target_keys: Vec<String> = Vec::new();
+                    let mut no_ocr_keys: Vec<String> = Vec::new();
                     for k in &keys {
                         let clean = k.trim();
                         if clean.is_empty()
@@ -1163,13 +1163,16 @@ pub fn try_handle_action_cli(
                             }
                             let bytes = crate::trash_engine::dir_disk_bytes(&ocr_dir);
                             targets.push((ocr_dir, clean.to_string(), bytes));
-                            target_keys.push(clean.to_string());
                         } else {
-                            target_keys.push(clean.to_string());
+                            no_ocr_keys.push(clean.to_string());
                         }
                     }
+                    let attempted_ocr: Vec<(PathBuf, String)> = targets
+                        .iter()
+                        .map(|(p, k, _)| (p.clone(), k.clone()))
+                        .collect();
                     let cancel = std::sync::atomic::AtomicBool::new(false);
-                    let (moved, failed, q_errs, batch_id) = if !targets.is_empty() {
+                    let (moved, _failed, q_errs, batch_id) = if !targets.is_empty() {
                         crate::trash_engine::quarantine_into_batch(
                             &eng,
                             targets,
@@ -1183,8 +1186,16 @@ pub fn try_handle_action_cli(
                         (0, 0, Vec::new(), None)
                     };
                     errors_out.extend(q_errs);
+                    let mut succeeded_keys: Vec<String> = no_ocr_keys;
+                    for (ocr_dir, pk) in attempted_ocr {
+                        if !ocr_dir.exists() {
+                            succeeded_keys.push(pk);
+                        } else {
+                            failed_keys.push(pk);
+                        }
+                    }
                     let db_path = eng.join("indexes").join("paperforge.db");
-                    if db_path.is_file() && failed == 0 && !target_keys.is_empty() {
+                    if db_path.is_file() && !succeeded_keys.is_empty() {
                         let lock_path =
                             PathBuf::from(format!("{}.write.lock", db_path.to_string_lossy()));
                         if let Ok(_g) = acquire_advisory_lock(&lock_path, 5000) {
@@ -1193,7 +1204,8 @@ pub fn try_handle_action_cli(
                                 OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
                             ) {
                                 let _ = conn.busy_timeout(Duration::from_millis(3000));
-                                for pk in &target_keys {
+                                let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
+                                for pk in &succeeded_keys {
                                     let _ = conn.execute(
                                         "DELETE FROM papers WHERE zotero_key = ?1",
                                         [pk],
@@ -1206,14 +1218,7 @@ pub fn try_handle_action_cli(
                             }
                         }
                     }
-                    let deleted = if failed == 0 {
-                        target_keys.clone()
-                    } else {
-                        Vec::new()
-                    };
-                    if failed > 0 {
-                        failed_keys.extend(target_keys);
-                    }
+                    let deleted = succeeded_keys;
                     if !deleted.is_empty() || moved > 0 {
                         let _ = bump_vault_state_seq(vault, "library.prune", &[]);
                     }
@@ -1812,6 +1817,14 @@ pub fn try_handle_repair_cli(vault: &Path, argv: &[String]) -> Option<(i32, Stri
         let _ = bump_vault_state_seq(vault, "repair", &[]);
     }
 
+    let (healed_bases, normalized_notes) = if fix {
+        let pair = crate::vault_health::heal_safe_workspace_issues(vault);
+        fixed += pair.0 + pair.1;
+        pair
+    } else {
+        (0, 0)
+    };
+
     let path_error_total = path_error_records.len();
     let divergent_count = divergent.len();
     let remaining_divergent = divergent_count.saturating_sub(fixed_divergent);
@@ -1822,6 +1835,8 @@ pub fn try_handle_repair_cli(vault: &Path, argv: &[String]) -> Option<(i32, Stri
         "scanned": scanned,
         "divergent": divergent,
         "fixed": fixed,
+        "healed_bases": healed_bases,
+        "normalized_notes": normalized_notes,
         "remaining_divergent": remaining_divergent,
         "remaining_path_errors": remaining_path_errors,
         "errors": errors,
@@ -2576,7 +2591,16 @@ pub fn try_handle_note_cli(vault: &Path, argv: &[String]) -> Option<(i32, String
                 if json_changed {
                     if let Ok(mut bytes) = serde_json::to_vec_pretty(&doc) {
                         bytes.push(b'\n');
-                        let _ = atomic_write_bytes(&idx_path, &bytes);
+                        if let Err(e) = atomic_write_bytes(&idx_path, &bytes) {
+                            let out = pf_err(
+                                "note set-flag",
+                                "IO_ERROR",
+                                &format!("Failed to write formal-library.json: {e}"),
+                                json!({ "key": key }),
+                                &[],
+                            );
+                            return Some((1, format!("{out}\n"), String::new()));
+                        }
                     }
                 }
             }
@@ -2619,15 +2643,19 @@ pub fn try_handle_note_cli(vault: &Path, argv: &[String]) -> Option<(i32, String
                 return Some((1, format!("{out}\n"), String::new()));
             }
             if let Ok(text) = fs::read_to_string(&note_path) {
-                let (open_delim, eol) = if text.starts_with("---\r\n") {
+                let (bom, body) = match text.strip_prefix('\u{feff}') {
+                    Some(rest) => ("\u{feff}", rest),
+                    None => ("", text.as_str()),
+                };
+                let (open_delim, eol) = if body.starts_with("---\r\n") {
                     ("---\r\n", "\r\n")
-                } else if text.starts_with("---\n") {
+                } else if body.starts_with("---\n") {
                     ("---\n", "\n")
                 } else {
                     ("", "\n")
                 };
                 if !open_delim.is_empty() {
-                    let rest = &text[open_delim.len()..];
+                    let rest = &body[open_delim.len()..];
                     let close_crlf = "\r\n---\r\n";
                     let close_lf = "\n---\n";
                     let close_eof_crlf = "\r\n---";
@@ -2670,9 +2698,18 @@ pub fn try_handle_note_cli(vault: &Path, argv: &[String]) -> Option<(i32, String
                         if !replaced {
                             lines.push(replacement);
                         }
-                        let new_text = format!("{open_delim}{}{}", lines.join(eol), tail);
+                        let new_text = format!("{bom}{open_delim}{}{}", lines.join(eol), tail);
                         if new_text != text {
-                            let _ = atomic_write_bytes(&note_path, new_text.as_bytes());
+                            if let Err(e) = atomic_write_bytes(&note_path, new_text.as_bytes()) {
+                                let out = pf_err(
+                                    "note set-flag",
+                                    "IO_ERROR",
+                                    &format!("Failed to write note file: {e}"),
+                                    json!({ "key": key, "note_path": note_rel }),
+                                    &[],
+                                );
+                                return Some((1, format!("{out}\n"), String::new()));
+                            }
                             changed = true;
                         }
                     }
@@ -3376,6 +3413,55 @@ mod tests {
             );
         }
 
+        let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn note_set_flag_preserves_utf8_bom_and_updates_frontmatter() {
+        let vault = std::env::temp_dir().join(format!("pf-bom-flag-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&vault);
+        let idx_dir = vault.join(".paperforge").join("indexes");
+        let ws = vault.join("Resources").join("Literature").join("B1");
+        fs::create_dir_all(&idx_dir).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+        let note_path = ws.join("B1.md");
+        fs::write(
+            &note_path,
+            "\u{feff}---\ntitle: BOM Note\ndo_ocr: false\n---\n\nBody text\n",
+        )
+        .unwrap();
+        fs::write(
+            idx_dir.join("formal-library.json"),
+            json!({
+                "items": [{
+                    "zotero_key": "B1",
+                    "main_note_path": "Resources/Literature/B1/B1.md",
+                    "do_ocr": false
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let (rc, out, _) = try_handle_note_cli(
+            &vault,
+            &[
+                "note".into(),
+                "set-flag".into(),
+                "--key".into(),
+                "B1".into(),
+                "--field".into(),
+                "do_ocr".into(),
+                "--value".into(),
+                "true".into(),
+                "--json".into(),
+            ],
+        )
+        .expect("handled");
+        assert_eq!(rc, 0, "{out}");
+        let updated = fs::read_to_string(&note_path).unwrap();
+        assert!(updated.starts_with("\u{feff}---\n"), "BOM must be preserved: {updated:?}");
+        assert!(updated.contains("do_ocr: true"), "frontmatter must be updated: {updated}");
         let _ = fs::remove_dir_all(&vault);
     }
 }

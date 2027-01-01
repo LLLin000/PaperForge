@@ -748,6 +748,16 @@ fn collect_bm25_candidates(
                             .and_then(|arr| arr.first())
                             .and_then(Value::as_u64)
                             .filter(|p| *p >= 1);
+                        let first_block_id = block_span
+                            .as_array()
+                            .and_then(|arr| arr.first())
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let provenance_status = if first_page.is_some() {
+                            "indexed"
+                        } else {
+                            "ungrounded"
+                        };
                         let (pdf_anchor, loc_tier) = if let Some(p) = first_page {
                             (
                                 json!({
@@ -769,6 +779,7 @@ fn collect_bm25_candidates(
                             "paper_id": pid,
                             "unit_id": uid,
                             "source": "body",
+                            "content_kind": "verbatim_excerpt",
                             "section_path": sec_path,
                             "section_title": sec_title,
                             "text": snippet,
@@ -776,6 +787,8 @@ fn collect_bm25_candidates(
                             "bm25_score": round4(bm25_pos),
                             "page_span": page_span,
                             "source_block_ids": block_span,
+                            "block_id": first_block_id,
+                            "provenance_status": provenance_status,
                             "bridge_role": classify_bridge_role(&sec_path, false),
                             "evidence_type": "text_unit",
                             "pdf_anchor": pdf_anchor,
@@ -1066,7 +1079,19 @@ fn score_related_internal(
     }
 
     let mut bounded: Vec<String> = candidate_keys.iter().cloned().collect();
-    bounded.sort();
+    bounded.sort_by(|a, b| {
+        let sa = sem_map
+            .get(a)
+            .copied()
+            .unwrap_or(0.0)
+            .max(lex_map.get(a).copied().unwrap_or(0.0));
+        let sb = sem_map
+            .get(b)
+            .copied()
+            .unwrap_or(0.0)
+            .max(lex_map.get(b).copied().unwrap_or(0.0));
+        sb.total_cmp(&sa).then_with(|| a.cmp(b))
+    });
     // Batch-load metadata once to eliminate N+1 SQLite queries in discover_citations & scoring.
     let mut meta_map = load_paper_meta_batch(conn, &bounded);
 
@@ -1182,6 +1207,11 @@ fn score_related_internal(
         } else {
             let mut hits = hit_map.get(&zkey).cloned().unwrap_or_default();
             hits.truncate(2);
+            for hit in &mut hits {
+                if let Some(st) = hit.get_mut("status").and_then(Value::as_object_mut) {
+                    st.insert("asset_status".to_string(), json!(asset_status));
+                }
+            }
             hits
         };
 
@@ -1752,6 +1782,89 @@ mod tests {
             s_lex > s_only,
             "TF-IDF + Vector blend must boost V_LEX ({s_lex}) above V_ONLY ({s_only})"
         );
+
+        let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn test_sch002_related_bridge_evidence_preserves_provenance_and_verbatim_kind() {
+        let vault = temp_vault("sch002-bridge");
+        let db_path = vault.join(".paperforge/indexes/paperforge.db");
+        let conn = Connection::open(&db_path).unwrap();
+        ensure_schema(&conn).unwrap();
+
+        conn.execute(
+            "INSERT INTO papers (zotero_key, citation_key, title, year, doi, journal, first_author, abstract, domain, collections_json, ocr_status) \
+             VALUES ('CENT01', 'lin2025center', 'Piezo scaffold electrical stimulation cartilage', '2025', '10.1000/c1', 'Nature', 'Lin', 'Piezo scaffold cartilage regeneration.', 'Ortho', '[]', 'done')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO papers (zotero_key, citation_key, title, year, doi, journal, first_author, abstract, domain, collections_json, ocr_status) \
+             VALUES ('DISK01', 'chen2024disk', 'Piezo scaffold cartilage stimulation on disk', '2024', '10.1000/d1', 'Nature', 'Chen', 'Piezo scaffold cartilage stimulation.', 'Ortho', '[]', 'done')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO papers (zotero_key, citation_key, title, year, doi, journal, first_author, abstract, domain, collections_json, ocr_status) \
+             VALUES ('MEM01', 'wang2024idxonly', 'Piezo scaffold cartilage stimulation index only', '2024', '10.1000/m1', 'Nature', 'Wang', 'Piezo scaffold cartilage stimulation.', 'Ortho', '[]', 'done')",
+            [],
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO body_units (unit_id, paper_id, section_path, section_title, unit_text, page_span_json, block_span_json, token_estimate, indexable, veto_reason, quality_hints_json) \
+             VALUES ('DISK01:b42', 'DISK01', 'Results > Primary', 'Primary', 'Piezo scaffold electrical stimulation improved cartilage thickness by 42%.', '[4]', '[\"b_0042\"]', 18, 1, '', '[]')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO body_units (unit_id, paper_id, section_path, section_title, unit_text, page_span_json, block_span_json, token_estimate, indexable, veto_reason, quality_hints_json) \
+             VALUES ('MEM01:b42', 'MEM01', 'Results > Primary', 'Primary', 'Piezo scaffold electrical stimulation improved cartilage thickness by 38%.', '[4]', '[\"b_0042\"]', 18, 1, '', '[]')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO body_units_fts (rowid, unit_id, paper_id, section_path, unit_text) \
+             SELECT rowid, unit_id, paper_id, section_path, unit_text FROM body_units",
+            [],
+        )
+        .unwrap();
+
+        let ocr_root = vault.join(".paperforge/ocr");
+        fs::create_dir_all(ocr_root.join("DISK01")).unwrap();
+        // Deliberately leave MEM01 without an on-disk OCR directory to verify asset_status honesty.
+
+        let center = resolve_center_paper(&conn, "CENT01").unwrap();
+        let res = score_related_internal(
+            &conn,
+            &ocr_root,
+            &center,
+            HashMap::new(),
+            10,
+            0.1,
+            "bm25",
+            false,
+        );
+        let rel = res["related"].as_array().unwrap();
+        let disk_item = rel.iter().find(|r| r["zotero_key"] == "DISK01").unwrap();
+        let mem_item = rel.iter().find(|r| r["zotero_key"] == "MEM01").unwrap();
+
+        let disk_ev = &disk_item["bridge_evidence"][0];
+        assert_eq!(disk_ev["content_kind"], "verbatim_excerpt");
+        assert_eq!(disk_ev["block_id"], "b_0042");
+        assert_eq!(disk_ev["provenance_status"], "indexed");
+        assert_eq!(disk_ev["pdf_anchor"]["page"], 4);
+        assert_eq!(disk_ev["status"]["localization_tier"], "L2_page");
+        assert_eq!(disk_ev["status"]["asset_status"], "ready");
+
+        let mem_ev = &mem_item["bridge_evidence"][0];
+        assert_eq!(mem_ev["content_kind"], "verbatim_excerpt");
+        assert_eq!(mem_ev["block_id"], "b_0042");
+        assert_eq!(mem_ev["provenance_status"], "indexed");
+        assert_eq!(mem_ev["pdf_anchor"]["page"], 4);
+        assert_eq!(mem_ev["status"]["localization_tier"], "L2_page");
+        assert_eq!(mem_ev["status"]["asset_status"], "ready");
 
         let _ = fs::remove_dir_all(&vault);
     }

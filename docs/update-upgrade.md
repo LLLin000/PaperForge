@@ -1,63 +1,62 @@
-# 更新与升级
+# 更新与升级指南（`v2.1.14`）
 
-> 适用版本：`v2.0.23+`
+> 适用版本：**`v2.1.14`（Zero-Python Rust Core — ADR-024）**。全流程零 `pip`、零 `uv`、零 Python 环境维护。
 
 ---
 
 ## 1. 插件更新（Obsidian 桌面端）
 
-- **社区插件市场 / BRAT 用户**：直接在 Obsidian 设置的「第三方插件」中检查并一键更新，重启或重载插件即可生效。
-- **手动安装用户**：从 [GitHub Releases](https://github.com/LLLin000/PaperForge/releases) 下载新版 `main.js`、`manifest.json`、`styles.css` 覆盖 `<vault>/.obsidian/plugins/paperforge/`。
+- **BRAT / 社区插件市场用户**：在 **Obsidian 设置 → 第三方插件** 中点击检查更新并重载插件即可。
+  - 想提前体验内测版（`2.1.14-beta.x`）可使用 BRAT 订阅预发布通道，不影响稳定版用户。
+- **手动安装用户**：从 [GitHub Releases](https://github.com/LLLin000/PaperForge/releases) 下载新版 `main.js`、`manifest.json` 与 `styles.css` 覆盖 `<vault>/.obsidian/plugins/paperforge/`。
 
 ---
 
-## 2. 守护进程、托管运行时与 `paperforge-ocr` 升级
+## 2. Rust 守护进程与 4 个伴生二进制自动热更新
 
-自 `v2.0` 起，桌面端不再要求用户手动执行 `pip` 升级：
+当插件更新且 `paperforge/plugin/package.json` 中的 `minEngineVersion` 或伴生版本提升时，无需任何终端操作：
 
-- 打开 **设置 → PaperForge → 概览**，当检测到新版 `paperforge-daemon`、隔离 Python 运行时或独立伴随引擎 `paperforge-ocr` 时，顶部决策树卡片会直接引导一键平滑更新（均在 `~/.paperforge/` 隔离目录完成，不触碰系统 Python）。
-- 若使用 **独立 CLI / 无头服务器** 部署，使用以下命令行升级：
-  ```bash
-  python -m pip install --upgrade "paperforge[vector]"
-  python -m paperforge runtime update --expected-version <NEW_PLUGIN_VERSION>
-  ```
-- 若托管环境损坏需重建：
-  ```bash
-  python -m paperforge runtime repair --expected-version <PLUGIN_VERSION>
-  ```
+1. 打开 **设置 → PaperForge → Tab 1（概览）**，状态卡片自动提示可用引擎更新并一键拉齐：
+   - 核心守护进程：`paperforge-daemon`
+   - 4 个伴生 Rust 二进制：`paperforge-ocr-rs v0.2.2`、`paperforge-trans v0.4.4`、`paperforge-fetch v0.1.7`、`paperforge-embed v0.2.0`
+   - 离线 Skills 包：`paperforge-skills-<tag>.tar.gz`
+2. 所有文件均按官方 `checksums.txt` 执行 **SHA-256 严格校验** 后部署至 `~/.paperforge/bin/`。
+3. **Windows 锁文件安全替换**：热替换前自动排干活跃进程并走 `replaceFileAtomicWithRetry` 退避重试，避免 Windows Defender 或文件句柄占用导致更新失败。
 
 ---
 
-## 3. 零 OCR 费本地结构升级（`paperforge-ocr`）
+## 3. 从 Python 时代（`v2.0.x`）平滑升级至 Zero-Python（`v2.1.11+`）
 
-当你升级到包含新版标题层级、图表匹配或排版算法的 PaperForge 版本后：
+- 你的 **Vault 数据（`.paperforge/indexes/paperforge.db`、`.paperforge/ocr/`、文献 `.md` 笔记、`annotations.jsonl`）与系统钥匙串中的 API 密钥完全兼容**，直接升级插件即可无缝接管。
+- 升级完成后，旧版遗留在本机的 `~/.paperforge/runtime/`（历史 `uv` / Python 3.12 隔离目录）已不再被 PaperForge 使用，可放心手动删除以释放磁盘空间。
 
-- **无需重新花钱跑云端 OCR**：本地 `.paperforge/ocr/<KEY>/` 中永久缓存了原始 Tier-0 OCR 块。
-- **三种零费升级方式**：
-  1. **控制中心批量升级**：概览/存储面板提示有结构升级时点击一键升级；
-  2. **阅读单篇时按需升级**：打开旧结构论文时自动触发或点击 PDF 结构目录栏的 **「重新解析结构」**；
-  3. **命令行快速重建**：
+---
+
+## 4. 零 OCR 费本地结构升级（`paperforge-ocr-rs`）
+
+当 `paperforge-ocr-rs` 发布更优的版面排序、公式处理或图表配对版本时：
+
+- **无需再次支付云端 OCR 费用**：原始 Tier-0 OCR 块永久缓存在 `.paperforge/ocr/<KEY>/`。
+- **升级方式**：
+  1. 在 **设置 → Tab 1 / Tab 6** 或资产升级卡片中一键触发本地重建；
+  2. 阅读单篇论文时在 PDF 左侧大纲栏点击 **「重新解析结构」**；
+  3. 命令行检查待升级篇目：
      ```bash
-     paperforge ocr rebuild --all --structure-only
+     paperforge-daemon ocr-upgrades --vault "<VAULT_DIR>"
      ```
-- 每次结构重建完成后，守护进程都会**自动触发增量语义向量补全**。
+- 结构重建完成后，守护进程会自动增量更新 `paperforge.db` 与语义向量。
 
 ---
 
-## 4. 升级前建议备份与安全回收站
+## 5. 老版 `System/PaperForge/` Vault 排他迁移与一键回滚
 
-- **推荐备份目录**：
-  - `.paperforge/indexes/paperforge.db`（核心数据库与向量）与 `.paperforge/ocr/`（Tier-0 OCR 缓存）
-  - `Resources/`（正式文献笔记、侧车批注 `annotations.jsonl` 与图表资产）
-  - `paperforge.json`（Vault 配置）
-- **凭据说明**：API Key 已加密存储在操作系统钥匙串（OS Keyring）中，无需额外备份 `.env`。
-- **误删兜底**：所有由 PaperForge 执行的清理/裁剪操作均先进入 `.paperforge/trash/` 安全回收站，可在 **设置 → PaperForge → 存储空间** 一键放回原处。
+如果你仍在使用早期 `v1.5` 的 `System/PaperForge/` 目录布局：
 
----
+1. **升级前建议备份**（可选额外保险）：`paperforge.json`、`Resources/` 文献笔记与 `.paperforge/`（或 `System/PaperForge/`）。API 密钥在系统钥匙串中，无需备份 `.env`。
+2. 打开 **设置 → PaperForge → 概览**，点击 **「安全升级至 `.paperforge/` 布局」**：
+   - 全链路获取 RAII **`ExclusiveBarrierGuard`** 排他屏障，自动停止活跃任务防止并发写冲突；
+   - 默认执行 **`<3s` 快速切流**，超大型缓存搬迁自动延迟至退出阶段（`finalize_on_parent_exit`），即使遇到杀软阻断也会记录故障并自动重拉 Obsidian 宿主；
+   - 任何时候若不满意，可在 **设置 → Tab 6（存储与维护）** 点击 **「一键无损回滚」** 完整复原。
+3. 所有常规清理与孤儿文件裁剪均先进入 `.paperforge/trash/` 安全回收站，可在 Tab 6 随时恢复。
 
-## 5. 历史大版本迁移
-
-- 老版 `System/PaperForge/` 目录结构的 Vault，可在 **设置 → PaperForge → 概览** 点击 `<3s` 无损快速迁移，或运行 `paperforge upgrade --apply --fast-cutover --json`。
-- 早期历史参考：[MIGRATION-v1.2.md](MIGRATION-v1.2.md)、[MIGRATION-v1.4.md](MIGRATION-v1.4.md)。
-
-相关排障见 [故障排除](troubleshooting.md)。
+早期历史迁移留档见 [`docs/archive/README.md`](archive/README.md)；常见问题见 [故障排除](troubleshooting.md)。
