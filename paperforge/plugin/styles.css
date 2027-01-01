@@ -30680,6 +30680,49 @@ body.pf-reduce-motion .pf-pdf-selection-bar button.pf-sel-quick-btn:active {
   font-size: 12px;
 }
 
+.pf-guide-stage {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.pf-guide-visual {
+  width: 100%;
+  aspect-ratio: 2 / 1;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 10px;
+  background: var(--background-secondary);
+  overflow: hidden;
+}
+
+.pf-guide-svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.pf-guide-caption {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px 14px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 10px;
+  background: var(--background-secondary);
+}
+
+.pf-guide-caption strong {
+  color: var(--text-normal);
+  font-size: 14px;
+}
+
+.pf-guide-caption p {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
 .pf-guide-step p {
   margin: 0;
   color: var(--text-muted);
@@ -30695,6 +30738,11 @@ body.pf-reduce-motion .pf-pdf-selection-bar button.pf-sel-quick-btn:active {
   gap: 8px;
   padding-top: 12px;
   border-top: 1px solid var(--background-modifier-border);
+}
+
+.pf-guide-footer .pf-feedback-actions {
+  border-top: none;
+  padding-top: 0;
 }
 
 /* ── Feedback Modal ── */

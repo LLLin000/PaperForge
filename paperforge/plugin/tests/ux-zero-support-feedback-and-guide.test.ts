@@ -124,7 +124,7 @@ describe("Zero-Support Release Pack: QuickGuide / QuickKey / Feedback / Proof Ca
     runtimeLogger.clear();
   });
 
-  it("QuickGuideModal renders 3 calm tabs, full 5-capability overview, inline actions, and zero defensive copy", () => {
+  it("QuickGuideModal renders 5 illustrated slides, inline OCR action, no Fetch push, and zero defensive copy", () => {
     const onDismissVersionChange = vi.fn();
     const onOpenQuickKey = vi.fn();
     const onOpenSettingsTab = vi.fn();
@@ -139,31 +139,54 @@ describe("Zero-Support Release Pack: QuickGuide / QuickKey / Feedback / Proof Ca
     const tabs = Array.from(
       modal.contentEl.querySelectorAll(".pf-guide-tab")
     ).map((el) => el.textContent?.trim());
-    expect(tabs).toEqual(["核心功能", "快速上手", "常见问题"]);
+    expect(tabs).toEqual([
+      "文献中心",
+      "精读与翻译",
+      "OCR 与检索",
+      "AI 助手",
+      "常见问题",
+    ]);
 
-    const featuresText = modal.contentEl.textContent ?? "";
-    for (const expected of [
-      "文献中心与 Zotero 同步",
-      "PDF 精读与双语翻译",
-      "版面解析（OCR）与语义检索",
-      "全文自动获取",
-      "AI 助手联动（MCP）",
-    ]) {
-      expect(featuresText).toContain(expected);
-    }
-    for (const banned of [
-      "如实说明",
-      "客观透明",
-      "诚实边界说明",
-      "只讲真实能跑通",
-      "高清 OCR 重解析",
-      "缺 PDF",
-      "缺少 PDF",
-    ]) {
-      expect(featuresText).not.toContain(banned);
+    // First 4 slides render crisp inline SVG illustrations and never push Fetch setup
+    for (const slideId of ["hub", "reader", "ocr", "ai"]) {
+      modal.contentEl
+        .querySelector<HTMLButtonElement>(
+          `[data-pf-guide-tab-btn="${slideId}"]`
+        )!
+        .click();
+      expect(modal.contentEl.querySelector("svg.pf-guide-svg")).toBeTruthy();
+      const slideText = modal.contentEl.textContent ?? "";
+      expect(slideText).not.toContain("前往抓取设置");
+      expect(slideText).not.toContain("打开抓取设置");
+      for (const banned of [
+        "如实说明",
+        "客观透明",
+        "诚实边界说明",
+        "只讲真实能跑通",
+        "高清 OCR 重解析",
+        "缺 PDF",
+        "缺少 PDF",
+      ]) {
+        expect(slideText).not.toContain(banned);
+      }
     }
 
-    // Inline OCR key button lives inside the body, NOT detached in the footer
+    // Inline Zotero button on hub slide
+    modal.contentEl
+      .querySelector<HTMLButtonElement>('[data-pf-guide-tab-btn="hub"]')!
+      .click();
+    modal.contentEl
+      .querySelector<HTMLButtonElement>(
+        '.pf-guide-body [data-pf-testid="quick-guide-open-zotero-settings"]'
+      )!
+      .click();
+    expect(onOpenSettingsTab).toHaveBeenCalledWith("zotero");
+
+    // Inline OCR key button lives inside the OCR slide body, NOT detached in the footer
+    modal.open();
+    modal.contentEl
+      .querySelector<HTMLButtonElement>('[data-pf-guide-tab-btn="ocr"]')!
+      .click();
     const inlineOcrBtn = modal.contentEl.querySelector<HTMLButtonElement>(
       '.pf-guide-body [data-pf-testid="quick-guide-open-ocr-key"]'
     );
@@ -176,29 +199,17 @@ describe("Zero-Support Release Pack: QuickGuide / QuickKey / Feedback / Proof Ca
     inlineOcrBtn!.click();
     expect(onOpenQuickKey).toHaveBeenCalledTimes(1);
 
-    // Inline Fetch settings button calls onOpenSettingsTab("fetch")
-    modal.open();
-    const inlineFetchBtn = modal.contentEl.querySelector<HTMLButtonElement>(
-      '.pf-guide-body [data-pf-testid="quick-guide-open-fetch-settings"]'
-    );
-    expect(inlineFetchBtn).toBeTruthy();
-    inlineFetchBtn!.click();
-    expect(onOpenSettingsTab).toHaveBeenCalledWith("fetch");
-
-    // Re-open and inspect Start & Troubleshoot tabs
+    // FAQ mentions on-demand fetch calmly without nagging
     modal.open();
     modal.contentEl
-      .querySelector<HTMLButtonElement>('[data-pf-guide-tab-btn="start"]')!
-      .click();
-    expect(modal.contentEl.textContent).toContain("连接 Zotero 并首次同步");
-    expect(modal.contentEl.textContent).toContain("无 PDF");
-
-    modal.contentEl
-      .querySelector<HTMLButtonElement>(
-        '[data-pf-guide-tab-btn="troubleshoot"]'
-      )!
+      .querySelector<HTMLButtonElement>('[data-pf-guide-tab-btn="faq"]')!
       .click();
     expect(modal.contentEl.textContent).toContain("文献库体检");
+    expect(modal.contentEl.textContent).toContain("导入离线引擎包");
+    expect(
+      modal.contentEl.querySelector('[data-pf-testid="quick-guide-ack"]')
+        ?.textContent
+    ).toBe("开始使用");
 
     // Toggle dismiss checkbox
     const cb = modal.contentEl.querySelector<HTMLInputElement>(
