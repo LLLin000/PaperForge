@@ -1048,13 +1048,30 @@ describe.skipIf(!CAN_RUN)(
           fs.readFileSync(customDraftPath).equals(origCustomDraftBytes)
         ).toBe(true);
 
-        // Restore every archived batch via storageOpStart({ op: "trash_restore", groupId })
+        // Restore every archived batch via storageOpStart({ op: "trash_restore", groupId }),
+        // waiting for each async storage op to settle before launching the next batch.
+        const waitStorageIdle = async () => {
+          const deadline = Date.now() + 30_000;
+          while (Date.now() < deadline) {
+            const raw = await tB.rpc({ op: "storage.op.status" }, 5_000);
+            const st = JSON.parse(raw) as {
+              active?: boolean;
+              data?: { active?: boolean };
+            };
+            const active = st.active ?? st.data?.active ?? false;
+            if (!active) return;
+            await new Promise((r) => setTimeout(r, 80));
+          }
+          throw new Error("Timed out waiting for storage.op.status idle");
+        };
         for (const groupId of applyB!.trash_batch_ids) {
+          await waitStorageIdle();
           const restRes = await cB.storageOpStart({
             op: "trash_restore",
             groupId,
           });
           expect(restRes.ok).not.toBe(false);
+          await waitStorageIdle();
         }
 
         expect(await waitForPath(cleanLegacyNote, true)).toBe(true);
