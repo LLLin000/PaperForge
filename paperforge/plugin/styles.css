@@ -30711,6 +30711,28 @@ body.pf-reduce-motion .pf-pdf-selection-bar button.pf-sel-quick-btn:active {
   color: var(--text-normal);
 }
 
+.pf-feedback-field select,
+.pf-feedback-field input[type="text"],
+.pf-feedback-field input[type="url"] {
+  width: 100%;
+  padding: 7px 10px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 6px;
+  background: var(--background-secondary);
+  color: var(--text-normal);
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.4;
+  box-sizing: border-box;
+}
+
+.pf-feedback-field select:focus-visible,
+.pf-feedback-field input[type="text"]:focus-visible,
+.pf-feedback-field input[type="url"]:focus-visible {
+  outline: 2px solid var(--interactive-accent);
+  outline-offset: 1px;
+}
+
 .pf-feedback-textarea {
   width: 100%;
   min-height: 88px;
@@ -30757,6 +30779,10 @@ body.pf-reduce-motion .pf-pdf-selection-bar button.pf-sel-quick-btn:active {
   background: var(--background-secondary);
   font-size: 12px;
   color: var(--text-muted);
+}
+
+.pf-feedback-screenshot:empty {
+  display: none;
 }
 
 .pf-feedback-screenshot img {
@@ -30987,7 +31013,7 @@ body.pf-reduce-motion .pf-pdf-selection-bar button.pf-sel-quick-btn:active {
 
 .pf-fetch-identity-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
 }
 

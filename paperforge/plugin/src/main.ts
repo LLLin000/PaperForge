@@ -9662,6 +9662,22 @@ export default class PaperForgePlugin extends Plugin {
     const vaultNoteCount = snap?.rows
       ? Object.keys(snap.rows).length
       : undefined;
+    const customRelayUrl = String(settingsRec.feedback_relay_url ?? "").trim();
+    const defaultRelayKey = String(
+      process.env.PF_DEFAULT_FEEDBACK_KEY ?? ""
+    ).trim();
+    const defaultRelayUrl = String(
+      process.env.PF_DEFAULT_FEEDBACK_URL ||
+        "https://dev.asterlab.party/api/paperforge-feedback"
+    ).trim();
+    const resolvedRelayUrl = customRelayUrl
+      ? customRelayUrl
+      : defaultRelayKey
+        ? defaultRelayUrl
+        : "";
+    const resolvedRelayKey = customRelayUrl
+      ? String(settingsRec.feedback_relay_key ?? "").trim()
+      : defaultRelayKey;
     new FeedbackModal(this.app, {
       pluginVersion: this.manifest?.version ?? "unknown",
       ocrConfigured: Boolean(
@@ -9670,8 +9686,8 @@ export default class PaperForgePlugin extends Plugin {
       ocrEngine: String(this.settings.ocr_provider ?? "native_pdf"),
       fetchMode: String(settingsRec.fetch_identity ?? "auto"),
       vaultNoteCount,
-      relayUrl: String(settingsRec.feedback_relay_url ?? ""),
-      relayKey: String(settingsRec.feedback_relay_key ?? ""),
+      relayUrl: resolvedRelayUrl,
+      relayKey: resolvedRelayKey,
       defaultCategory,
       defaultIncludeDiagnostics,
       getClient: () => this.getClient?.() ?? null,

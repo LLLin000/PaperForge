@@ -5,6 +5,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+EnvironmentFile=-/etc/kandev-ready-feeder.env
 EnvironmentFile=/etc/paperforge-feedback-relay.env
 ExecStart=/usr/local/bin/paperforge-feedback-relay
 Restart=on-failure

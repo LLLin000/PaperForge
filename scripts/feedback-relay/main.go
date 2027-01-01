@@ -115,17 +115,32 @@ func main() {
 	srv := &relayServer{cfg: cfg, limiter: newIPWindow()}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", srv.handleHealth)
+	mux.HandleFunc("/api/paperforge-feedback/health", srv.handleHealth)
 	mux.HandleFunc("/api/paperforge-feedback", srv.handleUpload)
 
 	httpSrv := &http.Server{
 		Addr:              cfg.ListenAddr,
-		Handler:           mux,
+		Handler:           withCORS(mux),
 		ReadHeaderTimeout: 15 * time.Second,
 		ReadTimeout:       60 * time.Second,
 		WriteTimeout:      90 * time.Second,
 	}
 	log.Printf("paperforge-feedback-relay listening on %s -> %s", cfg.ListenAddr, cfg.RepoSlug)
 	log.Fatal(httpSrv.ListenAndServe())
+}
+
+func withCORS(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-Feedback-Key")
+		w.Header().Set("Access-Control-Max-Age", "86400")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (s *relayServer) handleHealth(w http.ResponseWriter, r *http.Request) {

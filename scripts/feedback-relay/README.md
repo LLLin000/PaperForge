@@ -4,8 +4,9 @@ Minimal stdlib-only Go relay that accepts PaperForge feedback `.zip` bundles ove
 
 ## Endpoints
 
-- `GET /healthz` — health probe (`{"ok":true,"service":"paperforge-feedback-relay"}`)
+- `GET /healthz` and `GET /api/paperforge-feedback/health` — health probe (`{"ok":true,"service":"paperforge-feedback-relay"}`)
 - `POST /api/paperforge-feedback` — multipart upload with field `bundle` (`.zip`, max 25 MiB) and header `X-Feedback-Key`
+- `OPTIONS /api/paperforge-feedback` — CORS preflight (`204 No Content`, allowing `app://obsidian.md` requests with `Content-Type, X-Feedback-Key`)
 
 Allowed extracted extensions: `.md`, `.json`, `.png`, `.jpg`, `.webp`, `.txt`, `.log` (max 60 MiB uncompressed, 240 files). Zip slip, symlinks, absolute paths, and Windows drive-letter paths are rejected. Rate limited to 30 requests/hour/IP.
 

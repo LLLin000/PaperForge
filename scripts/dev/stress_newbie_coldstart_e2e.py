@@ -132,12 +132,15 @@ export function tmpdir() { return "/tmp"; }
 export function arch() { return "x64"; }
 export function createHash() { return { update() { return this; }, digest() { return "0000"; } }; }
 export function randomBytes(n: number) { return new Uint8Array(n); }
+export function appendFileSync() {}
+export function unlinkSync() {}
+export function renameSync() {}
 export function deflateRawSync(buf: Uint8Array) { return buf; }
 export function spawn() { return { on() {}, stdout: { on() {} }, stderr: { on() {} }, kill() {} }; }
 export function execFile() {}
 export default {
-  promises, existsSync, readFileSync, writeFileSync, mkdirSync, statSync,
-  join, resolve, basename, dirname, extname, sep, homedir, platform,
+  promises, existsSync, readFileSync, writeFileSync, appendFileSync, unlinkSync, renameSync,
+  mkdirSync, statSync, join, resolve, basename, dirname, extname, sep, homedir, platform,
   tmpdir, arch, createHash, randomBytes, deflateRawSync, spawn, execFile,
 };
 """,
@@ -305,6 +308,7 @@ def _build_browser_harness(
 ) -> Path:
     guide_src = (PLUGIN_DIR / "src" / "views" / "quick-guide-modal.ts").resolve().as_posix()
     key_src = (PLUGIN_DIR / "src" / "views" / "quick-key-modal.ts").resolve().as_posix()
+    feedback_src = (PLUGIN_DIR / "src" / "views" / "feedback-modal.ts").resolve().as_posix()
 
     err_cards_payload = json.dumps(
         [item["resolved"] for item in node_results["errIds"]], ensure_ascii=False
@@ -317,6 +321,41 @@ def _build_browser_harness(
         f"""
 import {{ QuickGuideModal }} from "{guide_src}";
 import {{ QuickKeyModal }} from "{key_src}";
+import {{ FeedbackModal }} from "{feedback_src}";
+
+// Electron renderer exposes Node's `process` & `Buffer`; shim minimal read-only metadata for bare Chromium
+if (typeof (globalThis as any).process === "undefined") {{
+  (globalThis as any).process = {{ platform: "win32", arch: "x64", env: {{}} }};
+}}
+if (typeof (globalThis as any).Buffer === "undefined") {{
+  const enc = new TextEncoder();
+  const dec = new TextDecoder();
+  class MiniBuffer extends Uint8Array {{
+    toString() {{ return dec.decode(this); }}
+    writeUInt16LE(v: number, o = 0) {{ new DataView(this.buffer, this.byteOffset).setUint16(o, v & 0xffff, true); }}
+    writeUInt32LE(v: number, o = 0) {{ new DataView(this.buffer, this.byteOffset).setUint32(o, v >>> 0, true); }}
+    copy(target: Uint8Array, targetStart = 0, start = 0, end = this.length) {{ target.set(this.subarray(start, end), targetStart); return end - start; }}
+    subarray(start?: number, end?: number) {{ return new MiniBuffer(super.subarray(start, end)); }}
+  }}
+  (globalThis as any).Buffer = {{
+    isBuffer: (v: unknown) => v instanceof Uint8Array,
+    from: (input: any) => {{
+      if (typeof input === "string") return new MiniBuffer(enc.encode(input));
+      if (input instanceof Uint8Array) return new MiniBuffer(input);
+      if (ArrayBuffer.isView(input)) return new MiniBuffer(new Uint8Array(input.buffer, input.byteOffset, input.byteLength));
+      return new MiniBuffer(input || 0);
+    }},
+    alloc: (n: number) => new MiniBuffer(n),
+    concat: (list: Uint8Array[]) => {{
+      const total = list.reduce((s, b) => s + b.byteLength, 0);
+      const out = new MiniBuffer(total);
+      let off = 0;
+      for (const b of list) {{ out.set(b, off); off += b.byteLength; }}
+      return out;
+    }},
+    byteLength: (s: string) => enc.encode(String(s)).byteLength,
+  }};
+}}
 
 // Obsidian HTMLElement polyfills matching stress_sota_ux_storyboard.py
 const proto = HTMLElement.prototype as any;
@@ -424,13 +463,44 @@ function evaluateWebVpnProof(state: {{
 
 (window as any).__mountWebVpnProof = (mode: "partial" | "not_working" = "partial", theme: "light" | "dark" = "light") => {{
   const host = resetStage(theme);
-  const cardWrap = host.createDiv({{ cls: "pf-e2e-panel" }});
-  cardWrap.createEl("h2", {{ text: "实测 WebVPN 通道是否真生效" }});
+  const cardWrap = host.createDiv({{ cls: "pf-e2e-panel", attr: {{ style: "width:min(820px,94vw);display:flex;flex-direction:column;gap:14px;" }} }});
+  cardWrap.createEl("h2", {{ text: "抓取设置 · 校园网与通道实测", attr: {{ style: "margin:0;font-size:18px;" }} }});
   const note = cardWrap.createDiv({{ cls: "pf-fetch-honest-note" }});
-  note.createEl("strong", {{ text: "诚实边界说明" }});
+  note.createEl("strong", {{ text: "文献下载能力边界说明（客观透明）" }});
   note.createEl("span", {{
-    text: "仅看到本地有登录票据不等于通道一定可用。只有三层均实测通过，才会显示「已实测生效」。",
+    text: "开放获取（OA）论文支持自动下载；付费订阅论文需先完成学校 WebVPN 登录后再自动拉取；无订阅权限的文献需要你手动下载后拖入；出版商随机反爬风控属于客观常见现象，我们会尽力规避重试，但无法承诺必过。",
   }});
+
+  // 4-identity selector matching settings.ts FETCH_IDENTITIES
+  const grid = cardWrap.createDiv({{ cls: "pf-fetch-identity-grid" }});
+  const idents = [
+    ["campus_direct", "在校校园网直连", "校园 IP 自动识别订阅权限，无需 VPN 登录。"],
+    ["webvpn", "校外走学校 WebVPN", "登录一次学校统一身份认证，后台通过网关拉取全文。"],
+    ["oa_only", "海外 / 无校内权限（仅开放获取）", "仅自动抓 OA 开放获取版本，不提示校园网登录。"],
+    ["manual", "暂不自动下载，手动拖 PDF", "完全关闭自动抓取，保留零干扰手动归档。"],
+  ];
+  for (const [id, title, desc] of idents) {{
+    const card = grid.createEl("button", {{
+      cls: `pf-fetch-identity-card${{id === "webvpn" ? " is-active" : ""}}`,
+      attr: {{ type: "button", "data-pf-fetch-identity": id }},
+    }});
+    card.createEl("strong", {{ text: title }});
+    card.createSpan({{ text: desc, attr: {{ style: "color:var(--text-muted);" }} }});
+  }}
+
+  // Smart WebVPN URL detector bar
+  const detectWrap = cardWrap.createDiv({{ cls: "pf-feedback-field", attr: {{ style: "margin-bottom:0;" }} }});
+  detectWrap.createEl("label", {{ text: "粘贴学校 WebVPN / 图书馆链接，一键智能识别" }});
+  const detectRow = detectWrap.createDiv({{ attr: {{ style: "display:flex;gap:8px;align-items:center;" }} }});
+  const detectInput = detectRow.createEl("input", {{
+    cls: "pf-quick-key-input",
+    type: "url",
+    value: "https://webvpn.tsinghua.edu.cn/https/77726476706e69737468656265737421...",
+    attr: {{ style: "flex:1;" }},
+  }}) as HTMLInputElement;
+  detectInput.readOnly = true;
+  detectRow.createEl("button", {{ cls: "pf-set-btn is-ghost", text: "智能识别", attr: {{ type: "button" }} }});
+  detectRow.createEl("button", {{ cls: "pf-set-btn mod-cta", text: "实测通道是否真生效", attr: {{ type: "button" }} }});
 
   const state = mode === "partial"
     ? {{ localTicket: "pass" as const, gatewayReachable: "unknown" as const, targetFetch: "skipped" as const }}
@@ -444,7 +514,7 @@ function evaluateWebVpnProof(state: {{
   const layers = proofCard.createDiv({{ cls: "pf-webvpn-proof-layers" }});
 
   const rows: Array<[string, "pass" | "fail" | "unknown" | "skipped", string]> = [
-    ["第 1 层 · 本地会话票据", state.localTicket, state.localTicket === "pass" ? "已检测到未过期票据" : "票据已过期，需重新登录"],
+    ["第 1 层 · 本地会话票据", state.localTicket, state.localTicket === "pass" ? "本地存在登录票据（仅代表曾经登录，不代表现在仍有效）" : "票据已过期，需重新登录"],
     ["第 2 层 · 高校网关连通性", state.gatewayReachable, state.gatewayReachable === "unknown" ? "待实测（仅凭本地票据无法确认）" : "已跳过"],
     ["第 3 层 · 目标文献站实测", state.targetFetch, "已跳过（需先完成第 2 层）"],
   ];
@@ -462,7 +532,7 @@ function evaluateWebVpnProof(state: {{
   }}
 
   const verdictText = verdict === "partial"
-    ? "结论：partial（部分就绪）— 仅本地存在票据，尚未完成端到端验证，请点击「实测通道」。"
+    ? "结论：partial（部分就绪）— 仅本地存在票据，尚未完成端到端验证，请点击「实测通道是否真生效」。"
     : "结论：not_working（未生效）— WebVPN 会话已过期，请点击「Chrome 登录」重新认证。";
   proofCard.createDiv({{
     cls: "pf-webvpn-proof-verdict",
@@ -473,42 +543,64 @@ function evaluateWebVpnProof(state: {{
   return verdict;
 }};
 
-// Scene 4: Feedback Modal showing real redacted previewMarkdown from buildDiagnosticsBundle
+// Scene 4: Real FeedbackModal (views/feedback-modal.ts) with redacted diagnostics preview
 (window as any).__mountFeedbackModal = (theme: "light" | "dark" = "light") => {{
   const host = resetStage(theme);
-  const modal = host.createDiv({{
-    cls: "pf-e2e-modal-shell pf-feedback-modal",
-    attr: {{ "data-pf-testid": "feedback-modal" }},
+  const modal = new FeedbackModal(fakeApp, {{
+    pluginVersion: "2.1.14",
+    daemonVersion: "2.1.14",
+    ocrConfigured: true,
+    ocrEngine: "PaddleOCR",
+    fetchMode: "webvpn",
+    vaultNoteCount: 973,
+    relayUrl: "https://dev.asterlab.party/api/paperforge-feedback",
+    relayKey: "",
+    defaultCategory: "bug",
+    defaultIncludeDiagnostics: true,
+    getClient: () => null,
   }});
-  modal.createEl("h2", {{ text: "反馈问题（自动脱敏）" }});
-  const field = modal.createDiv({{ cls: "pf-feedback-field" }});
-  field.createEl("label", {{ text: "问题描述（选填）" }});
-  const ta = field.createEl("textarea", {{
-    cls: "pf-feedback-textarea",
-    placeholder: "简要说明你做了什么、期望什么结果、实际发生了什么…",
-  }}) as HTMLTextAreaElement;
-  ta.value = "同步后尝试解析扫描版 PDF，提示缺少 OCR 令牌，希望确认脱敏诊断包内容。";
+  const shell = (modal as any).modalEl as HTMLElement;
+  shell.classList.add("pf-e2e-modal-shell");
+  host.appendChild(shell);
+  modal.onOpen();
+  const titleInput = shell.querySelector("input[type='text']") as HTMLInputElement | null;
+  if (titleInput) titleInput.value = "扫描版 PDF 提示未配置云端 OCR 令牌";
+  const ta = shell.querySelector("textarea") as HTMLTextAreaElement | null;
+  if (ta) {{
+    ta.value = "同步后尝试解析扫描版 PDF，希望确认反馈包会自动脱敏且不含笔记本正文与密钥。";
+    ta.dispatchEvent(new Event("input"));
+  }}
+  (window as any).__FEEDBACK_MODAL__ = modal;
+}};
 
-  const previewField = modal.createDiv({{ cls: "pf-feedback-field" }});
-  previewField.createEl("label", {{ text: `脱敏诊断预览（将导出 ${{ {zip_filename_json} }}）` }});
-  previewField.createDiv({{
-    cls: "pf-feedback-preview",
-    text: {preview_md_json},
-    attr: {{ "data-pf-testid": "feedback-preview" }},
+// Scene 6: Settings Topbar Help + Tab 3 OCR 60s Bar + Tab 6 Offline Daemon Import Card
+(window as any).__mountSettingsZeroSupport = (theme: "light" | "dark" = "light") => {{
+  const host = resetStage(theme);
+  const panel = host.createDiv({{ cls: "pf-e2e-panel", attr: {{ style: "width:min(820px,94vw);display:flex;flex-direction:column;gap:18px;" }} }});
+
+  // Topbar snippet
+  const topbar = panel.createDiv({{ attr: {{ style: "display:flex;align-items:center;justify-content:space-between;gap:12px;padding-bottom:12px;border-bottom:1px solid var(--background-modifier-border);" }} }});
+  topbar.createEl("h2", {{ text: "PaperForge 设置顶栏 · 新增零客服入口", attr: {{ style: "margin:0;font-size:16px;" }} }});
+  const helpGroup = topbar.createDiv({{ cls: "pf-settings-topbar-help" }});
+  helpGroup.createEl("button", {{ cls: "pf-help-link", text: "? 使用指南", attr: {{ type: "button" }} }});
+  helpGroup.createEl("button", {{ cls: "pf-help-link", text: "反馈问题", attr: {{ type: "button" }} }});
+
+  // Tab 3 OCR quick bar
+  const ocrSec = panel.createDiv({{ attr: {{ style: "display:flex;flex-direction:column;gap:8px;" }} }});
+  ocrSec.createEl("strong", {{ text: "解析与检索（Tab 3）· 一键令牌引导", attr: {{ style: "font-size:13px;" }} }});
+  const ocrBar = ocrSec.createDiv({{ cls: "pf-settings-topbar-help", attr: {{ style: "margin-left:0;" }} }});
+  ocrBar.createEl("button", {{ cls: "pf-help-link", text: "? OCR 怎么选（本地免费 vs 云端）", attr: {{ type: "button" }} }});
+  ocrBar.createEl("button", {{ cls: "pf-set-btn mod-cta", text: "60 秒配免费 OCR 令牌", attr: {{ type: "button" }} }});
+
+  // Tab 6 Maintenance offline import + diagnostics card
+  const mCard = panel.createDiv({{ cls: "pf-fetch-honest-note" }});
+  mCard.createEl("strong", {{ text: "存储与维护（Tab 6）· 离线引擎包与脱敏诊断" }});
+  mCard.createEl("span", {{
+    text: "如因网络问题无法下载引擎，或被杀毒软件误隔离，可手动导入官方离线引擎包。说明：在线自动更新与 SHA-256 校验始终严格仅限 github.com 官方源。",
   }});
-
-  const shot = modal.createDiv({{ cls: "pf-feedback-screenshot" }});
-  shot.createSpan({{ text: "截图附件（可选，默认不自动上传）" }});
-
-  const status = modal.createDiv({{
-    cls: "pf-feedback-status is-ok",
-    text: "已验证 ZIP 魔数 PK\\\\x03\\\\x04 · 密钥、邮箱、本机路径与长正文均已脱敏。",
-  }});
-  status.setAttribute("role", "status");
-
-  const actions = modal.createDiv({{ cls: "pf-feedback-actions" }});
-  actions.createEl("button", {{ cls: "pf-set-btn is-ghost", text: "取消", attr: {{ type: "button" }} }});
-  actions.createEl("button", {{ cls: "pf-set-btn mod-cta", text: "导出脱敏诊断 .zip", attr: {{ type: "button" }} }});
+  const mActions = mCard.createDiv({{ attr: {{ style: "display:flex;gap:8px;flex-wrap:wrap;margin-top:4px;" }} }});
+  mActions.createEl("button", {{ cls: "pf-set-btn is-ghost", text: "导入离线引擎包", attr: {{ type: "button" }} }});
+  mActions.createEl("button", {{ cls: "pf-set-btn mod-cta", text: "导出脱敏诊断包 / 发送反馈", attr: {{ type: "button" }} }});
 }};
 
 // Scene 5: Actionable Error Cards (real resolveActionableError outputs)
@@ -738,7 +830,10 @@ def run_newbie_e2e(out_dir: Path) -> int:
                 guide_texts[tab_id] = page.evaluate(
                     "() => document.querySelector('.pf-guide-body')?.textContent || ''"
                 )
-            # Switch back to OCR tab for a crisp screenshot
+            # Switch back to OCR tab & Fetch tab for crisp screenshots
+            page.click('[data-pf-guide-tab-btn="fetch"]')
+            page.wait_for_timeout(80)
+            page.screenshot(path=str(out_dir / "newbie-01b-quick-guide-fetch.png"))
             page.click('[data-pf-guide-tab-btn="ocr"]')
             page.wait_for_timeout(80)
             page.screenshot(path=str(out_dir / "newbie-01-quick-guide.png"))
@@ -821,13 +916,18 @@ def run_newbie_e2e(out_dir: Path) -> int:
                 err_audit,
             )
 
-            # Scenario 5: Feedback Modal + Real Redacted Diagnostic ZIP
+            # Scenario 5: Real Feedback Modal + Redacted Diagnostic ZIP
             page.evaluate("() => window.__mountFeedbackModal('light')")
-            page.wait_for_timeout(80)
+            page.wait_for_timeout(120)
             preview_dom = page.evaluate(
                 "() => document.querySelector('[data-pf-testid=\"feedback-preview\"]')?.textContent || ''"
             )
             page.screenshot(path=str(out_dir / "newbie-04-feedback-modal.png"))
+
+            # Scenario 6b: Settings Topbar + Tab 3 OCR 60s + Tab 6 Offline Daemon Import
+            page.evaluate("() => window.__mountSettingsZeroSupport('light')")
+            page.wait_for_timeout(80)
+            page.screenshot(path=str(out_dir / "newbie-06-settings-topbar-and-offline.png"))
             dom_leaks = (
                 SECRET_TOKEN in preview_dom
                 or FAKE_EMAIL in preview_dom
@@ -881,10 +981,12 @@ def run_newbie_e2e(out_dir: Path) -> int:
         "out_dir": str(out_dir),
         "screenshots": [
             "newbie-01-quick-guide.png",
+            "newbie-01b-quick-guide-fetch.png",
             "newbie-02-quick-key.png",
             "newbie-03-webvpn-proof.png",
             "newbie-04-feedback-modal.png",
             "newbie-05-actionable-error.png",
+            "newbie-06-settings-topbar-and-offline.png",
         ],
         "checks": checks,
     }
