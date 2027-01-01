@@ -137,3 +137,13 @@
 - [x] **WA-03 · `versionsShow` 保留 `restored_pinned` 并补齐 `main.ts#_openPaperVersionsModal` `isRestored` / `versionsBackups` / `formatHumanError`**
 - [x] **WA-04 · `.pf-upgrade-metrics` `<=540px` 窄屏弹性折行规则补齐**（`styles.css`）
 - [x] **WA-05 · `i18n.ts` 移除 `sqlite-vec` 黑话并扩展 `check_closed_loop_hygiene.py` 违禁词库**
+
+### Wave SOTA-1 — 体验精雕与 Experience-as-Code 门禁（2027-01-01 · 进行中）
+- [ ] **SOTA-01 · Base 全空列自动隐藏**：默认视图自动隐藏全空 `journal` / `impact_factor` 等纯 `-` 列，保留用户显式列覆盖
+- [ ] **SOTA-02 · 脏数据格式化与异常微标**：分号多作者收敛为 `Author et al.`；乱码/异常元数据标题渲染 `.pf-base-meta-warn` 琥珀描边微标（Light/Dark WCAG `>=4.5:1`）
+- [ ] **SOTA-03 · 空项目树轻引导**：空 `项目文件树` 渲染 `.pf-org-empty-guide` 零嵌套边框静音提示文案，与已填充 `Zotero 集合` 明确区隔
+- [ ] **SOTA-04 · Undo 栈与 SidePeek 键盘分拣同步**：`j`/`k` 切换与归类/状态操作联动 `SidePeek` 实时同步，并接入可撤销 Undo 栈
+- [ ] **SOTA-05 · Quiet Butler 静默自愈**：后台低噪自动修复可安全恢复的派生/状态异常，不弹出打断式噪音
+- [ ] **SOTA-06 · PDF 阅读续读、专注模式与一步收入记忆**：`.pf-read-progress-pill` 等宽进度微标与断点续读；`.pf-pdf-focus-mode` 平滑收起二级栏与侧栏并保留顶缘悬停控制条（`>=90%` 视口归论文）；浮选栏 `.pf-sel-quick-btn`（`收入记忆` / `复制引文`）一步直达
+- [ ] **SOTA-07 · 统一通知出口 `pfNotify`**：收口全仓业务代码至 `src/services/notify.ts`，清零外部裸 `new Notice(`
+- [ ] **SOTA-08 · 规范词表与几何分镜门禁**：`check_closed_loop_hygiene.py` 新增 Check 4（拦截 `缺 PDF`/`缺少 PDF` 统一为 `无 PDF`）与 Check 5（零裸 `new Notice(`）；`scripts/dev/stress_sota_ux_storyboard.py` 挂载 1,000 篇脏数据夹具执行 Chromium 几何与 5 帧截图断言

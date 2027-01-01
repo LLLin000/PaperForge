@@ -93,8 +93,14 @@ vi.mock("obsidian", async (importOriginal) => {
 });
 
 import PaperForgePlugin from "../src/main";
-import { PaperForgeClient, type BasePaperRowDto } from "../src/client/paperforge-client";
-import { renderActivityPopover, updateActivityProgress } from "../src/views/activity-popover";
+import {
+  PaperForgeClient,
+  type BasePaperRowDto,
+} from "../src/client/paperforge-client";
+import {
+  renderActivityPopover,
+  updateActivityProgress,
+} from "../src/views/activity-popover";
 import {
   formatCanonicalIndexStatusLabel,
   type CanonicalIndexStatus,
@@ -675,7 +681,7 @@ describe("Spec #1 (OCR-Embed-Status) + Spec #3 Companion Lightbox + Spec #4 main
       }) => Promise<void>
     )({ kind: "papers", keys: ["P_NOPDF"] });
     expect(submitJob).not.toHaveBeenCalled();
-    expect(noticeCalls[noticeCalls.length - 1]).toContain("缺少 PDF");
+    expect(noticeCalls[noticeCalls.length - 1]).toContain("无 PDF");
   });
 
   it("GAP-PDF-10/13: Companion lightbox registers at LayerStack lightbox (40), applies preload decode guard, and falls back focus on detached trigger", async () => {
@@ -694,17 +700,23 @@ describe("Spec #1 (OCR-Embed-Status) + Spec #3 Companion Lightbox + Spec #4 main
         })
     );
     const origCreateElement = document.createElement.bind(document);
-    const createSpy = vi
-      .spyOn(document, "createElement")
-      .mockImplementation(((tag: string) => {
-        const el = origCreateElement(tag);
-        if (tag.toLowerCase() === "img") {
-          Object.defineProperty(el, "complete", { value: false, configurable: true });
-          Object.defineProperty(el, "naturalWidth", { value: 0, configurable: true });
-          (el as HTMLImageElement).decode = decodeSpy;
-        }
-        return el;
-      }) as typeof document.createElement);
+    const createSpy = vi.spyOn(document, "createElement").mockImplementation(((
+      tag: string
+    ) => {
+      const el = origCreateElement(tag);
+      if (tag.toLowerCase() === "img") {
+        Object.defineProperty(el, "complete", {
+          value: false,
+          configurable: true,
+        });
+        Object.defineProperty(el, "naturalWidth", {
+          value: 0,
+          configurable: true,
+        });
+        (el as HTMLImageElement).decode = decodeSpy;
+      }
+      return el;
+    }) as typeof document.createElement);
 
     const view = Object.create(PaperForgeStatusView.prototype) as Record<
       string,
@@ -770,19 +782,19 @@ describe("Spec #1 (OCR-Embed-Status) + Spec #3 Companion Lightbox + Spec #4 main
     plugin._scheduleStateSeqRetry = vi.fn();
     plugin.getClient = () => ({ getBaseTableSnapshot });
 
-    await (
-      plugin._runRefreshBaseSnapshot as () => Promise<unknown>
-    )();
+    await (plugin._runRefreshBaseSnapshot as () => Promise<unknown>)();
     expect(plugin.lastBaseSnapshotError).toBeTruthy();
 
-    await (
-      plugin._runRefreshBaseSnapshot as () => Promise<unknown>
-    )();
+    await (plugin._runRefreshBaseSnapshot as () => Promise<unknown>)();
     expect(plugin.lastBaseSnapshotError).toBeNull();
 
     // GAP-BASE-04: _sameSnapshotRow detects new fields
     const sameRow = (a: unknown, b: unknown) =>
-      PaperForgePlugin.prototype["_sameSnapshotRow"].call(plugin as never, a, b);
+      PaperForgePlugin.prototype["_sameSnapshotRow"].call(
+        plugin as never,
+        a,
+        b
+      );
     const base = makeBaseRow({
       zotero_key: "K1",
       projects: ["Alpha"],
@@ -799,8 +811,12 @@ describe("Spec #1 (OCR-Embed-Status) + Spec #3 Companion Lightbox + Spec #4 main
     expect(sameRow(base, { ...base, projects: ["Alpha", "Beta"] })).toBe(false);
     expect(sameRow(base, { ...base, org_folder_ids: ["f2"] })).toBe(false);
     expect(sameRow(base, { ...base, zotero_out_of_scope: true })).toBe(false);
-    expect(sameRow(base, { ...base, out_of_scope_collections: ["Old"] })).toBe(false);
-    expect(sameRow(base, { ...base, inbox_collection: "PF-INBOX" })).toBe(false);
+    expect(sameRow(base, { ...base, out_of_scope_collections: ["Old"] })).toBe(
+      false
+    );
+    expect(sameRow(base, { ...base, inbox_collection: "PF-INBOX" })).toBe(
+      false
+    );
     expect(sameRow(base, { ...base, abstract: "B" })).toBe(false);
     expect(sameRow(base, { ...base, doi: "10.1000/2" })).toBe(false);
     expect(sameRow(base, { ...base, pmid: "99999" })).toBe(false);

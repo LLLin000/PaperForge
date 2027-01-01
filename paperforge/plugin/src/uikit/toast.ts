@@ -89,6 +89,10 @@ export class ToastQueue {
     this._render();
   }
 
+  isMounted(): boolean {
+    return Boolean(this._stackEl && this._stackEl.isConnected);
+  }
+
   push(input: ToastInput): string {
     this._seq += 1;
     const id = input.id || `pf-toast-${this._seq}`;

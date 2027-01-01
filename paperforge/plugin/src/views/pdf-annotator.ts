@@ -3,12 +3,17 @@ import {
   App,
   EventRef,
   ItemView,
-  Notice,
   Platform,
   TFile,
   WorkspaceLeaf,
   loadPdfJs,
 } from "obsidian";
+import { pfNotify } from "../services/notify";
+import {
+  getReadingProgress,
+  saveReadingProgress,
+  type ReadingSurfaceMode,
+} from "../services/reading-progress";
 import {
   PdfLiveTranslationController,
   loadTransPdfDocument,
@@ -769,6 +774,11 @@ export class PaperForgePdfView extends ItemView {
   private _searchNextBtn: HTMLButtonElement | null = null;
   private _searchClearBtn: HTMLButtonElement | null = null;
   private _themeToggleBtn: HTMLButtonElement | null = null;
+  private _focusModeBtn: HTMLButtonElement | null = null;
+  private _focusMode = false;
+  private _progressSaveTimer: ReturnType<typeof setTimeout> | null = null;
+  private _progressReadyForKey = "";
+  private _explicitOpenNav = false;
   private _jumpBackBtn: HTMLButtonElement | null = null;
   private _jumpForwardBtn: HTMLButtonElement | null = null;
 
@@ -921,7 +931,8 @@ export class PaperForgePdfView extends ItemView {
       totalPages: total,
     });
     if (landing.clamped && landing.requestedPage !== undefined) {
-      new Notice(
+      pfNotify(
+        this.plugin,
         t("pdf_page_out_of_range")
           .replace("{page}", String(landing.requestedPage))
           .replace("{total}", String(total))
@@ -960,10 +971,149 @@ export class PaperForgePdfView extends ItemView {
     this._state.focusLabel = undefined;
   }
 
+  private _resolveReadingSurfaceMode(): ReadingSurfaceMode {
+    if (this._surfaceMode === "reconstruct") return "reconstruct";
+    return this._liveTrans.getMode();
+  }
+
+  private _flushReadingProgress(): void {
+    if (this._progressSaveTimer) {
+      clearTimeout(this._progressSaveTimer);
+      this._progressSaveTimer = null;
+    }
+    const key = this._state.paperKey;
+    if (!key || this._progressReadyForKey !== key) return;
+    if (!this._doc && !this._reconstructReader.isMounted()) return;
+    const total = Math.max(
+      1,
+      this._doc?.numPages || this._ctx?.page_count || 1
+    );
+    const page = Math.max(
+      1,
+      Math.min(total, Math.floor(this._currentPage || 1))
+    );
+    let scrollRatio =
+      total > 1 ? Math.max(0, Math.min(1, (page - 1) / (total - 1))) : 0;
+    const sc = this._scrollEl;
+    if (sc && sc.scrollHeight > sc.clientHeight + 4) {
+      scrollRatio = Math.max(
+        0,
+        Math.min(1, sc.scrollTop / (sc.scrollHeight - sc.clientHeight))
+      );
+    }
+    saveReadingProgress({
+      key,
+      page,
+      totalPages: total,
+      scrollRatio,
+      scale: this._scale,
+      surfaceMode: this._resolveReadingSurfaceMode(),
+      updatedAt: Date.now(),
+    });
+  }
+
+  private _scheduleSaveReadingProgress(): void {
+    const key = this._state.paperKey;
+    if (!key || this._progressReadyForKey !== key) return;
+    if (this._progressSaveTimer) clearTimeout(this._progressSaveTimer);
+    this._progressSaveTimer = setTimeout(() => {
+      this._progressSaveTimer = null;
+      this._flushReadingProgress();
+    }, 400);
+  }
+
+  public toggleFocusMode(force?: boolean): boolean {
+    const next = typeof force === "boolean" ? force : !this._focusMode;
+    this._focusMode = next;
+    this.contentEl?.classList.toggle("pf-pdf-focus-mode", next);
+    this._syncFocusModeButton();
+    return next;
+  }
+
+  private _syncFocusModeButton(): void {
+    const btn = this._focusModeBtn;
+    if (!btn) return;
+    const label = this._focusMode
+      ? lbl("退出专注阅读模式", "Exit focus reading mode")
+      : lbl("专注阅读模式", "Focus reading mode");
+    btn.classList.toggle("is-active", this._focusMode);
+    btn.setAttribute("aria-pressed", String(this._focusMode));
+    btn.setAttribute("aria-label", label);
+    btn.setAttribute("title", label);
+    setPfIcon(btn, this._focusMode ? "x" : "maximize-2", 16);
+  }
+
+  private async _saveSelectionToMemory(selData: {
+    pageNumber: number;
+    exactText: string;
+  }): Promise<void> {
+    const key = this._state.paperKey;
+    if (!key) return;
+    const clean = normalizeQuoteText(selData.exactText);
+    if (!clean) return;
+    const client = this.plugin.getClient() as unknown as {
+      getMemoryCard?: (k: string) => Promise<{
+        facets?: Array<{ facet: string; content: string }>;
+      }>;
+      refineMemoryCard?: (
+        k: string,
+        facet: string,
+        content: string
+      ) => Promise<unknown>;
+    };
+    if (typeof client?.refineMemoryCard !== "function") {
+      pfNotify(this.plugin, {
+        tone: "warning",
+        message: lbl(
+          "当前环境暂不支持写入记忆卡片",
+          "Memory card editing unavailable"
+        ),
+      });
+      return;
+    }
+    const facet = "my_connection";
+    const entryLine = `> "${clean}" (p. ${selData.pageNumber})`;
+    try {
+      let existing = "";
+      if (typeof client.getMemoryCard === "function") {
+        try {
+          const card = await client.getMemoryCard(key);
+          const hit = Array.isArray(card?.facets)
+            ? card.facets.find((f) => f.facet === facet)
+            : undefined;
+          existing = typeof hit?.content === "string" ? hit.content.trim() : "";
+        } catch {
+          existing = "";
+        }
+      }
+      const nextContent = existing ? `${existing}\n\n${entryLine}` : entryLine;
+      await client.refineMemoryCard(key, facet, nextContent);
+      pfNotify(this.plugin, {
+        tone: "success",
+        message: lbl(
+          `已收入记忆 (p. ${selData.pageNumber})`,
+          `Saved to memory (p. ${selData.pageNumber})`
+        ),
+      });
+    } catch (err) {
+      pfNotify(
+        this.plugin,
+        {
+          tone: "danger",
+          message: formatHumanError(err),
+        },
+        5000
+      );
+    }
+  }
+
   async setState(state: unknown, result: { history: boolean }): Promise<void> {
     const raw = (state ?? {}) as Partial<PdfAnnotatorOpenState>;
     const nextKey = String(raw.paperKey ?? "").trim();
     const samePaper = nextKey && nextKey === this._state.paperKey && this._doc;
+    if (!samePaper && this._state.paperKey) {
+      this._flushReadingProgress();
+    }
     const focusRects = Array.isArray(raw.focusRects)
       ? raw.focusRects
       : undefined;
@@ -975,6 +1125,12 @@ export class PaperForgePdfView extends ItemView {
       typeof raw.targetId === "string" && raw.targetId.trim()
         ? raw.targetId.trim()
         : undefined;
+    this._explicitOpenNav =
+      raw.page !== undefined ||
+      Boolean(raw.annId) ||
+      Boolean(targetId) ||
+      Boolean(focusRects?.length) ||
+      Boolean(focusLabel);
     this._state = {
       paperKey: nextKey,
       page: typeof raw.page === "number" ? raw.page : undefined,
@@ -1201,7 +1357,8 @@ export class PaperForgePdfView extends ItemView {
 
   public async setSurfaceMode(mode: ReaderSurfaceMode): Promise<void> {
     if (mode === "pdf" && !this._hasPdfDoc) {
-      new Notice(
+      pfNotify(
+        this.plugin,
         lbl(
           "当前文献仅支持重构阅读，尚未关联原文 PDF 文件",
           "This paper is available in reflowable view only — no original PDF is attached"
@@ -1228,6 +1385,7 @@ export class PaperForgePdfView extends ItemView {
       this._syncChromeState();
       this._emitTransState();
       this._emitReaderStateToCompanion();
+      this._scheduleSaveReadingProgress();
       return;
     }
     if (this._liveTrans.getMode() === "side_by_side") {
@@ -1246,6 +1404,7 @@ export class PaperForgePdfView extends ItemView {
     this._syncChromeState();
     this._emitTransState();
     this._emitReaderStateToCompanion();
+    this._scheduleSaveReadingProgress();
     if (!this._reconstructHostEl || !this._state.paperKey) return;
     let metaSynced = false;
     try {
@@ -1273,7 +1432,10 @@ export class PaperForgePdfView extends ItemView {
               : `[[${key} p.${sel.page}]]`;
             const snippet = formatMarkdownBlockquote(sel.quote, noteLink);
             void navigator.clipboard?.writeText?.(snippet).catch(() => {});
-            new Notice(t("pdf_citation_copied") || "Citation copied");
+            pfNotify(
+              this.plugin,
+              t("pdf_citation_copied") || "Citation copied"
+            );
           },
           onAskAi: (sel) => {
             const prompt = this._buildAskAiSelectionPrompt({
@@ -1281,7 +1443,8 @@ export class PaperForgePdfView extends ItemView {
               exactText: sel.quote,
             });
             void navigator.clipboard?.writeText?.(prompt).catch(() => {});
-            new Notice(
+            pfNotify(
+              this.plugin,
               lbl(
                 "已复制 AI 提问指令，直接粘贴给 AI 助手即可",
                 "Copied AI prompt — paste into your AI assistant"
@@ -1929,6 +2092,18 @@ export class PaperForgePdfView extends ItemView {
         tag === "input" ||
         tag === "textarea" ||
         Boolean(target?.isContentEditable);
+      if (
+        !inInput &&
+        !ev.ctrlKey &&
+        !ev.metaKey &&
+        !ev.altKey &&
+        !ev.shiftKey &&
+        (ev.key === "f" || ev.key === "F")
+      ) {
+        ev.preventDefault();
+        this.toggleFocusMode();
+        return;
+      }
       const inSearchInput = target === this._searchInputEl;
       const hasSearchValue = Boolean(
         this._searchQuery || this._searchInputEl?.value
@@ -2220,6 +2395,8 @@ export class PaperForgePdfView extends ItemView {
         this.contentEl.classList.toggle("is-compact", w <= 920);
         this.contentEl.classList.toggle("is-narrow", w <= 680);
         this.contentEl.classList.toggle("is-ultra-narrow", w <= 520);
+        this.contentEl?.classList.toggle("pf-pdf-focus-mode", this._focusMode);
+        this._syncFocusModeButton();
         this._updateToolbarOverflowState();
         if (w <= 640 && !this._sidebarUserToggled && this._sidebarOpen) {
           this._sidebarOpen = false;
@@ -2254,6 +2431,7 @@ export class PaperForgePdfView extends ItemView {
   }
 
   async onClose(): Promise<void> {
+    this._flushReadingProgress();
     this._getLayerStack()?.unregister(`${this._layerPrefix}:trans-bar`);
     this._clearEvidenceFocus();
     this._clearTocJumpFlash();
@@ -2576,6 +2754,11 @@ export class PaperForgePdfView extends ItemView {
   }
 
   private _teardownDocument(): void {
+    if (this._progressSaveTimer) {
+      clearTimeout(this._progressSaveTimer);
+      this._progressSaveTimer = null;
+    }
+    this._progressReadyForKey = "";
     this._closeTransientPopups();
     this._clearEvidenceFocus();
     this._clearTocJumpFlash();
@@ -2676,6 +2859,7 @@ export class PaperForgePdfView extends ItemView {
     this._reconstructFontLabelEl = null;
     this._toolbarEl = null;
     this._toolbarMoreBtn = null;
+    this._focusModeBtn = null;
     this._searchWrapEl = null;
     this._narrowSearchOpen = false;
     this._retransBtn = null;
@@ -2975,6 +3159,16 @@ export class PaperForgePdfView extends ItemView {
     this._tx.re = false;
     this._stopTxPoll();
     renderTransConfirmBar(this._tx.bar, null, {}, () => {});
+    const hasExplicitDeepLink =
+      this._explicitOpenNav ||
+      this._state.page !== undefined ||
+      Boolean(this._state.annId) ||
+      Boolean(this._state.targetId) ||
+      Boolean(this._state.focusRects?.length) ||
+      Boolean(this._state.focusLabel);
+    const savedProgress = hasExplicitDeepLink
+      ? null
+      : getReadingProgress(this._state.paperKey);
     // Zero-cost <1ms status check on paper open (never auto-triggers translation)
     void this._txCheck(true);
     void this.plugin
@@ -2983,8 +3177,15 @@ export class PaperForgePdfView extends ItemView {
       ?.then((st) => {
         if (version !== this._loadVersion) return;
         this._reconstructStatus = st;
+        if (!st?.available) return;
+        if (savedProgress?.surfaceMode === "reconstruct") {
+          void this.setSurfaceMode("reconstruct");
+          return;
+        }
+        if (savedProgress?.surfaceMode) {
+          return;
+        }
         if (
-          st?.available &&
           (st.preferred_source === "jats_xml" ||
             st.preferred_source === "clean_html") &&
           this._surfaceMode === "pdf"
@@ -3003,12 +3204,29 @@ export class PaperForgePdfView extends ItemView {
       totalPages: this._doc?.numPages || ctx.page_count || 1,
     });
     // One landing implementation for both fresh loads and reused leaves:
-    // annotation page wins over explicit page, out-of-range pages clamp
-    // with a localized notice, unknown annotations are reported.
-    this._landDeepLinkTarget({
-      rects: this._state.focusRects,
-      label: this._state.focusLabel,
-    });
+    // explicit deep-link (annotation page / explicit page) always wins over
+    // saved reading progress; out-of-range pages clamp with a localized notice.
+    if (hasExplicitDeepLink) {
+      this._landDeepLinkTarget({
+        rects: this._state.focusRects,
+        label: this._state.focusLabel,
+      });
+    } else if (savedProgress) {
+      const totalPages = this._doc?.numPages || ctx.page_count || 1;
+      if (savedProgress.page > 1 && savedProgress.page <= totalPages) {
+        this.scrollToPage(savedProgress.page);
+      }
+      if (
+        savedProgress.surfaceMode === "translated" ||
+        savedProgress.surfaceMode === "side_by_side"
+      ) {
+        void this.setLiveTransMode(savedProgress.surfaceMode).then(() => {
+          this._syncChromeState();
+        });
+      }
+    }
+    this._explicitOpenNav = false;
+    this._progressReadyForKey = this._state.paperKey;
     void this._upgradeUngroundedAnnotations(this._state.paperKey, version);
   }
 
@@ -3472,7 +3690,8 @@ export class PaperForgePdfView extends ItemView {
         ).length;
         if (aiCnt === 0) {
           const isZh = getActiveLang() === "zh";
-          new Notice(
+          pfNotify(
+            this.plugin,
             isZh
               ? "已开启 AI 导读图层（当前文献暂无 AI 批注，运行 AI 精读后将自动叠加显示）"
               : "AI Guide layer enabled (no AI annotations on this paper yet)",
@@ -3500,7 +3719,8 @@ export class PaperForgePdfView extends ItemView {
         ).length;
         if (commentedCount === 0) {
           const isZh = getActiveLang() === "zh";
-          new Notice(
+          pfNotify(
+            this.plugin,
             isZh
               ? "已开启页边批注栏（当前文献暂无批注，划词高亮并添加评论后将显示在页边）"
               : "Margin Notes enabled (no commented highlights yet — add a comment to any highlight to see it here)",
@@ -3509,6 +3729,21 @@ export class PaperForgePdfView extends ItemView {
         }
       }
     });
+
+    this._focusModeBtn = createPfIconBtn(rightGroup, {
+      icon: this._focusMode ? "x" : "maximize-2",
+      label: this._focusMode
+        ? lbl("退出专注阅读模式", "Exit focus reading mode")
+        : lbl("专注阅读模式", "Focus reading mode"),
+      cls: "pf-pdf-icon-btn pf-pdf-focus-toggle-btn pf-pdf-tb-secondary",
+      testid: "pdf-focus-mode-toggle",
+      active: this._focusMode,
+    });
+    this._focusModeBtn.setAttribute("aria-pressed", String(this._focusMode));
+    this._focusModeBtn.addEventListener("click", () => {
+      this.toggleFocusMode();
+    });
+    this.contentEl?.classList.toggle("pf-pdf-focus-mode", this._focusMode);
 
     const splitNoteBtn = createPfIconBtn(rightGroup, {
       icon: "columns-2",
@@ -3677,6 +3912,8 @@ export class PaperForgePdfView extends ItemView {
       }
     };
     root.addEventListener("keydown", this._txBarEscHandler);
+    this.contentEl?.classList.toggle("pf-pdf-focus-mode", this._focusMode);
+    this._syncFocusModeButton();
     this._updateToolbarOverflowState();
 
     // Tier 2: Collapsible 36px Apple Preview Markup Bar
@@ -4442,6 +4679,7 @@ export class PaperForgePdfView extends ItemView {
     this._progressFillEl.style.width = `${pct.toFixed(2)}%`;
     this._progressFillEl.setAttribute("aria-valuenow", String(Math.round(pct)));
     this._emitReaderStateToCompanion();
+    this._scheduleSaveReadingProgress();
   }
 
   public getLiveTransMode(): LiveTransMode {
@@ -4537,7 +4775,7 @@ export class PaperForgePdfView extends ItemView {
       tx.re = false;
       this._emitTransState();
       if (tx.p) this._txBar();
-      new Notice(msg, 4500);
+      pfNotify(this.plugin, msg, 4500);
       return;
     }
     tx.re = false;
@@ -4716,6 +4954,7 @@ export class PaperForgePdfView extends ItemView {
       this._clearVisualSelection();
       this._syncChromeState();
       this._emitTransState();
+      this._scheduleSaveReadingProgress();
       void this._loadLiveTransPdf().then(() => {
         if (next === "translated") {
           void this._warmTransTextModels([this._currentPage]);
@@ -4736,6 +4975,7 @@ export class PaperForgePdfView extends ItemView {
       this._clearVisualSelection();
       this._syncChromeState();
       this._emitTransState();
+      this._scheduleSaveReadingProgress();
       void this._loadLiveTransPdf().then(() => {
         if (next === "translated") {
           void this._warmTransTextModels([this._currentPage]);
@@ -5136,6 +5376,8 @@ export class PaperForgePdfView extends ItemView {
         (activePillMode === "translated" || activePillMode === "side_by_side");
       this._retransBtn.classList.toggle("pf-is-hidden", !showRetrans);
     }
+    this.contentEl?.classList.toggle("pf-pdf-focus-mode", this._focusMode);
+    this._syncFocusModeButton();
     this._updateToolbarOverflowState();
     this._reconstructControlsEl?.classList.toggle(
       "pf-is-hidden",
@@ -6572,7 +6814,10 @@ export class PaperForgePdfView extends ItemView {
     const noteRel = this._ctx?.note_rel_path;
     const key = this._state?.paperKey;
     if (!noteRel && !key) {
-      new Notice(t("paper_note_missing") || "Reading note path unavailable.");
+      pfNotify(
+        this.plugin,
+        t("paper_note_missing") || "Reading note path unavailable."
+      );
       return;
     }
     await openVaultFileSafely(this.app, {
@@ -7473,7 +7718,95 @@ export class PaperForgePdfView extends ItemView {
         : `[[${key} p.${selData.pageNumber}]]`;
       const snippet = formatMarkdownBlockquote(selData.exactText, noteLink);
       void navigator.clipboard?.writeText?.(snippet).catch(() => {});
-      new Notice(t("pdf_citation_copied") || "Citation copied");
+      pfNotify(this.plugin, t("pdf_citation_copied") || "Citation copied");
+      this._dismissSelectionBar();
+    });
+
+    const saveMemoryBtn = bar.createEl("button", {
+      cls: "pf-pdf-sel-action-btn pf-sel-quick-btn",
+      type: "button",
+      attr: {
+        "data-pf-testid": "pdf-sel-save-memory",
+        "aria-label": lbl("收入记忆", "Save to memory"),
+        title: lbl(
+          `收入记忆 (p. ${selData.pageNumber})`,
+          `Save to memory (p. ${selData.pageNumber})`
+        ),
+      },
+    });
+    const saveMemIcon = saveMemoryBtn.createEl("span", {
+      cls: "pf-pdf-inline-icon",
+    });
+    setPfIcon(saveMemIcon, "layers", 13);
+    saveMemoryBtn.createEl("span", {
+      text: lbl("收入记忆", "Save to memory"),
+    });
+    saveMemoryBtn.addEventListener("mousedown", (e) => e.stopPropagation());
+    saveMemoryBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      this._dismissSelectionBar();
+      void this._saveSelectionToMemory(selData);
+    });
+
+    const copyQuoteBtn = bar.createEl("button", {
+      cls: "pf-pdf-sel-action-btn pf-sel-quick-btn",
+      type: "button",
+      attr: {
+        "data-pf-testid": "pdf-sel-copy-quote",
+        "aria-label": lbl("复制引文", "Copy quote"),
+        title: lbl(
+          `复制带页码引文 (p. ${selData.pageNumber})`,
+          `Copy quote with citation anchor (p. ${selData.pageNumber})`
+        ),
+      },
+    });
+    const copyQuoteIcon = copyQuoteBtn.createEl("span", {
+      cls: "pf-pdf-inline-icon",
+    });
+    setPfIcon(copyQuoteIcon, "copy", 13);
+    copyQuoteBtn.createEl("span", {
+      text: lbl("复制引文", "Copy quote"),
+    });
+    copyQuoteBtn.addEventListener("mousedown", (e) => e.stopPropagation());
+    copyQuoteBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const quote = `"${normalizeQuoteText(selData.exactText)}" (p. ${selData.pageNumber})`;
+      const clip = navigator.clipboard?.writeText;
+      if (typeof clip === "function") {
+        void clip
+          .call(navigator.clipboard, quote)
+          .then(() => {
+            pfNotify(this.plugin, {
+              tone: "success",
+              message: lbl(
+                `已复制引文 (p. ${selData.pageNumber})`,
+                `Copied quote (p. ${selData.pageNumber})`
+              ),
+            });
+          })
+          .catch((err: unknown) => {
+            pfNotify(
+              this.plugin,
+              {
+                tone: "danger",
+                message: lbl(
+                  `复制引文失败: ${formatHumanError(err)}`,
+                  `Failed to copy quote: ${formatHumanError(err)}`
+                ),
+              },
+              4500
+            );
+          });
+      } else {
+        pfNotify(
+          this.plugin,
+          {
+            tone: "danger",
+            message: lbl("当前环境无法访问剪贴板", "Clipboard unavailable"),
+          },
+          4500
+        );
+      }
       this._dismissSelectionBar();
     });
 
@@ -7488,7 +7821,8 @@ export class PaperForgePdfView extends ItemView {
       e.stopPropagation();
       const prompt = this._buildAskAiSelectionPrompt(selData);
       void navigator.clipboard?.writeText?.(prompt).catch(() => {});
-      new Notice(
+      pfNotify(
+        this.plugin,
         lbl(
           "已复制 AI 提问指令，直接粘贴给 AI 助手即可",
           "Copied AI prompt — paste into your AI assistant"
@@ -8089,12 +8423,14 @@ export class PaperForgePdfView extends ItemView {
             ? this._insertIntoAdjacentSplitNote(payload)
             : false;
           if (inserted) {
-            new Notice(
+            pfNotify(
+              this.plugin,
               lbl("已插入当前分栏笔记", "Inserted crop into split note")
             );
           } else if (payload && navigator.clipboard?.writeText) {
             await navigator.clipboard.writeText(payload);
-            new Notice(
+            pfNotify(
+              this.plugin,
               lbl(
                 "未检测到打开的笔记，已复制图片嵌入链接",
                 "No open note found — copied embed link"
@@ -8104,10 +8440,10 @@ export class PaperForgePdfView extends ItemView {
         } else if (mode === "copy") {
           if (payload && navigator.clipboard?.writeText) {
             await navigator.clipboard.writeText(payload);
-            new Notice(t("pdf_crop_copied") || "Selection copied");
+            pfNotify(this.plugin, t("pdf_crop_copied") || "Selection copied");
           }
         } else {
-          new Notice(t("pdf_ann_saved") || "Area saved");
+          pfNotify(this.plugin, t("pdf_ann_saved") || "Area saved");
         }
       } catch (err) {
         this.showErrorPill(formatHumanError(err), {
@@ -8426,7 +8762,8 @@ export class PaperForgePdfView extends ItemView {
               this._syncReconstructHighlights();
               this._renderSidebarBody();
               this._emitReaderStateToCompanion();
-              new Notice(
+              pfNotify(
+                this.plugin,
                 t("pdf_adopted_notice") || "Adopted into your annotations"
               );
             } catch (err) {
@@ -8574,7 +8911,10 @@ export class PaperForgePdfView extends ItemView {
             if (saved.embed_wikilink && navigator.clipboard?.writeText) {
               try {
                 await navigator.clipboard.writeText(saved.embed_wikilink);
-                new Notice(t("pdf_crop_copied") || "Copied embed link");
+                pfNotify(
+                  this.plugin,
+                  t("pdf_crop_copied") || "Copied embed link"
+                );
               } catch {
                 // Clipboard non-critical
               }
@@ -9038,7 +9378,8 @@ export class PaperForgePdfView extends ItemView {
             this._syncReconstructHighlights();
             this._renderSidebarBody();
             this._emitReaderStateToCompanion();
-            new Notice(
+            pfNotify(
+              this.plugin,
               t("pdf_adopted_notice") || "Adopted into your annotations"
             );
           } catch (err) {
@@ -9947,7 +10288,10 @@ export class PaperForgePdfView extends ItemView {
       copyBtn.addEventListener("click", (ev) => {
         ev.stopPropagation();
         void navigator.clipboard?.writeText?.(embed).catch(() => {});
-        new Notice(lbl(`已复制嵌入引用 ${embed}`, `Copied embed ${embed}`));
+        pfNotify(
+          this.plugin,
+          lbl(`已复制嵌入引用 ${embed}`, `Copied embed ${embed}`)
+        );
       });
 
       meta.createEl("div", {
@@ -10429,7 +10773,7 @@ export class PaperForgePdfView extends ItemView {
       }
       await this._loadTocOutline();
       if (!silent) {
-        new Notice(t("pdf_toc_reparse_done"));
+        pfNotify(this.plugin, t("pdf_toc_reparse_done"));
       }
     } catch {
       if (!silent) {
@@ -10762,7 +11106,7 @@ export class PaperForgePdfView extends ItemView {
         this._syncReconstructHighlights();
         this._renderSidebarBody();
         this._emitReaderStateToCompanion();
-        new Notice(lbl("已恢复批注", "Annotation restored"));
+        pfNotify(this.plugin, lbl("已恢复批注", "Annotation restored"));
       } else if (entry.type === "update") {
         const reverted = await client.updateAnnotation(key, entry.annId, {
           color: entry.prev.color,
@@ -10779,7 +11123,7 @@ export class PaperForgePdfView extends ItemView {
         this._syncReconstructHighlights();
         this._renderSidebarBody();
         this._emitReaderStateToCompanion();
-        new Notice(lbl("已撤销批注修改", "Annotation edit undone"));
+        pfNotify(this.plugin, lbl("已撤销批注修改", "Annotation edit undone"));
       } else if (entry.type === "adopt") {
         const prevAnn = this._cloneAnnotationSnapshot(entry.ann);
         const maybeClient = client as {
@@ -10803,7 +11147,8 @@ export class PaperForgePdfView extends ItemView {
         this._syncReconstructHighlights();
         this._renderSidebarBody();
         this._emitReaderStateToCompanion();
-        new Notice(
+        pfNotify(
+          this.plugin,
           persistedFull
             ? lbl("已撤销采纳", "Adoption undone")
             : lbl(
@@ -10820,7 +11165,7 @@ export class PaperForgePdfView extends ItemView {
         this._syncReconstructHighlights();
         this._renderSidebarBody();
         this._emitReaderStateToCompanion();
-        new Notice(lbl("已撤销批注", "Annotation undone"));
+        pfNotify(this.plugin, lbl("已撤销批注", "Annotation undone"));
       }
       return true;
     } catch (err) {
@@ -10856,49 +11201,18 @@ export class PaperForgePdfView extends ItemView {
         void this._executeUndoEntry(entry, true);
       }
     };
-    const toastQueue = this.plugin?.toastQueue;
-    if (typeof toastQueue?.push === "function") {
-      const entryId =
-        entry.type === "delete" || entry.type === "adopt"
-          ? entry.ann.ann_id
-          : entry.annId;
-      toastQueue.push({
-        id: `pdf-ann-undo-${entry.type}-${entryId}`,
-        tone: "info",
-        message,
-        undoLabel: lbl("撤销", "Undo"),
-        persistent: true,
-        onUndo: runUndo,
-      });
-      return;
-    }
-    try {
-      const doc = this._domDoc();
-      const frag = doc.createDocumentFragment();
-      const wrap = doc.createElement("span");
-      wrap.className = "pf-pdf-undo-toast";
-      const txt = doc.createElement("span");
-      txt.textContent = message;
-      wrap.appendChild(txt);
-      const undoBtn = doc.createElement("button");
-      undoBtn.type = "button";
-      undoBtn.className = "pf-pdf-undo-btn";
-      undoBtn.setAttribute("data-pf-testid", "pdf-undo-toast-btn");
-      undoBtn.textContent = lbl("撤销", "Undo");
-      wrap.appendChild(undoBtn);
-      frag.appendChild(wrap);
-      const notice = new Notice(frag as unknown as string, 0) as Notice & {
-        hide?: () => void;
-      };
-      undoBtn.addEventListener("click", () => {
-        if (this._undoInFlight) return;
-        undoBtn.disabled = true;
-        runUndo();
-        notice.hide?.();
-      });
-    } catch {
-      new Notice(message);
-    }
+    const entryId =
+      entry.type === "delete" || entry.type === "adopt"
+        ? entry.ann.ann_id
+        : entry.annId;
+    pfNotify(this.plugin, {
+      id: `pdf-ann-undo-${entry.type}-${entryId}`,
+      tone: "info",
+      message,
+      undoLabel: lbl("撤销", "Undo"),
+      persistent: true,
+      onUndo: runUndo,
+    });
   }
 
   private async _deleteAnnotationWithUndo(
@@ -10997,7 +11311,8 @@ export class PaperForgePdfView extends ItemView {
             this._syncReconstructHighlights();
             this._renderSidebarBody();
             this._emitReaderStateToCompanion();
-            new Notice(
+            pfNotify(
+              this.plugin,
               `${t("pdf_cleared_ai_notice") || "Cleared AI annotations"} (${
                 res.deleted_count ?? 0
               })`
@@ -11166,7 +11481,8 @@ export class PaperForgePdfView extends ItemView {
               this._syncReconstructHighlights();
               this._renderSidebarBody();
               this._emitReaderStateToCompanion();
-              new Notice(
+              pfNotify(
+                this.plugin,
                 t("pdf_adopted_notice") || "Adopted into your annotations"
               );
             } catch (err) {
@@ -11189,7 +11505,7 @@ export class PaperForgePdfView extends ItemView {
           if (navigator.clipboard?.writeText) {
             await navigator.clipboard.writeText(citation).catch(() => {});
           }
-          new Notice(t("pdf_citation_copied") || "Citation copied");
+          pfNotify(this.plugin, t("pdf_citation_copied") || "Citation copied");
         })();
       });
 
@@ -11218,7 +11534,10 @@ export class PaperForgePdfView extends ItemView {
                         .writeText(ann.embed_wikilink)
                         .catch(() => {});
                     }
-                    new Notice(t("pdf_crop_copied") || "Embed copied");
+                    pfNotify(
+                      this.plugin,
+                      t("pdf_crop_copied") || "Embed copied"
+                    );
                   })();
                 });
             });
@@ -11235,7 +11554,8 @@ export class PaperForgePdfView extends ItemView {
                         .promoteAnnotation(this._state.paperKey, ann.ann_id, {
                           usage: "evidence",
                         });
-                      new Notice(
+                      pfNotify(
+                        this.plugin,
                         t("pdf_promoted_notice") || "Added to Reading Log"
                       );
                     } catch (err) {
@@ -11570,7 +11890,7 @@ export class PaperForgePdfView extends ItemView {
         .onClick(() => {
           const quote = formatMarkdownBlockquote(selData.exactText, noteLink);
           void navigator.clipboard?.writeText?.(quote);
-          new Notice(t("pdf_citation_copied") || "Citation copied");
+          pfNotify(this.plugin, t("pdf_citation_copied") || "Citation copied");
         });
     });
     menu.addItem((item) => {
@@ -11581,7 +11901,10 @@ export class PaperForgePdfView extends ItemView {
           void navigator.clipboard
             ?.writeText?.(normalizeQuoteText(selData.exactText))
             .catch(() => {});
-          new Notice(t("pdf_text_copied") || "Text copied to clipboard");
+          pfNotify(
+            this.plugin,
+            t("pdf_text_copied") || "Text copied to clipboard"
+          );
         });
     });
     menu.addItem((item) => {
@@ -11591,7 +11914,7 @@ export class PaperForgePdfView extends ItemView {
         .onClick(() => {
           const prompt = this._buildAskAiSelectionPrompt(selData);
           void navigator.clipboard?.writeText?.(prompt).catch(() => {});
-          new Notice(lbl("已复制 AI 提问指令", "Copied AI prompt"));
+          pfNotify(this.plugin, lbl("已复制 AI 提问指令", "Copied AI prompt"));
         });
     });
     menu.showAtMouseEvent(ev);

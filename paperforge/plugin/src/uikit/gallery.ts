@@ -1124,8 +1124,7 @@ export class PaperForgeGalleryController {
           renderEmptyState(primBox, {
             icon: "database",
             title: "零命中空状态范式",
-            subtitle:
-              "当前筛选条件未匹配到文献记录，可点击右侧按钮一键清空筛选。",
+            subtitle: "当前筛选条件未匹配到文献记录，可点击右侧按钮清空筛选。",
             actionLabel: "清空筛选",
             onAction: () =>
               ctx.toast.push({ message: "已触发空状态恢复动作", tone: "info" }),

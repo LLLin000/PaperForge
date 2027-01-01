@@ -1,4 +1,5 @@
-import { Notice, type App } from "obsidian";
+import { type App } from "obsidian";
+import { pfNotify } from "../services/notify";
 import { getActiveLang, t } from "../i18n";
 import {
   VaultStateStore,
@@ -445,7 +446,8 @@ export function mountStorageExplorer(
           const purgedCnt = Number(done.purged ?? 0);
           const skippedArr = Array.isArray(done.skipped) ? done.skipped : [];
           if (purgedCnt === 0 && skippedArr.length > 0) {
-            new Notice(
+            pfNotify(
+              { app: deps.app },
               t("trash_purge_refused").replace(
                 "{n}",
                 String(skippedArr.length)
@@ -453,9 +455,10 @@ export function mountStorageExplorer(
               6000
             );
           } else if (purgedCnt === 0) {
-            new Notice(t("trash_already_empty"));
+            pfNotify({ app: deps.app }, t("trash_already_empty"));
           } else {
-            new Notice(
+            pfNotify(
+              { app: deps.app },
               t("trash_purged_all")
                 .replace("{n}", String(purgedCnt))
                 .replace("{elapsed}", Number(done._elapsedSec ?? 0).toFixed(1))
@@ -464,7 +467,8 @@ export function mountStorageExplorer(
           }
           await loadAndRender(true);
         } catch (err) {
-          new Notice(
+          pfNotify(
+            { app: deps.app },
             t("trash_purge_failed").replace(
               "{detail}",
               err instanceof Error ? err.message : String(err)
@@ -536,7 +540,8 @@ export function mountStorageExplorer(
     dockCancelBtn.classList.add("pf-is-hidden");
 
     if (summary.status === "cancelled") {
-      new Notice(
+      pfNotify(
+        { app: deps.app },
         L(
           `已取消：已完成 ${summary.movedCount} 项`,
           `Cancelled: completed ${summary.movedCount} item(s)`
@@ -544,7 +549,8 @@ export function mountStorageExplorer(
         4000
       );
     } else if (summary.status === "failed") {
-      new Notice(
+      pfNotify(
+        { app: deps.app },
         L(
           `操作失败：${summary.errors[0] ?? "请查看日志"}`,
           `Operation failed: ${summary.errors[0] ?? "check logs"}`
@@ -553,21 +559,24 @@ export function mountStorageExplorer(
       );
     } else if (summary.status === "succeeded") {
       if (summary.op === "trash_purge") {
-        new Notice(
+        pfNotify(
+          { app: deps.app },
           L(
             `已彻底删除 ${summary.movedCount} 项${summary.diskFreedBytes > 0 ? `，释放空间 ${fmtBytes(summary.diskFreedBytes)}` : ""}`,
             `Permanently deleted ${summary.movedCount} item(s)${summary.diskFreedBytes > 0 ? `, freed ${fmtBytes(summary.diskFreedBytes)}` : ""}`
           )
         );
       } else if (summary.op === "trash_restore") {
-        new Notice(
+        pfNotify(
+          { app: deps.app },
           L(
             `已还原 ${summary.movedCount} 项${summary.failedCount > 0 ? `（失败 ${summary.failedCount} 项）` : ""}`,
             `Restored ${summary.movedCount} item(s)${summary.failedCount > 0 ? ` (${summary.failedCount} failed)` : ""}`
           )
         );
       } else {
-        new Notice(
+        pfNotify(
+          { app: deps.app },
           L(
             `操作完成：已处理 ${summary.movedCount} 项${summary.failedCount > 0 ? `（失败 ${summary.failedCount} 项）` : ""}`,
             `Completed: processed ${summary.movedCount} item(s)${summary.failedCount > 0 ? ` (${summary.failedCount} failed)` : ""}`
@@ -588,7 +597,7 @@ export function mountStorageExplorer(
     legacyFn: () => Promise<Record<string, unknown>>
   ): Promise<Record<string, unknown> | null> => {
     if (opBusy) {
-      new Notice(t("trash_op_busy"), 4000);
+      pfNotify({ app: deps.app }, t("trash_op_busy"), 4000);
       return null;
     }
     if (nativeParams && isNativeCapable()) {
@@ -615,7 +624,7 @@ export function mountStorageExplorer(
               rec?.message ??
               L("操作未能启动，请重试。", "Operation could not be started.")
           );
-          new Notice(msg, 6000);
+          pfNotify({ app: deps.app }, msg, 6000);
           return rec ?? null;
         }
         activeOpJobId = rec.job_id;
@@ -875,7 +884,8 @@ export function mountStorageExplorer(
           { op: "trash_move", paths },
           async () => ({})
         ).catch((err) => {
-          new Notice(
+          pfNotify(
+            { app: deps.app },
             L(
               `移入回收站失败：${err instanceof Error ? err.message : String(err)}`,
               `Failed to move to Trash: ${err instanceof Error ? err.message : String(err)}`
@@ -1048,7 +1058,8 @@ export function mountStorageExplorer(
               { op: "trash_move", paths: [rel] },
               async () => ({})
             ).catch((err) => {
-              new Notice(
+              pfNotify(
+                { app: deps.app },
                 L(
                   `移入回收站失败：${err instanceof Error ? err.message : String(err)}`,
                   `Failed to move to Trash: ${err instanceof Error ? err.message : String(err)}`
@@ -1425,7 +1436,8 @@ export function mountStorageExplorer(
                   : { op: "trash_restore", groupId: gid },
                 async () => ({})
               ).catch((err) => {
-                new Notice(
+                pfNotify(
+                  { app: deps.app },
                   L(
                     `还原失败：${err instanceof Error ? err.message : String(err)}`,
                     `Restore failed: ${err instanceof Error ? err.message : String(err)}`
@@ -1465,7 +1477,8 @@ export function mountStorageExplorer(
                   : { op: "trash_purge", groupId: gid },
                 async () => ({})
               ).catch((err) => {
-                new Notice(
+                pfNotify(
+                  { app: deps.app },
                   L(
                     `删除失败：${err instanceof Error ? err.message : String(err)}`,
                     `Delete failed: ${err instanceof Error ? err.message : String(err)}`
@@ -1712,10 +1725,14 @@ export function mountStorageExplorer(
                     () => api.storageTrashRestore!(tid)
                   );
                   if (!done) return;
-                  new Notice(t("trash_restored").replace("{name}", name));
+                  pfNotify(
+                    { app: deps.app },
+                    t("trash_restored").replace("{name}", name)
+                  );
                   await loadAndRender(true);
                 } catch (err) {
-                  new Notice(
+                  pfNotify(
+                    { app: deps.app },
                     t("trash_restore_failed").replace(
                       "{detail}",
                       err instanceof Error ? err.message : String(err)
@@ -1765,7 +1782,8 @@ export function mountStorageExplorer(
                         ? done.skipped
                         : [];
                       if (purgedCnt === 0 && skippedArr.length > 0) {
-                        new Notice(
+                        pfNotify(
+                          { app: deps.app },
                           t("trash_purge_refused").replace(
                             "{n}",
                             String(skippedArr.length)
@@ -1774,14 +1792,18 @@ export function mountStorageExplorer(
                         );
                         return;
                       } else if (purgedCnt === 0) {
-                        new Notice(t("trash_delete_refused"));
+                        pfNotify({ app: deps.app }, t("trash_delete_refused"));
                         return;
                       } else {
-                        new Notice(t("trash_deleted").replace("{name}", name));
+                        pfNotify(
+                          { app: deps.app },
+                          t("trash_deleted").replace("{name}", name)
+                        );
                       }
                       await loadAndRender(true);
                     } catch (err) {
-                      new Notice(
+                      pfNotify(
+                        { app: deps.app },
                         t("trash_delete_failed").replace(
                           "{detail}",
                           err instanceof Error ? err.message : String(err)
@@ -1989,7 +2011,7 @@ export function mountStorageExplorer(
         { key: "searchable", label: L("已就绪", "Ready") },
         { key: "never_ocr", label: L("待解析", "Not parsed") },
         { key: "ocr_incomplete", label: L("部分解析", "Partially parsed") },
-        { key: "pdf_missing", label: L("缺少 PDF", "Missing PDF") },
+        { key: "pdf_missing", label: L("无 PDF", "Missing PDF") },
         {
           key: "ocr_done_no_text_units",
           label: L("未提取到正文文字", "No readable text extracted"),
@@ -2165,7 +2187,8 @@ export function mountStorageExplorer(
                     () => api.storageCacheQuarantine!(true)
                   );
                   if (!done) return;
-                  new Notice(
+                  pfNotify(
+                    { app: deps.app },
                     L(
                       `已将 ${Number(done.quarantined_files ?? cachedPagesCount)} 张页面缓存（${fmtBytes(done.quarantined_bytes ?? cachedPagesBytes)}）移入回收站`,
                       `Moved ${Number(done.quarantined_files ?? cachedPagesCount)} cached page(s) (${fmtBytes(done.quarantined_bytes ?? cachedPagesBytes)}) to Trash`
@@ -2173,7 +2196,8 @@ export function mountStorageExplorer(
                   );
                   await loadAndRender(true);
                 } catch (err) {
-                  new Notice(
+                  pfNotify(
+                    { app: deps.app },
                     L(
                       `清理失败：${err instanceof Error ? err.message : String(err)}`,
                       `Cleanup failed: ${err instanceof Error ? err.message : String(err)}`
@@ -2255,7 +2279,8 @@ export function mountStorageExplorer(
                     () => api.storageCompact!(true, true)
                   );
                   if (!done) return;
-                  new Notice(
+                  pfNotify(
+                    { app: deps.app },
                     done.applied
                       ? L(
                           `数据库优化完成（用时 ${Number(done._elapsedSec ?? 0).toFixed(1)}s），当前大小 ${fmtBytes((done.after as Record<string, unknown>)?.file_bytes)}`,
@@ -2268,7 +2293,8 @@ export function mountStorageExplorer(
                   );
                   await loadAndRender(true);
                 } catch (err) {
-                  new Notice(
+                  pfNotify(
+                    { app: deps.app },
                     L(
                       `优化失败：${err instanceof Error ? err.message : String(err)}`,
                       `Optimization failed: ${err instanceof Error ? err.message : String(err)}`
@@ -2358,14 +2384,16 @@ export function mountStorageExplorer(
                   );
                   if (!done) return;
                   if (done.applied) {
-                    new Notice(
+                    pfNotify(
+                      { app: deps.app },
                       L(
                         `已将 ${Number(done.quarantined ?? bkuCount)} 项历史备份（${fmtBytes(done.bytes)}）移入回收站（用时 ${Number(done._elapsedSec ?? 0).toFixed(1)}s）`,
                         `Moved ${Number(done.quarantined ?? bkuCount)} backup(s) (${fmtBytes(done.bytes)}) to Trash in ${Number(done._elapsedSec ?? 0).toFixed(1)}s`
                       )
                     );
                   } else {
-                    new Notice(
+                    pfNotify(
+                      { app: deps.app },
                       String(
                         done.blocked_reason ||
                           L(
@@ -2377,7 +2405,8 @@ export function mountStorageExplorer(
                   }
                   await loadAndRender(true);
                 } catch (err) {
-                  new Notice(
+                  pfNotify(
+                    { app: deps.app },
                     L(
                       `清理历史备份失败：${err instanceof Error ? err.message : String(err)}`,
                       `Backup cleanup failed: ${err instanceof Error ? err.message : String(err)}`

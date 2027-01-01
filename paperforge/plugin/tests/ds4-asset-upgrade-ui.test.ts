@@ -204,7 +204,7 @@ describe("DS-4 Local Asset Upgrade Card", () => {
     expect(root.textContent).toContain("6DE9NJNU");
     expect(root.textContent).toContain("原始 OCR 结果缺失");
     expect(root.textContent).toContain("FTEQKYS9");
-    expect(root.textContent).toContain("缺少 PDF 来源");
+    expect(root.textContent).toContain("无 PDF 来源");
     const btn = root.querySelector(
       '[data-pf-testid="ocr-reocr-btn"]'
     ) as HTMLButtonElement;

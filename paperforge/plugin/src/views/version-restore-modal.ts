@@ -1,4 +1,5 @@
-import { Notice, MarkdownRenderer, Component } from "obsidian";
+import { MarkdownRenderer, Component } from "obsidian";
+import { pfNotify } from "../services/notify";
 import * as fs from "fs";
 import { diffParagraphs } from "../services/version-diff";
 import type {
@@ -673,7 +674,8 @@ export class VersionRestoreModal extends PaperForgeModal {
       this._busy = false;
       if (result.provenance_persisted) {
         this.restoreFeedback = null;
-        new Notice(
+        pfNotify(
+          { app: this.app },
           t("ocr_ws_detail_restore_done").replace("{label}", ver.label)
         );
         this.close();
@@ -688,7 +690,7 @@ export class VersionRestoreModal extends PaperForgeModal {
         if (this.contentEl.isConnected && !this._closed) {
           this.renderAll();
         } else {
-          new Notice(message, 6000);
+          pfNotify({ app: this.app }, message, 6000);
         }
       }
       this.onRestored?.();
@@ -700,7 +702,7 @@ export class VersionRestoreModal extends PaperForgeModal {
         formatHumanError(err)
       );
       this.restoreFeedback = msg;
-      new Notice(msg, 6000);
+      pfNotify({ app: this.app }, msg, 6000);
       if (this.contentEl.isConnected && !this._closed) this.renderAll();
     }
   }
@@ -716,7 +718,7 @@ export class VersionRestoreModal extends PaperForgeModal {
       this.restoreFeedback = null;
       this.pendingResetLive = false;
       this._busy = false;
-      new Notice(t("ocr_ws_reset_done"));
+      pfNotify({ app: this.app }, t("ocr_ws_reset_done"));
       this.close();
       this.onRestored?.();
     } catch (err: any) {
@@ -727,7 +729,7 @@ export class VersionRestoreModal extends PaperForgeModal {
         formatHumanError(err)
       );
       this.restoreFeedback = msg;
-      new Notice(msg, 6000);
+      pfNotify({ app: this.app }, msg, 6000);
       if (this.contentEl.isConnected && !this._closed) this.renderAll();
     }
   }

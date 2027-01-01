@@ -16,7 +16,8 @@
  *    and 1-click rollback restores the pre-upgrade layout losslessly.
  */
 
-import { App, Notice } from "obsidian";
+import { App } from "obsidian";
+import { pfNotify } from "../services/notify";
 import type {
   PaperForgeClient,
   VaultUpgradePlanDto,
@@ -319,7 +320,8 @@ export class PaperForgeUpgradeModal extends PaperForgeModal {
 
   private _notifyBusyCloseBlocked(): void {
     const isZh = getActiveLang(this.app) === "zh";
-    new Notice(
+    pfNotify(
+      { app: this.app },
       isZh
         ? "正在迁移中，请等待当前步骤完成。"
         : "Migration is in progress. Please wait for the current step to finish.",
@@ -580,7 +582,7 @@ export class PaperForgeUpgradeModal extends PaperForgeModal {
             }
           } catch (err: unknown) {
             if (this._closed) return;
-            new Notice(formatHumanError(err), 6000);
+            pfNotify({ app: this.app }, formatHumanError(err), 6000);
           } finally {
             if (retryBtn.isConnected) retryBtn.disabled = false;
           }
@@ -1248,7 +1250,8 @@ export class PaperForgeUpgradeModal extends PaperForgeModal {
         healSubmitted: this._healSubmitted,
       });
       if (this._isStale(gen)) return;
-      new Notice(
+      pfNotify(
+        { app: this.app },
         this._healSubmitted
           ? t("upgrade_notice_done")
           : t("upgrade_notice_done_direct")
@@ -1606,7 +1609,7 @@ export function renderStorageMigrationMaintenanceSection(
               firstErr
             );
             statusMsg.setText(msg);
-            new Notice(msg, 8000);
+            pfNotify({ app }, msg, 8000);
             quarantineBtn.disabled = false;
             return;
           }
@@ -1619,12 +1622,13 @@ export function renderStorageMigrationMaintenanceSection(
               .replace("{failed}", String(errs.length))
               .replace("{detail}", firstErr);
             statusMsg.setText(msg);
-            new Notice(msg, 8000);
+            pfNotify({ app }, msg, 8000);
             quarantineBtn.disabled = false;
             onUpdated();
             return;
           }
-          new Notice(
+          pfNotify(
+            { app },
             t("upgrade_maint_notice_done").replace(
               "{count}",
               String(quarantinedCount)
@@ -1637,7 +1641,7 @@ export function renderStorageMigrationMaintenanceSection(
             formatHumanError(err)
           );
           statusMsg.setText(msg);
-          new Notice(msg, 8000);
+          pfNotify({ app }, msg, 8000);
           quarantineBtn.disabled = false;
         }
       })();
@@ -1668,7 +1672,7 @@ export function renderStorageMigrationMaintenanceSection(
         try {
           const res = await client.vaultUpgradeRollback();
           if (res.rolled_back) {
-            new Notice(t("upgrade_maint_rollback_done"));
+            pfNotify({ app }, t("upgrade_maint_rollback_done"));
             onUpdated();
           } else {
             const isZhRb = getActiveLang(app) === "zh";
@@ -1685,7 +1689,7 @@ export function renderStorageMigrationMaintenanceSection(
                     "{detail}",
                     detail
                   );
-            new Notice(msg, 8000);
+            pfNotify({ app }, msg, 8000);
             rbStatusSlot.classList.remove("pf-is-hidden");
             rbStatusSlot.createSpan({
               cls: "pf-upgrade-error-msg",
@@ -1708,7 +1712,7 @@ export function renderStorageMigrationMaintenanceSection(
             "{detail}",
             formatHumanError(err)
           );
-          new Notice(msg, 8000);
+          pfNotify({ app }, msg, 8000);
           rbStatusSlot.classList.remove("pf-is-hidden");
           rbStatusSlot.createSpan({
             cls: "pf-upgrade-error-msg",

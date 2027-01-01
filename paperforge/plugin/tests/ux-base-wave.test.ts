@@ -784,7 +784,7 @@ describe("Wave 1/2/3 UX Audit Closure — Base, Organizer, Interactions & Virtua
       '[data-pf-testid="base-run-selected-ocr"]'
     )!;
     expect(parseBtn.disabled).toBe(true);
-    expect(parseBtn.title).toContain("缺少 PDF");
+    expect(parseBtn.title).toContain("无 PDF");
 
     container
       .querySelector<HTMLButtonElement>(

@@ -2,7 +2,6 @@ import {
   PluginSettingTab,
   App,
   Setting,
-  Notice,
   setTooltip,
   MarkdownRenderer,
   Component,
@@ -12,6 +11,7 @@ import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
 import { migrateLegacySecret } from "./services/secret-storage";
+import { pfNotify } from "./services/notify";
 import {
   MAX_CHECKSUMS_BYTES,
   createObsidianRequestFetcher,
@@ -1258,7 +1258,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           onOpenUpgrade: () => {
             v21Host.openUpgradeModal?.();
           },
-          notify: (msg) => new Notice(msg),
+          notify: (msg) => pfNotify(this, msg),
         });
         if (!pluginAny.getVaultHealth?.()) {
           void panel.refresh("fast");
@@ -2020,7 +2020,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
             await hydrate.call(this.plugin).catch(() => undefined);
           }
           this._refreshPfConfig();
-          new Notice(t("config_migration_banner_done"));
+          pfNotify(this, t("config_migration_banner_done"));
           this.display();
         } catch (err) {
           status.className = "pf-test-conn-status is-err";
@@ -2936,7 +2936,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           this._setupOperation = "idle";
           this._refreshRuntimeStatus(true);
           this._refreshAllModules();
-          new Notice(t("runtime_install_complete"));
+          pfNotify(this, t("runtime_install_complete"));
           if (opts?.autoContinueSetup) {
             this._applyLibraryConfiguration({ autoCompleteOnSuccess: true });
           } else {
@@ -2959,7 +2959,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           "{error}",
           detail
         );
-        new Notice(this._setupFeedback);
+        pfNotify(this, this._setupFeedback);
         this.display();
       }
     })();
@@ -3359,7 +3359,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
                 btn.setDisabled(true);
                 try {
                   await reconcileClient.reconcileVault(true);
-                  new Notice(
+                  pfNotify(
+                    this,
                     isZhReconcile
                       ? "本地索引与视图缓存已重建完成"
                       : "Local index & view cache rebuilt"
@@ -3373,7 +3374,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
                     .catch(() => undefined);
                   await pluginCtl.refreshUpgradePlan?.().catch(() => undefined);
                 } catch (err: unknown) {
-                  new Notice(
+                  pfNotify(
+                    this,
                     (isZhReconcile
                       ? "重建本地索引失败："
                       : "Index rebuild failed: ") + formatHumanError(err),
@@ -4477,23 +4479,25 @@ export class PaperForgeSettingTab extends PluginSettingTab {
               .daemonCancelJob(daemonJobId)
               .then((r) => {
                 if (!r?.ok)
-                  new Notice(
+                  pfNotify(
+                    this,
                     t("ocr_cancel_failed") || "Could not stop the task.",
                     6000
                   );
               })
-              .catch(
-                () =>
-                  new Notice(
-                    t("ocr_cancel_failed") || "Could not stop the task.",
-                    6000
-                  )
+              .catch(() =>
+                pfNotify(
+                  this,
+                  t("ocr_cancel_failed") || "Could not stop the task.",
+                  6000
+                )
               );
           } else if (ownsStream && ownsLocalOcr()) {
             try {
               this.getClient().cancelActiveOperation();
             } catch {
-              new Notice(
+              pfNotify(
+                this,
                 t("ocr_cancel_failed") || "Could not stop the task.",
                 6000
               );
@@ -4548,7 +4552,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
             if (!keys?.length) return;
             void c.daemonClearOcrQuarantine(keys).then((result) => {
               if (!result?.cleared) {
-                new Notice(t("ocr_plan_incomplete"), 6000);
+                pfNotify(this, t("ocr_plan_incomplete"), 6000);
                 return;
               }
               if (this.plugin) {
@@ -4564,14 +4568,14 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         },
         onStartUpgrade: (keys) => {
           if (planIncomplete) {
-            new Notice(t("ocr_plan_incomplete"), 6000);
+            pfNotify(this, t("ocr_plan_incomplete"), 6000);
             return;
           }
           const execKeys = [
             ...new Set((keys?.length ? keys : derivedKeys).filter(Boolean)),
           ];
           if (execKeys.length === 0) {
-            new Notice(t("ocr_plan_incomplete"), 6000);
+            pfNotify(this, t("ocr_plan_incomplete"), 6000);
             return;
           }
           new PaperForgeConfirmModal(
@@ -4589,7 +4593,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
             },
             () => {
               if (planIncomplete) {
-                new Notice(t("ocr_plan_incomplete"), 6000);
+                pfNotify(this, t("ocr_plan_incomplete"), 6000);
                 return;
               }
               if (this.plugin) {
@@ -4607,7 +4611,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
                   confirmedKeys: execKeys,
                 });
               } else {
-                new Notice(t("ocr_plan_incomplete"), 6000);
+                pfNotify(this, t("ocr_plan_incomplete"), 6000);
               }
             }
           ).open();
@@ -4850,7 +4854,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
                   this._refreshAllModules();
                 }
               } catch (err) {
-                new Notice(formatHumanError(err));
+                pfNotify(this, formatHumanError(err));
                 actions
                   .querySelectorAll("button")
                   .forEach((b) => ((b as HTMLButtonElement).disabled = false));
@@ -4908,7 +4912,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
                 );
                 const target = (chosen?.path || chosen?.locator || "").trim();
                 if (!target) {
-                  new Notice(
+                  pfNotify(
+                    this,
                     isZhOcr
                       ? "未找到该候选 PDF 的路径"
                       : "Candidate PDF path is unavailable"
@@ -4930,7 +4935,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
                 )?.require?.("electron")?.shell;
                 if (typeof electronShell?.openPath === "function") {
                   void electronShell.openPath(target).then((err) => {
-                    if (err) new Notice(formatHumanError(err));
+                    if (err) pfNotify(this, formatHumanError(err));
                   });
                   return;
                 }
@@ -4942,7 +4947,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
                 if (typeof openPdf === "function") {
                   openPdf(item.zotero_key);
                 } else {
-                  new Notice(target);
+                  pfNotify(this, target);
                 }
               });
               const lockBtn = actions.createEl("button", {
@@ -5431,7 +5436,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           ? formatHumanError(err)
           : `${t(restored ? "local_embed_switch_failed" : "local_embed_verify_settings")} ${formatHumanError(err)}`;
       if (!opts?.silentNotice) {
-        new Notice(this._vectorError);
+        pfNotify(this, this._vectorError);
       }
       return false;
     } finally {
@@ -6403,9 +6408,9 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           }
           try {
             await navigator.clipboard?.writeText(promptText);
-            new Notice(t("agent_onboarding_copied"), 6000);
+            pfNotify(this, t("agent_onboarding_copied"), 6000);
           } catch {
-            new Notice(promptText, 8000);
+            pfNotify(this, promptText, 8000);
           }
         })();
       },
@@ -6445,9 +6450,9 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           }
           try {
             await navigator.clipboard?.writeText(copyText);
-            new Notice(t("agent_mcp_copied").replace("{file}", fileLabel));
+            pfNotify(this, t("agent_mcp_copied").replace("{file}", fileLabel));
           } catch {
-            new Notice(copyText, 8000);
+            pfNotify(this, copyText, 8000);
           }
         })();
       },
@@ -6982,15 +6987,15 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       kSave.disabled = ki.disabled = true;
       try {
         if (!(await this._storeVectorDbCredential(v))) {
-          new Notice(t("settings_save_failed"));
+          pfNotify(this, t("settings_save_failed"));
           return;
         }
         ki.value = "";
         ki.placeholder = "\u2022\u2022\u2022\u2022";
-        new Notice(t("credential_saved_untested"));
+        pfNotify(this, t("credential_saved_untested"));
         this._refreshAllReadModels({ background: true });
       } catch {
-        new Notice(t("settings_save_failed"));
+        pfNotify(this, t("settings_save_failed"));
       } finally {
         kSave.disabled = ki.disabled = false;
       }
@@ -7264,7 +7269,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         btn.setButtonText("Copy").onClick(() => {
           const text = dumpTrace();
           void navigator.clipboard?.writeText(text || "(trace is empty)");
-          new Notice(
+          pfNotify(
+            this,
             text
               ? `Copied ${text.split("\n").length} trace lines`
               : "Trace is empty"
@@ -7274,7 +7280,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       .addButton((btn) =>
         btn.setButtonText(t("dash_btn_clear")).onClick(() => {
           clearTrace();
-          new Notice(t("settings_trace_cleared"));
+          pfNotify(this, t("settings_trace_cleared"));
         })
       );
 
@@ -7667,7 +7673,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           this._runBackendMigration();
         } else {
           // fail-closed: never substitute an unknown memory action (#05 corrective)
-          new Notice(
+          pfNotify(
+            this,
             (t("action_unknown_pair") || "Unknown action: {verb}").replace(
               "{verb}",
               actionId || verb
@@ -7682,9 +7689,10 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       if (verb === "restore_backup" || actionId === "memory.restore_backup") {
         void this.getClient()
           .memoryRestoreBackup()
-          .then(() => new Notice(t("memory_restore_done")))
+          .then(() => pfNotify(this, t("memory_restore_done")))
           .catch((error: unknown) => {
-            new Notice(
+            pfNotify(
+              this,
               t("memory_restore_failed").replace(
                 "{error}",
                 error instanceof Error ? error.message : "Unknown error"
@@ -7700,7 +7708,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     }
 
     // Unknown pair → Notice + re-probe
-    new Notice(
+    pfNotify(
+      this,
       (t("action_unknown_pair") || "Unknown action: {verb}").replace(
         "{verb}",
         verb
@@ -7716,11 +7725,12 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     void this.getClient()
       .embedMigrate()
       .then(() => {
-        new Notice(t("migrate_done") || "Backend migrated to sqlite-vec");
+        pfNotify(this, t("migrate_done") || "Backend migrated to sqlite-vec");
         this._refreshAllReadModels();
       })
       .catch((err: Error) => {
-        new Notice(
+        pfNotify(
+          this,
           (t("migrate_failed") || "Backend migration failed") +
             ": " +
             (err.message || "unknown error")
@@ -7744,18 +7754,22 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       })
       .then((result) => {
         if (result.ok) {
-          new Notice(t("repair_done") || "PaperForge runtime repaired");
+          pfNotify(this, t("repair_done") || "PaperForge runtime repaired");
         } else {
           const reason =
             typeof result.payload?.availability_reason === "string"
               ? result.payload.availability_reason
               : `exit code ${result.exitCode}`;
-          new Notice((t("repair_failed") || "Repair failed") + ": " + reason);
+          pfNotify(
+            this,
+            (t("repair_failed") || "Repair failed") + ": " + reason
+          );
         }
         this._refreshAllReadModels();
       })
       .catch((err: Error) => {
-        new Notice(
+        pfNotify(
+          this,
           (t("repair_failed") || "Repair failed") + ": " + err.message
         );
         this._refreshAllReadModels();
@@ -7813,7 +7827,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     const runMode = opts?.mode ?? "redo";
     const report = this.plugin?._ocrUpgradesReport;
     if (report?.plan_complete === false) {
-      new Notice(t("ocr_plan_incomplete"), 6000);
+      pfNotify(this, t("ocr_plan_incomplete"), 6000);
       return;
     }
     const states = report?.paper_states ?? {};
@@ -7821,7 +7835,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     if (blocked.length > 0) {
       const reason =
         states[blocked[0]]?.reason || states[blocked[0]]?.state || "";
-      new Notice(
+      pfNotify(
+        this,
         (t("ocr_state_blocked_dispatch") || "")
           .replace("{keys}", blocked.slice(0, 3).join(", "))
           .replace("{reason}", reason),
@@ -7832,7 +7847,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     }
     const client = this.getClient();
     if (this._isOcrBlockedByActiveOp()) {
-      new Notice(t("ocr_already_running"));
+      pfNotify(this, t("ocr_already_running"));
       return;
     }
     new PaperForgeConfirmModal(
@@ -7880,7 +7895,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
               clearTimeout(this._ocrProgressRefreshTimer);
               this._ocrProgressRefreshTimer = null;
             }
-            new Notice(
+            pfNotify(
+              this,
               result.ok ? t("ocr_run_complete") : t("ocr_failed_notice")
             );
             void this.plugin.checkAndMaybeAutoUpgradeOcr?.({
@@ -7891,7 +7907,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
             this.display();
           })
           .catch((err: Error) => {
-            new Notice(
+            pfNotify(
+              this,
               (t("repair_failed") || "Repair failed") + ": " + err.message
             );
             this._refreshAllReadModels();
@@ -7917,15 +7934,17 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     if (blockedOp) {
       const isZhBusy = getActiveLang(this.app) === "zh";
       if (blockedOp.startsWith("ocr.rebuild")) {
-        new Notice(
+        pfNotify(
+          this,
           isZhBusy
             ? "本地结构修复正在运行中，请稍候完成。"
             : "Local artifact repair is already running."
         );
       } else if (blockedOp.startsWith("ocr")) {
-        new Notice(t("ocr_already_running"));
+        pfNotify(this, t("ocr_already_running"));
       } else {
-        new Notice(
+        pfNotify(
+          this,
           isZhBusy
             ? `当前有互斥任务正在运行（${blockedOp}），请等待完成后再试。`
             : `A conflicting task (${blockedOp}) is running. Wait for it to finish.`
@@ -8019,9 +8038,9 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           envelopes["ocr"].activity_progress = null;
         }
         if (result.ok) {
-          new Notice(completeNotice[mode] || "OCR completed");
+          pfNotify(this, completeNotice[mode] || "OCR completed");
         } else if (result.cancelled || sawCancelled) {
-          new Notice(t("ocr_stopped_notice"));
+          pfNotify(this, t("ocr_stopped_notice"));
         } else {
           // #126: surface the real reason instead of a generic failure —
           // failed keys, then the registry's availability_reason, then the
@@ -8047,7 +8066,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
                   `exit code ${result.exitCode}`,
                   "ocr_error_notice"
                 );
-          new Notice(t("ocr_failed_notice") + ": " + detail, 8000);
+          pfNotify(this, t("ocr_failed_notice") + ": " + detail, 8000);
         }
         this._refreshAllReadModels();
         this.display();
@@ -8058,7 +8077,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           envelopes["ocr"].activity_label = null;
           envelopes["ocr"].activity_progress = null;
         }
-        new Notice(
+        pfNotify(
+          this,
           t("ocr_failed_notice") +
             ": " +
             formatHumanError(err, "ocr_error_notice"),
@@ -8080,14 +8100,14 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     if (process.env.PF_INCLUDE_GALLERY === "0") return;
     const client = this.getClient();
     if (!client) {
-      new Notice(t("runtime_not_available") || "Environment unavailable");
+      pfNotify(this, t("runtime_not_available") || "Environment unavailable");
       return;
     }
     if (
       typeof client?.isOperationActive === "function" &&
       client.isOperationActive()
     ) {
-      new Notice(t("embed_already_running") || "Operation already running");
+      pfNotify(this, t("embed_already_running") || "Operation already running");
       return;
     }
 
@@ -8126,7 +8146,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     };
 
     if (!ALLOWED_ACTIONS[kind].has(actionId)) {
-      new Notice(
+      pfNotify(
+        this,
         (t("action_unknown_pair") || "Unknown action: {verb}").replace(
           "{verb}",
           actionId
@@ -8180,13 +8201,14 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         }
 
         if (result.ok) {
-          new Notice(
+          pfNotify(
+            this,
             kind === "embed"
               ? t("embed_build_complete")
               : t("feat_memory_rebuild_done")
           );
         } else if (result.cancelled || sawCancelled) {
-          new Notice(t("embed_build_stopped"), 8000);
+          pfNotify(this, t("embed_build_stopped"), 8000);
         } else {
           const payload = result.payload as Record<string, unknown> | null;
           const payloadError = payload?.error as
@@ -8198,7 +8220,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
               : typeof payloadError?.message === "string"
                 ? payloadError.message
                 : `exit code ${result.exitCode}`;
-          new Notice(
+          pfNotify(
+            this,
             (t("sr_build_failed_notice") || "Build failed: {detail}").replace(
               "{detail}",
               reason
@@ -8212,7 +8235,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           envelopes["memory"].activity_label = null;
           envelopes["memory"].activity_progress = null;
         }
-        new Notice(
+        pfNotify(
+          this,
           (t("sr_build_failed_notice") || "Build failed: {detail}").replace(
             "{detail}",
             err?.message ?? String(err)
@@ -8677,13 +8701,14 @@ export class PaperForgeSettingTab extends PluginSettingTab {
 
   _runManualSync() {
     if (this._libraryRunning || this.plugin._autoSyncRunning) {
-      new Notice(t("settings_sync_already_running"), 4000);
+      pfNotify(this, t("settings_sync_already_running"), 4000);
       this.display();
       return;
     }
     if (this._libraryConfigDraftDirty) {
       const isZhDraft = getActiveLang(this.app) === "zh";
-      new Notice(
+      pfNotify(
+        this,
         isZhDraft
           ? "文件夹选择已修改但尚未应用，后台仍是上次保存的范围。请点击「保存并同步」应用这次选择后再同步。"
           : 'Your folder selection changed but is not applied yet; the saved scope is still in effect. Use "Save & Sync" to apply this selection first.',
@@ -8697,7 +8722,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       "";
     const client = this.getClient();
     if (!client) {
-      new Notice(t("runtime_not_available") || "Environment unavailable");
+      pfNotify(this, t("runtime_not_available") || "Environment unavailable");
       return;
     }
 
@@ -8731,7 +8756,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         if (typeof client.configList === "function") {
           const isZhSync = getActiveLang(this.app) === "zh";
           const blockSync = (zh: string, en: string): boolean => {
-            new Notice(zh ? (isZhSync ? zh : en) : en, 8000);
+            pfNotify(this, zh ? (isZhSync ? zh : en) : en, 8000);
             return true;
           };
           let fields: { key: string; value: string | boolean }[] = [];
@@ -8843,7 +8868,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           this.plugin._lastSyncTime = this._lastSyncTime;
           pluginCtl.clearLastAutoSyncError?.();
           void pluginCtl.refreshBaseSnapshot?.().catch(() => undefined);
-          new Notice(t("settings_sync_complete"), 4000);
+          pfNotify(this, t("settings_sync_complete"), 4000);
           // #127: consume backend next_actions. Automatic local work starts
           // now; consent-required work remains visible in the module card.
           void orchestrateFromSync(JSON.stringify(result), {
@@ -8867,7 +8892,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
               .refreshUpgradePlan?.()
               .then(() => this.display())
               .catch(() => undefined);
-            new Notice(
+            pfNotify(
+              this,
               t(
                 vaultBlock === "upgrade_required"
                   ? "settings_sync_upgrade_required"
@@ -8876,7 +8902,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
               8000
             );
           } else {
-            new Notice(
+            pfNotify(
+              this,
               t("settings_sync_failed").replace(
                 "{detail}",
                 formatHumanError(errObj?.message || "sync_failed")
@@ -8894,7 +8921,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
             .refreshUpgradePlan?.()
             .then(() => this.display())
             .catch(() => undefined);
-          new Notice(
+          pfNotify(
+            this,
             t(
               vaultBlock === "upgrade_required"
                 ? "settings_sync_upgrade_required"
@@ -8903,7 +8931,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
             8000
           );
         } else {
-          new Notice(
+          pfNotify(
+            this,
             t("settings_sync_failed").replace(
               "{detail}",
               formatHumanError(err)
@@ -10024,7 +10053,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
               };
               const openErr = await electron?.shell?.openPath?.(target);
               if (typeof openErr === "string" && openErr.trim()) {
-                new Notice(
+                pfNotify(
+                  this,
                   isZhNotice
                     ? `无法打开备份目录（可能不存在或已被清理）：${openErr.trim()}`
                     : `Could not open backup folder (directory missing or already cleaned up): ${openErr.trim()}`
@@ -10150,7 +10180,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
             void navigator.clipboard
               ?.writeText?.(decision.codeBlock)
               .then(() => {
-                new Notice(t("main_defender_path_copied"));
+                pfNotify(this, t("main_defender_path_copied"));
               });
           }
           break;
@@ -11444,7 +11474,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     const vp = this._getVaultBasePath();
     if (!vp) return;
     if (!this._isNativeEngineReady()) {
-      new Notice(t("next_action_runtime_unavailable"));
+      pfNotify(this, t("next_action_runtime_unavailable"));
       return;
     }
     new PaperForgeOrphanModal(
@@ -11524,7 +11554,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       () => {
         fallbackBox?.remove();
         fallbackBox = null;
-        new Notice(t("support_diagnostic_copied"), 3000);
+        pfNotify(this, t("support_diagnostic_copied"), 3000);
       },
       showFallback
     );
@@ -12952,7 +12982,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
                   });
                   copyPull.addEventListener("click", () => {
                     void navigator.clipboard?.writeText?.("ollama pull bge-m3");
-                    new Notice(
+                    pfNotify(
+                      this,
                       isZh ? "已复制 ollama pull bge-m3" : "Copied command"
                     );
                   });
@@ -13383,7 +13414,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
               1500
             );
           }
-          new Notice(
+          pfNotify(
+            this,
             !sc.collectionsKnown
               ? isZh
                 ? this._zoteroDetectError
@@ -14032,7 +14064,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
                 fs.mkdirSync(exportsDir, { recursive: true });
                 void shell.openPath(exportsDir);
               } catch {
-                new Notice(exportsDir);
+                pfNotify(this, exportsDir);
               }
             });
         }
@@ -14189,9 +14221,9 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       btn.disabled = false;
     }
     if (results.length === 0) {
-      new Notice(t("migrate_none_found"));
+      pfNotify(this, t("migrate_none_found"));
     } else {
-      results.forEach((line) => new Notice(line, 6000));
+      results.forEach((line) => pfNotify(this, line, 6000));
     }
     this._refreshVectorDbCredentialStatus();
     this._refreshAllReadModels();
@@ -14316,7 +14348,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       })
       .catch((error) => {
         input.value = previous;
-        new Notice(
+        pfNotify(
+          this,
           t("settings_config_set_failed")
             .replace("{key}", key)
             .replace("{detail}", formatHumanError(error)),

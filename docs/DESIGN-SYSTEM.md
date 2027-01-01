@@ -207,3 +207,38 @@ python3 scripts/dev/render_obsidian_ui_docs.py
 ```
 
 管线组成：`scripts/dev/render_obsidian_ui_docs.py`（编排）、`scripts/dev/_obsidian_ui_showcase.ts`（场景构造）、`scripts/dev/_obsidian_browser_shim.ts`（Obsidian 运行时垫片）。
+
+---
+
+## 9. 7 态动作契约与 Experience-as-Code 门禁
+
+### 9.1 7 态微交互契约
+
+所有高频动作控件（勾选、归类、状态切换、批注、收入记忆、专注模式开关、删除/恢复）必须显式覆盖以下 7 态：
+
+| 态序号 | 状态 | 契约要求 |
+| :---: | :--- | :--- |
+| 1 | **静止（Rest）** | 低噪纸面与清晰层级，正常态不铺满高饱和信号底色；零静息呼吸动画。 |
+| 2 | **悬停 / 聚焦（Hover / Focus）** | 柔和背景/边框响应；键盘 `:focus-visible` 强制渲染 `2px solid var(--pf-focus-ring)` 焦点环。 |
+| 3 | **按下（`<50ms` 乐观更新）** | 触感微缩 `scale(0.97)`（`MotionMicro` `100ms`），勾选与轻量状态变更在 `<50ms` 内先行更新 DOM，不等待网络往返。 |
+| 4 | **耗时分级（Loading Tiers）** | `<1s` 不闪 Loader · `1–3s` 就地 Spinner/禁用态 · `3–10s` 确定态进度（`x/y` 或 `%`） · `>10s` 后台非阻塞队列与可取消入口。 |
+| 5 | **成功可撤销（Undoable）** | 可逆变更通过持久 Undo Toast / Undo 栈提供一键撤回（不自动消失），确认反馈不阻断阅读流。 |
+| 6 | **失败原位保留（Retention）** | RPC 或写入失败时回滚乐观态并保留用户上下文/草稿，就地给出三要素人话报错与重试入口。 |
+| 7 | **全键盘与 IME 守卫** | 所有自定义 `keydown` 首行守卫 `isComposing || keyCode === 229`；弹窗/抽屉遵循 `LayerStack` 退栈并归还焦点。 |
+
+### 9.2 规范状态词表与统一通知出口（静态门禁）
+
+- **单一状态词表**：文献无 PDF 态统一为 **`无 PDF`**（`formatCanonicalIndexStatusLabel` 单源输出）；`scripts/check_closed_loop_hygiene.py` Check 4 拦截任何用户可见字符串中的漂移词（如 `缺 PDF`、`缺少 PDF`）。
+- **零裸 `new Notice(` 铁律**：插件业务代码严禁直接调用 `new Notice(`，全部提示必须经 **`src/services/notify.ts`（`pfNotify`）** 统一出口路由（确保 L3 词表、持久策略、去重与可撤销行为一致）；`check_closed_loop_hygiene.py` Check 5 扫描 `paperforge/plugin/src/`，除 `services/notify.ts` 外出现任意裸调用即阻断通过。
+
+### 9.3 自动化几何与分镜回归（Experience-as-Code）
+
+`scripts/dev/stress_sota_ux_storyboard.py` 在真实 Chromium 中挂载 1,000 篇脏数据夹具（含全空列、200 字长标题、乱码标题 `64AWS4SU`、多作者分号串、阅读进度、空 `项目文件树` 与 `no_pdf` 行），执行自动断言并输出 Light / Dark / SidePeek / 窄栏 / PDF 专注模式 5 张关键帧：
+
+1. **Tooltip 零遮挡**：智能视图提示与首屏行 0–1 零几何相交；
+2. **多断点零横向溢出**：`260px`（窄侧栏）、`680px`（半屏）、`1440px`（桌面）均满足 `scrollWidth <= clientWidth`；
+3. **空列自动隐藏**：默认视图自动隐藏全空 `journal` / `impact_factor` 列，杜绝纯 `-` 占位列；
+4. **脏数据兜底与微标**：多作者格式化（`Marco et al.`）+ `.pf-base-meta-warn` 琥珀描边微标（WCAG `>=4.5:1`）；
+5. **词表零漂移**：渲染 DOM 全文零 `缺 PDF` / `缺少 PDF`；
+6. **响应手感与零跳动**：`<50ms` 乐观勾选更新，筛选/树交互 `0px` 非预期滚动跳顶；
+7. **键盘分拣与专注阅读**：`j`/`k` 联动 `SidePeek` 同步分拣；`.pf-pdf-focus-mode` 平滑收起二级栏并保留顶缘悬停控制条（`>=90%` 视口归论文）。

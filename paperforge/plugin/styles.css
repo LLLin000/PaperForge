@@ -30235,6 +30235,280 @@ body.pf-reduce-motion .pf-pdf-visual-lightbox-img {
   }
 }
 
+/* ==========================================================================
+   Wave SOTA-1 Craft Components — Light & Dark Token-Driven Styles
+   (Inserted above canonical .pf-is-hidden utility to preserve tail guard)
+   ========================================================================== */
+
+/* Calm amber-tinted outline micro-pill for suspect / garbled metadata (WCAG >= 4.5:1) */
+.pf-base-meta-warn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  vertical-align: middle;
+  color: color-mix(
+    in srgb,
+    var(--pf-warning, #c87010) 68%,
+    var(--pf-text, #17181c)
+  );
+  background: color-mix(
+    in srgb,
+    var(--pf-warning, #c87010) 7%,
+    var(--pf-surface, #ffffff)
+  );
+  border: 1px solid
+    color-mix(in srgb, var(--pf-warning, #c87010) 34%, var(--pf-border));
+}
+
+.pf-base-meta-warn svg {
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+}
+
+.pf-base-meta-warn:focus-visible {
+  outline: 2px solid var(--pf-focus-ring);
+  outline-offset: 2px;
+}
+
+body.theme-dark .pf-base-meta-warn,
+.theme-dark .pf-base-meta-warn {
+  color: color-mix(
+    in srgb,
+    var(--pf-warning, #f0a52b) 88%,
+    var(--pf-text, #e9eaee)
+  );
+  background: color-mix(
+    in srgb,
+    var(--pf-warning, #f0a52b) 10%,
+    var(--pf-surface, #16181d)
+  );
+  border-color: color-mix(
+    in srgb,
+    var(--pf-warning, #f0a52b) 38%,
+    var(--pf-border)
+  );
+}
+
+/* Calm muted guidance line inside empty 项目文件树 card (zero nested border box) */
+.pf-org-empty-guide {
+  margin: 4px 0 0;
+  padding: 8px 10px 10px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--pf-text-muted);
+  text-align: center;
+  text-wrap: balance;
+  border: 0;
+  background: transparent;
+}
+
+.pf-org-empty-guide :is(a, button):focus-visible {
+  outline: 2px solid var(--pf-focus-ring);
+  outline-offset: 2px;
+}
+
+/* Compact tabular-nums reading progress micro-pill */
+.pf-read-progress-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  color: var(--pf-text-muted);
+  background: var(--pf-surface-sunken, var(--pf-hover));
+  border: 1px solid var(--pf-border);
+  transition:
+    color var(--pf-motion-micro),
+    border-color var(--pf-motion-micro),
+    background-color var(--pf-motion-micro);
+}
+
+.pf-read-progress-pill:focus-visible {
+  outline: 2px solid var(--pf-focus-ring);
+  outline-offset: 2px;
+}
+
+body.theme-dark .pf-read-progress-pill,
+.theme-dark .pf-read-progress-pill {
+  background: color-mix(in srgb, var(--pf-hover, #252831) 70%, transparent);
+  border-color: var(--pf-border);
+}
+
+/* Focus Reading Mode on PDF root container — 90%+ viewport belongs to the paper */
+.pf-pdf-view.pf-pdf-focus-mode {
+  position: relative;
+}
+
+.pf-pdf-view.pf-pdf-focus-mode .pf-pdf-toolbar.pf-pdf-toolbar.pf-pdf-toolbar {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 32;
+  opacity: 0;
+  transform: translateY(calc(-100% + 10px));
+  transition:
+    opacity var(--pf-motion-snappy, 160ms cubic-bezier(0.22, 1, 0.36, 1)),
+    transform var(--pf-motion-snappy, 160ms cubic-bezier(0.22, 1, 0.36, 1)),
+    box-shadow var(--pf-motion-micro, 100ms cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+.pf-pdf-view.pf-pdf-focus-mode
+  .pf-pdf-toolbar.pf-pdf-toolbar.pf-pdf-toolbar:hover,
+.pf-pdf-view.pf-pdf-focus-mode
+  .pf-pdf-toolbar.pf-pdf-toolbar.pf-pdf-toolbar:focus-within,
+.pf-pdf-view.pf-pdf-focus-mode
+  .pf-pdf-toolbar.pf-pdf-toolbar.pf-pdf-toolbar.is-search-open {
+  opacity: 1;
+  transform: translateY(0);
+  box-shadow: var(--pf-shadow-sm);
+}
+
+.pf-pdf-view.pf-pdf-focus-mode .pf-pdf-progress-track {
+  position: relative;
+  z-index: 31;
+  flex: 0 0 2px;
+}
+
+.pf-pdf-view.pf-pdf-focus-mode
+  .pf-pdf-markup-bar.pf-pdf-markup-bar.pf-pdf-markup-bar {
+  height: 0;
+  min-height: 0;
+  padding-top: 0;
+  padding-bottom: 0;
+  border-bottom-width: 0;
+  opacity: 0;
+  overflow: hidden;
+  pointer-events: none;
+  transition:
+    height var(--pf-motion-snappy, 160ms cubic-bezier(0.22, 1, 0.36, 1)),
+    opacity var(--pf-motion-micro, 100ms cubic-bezier(0.22, 1, 0.36, 1)),
+    padding var(--pf-motion-snappy, 160ms cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+.pf-pdf-view.pf-pdf-focus-mode .pf-pdf-sidebar {
+  width: 0;
+  min-width: 0;
+  border-right-width: 0;
+  opacity: 0;
+  overflow: hidden;
+  pointer-events: none;
+  transition:
+    width var(--pf-motion-fluid, 220ms cubic-bezier(0.22, 1, 0.36, 1)),
+    opacity var(--pf-motion-micro, 100ms cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+.pf-pdf-view.pf-pdf-focus-mode
+  :is(button, [role="button"], [tabindex="0"], input):focus-visible {
+  outline: 2px solid var(--pf-focus-ring);
+  outline-offset: 2px;
+}
+
+/* Compact 1-step action button inside PDF floating selection bar (收入记忆 / 复制引文) */
+.pf-pdf-selection-bar button.pf-sel-quick-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  width: auto;
+  height: 24px;
+  min-height: 24px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--pf-text);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  box-shadow: none;
+  transition:
+    background-color
+      var(--pf-motion-micro, 100ms cubic-bezier(0.22, 1, 0.36, 1)),
+    border-color var(--pf-motion-micro, 100ms cubic-bezier(0.22, 1, 0.36, 1)),
+    color var(--pf-motion-micro, 100ms cubic-bezier(0.22, 1, 0.36, 1)),
+    transform var(--pf-motion-micro, 100ms cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+.pf-pdf-selection-bar button.pf-sel-quick-btn svg {
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+}
+
+.pf-pdf-selection-bar button.pf-sel-quick-btn:hover {
+  background: var(--pf-hover, var(--background-modifier-hover));
+  border-color: var(--pf-border);
+  color: var(--pf-text);
+}
+
+.pf-pdf-selection-bar button.pf-sel-quick-btn:active {
+  transform: scale(0.97);
+}
+
+.pf-pdf-selection-bar button.pf-sel-quick-btn:focus-visible {
+  outline: 2px solid var(--pf-focus-ring);
+  outline-offset: 2px;
+}
+
+body.theme-dark .pf-pdf-selection-bar button.pf-sel-quick-btn:hover,
+.theme-dark .pf-pdf-selection-bar button.pf-sel-quick-btn:hover {
+  background: var(--pf-hover, rgba(255, 255, 255, 0.08));
+  border-color: var(--pf-border-strong);
+}
+
+/* Reduced-motion guard for Wave SOTA-1 transitions */
+body.pf-reduce-motion
+  .pf-pdf-view.pf-pdf-focus-mode
+  .pf-pdf-toolbar.pf-pdf-toolbar.pf-pdf-toolbar,
+body.pf-reduce-motion
+  .pf-pdf-view.pf-pdf-focus-mode
+  .pf-pdf-markup-bar.pf-pdf-markup-bar.pf-pdf-markup-bar,
+body.pf-reduce-motion .pf-pdf-view.pf-pdf-focus-mode .pf-pdf-sidebar,
+body.pf-reduce-motion .pf-pdf-selection-bar button.pf-sel-quick-btn,
+body.pf-reduce-motion .pf-read-progress-pill {
+  transition-duration: 0.01ms;
+}
+
+body.pf-reduce-motion .pf-pdf-selection-bar button.pf-sel-quick-btn:active {
+  transform: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pf-pdf-view.pf-pdf-focus-mode .pf-pdf-toolbar.pf-pdf-toolbar.pf-pdf-toolbar,
+  .pf-pdf-view.pf-pdf-focus-mode
+    .pf-pdf-markup-bar.pf-pdf-markup-bar.pf-pdf-markup-bar,
+  .pf-pdf-view.pf-pdf-focus-mode .pf-pdf-sidebar,
+  .pf-pdf-selection-bar button.pf-sel-quick-btn,
+  .pf-read-progress-pill {
+    transition-duration: 0.01ms;
+  }
+
+  .pf-pdf-selection-bar button.pf-sel-quick-btn:active {
+    transform: none;
+  }
+}
+
 /* Canonical global hidden utility — kept at stylesheet tail so component display rules never override .pf-is-hidden */
 .pf-is-hidden.pf-is-hidden.pf-is-hidden.pf-is-hidden,
 [class*="pf-"].pf-is-hidden.pf-is-hidden.pf-is-hidden.pf-is-hidden {
