@@ -2212,7 +2212,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     });
     honest.createEl("strong", { text: "下载说明" });
     honest.createEl("p", {
-      text: "开放获取论文自动下载；付费订阅论文通过校园网直连或学校 WebVPN 获取；无订阅权限或遇网站临时验证时，可稍后再试或手动拖入 PDF。",
+      text: "开放获取自动下载；订阅文献需校园网或 WebVPN；无权限或遇网站验证时可稍后重试或手动拖入 PDF。",
     });
     const fetchHelpRow = honest.createDiv({ cls: "pf-settings-topbar-help" });
     const fetchGuideLink = fetchHelpRow.createEl("button", {
@@ -2447,9 +2447,9 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       cls: "pf-fetch-honest-note",
       attr: { "data-pf-testid": "maintenance-zero-support-card" },
     });
-    card.createEl("strong", { text: "离线引擎包与脱敏诊断" });
+    card.createEl("strong", { text: "离线引擎与诊断" });
     card.createEl("p", {
-      text: "如因网络问题无法下载引擎，可手动导入官方离线引擎包。说明：在线自动更新与 SHA-256 校验始终严格仅限 github.com 官方源。",
+      text: "下载受阻或被杀毒拦截时，可手动导入官方离线引擎包。",
     });
 
     const actions = card.createDiv({ cls: "pf-feedback-actions" });

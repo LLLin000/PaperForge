@@ -69,7 +69,7 @@ export class QuickKeyModal extends PaperForgeModal {
     });
 
     steps.createEl("p", {
-      text: "2. 粘贴到下方输入框并保存，扫描件、公式与表格解析即可生效。",
+      text: "2. 粘贴到下方保存即可。",
     });
 
     const input = contentEl.createEl("input", {

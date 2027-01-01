@@ -30688,17 +30688,18 @@ body.pf-reduce-motion .pf-pdf-selection-bar button.pf-sel-quick-btn:active {
 
 .pf-guide-visual {
   width: 100%;
-  aspect-ratio: 2 / 1;
+  aspect-ratio: 16 / 9;
   border: 1px solid var(--background-modifier-border);
   border-radius: 10px;
   background: var(--background-secondary);
   overflow: hidden;
 }
 
-.pf-guide-svg {
+.pf-guide-img {
   display: block;
   width: 100%;
   height: 100%;
+  object-fit: cover;
 }
 
 .pf-guide-caption {

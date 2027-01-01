@@ -821,25 +821,36 @@ def run_newbie_e2e(out_dir: Path) -> int:
             )
             page.goto(harness.as_uri(), wait_until="load")
 
-            # Scenario 1: Illustrated Quick Guide modal (4 visual SVG slides + 1 concise FAQ)
+            # Scenario 1: Illustrated Quick Guide modal (4 Nano Banana WebP slides + 1 concise FAQ)
             page.evaluate("() => window.__mountQuickGuide('light')")
-            page.wait_for_timeout(120)
+            page.wait_for_timeout(150)
             guide_texts: dict[str, str] = {}
-            svg_counts: dict[str, int] = {}
+            img_checks: dict[str, dict[str, Any]] = {}
             for tab_id in ("hub", "reader", "ocr", "ai", "faq"):
                 page.click(f'[data-pf-guide-tab-btn="{tab_id}"]')
-                page.wait_for_timeout(60)
+                page.wait_for_timeout(100)
                 guide_texts[tab_id] = page.evaluate(
                     "() => document.querySelector('.pf-guide-body')?.textContent || ''"
                 )
-                svg_counts[tab_id] = page.evaluate(
-                    "() => document.querySelectorAll('.pf-guide-body svg.pf-guide-svg').length"
+                img_checks[tab_id] = page.evaluate(
+                    """() => {
+                        const img = document.querySelector('.pf-guide-body img.pf-guide-img');
+                        if (!img) return { present: false, naturalWidth: 0, isWebp: false };
+                        return {
+                            present: true,
+                            naturalWidth: img.naturalWidth || 0,
+                            isWebp: (img.getAttribute('src') || '').startsWith('data:image/webp;base64,'),
+                        };
+                    }"""
                 )
             page.click('[data-pf-guide-tab-btn="reader"]')
-            page.wait_for_timeout(80)
+            page.wait_for_timeout(100)
             page.screenshot(path=str(out_dir / "newbie-01c-quick-guide-reader.png"))
+            page.click('[data-pf-guide-tab-btn="ai"]')
+            page.wait_for_timeout(100)
+            page.screenshot(path=str(out_dir / "newbie-01d-quick-guide-ai.png"))
             page.click('[data-pf-guide-tab-btn="ocr"]')
-            page.wait_for_timeout(80)
+            page.wait_for_timeout(100)
             inline_ocr_in_body = page.evaluate(
                 "() => Boolean(document.querySelector('.pf-guide-body [data-pf-testid=\"quick-guide-open-ocr-key\"]'))"
             )
@@ -848,7 +859,7 @@ def run_newbie_e2e(out_dir: Path) -> int:
             )
             page.screenshot(path=str(out_dir / "newbie-01b-quick-guide-ocr.png"))
             page.click('[data-pf-guide-tab-btn="hub"]')
-            page.wait_for_timeout(80)
+            page.wait_for_timeout(100)
             page.screenshot(path=str(out_dir / "newbie-01-quick-guide.png"))
 
             feature_text = "\n".join(guide_texts[k] for k in ("hub", "reader", "ocr", "ai"))
@@ -856,7 +867,12 @@ def run_newbie_e2e(out_dir: Path) -> int:
             record(
                 "scenario_1_quick_guide_tabs",
                 len(guide_texts) == 5
-                and all(svg_counts[k] == 1 for k in ("hub", "reader", "ocr", "ai"))
+                and all(
+                    img_checks[k]["present"]
+                    and img_checks[k]["isWebp"]
+                    and img_checks[k]["naturalWidth"] > 0
+                    for k in ("hub", "reader", "ocr", "ai")
+                )
                 and inline_ocr_in_body
                 and not inline_ocr_in_footer
                 and "前往抓取设置" not in feature_text
@@ -873,7 +889,7 @@ def run_newbie_e2e(out_dir: Path) -> int:
                 and "缺 PDF" not in all_guide_text
                 and "缺少 PDF" not in all_guide_text,
                 {
-                    "svg_counts": svg_counts,
+                    "img_checks": img_checks,
                     "inline_ocr_in_body": inline_ocr_in_body,
                     "inline_ocr_in_footer": inline_ocr_in_footer,
                 },
@@ -1010,6 +1026,7 @@ def run_newbie_e2e(out_dir: Path) -> int:
             "newbie-01-quick-guide.png",
             "newbie-01b-quick-guide-ocr.png",
             "newbie-01c-quick-guide-reader.png",
+            "newbie-01d-quick-guide-ai.png",
             "newbie-02-quick-key.png",
             "newbie-03-webvpn-proof.png",
             "newbie-04-feedback-modal.png",

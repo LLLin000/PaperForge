@@ -147,14 +147,17 @@ describe("Zero-Support Release Pack: QuickGuide / QuickKey / Feedback / Proof Ca
       "常见问题",
     ]);
 
-    // First 4 slides render crisp inline SVG illustrations and never push Fetch setup
+    // First 4 slides render crisp offline WebP editorial illustrations and never push Fetch setup
     for (const slideId of ["hub", "reader", "ocr", "ai"]) {
       modal.contentEl
         .querySelector<HTMLButtonElement>(
           `[data-pf-guide-tab-btn="${slideId}"]`
         )!
         .click();
-      expect(modal.contentEl.querySelector("svg.pf-guide-svg")).toBeTruthy();
+      const img =
+        modal.contentEl.querySelector<HTMLImageElement>("img.pf-guide-img");
+      expect(img).toBeTruthy();
+      expect(img!.getAttribute("src")).toMatch(/^data:image\/webp;base64,/);
       const slideText = modal.contentEl.textContent ?? "";
       expect(slideText).not.toContain("前往抓取设置");
       expect(slideText).not.toContain("打开抓取设置");
@@ -205,7 +208,7 @@ describe("Zero-Support Release Pack: QuickGuide / QuickKey / Feedback / Proof Ca
       .querySelector<HTMLButtonElement>('[data-pf-guide-tab-btn="faq"]')!
       .click();
     expect(modal.contentEl.textContent).toContain("文献库体检");
-    expect(modal.contentEl.textContent).toContain("导入离线引擎包");
+    expect(modal.contentEl.textContent).toContain("离线引擎包");
     expect(
       modal.contentEl.querySelector('[data-pf-testid="quick-guide-ack"]')
         ?.textContent
