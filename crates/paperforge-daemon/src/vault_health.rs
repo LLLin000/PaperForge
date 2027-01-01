@@ -124,6 +124,7 @@ struct CachedHealthScan {
     last_access: u64,
 }
 
+#[cfg(windows)]
 struct LitWatcherHandle {
     lit_dir: PathBuf,
     dirty_epoch: Arc<AtomicU64>,
@@ -131,14 +132,18 @@ struct LitWatcherHandle {
     last_access: u64,
 }
 
+#[cfg(windows)]
 const MAX_LIT_WATCHERS: usize = 16;
+#[cfg(windows)]
 static LIT_WATCHER_CLOCK: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(windows)]
 fn lit_watchers() -> &'static Mutex<HashMap<PathBuf, LitWatcherHandle>> {
     static MAP: OnceLock<Mutex<HashMap<PathBuf, LitWatcherHandle>>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+#[cfg(windows)]
 fn ensure_lit_watcher(vault_key: &Path, lit_dir: &Path) -> Option<u64> {
     if !lit_dir.is_dir() {
         return None;
@@ -191,6 +196,14 @@ fn ensure_lit_watcher(vault_key: &Path, lit_dir: &Path) -> Option<u64> {
         },
     );
     Some(cur)
+}
+
+#[cfg(not(windows))]
+fn ensure_lit_watcher(_vault_key: &Path, _lit_dir: &Path) -> Option<u64> {
+    // Non-Windows `platform::watch_directory_changes` is shallow polling, not a recursive
+    // kernel watcher; fall back to synchronous `hash_lit_dir_fingerprint` so nested edits
+    // and immediate file creates/deletes always invalidate the cache deterministically.
+    None
 }
 
 static HEALTH_SCAN_CACHE: OnceLock<Mutex<HashMap<(PathBuf, String, String), CachedHealthScan>>> =
@@ -380,6 +393,7 @@ pub fn invalidate_vault_health_cache(vault: Option<&Path>) {
         let key = canonical_vault_key(v);
         cache.retain(|(vp, _, _), _| vp != &key);
         drop(cache);
+        #[cfg(windows)]
         if let Some(h) = lit_watchers()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -387,11 +401,13 @@ pub fn invalidate_vault_health_cache(vault: Option<&Path>) {
         {
             h.dirty_epoch.fetch_add(1, Ordering::AcqRel);
         }
+        let _ = &key;
         let db_path = resolve_engine_dir(v).join("indexes").join("paperforge.db");
         crate::db_pool::invalidate_db_path(&db_path);
     } else {
         cache.clear();
         drop(cache);
+        #[cfg(windows)]
         for h in lit_watchers()
             .lock()
             .unwrap_or_else(|e| e.into_inner())

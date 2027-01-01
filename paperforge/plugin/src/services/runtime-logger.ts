@@ -6,8 +6,38 @@
  * (rotating to `plugin.jsonl.1` when `maxBytes` is exceeded).
  */
 
-import * as fs from "fs";
-import * as path from "path";
+import type * as FsType from "fs";
+import type * as PathType from "path";
+
+function loadNodeModule<T>(moduleName: string): T | null {
+  try {
+    // Dynamic lookup with a runtime variable prevents browser esbuild bundles
+    // from failing on Node-only builtins while preserving full disk logging
+    // inside Node / Electron / Vitest.
+    const req = (
+      globalThis as unknown as {
+        require?: (id: string) => unknown;
+      }
+    ).require;
+    if (typeof req === "function") {
+      return req(moduleName) as T;
+    }
+    if (typeof require === "function") {
+      return require(moduleName) as T;
+    }
+  } catch {
+    // Running inside a bare browser environment without Node builtins.
+  }
+  return null;
+}
+
+function getNodeFs(): typeof FsType | null {
+  return loadNodeModule<typeof FsType>("fs");
+}
+
+function getNodePath(): typeof PathType | null {
+  return loadNodeModule<typeof PathType>("path");
+}
 
 export type RuntimeLogLevel = "debug" | "info" | "warn" | "error";
 
@@ -256,7 +286,18 @@ export class RuntimeLogger {
   getLogPath(): string | null {
     if (!this._vaultPath) return null;
     try {
-      return path.join(this._vaultPath, ".paperforge", "logs", "plugin.jsonl");
+      const nodePath = getNodePath();
+      if (nodePath) {
+        return nodePath.join(
+          this._vaultPath,
+          ".paperforge",
+          "logs",
+          "plugin.jsonl"
+        );
+      }
+      const sep = this._vaultPath.includes("\\") ? "\\" : "/";
+      const base = this._vaultPath.replace(/[\\/]+$/, "");
+      return `${base}${sep}.paperforge${sep}logs${sep}plugin.jsonl`;
     } catch {
       return null;
     }
@@ -440,9 +481,16 @@ export class RuntimeLogger {
       return;
     }
 
+    const fs = getNodeFs();
+    const nodePath = getNodePath();
+    if (!fs || !nodePath) {
+      this._pendingLines = [];
+      return;
+    }
+
     const lines = this._pendingLines.splice(0, this._pendingLines.length);
     try {
-      const dir = path.dirname(logPath);
+      const dir = nodePath.dirname(logPath);
       fs.mkdirSync(dir, { recursive: true });
       const backupPath = `${logPath}.1`;
 
