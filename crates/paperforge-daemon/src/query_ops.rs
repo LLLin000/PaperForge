@@ -59,12 +59,9 @@ pub fn open_readonly_db(db_path: &Path) -> Option<Connection> {
 }
 
 pub(crate) fn table_exists(conn: &Connection, name: &str) -> bool {
-    conn.query_row(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1",
-        [name],
-        |_| Ok(()),
-    )
-    .is_ok()
+    conn.prepare_cached("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1")
+        .and_then(|mut st| st.query_row([name], |_| Ok(())))
+        .is_ok()
 }
 
 #[derive(Default)]
@@ -96,7 +93,7 @@ struct DbPaperRow {
 pub(crate) fn table_columns(conn: &Connection, table: &str) -> Vec<String> {
     let sql = format!("PRAGMA table_info({table})");
     let cols: Vec<String> = conn
-        .prepare(&sql)
+        .prepare_cached(&sql)
         .and_then(|mut st| {
             let rows = st.query_map([], |r| r.get::<_, String>(1))?;
             Ok(rows.flatten().collect())
@@ -116,6 +113,26 @@ fn file_mtime_len(p: &Path) -> (u64, u64) {
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0);
     (mtime, meta.len())
+}
+
+fn decode_hex_32(hex: &str) -> Option<[u8; 32]> {
+    let bytes = hex.as_bytes();
+    if bytes.len() != 64 {
+        return None;
+    }
+    let hex_val = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        out[i] = (hex_val(bytes[2 * i])? << 4) | hex_val(bytes[2 * i + 1])?;
+    }
+    Some(out)
 }
 
 fn file_mtime_len_sha256(p: &Path) -> (u64, u64, [u8; 32]) {
@@ -160,8 +177,9 @@ pub fn base_snapshot_fingerprint(vault: &Path) -> BaseSnapshotFingerprint {
     let (json_mtime, json_len) = file_mtime_len(&idx.join("formal-library.json"));
     let (emb_mtime, emb_len) = file_mtime_len(&idx.join("embed.db"));
     let (emb_wal_mtime, emb_wal_len) = file_mtime_len(&idx.join("embed.db-wal"));
-    let (cfg_mtime, cfg_len, cfg_hash) =
-        file_mtime_len_sha256(&vault.join(crate::config_ops::CONFIG_FILE));
+    let (cfg_mtime, cfg_len, cfg_hash) = crate::config_ops::cached_config_revision(vault)
+        .and_then(|(m, l, hex)| decode_hex_32(&hex).map(|h| (m, l, h)))
+        .unwrap_or_else(|| file_mtime_len_sha256(&vault.join(crate::config_ops::CONFIG_FILE)));
     BaseSnapshotFingerprint {
         seq,
         db_mtime,
@@ -343,10 +361,10 @@ pub fn handle_base_snapshot_with_bg(
     let mut substrate_compatible = true;
 
     let db_path = engine.join("indexes").join("paperforge.db");
-    if let Some(conn) = open_readonly_db(&db_path) {
-        if table_exists(&conn, "papers") {
+    crate::db_pool::with_readonly_db(&db_path, |conn| {
+        if crate::db_pool::table_exists(&db_path, conn, "papers") {
             sqlite_schema_present = true;
-            let cols = table_columns(&conn, "papers");
+            let cols = crate::db_pool::table_columns(&db_path, conn, "papers");
             let has = |c: &str| cols.iter().any(|x| x == c);
             let sel = |c: &str| -> String {
                 if has(c) {
@@ -392,7 +410,7 @@ pub fn handle_base_snapshot_with_bg(
                 sel("doi"),
                 sel("pmid"),
             );
-            if let Ok(mut st) = conn.prepare(&sql) {
+            if let Ok(mut st) = conn.prepare_cached(&sql) {
                 if let Ok(rows) = st.query_map([], |r| {
                     let has_pdf = r.get::<_, Option<i64>>(11).ok().flatten().map(|v| v != 0);
                     let do_ocr = r.get::<_, Option<i64>>(12).ok().flatten().map(|v| v != 0);
@@ -447,9 +465,9 @@ pub fn handle_base_snapshot_with_bg(
             }
         }
         papers_has_rows = !db_papers.is_empty();
-        if table_exists(&conn, "workspace_registry") {
+        if crate::db_pool::table_exists(&db_path, conn, "workspace_registry") {
             sqlite_schema_present = true;
-            let cols = table_columns(&conn, "workspace_registry");
+            let cols = crate::db_pool::table_columns(&db_path, conn, "workspace_registry");
             let has_ws = cols.iter().any(|x| x == "workspace_relpath");
             let has_note = cols.iter().any(|x| x == "main_note_relpath");
             let has_dom = cols.iter().any(|x| x == "domain");
@@ -461,7 +479,7 @@ pub fn handle_base_snapshot_with_bg(
                 if has_title { "COALESCE(title,'')" } else { "''" },
                 if has_ws { "COALESCE(workspace_relpath,'')" } else { "''" },
             );
-            if let Ok(mut st) = conn.prepare(&sql) {
+            if let Ok(mut st) = conn.prepare_cached(&sql) {
                 if let Ok(rows) = st.query_map([], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
@@ -507,8 +525,8 @@ pub fn handle_base_snapshot_with_bg(
                 }
             }
         }
-        if table_exists(&conn, "ocr_catalog") {
-            if let Ok(mut st) = conn.prepare("SELECT zotero_key, COALESCE(tier0_truth_intact, 0) FROM ocr_catalog") {
+        if crate::db_pool::table_exists(&db_path, conn, "ocr_catalog") {
+            if let Ok(mut st) = conn.prepare_cached("SELECT zotero_key, COALESCE(tier0_truth_intact, 0) FROM ocr_catalog") {
                 if let Ok(rows) = st.query_map([], |r| {
                     Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1).unwrap_or(0) != 0))
                 }) {
@@ -518,8 +536,8 @@ pub fn handle_base_snapshot_with_bg(
                 }
             }
         }
-        if table_exists(&conn, "paper_annotations") {
-            let has_author = table_columns(&conn, "paper_annotations")
+        if crate::db_pool::table_exists(&db_path, conn, "paper_annotations") {
+            let has_author = crate::db_pool::table_columns(&db_path, conn, "paper_annotations")
                 .iter()
                 .any(|c| c == "author");
             let sql = if has_author {
@@ -530,7 +548,7 @@ pub fn handle_base_snapshot_with_bg(
             } else {
                 "SELECT paper_id, COUNT(*), 0 FROM paper_annotations GROUP BY paper_id"
             };
-            if let Ok(mut st) = conn.prepare(sql) {
+            if let Ok(mut st) = conn.prepare_cached(sql) {
                 if let Ok(rows) = st.query_map([], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
@@ -544,8 +562,8 @@ pub fn handle_base_snapshot_with_bg(
                 }
             }
         }
-        if table_exists(&conn, "paper_memory_cards") {
-            if let Ok(mut st) = conn.prepare(
+        if crate::db_pool::table_exists(&db_path, conn, "paper_memory_cards") {
+            if let Ok(mut st) = conn.prepare_cached(
                 "SELECT zotero_key, COUNT(*), COALESCE(MAX(updated_at),'') FROM paper_memory_cards GROUP BY zotero_key",
             ) {
                 if let Ok(rows) = st.query_map([], |r| {
@@ -561,8 +579,8 @@ pub fn handle_base_snapshot_with_bg(
                 }
             }
         }
-        if table_exists(&conn, "body_units") {
-            if let Ok(mut st) = conn.prepare(
+        if crate::db_pool::table_exists(&db_path, conn, "body_units") {
+            if let Ok(mut st) = conn.prepare_cached(
                 "SELECT paper_id, COUNT(*) FROM body_units WHERE indexable = 1 GROUP BY paper_id",
             ) {
                 if let Ok(rows) = st.query_map([], |r| {
@@ -574,8 +592,8 @@ pub fn handle_base_snapshot_with_bg(
                 }
             }
         }
-        if table_exists(&conn, "object_units") {
-            if let Ok(mut st) = conn.prepare(
+        if crate::db_pool::table_exists(&db_path, conn, "object_units") {
+            if let Ok(mut st) = conn.prepare_cached(
                 "SELECT paper_id, COUNT(*) FROM object_units WHERE indexable = 1 GROUP BY paper_id",
             ) {
                 if let Ok(rows) = st.query_map([], |r| {
@@ -588,11 +606,11 @@ pub fn handle_base_snapshot_with_bg(
             }
         }
         for vec_tbl in ["vec_body_meta", "vec_objects_meta"] {
-            if table_exists(&conn, vec_tbl) {
+            if crate::db_pool::table_exists(&db_path, conn, vec_tbl) {
                 let sql = format!(
                     "SELECT paper_id, COUNT(*) FROM {vec_tbl} WHERE unit_id <> '' GROUP BY paper_id"
                 );
-                if let Ok(mut st) = conn.prepare(&sql) {
+                if let Ok(mut st) = conn.prepare_cached(&sql) {
                     if let Ok(rows) = st.query_map([], |r| {
                         Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1).unwrap_or(0)))
                     }) {
@@ -603,16 +621,16 @@ pub fn handle_base_snapshot_with_bg(
                 }
             }
         }
-        if table_exists(&conn, "vec_body_meta")
-            && table_exists(&conn, "vec_body_rowids")
-            && table_exists(&conn, "body_units")
+        if crate::db_pool::table_exists(&db_path, conn, "vec_body_meta")
+            && crate::db_pool::table_exists(&db_path, conn, "vec_body_rowids")
+            && crate::db_pool::table_exists(&db_path, conn, "body_units")
         {
             let sql = "SELECT m.paper_id, COUNT(DISTINCT m.unit_id) \
                        FROM vec_body_meta m \
                        JOIN vec_body_rowids vr ON vr.rowid = m.rowid \
                        JOIN body_units b ON b.unit_id = m.unit_id AND b.paper_id = m.paper_id AND b.indexable = 1 \
                        WHERE m.unit_id <> '' GROUP BY m.paper_id";
-            if let Ok(mut st) = conn.prepare(sql) {
+            if let Ok(mut st) = conn.prepare_cached(sql) {
                 if let Ok(rows) = st.query_map([], |r| {
                     Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1).unwrap_or(0)))
                 }) {
@@ -622,16 +640,16 @@ pub fn handle_base_snapshot_with_bg(
                 }
             }
         }
-        if table_exists(&conn, "vec_objects_meta")
-            && table_exists(&conn, "vec_objects_rowids")
-            && table_exists(&conn, "object_units")
+        if crate::db_pool::table_exists(&db_path, conn, "vec_objects_meta")
+            && crate::db_pool::table_exists(&db_path, conn, "vec_objects_rowids")
+            && crate::db_pool::table_exists(&db_path, conn, "object_units")
         {
             let sql = "SELECT m.paper_id, COUNT(DISTINCT m.unit_id) \
                        FROM vec_objects_meta m \
                        JOIN vec_objects_rowids vr ON vr.rowid = m.rowid \
                        JOIN object_units o ON o.unit_id = m.unit_id AND o.paper_id = m.paper_id AND o.indexable = 1 \
                        WHERE m.unit_id <> '' GROUP BY m.paper_id";
-            if let Ok(mut st) = conn.prepare(sql) {
+            if let Ok(mut st) = conn.prepare_cached(sql) {
                 if let Ok(rows) = st.query_map([], |r| {
                     Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1).unwrap_or(0)))
                 }) {
@@ -641,8 +659,8 @@ pub fn handle_base_snapshot_with_bg(
                 }
             }
         }
-        if table_exists(&conn, "meta") {
-            if let Ok(mut st) = conn.prepare("SELECT key, value FROM meta WHERE key LIKE 'manifest:%'") {
+        if crate::db_pool::table_exists(&db_path, conn, "meta") {
+            if let Ok(mut st) = conn.prepare_cached("SELECT key, value FROM meta WHERE key LIKE 'manifest:%'") {
                 if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
                     for (k, raw_v) in rows.flatten() {
                         let pid = k.trim_start_matches("manifest:").to_string();
@@ -655,8 +673,8 @@ pub fn handle_base_snapshot_with_bg(
                 }
             }
         }
-        if table_exists(&conn, "lineage") {
-            if let Ok(mut st) = conn.prepare("SELECT paper_id, COALESCE(derived_from,'') FROM lineage WHERE layer = 'vector'") {
+        if crate::db_pool::table_exists(&db_path, conn, "lineage") {
+            if let Ok(mut st) = conn.prepare_cached("SELECT paper_id, COALESCE(derived_from,'') FROM lineage WHERE layer = 'vector'") {
                 if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
                     for (pid, df) in rows.flatten() {
                         lineage_derived.insert(pid, df);
@@ -664,10 +682,10 @@ pub fn handle_base_snapshot_with_bg(
                 }
             }
         }
-        let (sub_ok, _) = crate::board_ops::check_substrate_compatible(&conn, &cfg_doc);
+        let (sub_ok, _) = crate::board_ops::check_substrate_compatible(conn, &cfg_doc);
         substrate_compatible = sub_ok;
-        org_projects_by_paper = crate::org_ops::read_all_org_project_paths(&conn);
-    }
+        org_projects_by_paper = crate::org_ops::read_all_org_project_paths(conn);
+    });
 
     // Prefer standalone `embed.db` (`EmbedDbSnapshot`) as SSOT; fall back to legacy
     // `paperforge.db::vec_*_meta` only when `embed.db` is absent or empty.
@@ -716,7 +734,7 @@ pub fn handle_base_snapshot_with_bg(
         }
     }
 
-    let vault_canon = strip_verbatim_prefix(&fs::canonicalize(vault).unwrap_or_else(|_| vault.to_path_buf()));
+    let vault_canon = crate::db_pool::canonical_path_cached(vault);
     let mut stat_cache = crate::board_ops::StatCacheSession::open();
     let preloaded_stat_cache = stat_cache.preload_all();
     let mut pending_pdfs: Vec<PathBuf> = Vec::new();
@@ -1533,6 +1551,45 @@ fn parse_search_argv(argv: &[String]) -> Option<SearchFlags> {
     Some(flags)
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct SearchCacheKey {
+    epoch: u64,
+    vault: PathBuf,
+    query_key: String,
+    db_mtime: u64,
+    db_len: u64,
+    wal_mtime: u64,
+    wal_len: u64,
+    state_seq: i64,
+}
+
+const SEARCH_CACHE_CAP: usize = 256;
+
+fn search_cache() -> &'static std::sync::Mutex<crate::db_pool::BoundedLru<SearchCacheKey, (i32, String, String)>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<crate::db_pool::BoundedLru<SearchCacheKey, (i32, String, String)>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(crate::db_pool::BoundedLru::new(SEARCH_CACHE_CAP)))
+}
+
+fn build_search_query_key(flags: &SearchFlags, python_available: bool) -> String {
+    format!(
+        "q={}\0lim={}\0ev={}\0dom={:?}\0org={:?}\0yf={:?}\0yt={:?}\0ocr={:?}\0deep={:?}\0lc={:?}\0ns={:?}\0py={}",
+        flags.query,
+        flags.limit,
+        flags.evidence,
+        flags.domain,
+        flags.org_folder,
+        flags.year_from,
+        flags.year_to,
+        flags.ocr,
+        flags.deep,
+        flags.lifecycle,
+        flags.next_step,
+        python_available
+    )
+}
+
 /// Native `< 2ms` SQLite FTS5 BM25 implementation of `paperforge search <query> --json`.
 /// Note: when results are empty (`count == 0`) AND Python is available, returns `None` so
 /// Python's `query_diagnostic` router can populate fallback recommendations; when Python is
@@ -1555,7 +1612,47 @@ pub fn try_handle_search_cli(
         );
         return Some((1, format!("{out}\n"), String::new()));
     }
-    let conn = open_readonly_db(&db_path)?;
+    let vault_canon = crate::db_pool::canonical_path_cached(vault);
+    let (db_mtime, db_len, wal_mtime, wal_len) = crate::db_pool::db_and_wal_fingerprint(&db_path);
+    let (state_seq, _) = read_state_seq(vault);
+    let cache_key = SearchCacheKey {
+        epoch: crate::db_pool::cache_epoch(),
+        vault: vault_canon,
+        query_key: build_search_query_key(&flags, python_available),
+        db_mtime,
+        db_len,
+        wal_mtime,
+        wal_len,
+        state_seq,
+    };
+    {
+        let mut guard = match search_cache().lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(hit) = guard.get(&cache_key) {
+            return Some(hit.clone());
+        }
+    }
+
+    let res = crate::db_pool::with_readonly_db(&db_path, |conn| {
+        run_search_query_on_conn(conn, &flags, python_available)
+    })?;
+    if let Some(ref ok_resp) = res {
+        let mut guard = match search_cache().lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.put(cache_key, ok_resp.clone());
+    }
+    res
+}
+
+fn run_search_query_on_conn(
+    conn: &Connection,
+    flags: &SearchFlags,
+    python_available: bool,
+) -> Option<(i32, String, String)> {
 
     let mut conds: Vec<String> = Vec::new();
     let mut filter_vals: Vec<rusqlite::types::Value> = Vec::new();
@@ -1652,7 +1749,7 @@ pub fn try_handle_search_cli(
         all_params.extend(filter_vals.clone());
         all_params.extend(extra_params.iter().cloned());
         all_params.push(flags.limit.into());
-        let mut st = conn.prepare(&sql)?;
+        let mut st = conn.prepare_cached(&sql)?;
         let rows = st.query_map(params_from_iter(all_params), |r| {
             let abs: String = r.get(6)?;
             let body_cnt: i64 = r.get::<_, i64>(8).unwrap_or(0);
@@ -1706,7 +1803,7 @@ pub fn try_handle_search_cli(
         let mut all_params = like_params;
         all_params.extend(filter_vals.clone());
         all_params.push(flags.limit.into());
-        let mut st = conn.prepare(&sql)?;
+        let mut st = conn.prepare_cached(&sql)?;
         let rows = st.query_map(params_from_iter(all_params), |r| {
             let abs: String = r.get(6)?;
             let body_cnt: i64 = r.get::<_, i64>(8).unwrap_or(0);
@@ -1806,7 +1903,7 @@ pub fn try_handle_search_cli(
                      FROM papers p \
                      WHERE {combined_where}{filter_clause} ORDER BY p.year DESC LIMIT ?"
                 );
-                if let Ok(mut st) = conn.prepare(&sql) {
+                if let Ok(mut st) = conn.prepare_cached(&sql) {
                     if let Ok(rows) = st.query_map(params_from_iter(all_params), |r| {
                         let abs: String = r.get(6)?;
                         let body_cnt: i64 = r.get::<_, i64>(8).unwrap_or(0);
@@ -2280,9 +2377,9 @@ pub fn try_handle_retrieve_cli(
     let pf_db = resolve_engine_dir(vault).join("indexes").join("paperforge.db");
     if has_domain_filter {
         let dom = domain.as_deref().unwrap_or("");
-        let allowed_domain: std::collections::HashSet<String> = open_readonly_db(&pf_db)
-            .map(|conn| {
-                conn.prepare(
+        let allowed_domain: std::collections::HashSet<String> =
+            crate::db_pool::with_readonly_db(&pf_db, |conn| {
+                conn.prepare_cached(
                     "SELECT zotero_key FROM papers WHERE LOWER(COALESCE(domain, '')) = LOWER(?1)",
                 )
                 .and_then(|mut st| {
@@ -2297,9 +2394,9 @@ pub fn try_handle_retrieve_cli(
 
     if has_org_filter {
         let of = org_folder.as_deref().unwrap_or("");
-        let allowed: std::collections::HashSet<String> = open_readonly_db(&pf_db)
-            .map(|conn| {
-                let fids = crate::org_ops::resolve_matching_folder_ids(&conn, of);
+        let allowed: std::collections::HashSet<String> =
+            crate::db_pool::with_readonly_db(&pf_db, |conn| {
+                let fids = crate::org_ops::resolve_matching_folder_ids(conn, of);
                 if fids.is_empty() {
                     return std::collections::HashSet::new();
                 }
@@ -2311,7 +2408,7 @@ pub fn try_handle_retrieve_cli(
                 );
                 let params: Vec<rusqlite::types::Value> =
                     fids.into_iter().map(Into::into).collect();
-                conn.prepare(&sql)
+                conn.prepare_cached(&sql)
                     .and_then(|mut st| {
                         let rows = st.query_map(params_from_iter(params), |r| {
                             r.get::<_, String>(0)
@@ -2344,7 +2441,7 @@ pub fn try_handle_retrieve_cli(
             .into_iter()
             .collect();
         if !need_keys.is_empty() {
-            if let Some(conn) = open_readonly_db(&pf_db) {
+            if let Some(meta_map) = crate::db_pool::with_readonly_db(&pf_db, |conn| {
                 let placeholders = vec!["?"; need_keys.len()].join(",");
                 let sql = format!(
                     "SELECT zotero_key, COALESCE(title,''), COALESCE(first_author,''), \
@@ -2355,7 +2452,7 @@ pub fn try_handle_retrieve_cli(
                     need_keys.into_iter().map(Into::into).collect();
                 let mut meta_map: HashMap<String, (String, String, String, String, String)> =
                     HashMap::new();
-                if let Ok(mut st) = conn.prepare(&sql) {
+                if let Ok(mut st) = conn.prepare_cached(&sql) {
                     if let Ok(rows) = st.query_map(params_from_iter(params), |r| {
                         Ok((
                             r.get::<_, String>(0)?,
@@ -2371,6 +2468,8 @@ pub fn try_handle_retrieve_cli(
                         }
                     }
                 }
+                meta_map
+            }) {
                 for h in &mut hits {
                     let pk = hit_paper_key(h).to_string();
                     if let (Some(obj), Some((title, author, year, ckey, dom))) =
@@ -2450,8 +2549,9 @@ pub fn try_handle_retrieve_cli(
     }
 
     let embed_snap = crate::embed_bridge::read_embed_db_coverage(vault);
-    let coverage_opt = open_readonly_db(&pf_db)
-        .map(|conn| crate::board_ops::compute_retrieval_coverage(&conn, &embed_snap));
+    let coverage_opt = crate::db_pool::with_readonly_db(&pf_db, |conn| {
+        crate::board_ops::compute_retrieval_coverage(conn, &embed_snap)
+    });
 
     let mut data = json!({
         "query": query,
@@ -2939,13 +3039,13 @@ pub fn handle_zero_python_upgrade_plan(vault: &Path) -> (i32, String, String) {
     };
     let fast_cutover_count = auto_items.len();
     let db_path = dot_pf.join("indexes").join("paperforge.db");
-    let conn_opt = open_readonly_db(&db_path);
     let engine_manifest = crate::ocr_upgrade_eval::load_engine_upgrade_manifest(Some(vault));
-    let ocr_eval = crate::ocr_upgrade_eval::evaluate_vault_ocr_upgrades(
-        vault,
-        conn_opt.as_ref(),
-        &engine_manifest,
-    );
+    let ocr_eval = crate::db_pool::with_readonly_db(&db_path, |conn| {
+        crate::ocr_upgrade_eval::evaluate_vault_ocr_upgrades(vault, Some(conn), &engine_manifest)
+    })
+    .unwrap_or_else(|| {
+        crate::ocr_upgrade_eval::evaluate_vault_ocr_upgrades(vault, None, &engine_manifest)
+    });
     let ocr_engine_upgrades = json!({
         "plan_complete": ocr_eval.plan_complete,
         "catalog_refresh_needed": ocr_eval.catalog_refresh_needed,
@@ -4742,9 +4842,9 @@ pub fn try_handle_annotations_cli(vault: &Path, argv: &[String]) -> Option<(i32,
     let mut found_item = false;
 
     let db_path = engine.join("indexes").join("paperforge.db");
-    if let Some(conn) = open_readonly_db(&db_path) {
-        if table_exists(&conn, "papers") {
-            let cols = table_columns(&conn, "papers");
+    crate::db_pool::with_readonly_db(&db_path, |conn| {
+        if crate::db_pool::table_exists(&db_path, conn, "papers") {
+            let cols = crate::db_pool::table_columns(&db_path, conn, "papers");
             let has = |c: &str| cols.iter().any(|x| x == c);
             let col_or = |c: &str| -> String {
                 if has(c) {
@@ -4785,7 +4885,7 @@ pub fn try_handle_annotations_cli(vault: &Path, argv: &[String]) -> Option<(i32,
         }
         // The current paper row can already point at a moved workspace.
         // Registry entries only fill missing paths, as in Board resolution.
-        if paper_root.is_empty() && table_exists(&conn, "workspace_registry") {
+        if paper_root.is_empty() && crate::db_pool::table_exists(&db_path, conn, "workspace_registry") {
             if let Ok((ws_rel, mn_rel)) = conn.query_row(
                 "SELECT COALESCE(workspace_relpath,''), COALESCE(main_note_relpath,'') FROM workspace_registry WHERE zotero_key = ?1 LIMIT 1",
                 [paper_key],
@@ -4800,7 +4900,7 @@ pub fn try_handle_annotations_cli(vault: &Path, argv: &[String]) -> Option<(i32,
                 }
             }
         }
-    }
+    });
 
     // Supplement `pdf_path` / `paper_root` / `title` from formal-library.json if needed
     if pdf_locator.is_empty() || paper_root.is_empty() || title.is_empty() {
@@ -5988,6 +6088,88 @@ mod table_columns_tests {
         assert_eq!(summary["changed"], 1);
         assert_eq!(summary["unknown"], 0);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_cache_hits_warm_and_invalidates_on_sqlite_write() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "pf_search_cache_{}_{nanos}",
+            std::process::id()
+        ));
+        let idx = dir.join(".paperforge").join("indexes");
+        fs::create_dir_all(&idx).unwrap();
+        let db_path = idx.join("paperforge.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            crate::index_ops::ensure_schema(&conn).unwrap();
+            conn.execute(
+                "INSERT INTO papers (zotero_key, citation_key, title, first_author, year, journal, domain, abstract, ocr_status) \
+                 VALUES ('K1', 'ck1', 'Cardiology Alpha Study', 'Smith', '2024', 'Nature', 'cardio', 'alpha mechanism', 'done')",
+                [],
+            )
+            .unwrap();
+        }
+        let argv = vec!["search".into(), "Cardiology".into(), "--json".into()];
+        let (rc1, out1, _) = try_handle_search_cli(&dir, &argv, false).expect("first search");
+        assert_eq!(rc1, 0);
+        let v1: Value = serde_json::from_str(&out1).unwrap();
+        assert_eq!(v1["data"]["count"], 1);
+
+        // Warm hit returns byte-identical response.
+        let (rc2, out2, _) = try_handle_search_cli(&dir, &argv, false).expect("warm search");
+        assert_eq!(rc2, 0);
+        assert_eq!(out1, out2);
+
+        // Write a second matching row and invalidate DB pool; cache MUST refresh immediately.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute(
+                "INSERT INTO papers (zotero_key, citation_key, title, first_author, year, journal, domain, abstract, ocr_status) \
+                 VALUES ('K2', 'ck2', 'Cardiology Beta Study', 'Jones', '2025', 'Science', 'cardio', 'beta mechanism', 'done')",
+                [],
+            )
+            .unwrap();
+        }
+        crate::db_pool::invalidate_db_path(&db_path);
+        let (rc3, out3, _) = try_handle_search_cli(&dir, &argv, false).expect("post-write search");
+        assert_eq!(rc3, 0);
+        let v3: Value = serde_json::from_str(&out3).unwrap();
+        assert_eq!(v3["data"]["count"], 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn base_snapshot_fingerprint_reuses_cached_config_revision() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "pf_fp_cfg_cache_{}_{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let (rc, _, _) = crate::config_ops::try_handle_config_cli(
+            &dir,
+            &["config".into(), "init".into(), "--json".into()],
+        )
+        .unwrap();
+        assert_eq!(rc, 0);
+
+        let fp1 = base_snapshot_fingerprint(&dir);
+        // After config init/load, cached_config_revision is warm and must produce identical hash.
+        let cached = crate::config_ops::cached_config_revision(&dir).expect("config revision cached");
+        assert_eq!(decode_hex_32(&cached.2), Some(fp1.cfg_hash));
+        let fp2 = base_snapshot_fingerprint(&dir);
+        assert_eq!(fp1, fp2);
+
+        crate::config_ops::invalidate_config_cache(&dir);
         let _ = fs::remove_dir_all(&dir);
     }
 }

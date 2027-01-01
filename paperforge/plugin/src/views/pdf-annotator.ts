@@ -636,6 +636,11 @@ export class PaperForgePdfView extends ItemView {
     text: string;
     rects: number[][];
   }> = [];
+  private _searchMatchesByPage = new Map<
+    number,
+    Array<{ idx: number; rects: number[][] }>
+  >();
+  private _searchHighlightedPages = new Set<number>();
   private _searchIndex = 0;
   private _searchDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   private _searchGen = 0;
@@ -682,6 +687,9 @@ export class PaperForgePdfView extends ItemView {
   private _handPanCleanup: (() => void) | null = null;
   private _overlayVer = 0;
   private _pageOverlayVer = new Map<number, number>();
+  private _annsByPage = new Map<number, PdfAnnotationDto[]>();
+  private _annsByPageVer = -1;
+  private _pageHasHyphenCache = new WeakMap<PageTextModel, boolean>();
   private _reloadDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   private _scrollSettleTimer: ReturnType<typeof setTimeout> | null = null;
   private _scrollDragTimer: ReturnType<typeof setTimeout> | null = null;
@@ -6588,6 +6596,10 @@ export class PaperForgePdfView extends ItemView {
     this._renderedPages.clear();
     this._pageRenderedScale.clear();
     this._pageOverlayVer.clear();
+    this._annsByPage.clear();
+    this._annsByPageVer = -1;
+    this._searchHighlightedPages.clear();
+    this._searchMatchesByPage.clear();
     this._renderingPages.clear();
     this._clearHiResTile();
     this._columnZoomActive = false;
@@ -6824,18 +6836,98 @@ export class PaperForgePdfView extends ItemView {
 
   private _getVisiblePageRange(): { visible: number[]; primaryPage: number } {
     const scrollEl = this._scrollEl;
+    const cur = Math.max(1, this._currentPage || 1);
     if (!scrollEl || this._pageEls.size === 0) {
-      const cur = Math.max(1, this._currentPage || 1);
       return { visible: [cur], primaryPage: cur };
     }
     const viewTop = scrollEl.scrollTop;
     const scRect = scrollEl.getBoundingClientRect?.();
     const hasRectGeom = Boolean(scRect && scRect.height > 0);
-    const viewHeight = scrollEl.clientHeight || scRect?.height || 800;
-    const viewBottom = viewTop + viewHeight;
-    const viewMid = viewTop + viewHeight / 2;
+    const viewHeight = scrollEl.clientHeight || scRect?.height || 0;
+    if (viewHeight <= 0 && !hasRectGeom) {
+      // Unmounted / zero-height scroller (e.g. hidden tab or detached fixture):
+      // avoid O(N) layout reads across every page.
+      return { visible: [cur], primaryPage: cur };
+    }
+    const effViewH = viewHeight > 0 ? viewHeight : 800;
+    const viewBottom = viewTop + effViewH;
+    const viewMid = viewTop + effViewH / 2;
+    const readPageGeom = (
+      p: number
+    ): { top: number; height: number } | null => {
+      const el = this._pageEls.get(p);
+      if (!el) return null;
+      const elRect = hasRectGeom ? el.getBoundingClientRect?.() : null;
+      const top =
+        hasRectGeom && elRect && elRect.height > 0
+          ? elRect.top - scRect!.top + viewTop
+          : el.offsetTop;
+      const height =
+        (elRect && elRect.height > 0 ? elRect.height : 0) ||
+        el.offsetHeight ||
+        el.clientHeight ||
+        0;
+      return height > 0 ? { top, height } : null;
+    };
+
+    const maxP = this._doc?.numPages || this._pageEls.size;
+    const seedP = Math.max(1, Math.min(maxP, cur));
+    const seedGeom = readPageGeom(seedP);
+    if (seedGeom) {
+      const visible: number[] = [];
+      let primaryPage = seedP;
+      let bestOverlap = -1;
+      let bestMidDist = Infinity;
+
+      const consider = (p: number, top: number, height: number): boolean => {
+        const bottom = top + height;
+        const overlap = Math.min(viewBottom, bottom) - Math.max(viewTop, top);
+        if (overlap > 0) {
+          visible.push(p);
+          if (viewMid >= top && viewMid <= bottom) {
+            primaryPage = p;
+            bestOverlap = Infinity;
+          } else if (overlap > bestOverlap) {
+            bestOverlap = overlap;
+            primaryPage = p;
+          }
+          return true;
+        }
+        if (visible.length === 0) {
+          const dist = Math.abs(top + height / 2 - viewMid);
+          if (dist < bestMidDist) {
+            bestMidDist = dist;
+            primaryPage = p;
+          }
+        }
+        return false;
+      };
+
+      const seedBottom = seedGeom.top + seedGeom.height;
+      consider(seedP, seedGeom.top, seedGeom.height);
+      if (seedGeom.top > viewTop) {
+        for (let p = seedP - 1; p >= 1; p--) {
+          const g = readPageGeom(p);
+          if (!g) continue;
+          const hit = consider(p, g.top, g.height);
+          if (!hit && g.top + g.height < viewTop) break;
+        }
+      }
+      if (seedBottom < viewBottom) {
+        for (let p = seedP + 1; p <= maxP; p++) {
+          const g = readPageGeom(p);
+          if (!g) continue;
+          const hit = consider(p, g.top, g.height);
+          if (!hit && g.top > viewBottom) break;
+        }
+      }
+      if (visible.length === 0) visible.push(primaryPage);
+      else if (visible.length > 1) visible.sort((a, b) => a - b);
+      return { visible, primaryPage };
+    }
+
     const visible: number[] = [];
-    let primaryPage = Math.max(1, this._currentPage || 1);
+    let primaryPage = cur;
     let bestOverlap = -1;
     let bestMidDist = Infinity;
 
@@ -6881,7 +6973,13 @@ export class PaperForgePdfView extends ItemView {
     if (Date.now() < this._programmaticScrollUntil) {
       return this._currentPage;
     }
-    const { primaryPage } = this._getVisiblePageRange();
+    const { visible, primaryPage } = this._getVisiblePageRange();
+    for (const p of visible) {
+      if (this._pageOverlayVer.get(p) !== this._overlayVer) {
+        const pEl = this._pageEls.get(p);
+        if (pEl) this._renderPageOverlays(p, pEl);
+      }
+    }
     if (primaryPage !== this._currentPage) {
       this._currentPage = primaryPage;
       if (this._pageInputEl) {
@@ -8497,18 +8595,13 @@ export class PaperForgePdfView extends ItemView {
     });
   }
 
-  private _refreshOverlays(targetPage?: number): void {
-    this._overlayVer += 1;
-    if (targetPage !== undefined) {
-      const pageEl = this._pageEls.get(targetPage);
-      if (pageEl) {
-        this._renderPageOverlays(targetPage, pageEl);
-      }
-      return;
-    }
+  private _rebuildAnnsByPage(): void {
     const byPage = new Map<number, PdfAnnotationDto[]>();
-    for (const ann of this._annotations) {
-      if (ann.author === "agent" && !this._showAgentLayer) continue;
+    const anns = this._annotations;
+    const showAgent = this._showAgentLayer;
+    for (let i = 0; i < anns.length; i++) {
+      const ann = anns[i];
+      if (ann.author === "agent" && !showAgent) continue;
       let list = byPage.get(ann.page);
       if (!list) {
         list = [];
@@ -8516,16 +8609,54 @@ export class PaperForgePdfView extends ItemView {
       }
       list.push(ann);
     }
-    this._pageEls.forEach((pageEl, pageNumber) => {
-      const list = byPage.get(pageNumber);
-      if (!list) {
-        const layer = pageEl.querySelector(
-          ".pf-pdf-overlay-layer"
-        ) as HTMLElement | null;
-        if (!layer || layer.childNodes.length === 0) return;
+    this._annsByPage = byPage;
+    this._annsByPageVer = this._overlayVer;
+  }
+
+  private _getAnnsForPage(pageNumber: number): PdfAnnotationDto[] {
+    if (this._annsByPageVer !== this._overlayVer) {
+      this._rebuildAnnsByPage();
+    }
+    return this._annsByPage.get(pageNumber) ?? [];
+  }
+
+  private _refreshOverlays(targetPage?: number): void {
+    if (targetPage !== undefined) {
+      const pageEl = this._pageEls.get(targetPage);
+      const showAgent = this._showAgentLayer;
+      const list: PdfAnnotationDto[] = [];
+      for (let i = 0; i < this._annotations.length; i++) {
+        const ann = this._annotations[i];
+        if (ann.page !== targetPage) continue;
+        if (ann.author === "agent" && !showAgent) continue;
+        list.push(ann);
       }
-      this._renderPageOverlays(pageNumber, pageEl, list ?? []);
-    });
+      if (this._annsByPageVer === this._overlayVer) {
+        if (list.length > 0) this._annsByPage.set(targetPage, list);
+        else this._annsByPage.delete(targetPage);
+      }
+      if (pageEl) {
+        this._renderPageOverlays(targetPage, pageEl, list);
+      }
+      return;
+    }
+    // Viewport-lazy dirty-page refresh: group once in O(A), rebuild ONLY
+    // currently visible pages immediately, and leave off-screen pages marked
+    // dirty via `_overlayVer` so they mount lazily on scroll or jump.
+    this._overlayVer += 1;
+    this._rebuildAnnsByPage();
+    const { visible } = this._getVisiblePageRange();
+    const mounted = new Set<number>(visible);
+    if (this._currentPage >= 1) mounted.add(this._currentPage);
+    for (const pageNumber of mounted) {
+      const pageEl = this._pageEls.get(pageNumber);
+      if (!pageEl) continue;
+      this._renderPageOverlays(
+        pageNumber,
+        pageEl,
+        this._annsByPage.get(pageNumber) ?? []
+      );
+    }
   }
 
   private _clearHoverTimers(): void {
@@ -9263,13 +9394,7 @@ export class PaperForgePdfView extends ItemView {
     layer.empty();
     this._renderSearchHighlightsForPage(pageNumber, pageEl);
 
-    const pageAnns =
-      preFilteredAnns ??
-      this._annotations.filter((ann) => {
-        if (ann.page !== pageNumber) return false;
-        if (ann.author === "agent" && !this._showAgentLayer) return false;
-        return true;
-      });
+    const pageAnns = preFilteredAnns ?? this._getAnnsForPage(pageNumber);
     if (pageAnns.length === 0) {
       pageEl.querySelector(".pf-pdf-margin-rail")?.remove();
       return;
@@ -11229,9 +11354,40 @@ export class PaperForgePdfView extends ItemView {
     }
   }
 
+  private _rebuildSearchMatchesByPage(): void {
+    const byPage = new Map<number, Array<{ idx: number; rects: number[][] }>>();
+    for (let i = 0; i < this._searchMatches.length; i++) {
+      const m = this._searchMatches[i];
+      if (!m.rects.length) continue;
+      let list = byPage.get(m.page);
+      if (!list) {
+        list = [];
+        byPage.set(m.page, list);
+      }
+      list.push({ idx: i, rects: m.rects });
+    }
+    this._searchMatchesByPage = byPage;
+  }
+
   private _renderAllSearchHighlights(): void {
-    for (const [pageNumber, pageEl] of this._pageEls.entries()) {
-      this._renderSearchHighlightsForPage(pageNumber, pageEl);
+    for (const p of this._searchHighlightedPages) {
+      const pageEl = this._pageEls.get(p);
+      if (pageEl) pageEl.querySelector(".pf-pdf-search-layer")?.remove();
+    }
+    this._searchHighlightedPages.clear();
+    if (!this._searchQuery || this._searchMatches.length === 0) {
+      this._searchMatchesByPage.clear();
+      return;
+    }
+    this._rebuildSearchMatchesByPage();
+    for (const [
+      pageNumber,
+      pageMatches,
+    ] of this._searchMatchesByPage.entries()) {
+      const pageEl = this._pageEls.get(pageNumber);
+      if (pageEl && pageMatches.length > 0) {
+        this._renderSearchHighlightsForPage(pageNumber, pageEl);
+      }
     }
   }
 
@@ -11240,16 +11396,12 @@ export class PaperForgePdfView extends ItemView {
     pageEl: HTMLElement
   ): void {
     pageEl.querySelector(".pf-pdf-search-layer")?.remove();
+    this._searchHighlightedPages.delete(pageNumber);
     if (!this._searchQuery || this._searchMatches.length === 0) return;
 
-    const pageMatches: Array<{ idx: number; rects: number[][] }> = [];
-    for (let i = 0; i < this._searchMatches.length; i++) {
-      const m = this._searchMatches[i];
-      if (m.page === pageNumber && m.rects.length > 0) {
-        pageMatches.push({ idx: i, rects: m.rects });
-      }
-    }
-    if (pageMatches.length === 0) return;
+    const pageMatches = this._searchMatchesByPage.get(pageNumber);
+    if (!pageMatches || pageMatches.length === 0) return;
+    this._searchHighlightedPages.add(pageNumber);
 
     const layer = pageEl.createDiv({
       cls: "pf-pdf-search-layer",
@@ -11287,50 +11439,66 @@ export class PaperForgePdfView extends ItemView {
     }
     const gen = ++this._searchGen;
     if (!advance || this._searchMatches.length === 0) {
+      const q = this._searchQuery.trim().toLowerCase();
       const total = this._doc?.numPages || this._pageTextModels.size || 0;
       const matches: Array<{ page: number; text: string; rects: number[][] }> =
         [];
-      for (let p = 1; p <= total; p++) {
-        if (gen !== this._searchGen) return;
-        let model = this._pageTextModels.get(p);
-        let txtLower = this._pageTextsLower.get(p);
-        let txt = this._pageTexts.get(p);
-        if (!model && this._doc) {
-          try {
-            const page = await this._doc.getPage(p);
-            const tc = await page.getTextContent();
-            const vp =
-              typeof page.getViewport === "function"
-                ? page.getViewport({ scale: 1 })
-                : { width: 595, height: 842, transform: [1, 0, 0, -1, 0, 842] };
-            model = buildPageTextModel(tc, vp);
-            if (model.runs.length > 0) {
-              this._pageTextModels.set(p, model);
-              txt = model.plainText;
-            } else {
-              txt = (tc.items || []).map((i) => i.str || "").join(" ");
+      if (q) {
+        for (let p = 1; p <= total; p++) {
+          if (gen !== this._searchGen) return;
+          let model = this._pageTextModels.get(p);
+          let txtLower = this._pageTextsLower.get(p);
+          let txt = this._pageTexts.get(p);
+          if (!model && txtLower === undefined && this._doc) {
+            try {
+              const page = await this._doc.getPage(p);
+              const tc = await page.getTextContent();
+              const vp =
+                typeof page.getViewport === "function"
+                  ? page.getViewport({ scale: 1 })
+                  : {
+                      width: 595,
+                      height: 842,
+                      transform: [1, 0, 0, -1, 0, 842],
+                    };
+              model = buildPageTextModel(tc, vp);
+              if (model.runs.length > 0) {
+                this._pageTextModels.set(p, model);
+                txt = model.plainText;
+              } else {
+                txt = (tc.items || []).map((i) => i.str || "").join(" ");
+              }
+              txtLower = txt.toLowerCase();
+              this._pageTexts.set(p, txt);
+              this._pageTextsLower.set(p, txtLower);
+            } catch {
+              txt = "";
+              txtLower = "";
             }
-            txtLower = txt.toLowerCase();
-            this._pageTexts.set(p, txt);
-            this._pageTextsLower.set(p, txtLower);
-          } catch {
-            txt = "";
-            txtLower = "";
           }
-        }
-        if (gen !== this._searchGen) return;
-        if (model && model.runs.length > 0) {
-          const hits = findTextMatchesInModel(model, this._searchQuery);
-          for (const hit of hits) {
-            matches.push({ page: p, text: hit.text, rects: hit.rects });
+          if (gen !== this._searchGen) return;
+          if (model && model.runs.length > 0) {
+            let hasHyphen = this._pageHasHyphenCache.get(model);
+            if (hasHyphen === undefined) {
+              hasHyphen =
+                txtLower !== undefined ? txtLower.includes("-") : true;
+              this._pageHasHyphenCache.set(model, hasHyphen);
+            }
+            if (!hasHyphen && txtLower !== undefined && !txtLower.includes(q)) {
+              continue;
+            }
+            const hits = findTextMatchesInModel(model, q);
+            for (const hit of hits) {
+              matches.push({ page: p, text: hit.text, rects: hit.rects });
+            }
+          } else if (txtLower !== undefined && txtLower.includes(q)) {
+            // Fallback for minimal mocks without transform geometry
+            matches.push({
+              page: p,
+              text: txt || "",
+              rects: [[0.08, 0.12, 0.92, 0.16]],
+            });
           }
-        } else if (txtLower && txtLower.includes(this._searchQuery)) {
-          // Fallback for minimal mocks without transform geometry
-          matches.push({
-            page: p,
-            text: txt || "",
-            rects: [[0.08, 0.12, 0.92, 0.16]],
-          });
         }
       }
       this._searchMatches = matches;
@@ -12041,6 +12209,9 @@ export class PaperForgePdfView extends ItemView {
     this._evictDistantCanvases(page);
 
     if (annId && el) {
+      if (this._pageOverlayVer.get(page) !== this._overlayVer) {
+        this._renderPageOverlays(page, el);
+      }
       this._activeMarginAnnId = annId;
       const escAnnId = escapeAnnIdForSelector(annId);
       const overlayBoxes = queryAllSafe(

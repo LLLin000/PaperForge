@@ -7,9 +7,12 @@
 use crate::platform::{acquire_advisory_lock, atomic_write_bytes};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{OnceLock, RwLock};
+use std::time::UNIX_EPOCH;
 
 pub const PF_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const SCHEMA_VERSION: i64 = 2;
@@ -574,10 +577,111 @@ fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", hasher.finalize())
 }
 
+#[derive(Clone)]
 pub struct LoadedConfig {
     pub doc: Map<String, Value>,
     pub revision: String,
     pub unknown_keys: Vec<String>,
+}
+
+struct CachedLoadedConfig {
+    mtime_ns: u64,
+    len: u64,
+    env_fp: [u8; 32],
+    sha256_hex: String,
+    loaded: LoadedConfig,
+}
+
+const MAX_CACHED_CONFIGS: usize = 64;
+
+fn config_cache() -> &'static RwLock<HashMap<PathBuf, CachedLoadedConfig>> {
+    static CACHE: OnceLock<RwLock<HashMap<PathBuf, CachedLoadedConfig>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn cfg_file_mtime_len(path: &Path) -> Option<(u64, u64)> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    Some((mtime_ns, meta.len()))
+}
+
+fn cfg_cache_key(cfg_path: &Path) -> PathBuf {
+    crate::db_pool::canonical_path_cached(cfg_path)
+}
+
+fn relevant_env_fingerprint() -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    for spec in FIELD_SPECS {
+        if let Some(var_name) = spec.env_var {
+            hasher.update(var_name.as_bytes());
+            hasher.update([0u8]);
+            match env::var_os(var_name) {
+                Some(val) => {
+                    hasher.update([1u8]);
+                    hasher.update(val.to_string_lossy().as_bytes());
+                }
+                None => {
+                    hasher.update([2u8]);
+                }
+            }
+            hasher.update([0u8]);
+        }
+    }
+    let digest = hasher.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+/// Immediately invalidate any cached `paperforge.json` entry for `vault`.
+pub fn invalidate_config_cache(vault: &Path) {
+    let cfg_path = vault.join(CONFIG_FILE);
+    let lex_key = strip_verbatim_prefix(&cfg_path);
+    let canon_key = cfg_cache_key(&cfg_path);
+    let mut guard = match config_cache().write() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    guard.remove(&canon_key);
+    if lex_key != canon_key {
+        guard.remove(&lex_key);
+    }
+    #[cfg(windows)]
+    {
+        let tc = canon_key.to_string_lossy().to_ascii_lowercase();
+        let tl = lex_key.to_string_lossy().to_ascii_lowercase();
+        guard.retain(|k, _| {
+            let kl = k.to_string_lossy().to_ascii_lowercase();
+            kl != tc && kl != tl
+        });
+    }
+}
+
+/// Return cached `(mtime_ns, len, raw_sha256_hex)` for `vault/paperforge.json`
+/// when file metadata matches the cached entry, avoiding `fs::read` + SHA-256
+/// hashing on every `base_snapshot_fingerprint` check.
+pub fn cached_config_revision(vault: &Path) -> Option<(u64, u64, String)> {
+    let cfg_path = vault.join(CONFIG_FILE);
+    let (mtime_ns, len) = cfg_file_mtime_len(&cfg_path)?;
+    let key = cfg_cache_key(&cfg_path);
+    let guard = match config_cache().read() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let entry = guard.get(&key)?;
+    if entry.mtime_ns == mtime_ns && entry.len == len {
+        Some((entry.mtime_ns, entry.len, entry.sha256_hex.clone()))
+    } else {
+        None
+    }
 }
 
 #[derive(Debug)]
@@ -789,8 +893,22 @@ pub fn validate_scalar(spec: &FieldSpec, val: &Value) -> Result<Value, String> {
 
 pub fn load_canonical_config(vault: &Path) -> Result<LoadedConfig, ConfigIssue> {
     let cfg_path = vault.join(CONFIG_FILE);
-    if !cfg_path.exists() {
+    let Some((mtime_ns, len)) = cfg_file_mtime_len(&cfg_path) else {
+        invalidate_config_cache(vault);
         return Err(ConfigIssue::NotFound(cfg_path.to_string_lossy().into_owned()));
+    };
+    let cache_key = cfg_cache_key(&cfg_path);
+    let env_fp = relevant_env_fingerprint();
+    {
+        let guard = match config_cache().read() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(entry) = guard.get(&cache_key) {
+            if entry.mtime_ns == mtime_ns && entry.len == len && entry.env_fp == env_fp {
+                return Ok(entry.loaded.clone());
+            }
+        }
     }
     let raw = fs::read(&cfg_path).map_err(|_| ConfigIssue::Corrupt(cfg_path.to_string_lossy().into_owned()))?;
     let parsed: Value =
@@ -895,11 +1013,32 @@ pub fn load_canonical_config(vault: &Path) -> Result<LoadedConfig, ConfigIssue> 
     }
     unknown.sort();
 
-    Ok(LoadedConfig {
+    let hex = sha256_hex(&raw);
+    let loaded = LoadedConfig {
         doc: obj.clone(),
-        revision: format!("sha256:{}", sha256_hex(&raw)),
+        revision: format!("sha256:{hex}"),
         unknown_keys: unknown,
-    })
+    };
+    {
+        let mut guard = match config_cache().write() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if guard.len() >= MAX_CACHED_CONFIGS && !guard.contains_key(&cache_key) {
+            guard.clear();
+        }
+        guard.insert(
+            cache_key,
+            CachedLoadedConfig {
+                mtime_ns,
+                len,
+                env_fp,
+                sha256_hex: hex,
+                loaded: loaded.clone(),
+            },
+        );
+    }
+    Ok(loaded)
 }
 
 pub fn resolve_field_payload_checked(
@@ -1443,6 +1582,7 @@ pub fn migrate_config_native(vault: &Path, dry_run: bool) -> Result<Value, Confi
                 format!("write failed: {e}"),
             ));
         }
+        invalidate_config_cache(vault);
     }
 
     let reloaded = match load_canonical_config(vault) {
@@ -1450,6 +1590,7 @@ pub fn migrate_config_native(vault: &Path, dry_run: bool) -> Result<Value, Confi
         Err(issue) => {
             if changed {
                 let _ = atomic_write_bytes(&cfg_file, &prior_bytes);
+                invalidate_config_cache(vault);
             }
             return Err(issue);
         }
@@ -1731,6 +1872,7 @@ pub fn try_handle_config_cli(vault: &Path, argv: &[String]) -> Option<(i32, Stri
                             let out = pf_err("config.set", "IO_ERROR", &e.to_string(), json!({}), &[]);
                             return Some((1, format!("{out}\n"), String::new()));
                         }
+                        invalidate_config_cache(vault);
                     }
                     let reloaded = match load_canonical_config(vault) {
                         Ok(r) => r,
@@ -1738,6 +1880,7 @@ pub fn try_handle_config_cli(vault: &Path, argv: &[String]) -> Option<(i32, Stri
                             if changed {
                                 if let Some(prev) = prior_bytes {
                                     let _ = atomic_write_bytes(&cfg_file, &prev);
+                                    invalidate_config_cache(vault);
                                 }
                             }
                             return Some((1, format!("{}\n", issue.to_pf_error("config.set")), String::new()));
@@ -1818,6 +1961,7 @@ pub fn try_handle_config_cli(vault: &Path, argv: &[String]) -> Option<(i32, Stri
                             let out = pf_err("config.unset", "IO_ERROR", &e.to_string(), json!({}), &[]);
                             return Some((1, format!("{out}\n"), String::new()));
                         }
+                        invalidate_config_cache(vault);
                     }
                     let reloaded = match load_canonical_config(vault) {
                         Ok(r) => r,
@@ -1825,6 +1969,7 @@ pub fn try_handle_config_cli(vault: &Path, argv: &[String]) -> Option<(i32, Stri
                             if changed {
                                 if let Some(prev) = prior_bytes {
                                     let _ = atomic_write_bytes(&cfg_file, &prev);
+                                    invalidate_config_cache(vault);
                                 }
                             }
                             return Some((1, format!("{}\n", issue.to_pf_error("config.unset")), String::new()));
@@ -1911,6 +2056,7 @@ pub fn try_handle_config_cli(vault: &Path, argv: &[String]) -> Option<(i32, Stri
                 let out = pf_err("config.init", "IO_ERROR", &e.to_string(), json!({}), &[]);
                 return Some((1, format!("{out}\n"), String::new()));
             }
+            invalidate_config_cache(vault);
             let reloaded = match load_canonical_config(vault) {
                 Ok(r) => r,
                 Err(issue) => {
@@ -2431,6 +2577,84 @@ mod tests {
         let val_json: Value = serde_json::from_str(&out_v).unwrap();
         assert_eq!(val_json["ok"], true);
         assert_eq!(val_json["data"]["state"], "valid");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_cache_hits_warm_and_invalidates_on_save_edit_and_env_change() {
+        let dir = env::temp_dir().join(format!(
+            "pf_config_cache_inv_{}_{}",
+            std::process::id(),
+            unix_timestamp_secs()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let (rc_i, _, _) = try_handle_config_cli(
+            &dir,
+            &["config".into(), "init".into(), "--json".into()],
+        )
+        .unwrap();
+        assert_eq!(rc_i, 0);
+
+        let first = load_canonical_config(&dir).unwrap();
+        let rev_cached = cached_config_revision(&dir).expect("cache should be populated");
+        assert_eq!(format!("sha256:{}", rev_cached.2), first.revision);
+
+        // Warm hit returns identical doc and revision.
+        let second = load_canonical_config(&dir).unwrap();
+        assert_eq!(second.revision, first.revision);
+        assert_eq!(second.doc, first.doc);
+
+        // `config set` immediately invalidates cache (even if mtime coalesces on Windows).
+        let (rc_s, _, _) = try_handle_config_cli(
+            &dir,
+            &[
+                "config".into(),
+                "set".into(),
+                "agent_platform".into(),
+                "claude".into(),
+                "--json".into(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(rc_s, 0);
+        let after_set = load_canonical_config(&dir).unwrap();
+        assert_ne!(after_set.revision, first.revision);
+        assert_eq!(after_set.doc["agent_platform"], "claude");
+        let rev_after_set = cached_config_revision(&dir).unwrap();
+        assert_eq!(format!("sha256:{}", rev_after_set.2), after_set.revision);
+
+        // External file edit with different size immediately invalidates cache.
+        let mut edited = after_set.doc.clone();
+        edited.insert("trans_model".into(), json!("custom-external-model-v99"));
+        fs::write(
+            dir.join(CONFIG_FILE),
+            serde_json::to_vec_pretty(&Value::Object(edited)).unwrap(),
+        )
+        .unwrap();
+        let after_edit = load_canonical_config(&dir).unwrap();
+        assert_eq!(after_edit.doc["trans_model"], "custom-external-model-v99");
+        assert_ne!(after_edit.revision, after_set.revision);
+
+        // Env var change invalidates the cache entry keyed by `relevant_env_fingerprint`.
+        let fp_before = relevant_env_fingerprint();
+        let env_key = "PAPERFORGE_TRANS_MODEL";
+        let prev_env = env::var_os(env_key);
+        env::set_var(env_key, "env-override-model");
+        let fp_after = relevant_env_fingerprint();
+        assert_ne!(fp_before, fp_after);
+        let after_env = load_canonical_config(&dir).unwrap();
+        assert_eq!(after_env.revision, after_edit.revision);
+        match prev_env {
+            Some(v) => env::set_var(env_key, v),
+            None => env::remove_var(env_key),
+        }
+        assert_eq!(relevant_env_fingerprint(), fp_before);
+
+        invalidate_config_cache(&dir);
+        assert!(cached_config_revision(&dir).is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }

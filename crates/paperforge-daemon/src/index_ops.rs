@@ -15,7 +15,7 @@
 use crate::config_ops::{pf_err, pf_ok, PF_VERSION};
 use crate::mcp::{bump_vault_state_seq, format_unix_iso_utc};
 use crate::platform::{acquire_advisory_lock, atomic_write_bytes};
-use crate::query_ops::{open_readonly_db, resolve_engine_dir, table_exists};
+use crate::query_ops::resolve_engine_dir;
 use rusqlite::{params, Connection, OpenFlags};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -354,8 +354,10 @@ CREATE TABLE IF NOT EXISTS org_memberships (
 );
 
 CREATE INDEX IF NOT EXISTS idx_papers_doi ON papers(doi);
+CREATE INDEX IF NOT EXISTS idx_papers_doi_lower ON papers(LOWER(COALESCE(doi, '')));
 CREATE INDEX IF NOT EXISTS idx_papers_citation_key ON papers(citation_key);
 CREATE INDEX IF NOT EXISTS idx_papers_domain ON papers(domain);
+CREATE INDEX IF NOT EXISTS idx_papers_domain_lower ON papers(LOWER(COALESCE(domain, '')));
 CREATE INDEX IF NOT EXISTS idx_papers_year ON papers(year);
 CREATE INDEX IF NOT EXISTS idx_papers_ocr_status ON papers(ocr_status);
 CREATE INDEX IF NOT EXISTS idx_papers_deep_status ON papers(deep_reading_status);
@@ -367,6 +369,8 @@ CREATE INDEX IF NOT EXISTS idx_vec_body_meta_paper_unit ON vec_body_meta(paper_i
 CREATE INDEX IF NOT EXISTS idx_vec_objects_meta_paper_unit ON vec_objects_meta(paper_id, unit_id);
 CREATE INDEX IF NOT EXISTS idx_vec_fulltext_meta_paper ON vec_fulltext_meta(paper_id);
 CREATE INDEX IF NOT EXISTS idx_aliases_paper ON paper_aliases(paper_id);
+CREATE INDEX IF NOT EXISTS idx_aliases_alias ON paper_aliases(alias);
+CREATE INDEX IF NOT EXISTS idx_aliases_alias_norm ON paper_aliases(alias_norm);
 CREATE INDEX IF NOT EXISTS idx_events_paper ON paper_events(paper_id);
 CREATE INDEX IF NOT EXISTS idx_events_type ON paper_events(event_type);
 CREATE INDEX IF NOT EXISTS idx_events_time ON paper_events(created_at);
@@ -1389,10 +1393,12 @@ fn upsert_paper_metadata(
     let fulltext_path = str_field(entry, "fulltext_path");
     let deep_md_path = str_field(entry, "deep_reading_md_path");
 
-    tx.execute("DELETE FROM paper_assets WHERE paper_id = ?1", [&key])?;
-    tx.execute("DELETE FROM paper_aliases WHERE paper_id = ?1", [&key])?;
+    tx.prepare_cached("DELETE FROM paper_assets WHERE paper_id = ?1")?
+        .execute([&key])?;
+    tx.prepare_cached("DELETE FROM paper_aliases WHERE paper_id = ?1")?
+        .execute([&key])?;
 
-    tx.execute(
+    tx.prepare_cached(
         "INSERT INTO papers (
             zotero_key, citation_key, title, year, doi, pmid,
             journal, first_author, authors_json, abstract, domain,
@@ -1443,7 +1449,8 @@ fn upsert_paper_metadata(
             ai_path=excluded.ai_path,
             deep_reading_md_path=excluded.deep_reading_md_path,
             updated_at=excluded.updated_at",
-        params![
+    )?
+    .execute(params![
             key,
             citation_key,
             title,
@@ -1525,11 +1532,11 @@ fn upsert_paper_metadata(
         } else {
             0
         };
-        tx.execute(
+        tx.prepare_cached(
             "INSERT OR REPLACE INTO paper_assets (paper_id, asset_type, path, exists_on_disk)
              VALUES (?1, ?2, ?3, ?4)",
-            params![key, asset_type, rel, exists],
-        )?;
+        )?
+        .execute(params![key, asset_type, rel, exists])?;
         assets_cnt += 1;
     }
 
@@ -1546,11 +1553,11 @@ fn upsert_paper_metadata(
         if s.is_empty() {
             continue;
         }
-        tx.execute(
+        tx.prepare_cached(
             "INSERT INTO paper_aliases (paper_id, alias, alias_norm, alias_type)
              VALUES (?1, ?2, ?3, ?4)",
-            params![key, s, s.to_lowercase(), alias_type],
-        )?;
+        )?
+        .execute(params![key, s, s.to_lowercase(), alias_type])?;
         aliases_cnt += 1;
     }
 
@@ -1572,8 +1579,10 @@ fn upsert_paper_and_children(
 
     // Preserve FK integrity when replacing derived OCR child rows (NOT Tier-0
     // reading_log/annotations/memory_cards).
-    tx.execute("DELETE FROM body_units WHERE paper_id = ?1", [&key])?;
-    tx.execute("DELETE FROM object_units WHERE paper_id = ?1", [&key])?;
+    tx.prepare_cached("DELETE FROM body_units WHERE paper_id = ?1")?
+        .execute([&key])?;
+    tx.prepare_cached("DELETE FROM object_units WHERE paper_id = ?1")?
+        .execute([&key])?;
 
     let (key, ocr_status_eff, assets_cnt, aliases_cnt) =
         upsert_paper_metadata(tx, vault, entry, now_iso)?;
@@ -1588,14 +1597,15 @@ fn upsert_paper_and_children(
         if let Some(blocks_path) = crate::ocr_artifact::resolve_structured_blocks(&ocr_dir) {
             let body_units = extract_body_units_from_blocks(&key, &blocks_path);
             for u in &body_units {
-                tx.execute(
+                tx.prepare_cached(
                     "INSERT OR REPLACE INTO body_units (
                         unit_id, paper_id, section_path, section_path_json,
                         section_level, section_title, node_id, unit_text,
                         unit_kind, part_ordinal, page_span_json, block_span_json,
                         token_estimate, indexable, veto_reason, quality_hints_json
                     ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'body',?9,?10,?11,?12,?13,'','[]')",
-                    params![
+                )?
+                .execute(params![
                         u.unit_id,
                         u.paper_id,
                         u.section_path,
@@ -1617,14 +1627,15 @@ fn upsert_paper_and_children(
 
         let obj_units = extract_object_units(&key, &ocr_dir);
         for o in &obj_units {
-            tx.execute(
+            tx.prepare_cached(
                 "INSERT OR REPLACE INTO object_units (
                     unit_id, paper_id, section_path, node_id, section_path_json,
                     object_kind, object_label, caption_text, nearby_body_text,
                     page_span_json, block_span_json, token_estimate, indexable,
                     veto_reason, quality_hints_json
                 ) VALUES (?1,?2,?3,'','[]',?4,?5,?6,'',?7,'[]',?8,1,'','[]')",
-                params![
+            )?
+            .execute(params![
                     o.unit_id,
                     o.paper_id,
                     o.section_path,
@@ -1639,7 +1650,7 @@ fn upsert_paper_and_children(
         obj_cnt = obj_units.len();
 
         let cat = read_ocr_catalog_row(entry, &ocr_status_eff, &ocr_dir, now_iso, upgrade_manifest);
-        tx.execute(
+        tx.prepare_cached(
             "INSERT OR REPLACE INTO ocr_catalog (
                 zotero_key, ocr_status, tier0_truth_intact, result_json_sha256,
                 has_blocks_raw, has_blocks_structured, has_fulltext,
@@ -1648,7 +1659,8 @@ fn upsert_paper_and_children(
                 upgrade_error_class, upgrade_error_code, upgrade_error_msg,
                 upgrade_failed_sig, plan_facts_json, upgrade_retry_count, updated_at
             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,'[]',?10,?11,?12,'','','','',?13,0,?14)",
-            params![
+        )?
+        .execute(params![
                 key,
                 cat.ocr_status,
                 cat.tier0_truth_intact,
@@ -1729,6 +1741,8 @@ fn quarantine_corrupt_db(db_path: &Path) -> Result<PathBuf, String> {
         quarantine = PathBuf::from(format!("{base}.corrupt.{ts}.{suffix}"));
         suffix += 1;
     }
+    // Drop any pooled read-only handles BEFORE renaming on Windows to avoid os error 32.
+    crate::db_pool::invalidate_db_path(db_path);
     fs::rename(db_path, &quarantine).map_err(|e| {
         format!(
             "Failed to quarantine corrupt paperforge.db -> {}: {e}",
@@ -1800,6 +1814,7 @@ pub fn refresh_papers_in_db(vault: &Path, items: &[Value]) -> Result<usize, Stri
     }
     tx.commit()
         .map_err(|e| format!("Failed to commit paperforge.db transaction: {e}"))?;
+    crate::db_pool::invalidate_db_path(&db_path);
     Ok(updated)
 }
 
@@ -1967,6 +1982,7 @@ pub fn refresh_papers_in_db_full(
     if res.2 > 0 {
         let _ = crate::org_ops::write_org_snapshot(&conn, vault);
     }
+    crate::db_pool::invalidate_db_path(&db_path);
     Ok((res.0, res.1))
 }
 
@@ -2332,8 +2348,9 @@ pub fn build_memory_db(vault: &Path, keys: Option<&[String]>) -> (i32, Value) {
     };
 
     let (ann_reingested, mem_reingested, rlog_reingested, plog_reingested) =
-        reingest_sidecars_into_db(&conn, vault, &engine, &target_items, effective_full_build);
+        reingest_sidecars_into_db(&mut conn, vault, &engine, &target_items, effective_full_build);
 
+    crate::db_pool::invalidate_db_path(&db_path);
     let key_refs: Vec<&str> = successful_keys.iter().map(String::as_str).collect();
     bump_vault_state_seq(vault, "memory.build", &key_refs);
 
@@ -2369,7 +2386,7 @@ pub fn build_memory_db(vault: &Path, keys: Option<&[String]>) -> (i32, Value) {
 }
 
 fn reingest_sidecars_into_db(
-    conn: &Connection,
+    conn: &mut Connection,
     vault: &Path,
     engine: &Path,
     items: &[Value],
@@ -2380,11 +2397,19 @@ fn reingest_sidecars_into_db(
     let mut rlog_cnt = 0usize;
     let mut plog_cnt = 0usize;
 
-    let has_ann = table_exists(conn, "paper_annotations");
-    let has_mem = table_exists(conn, "paper_memory_cards");
-    let has_mem_hist = table_exists(conn, "paper_memory_history");
-    let has_rlog = table_exists(conn, "reading_log");
-    let has_plog = table_exists(conn, "project_log");
+    let Ok(tx) = conn.transaction() else {
+        return (0, 0, 0, 0);
+    };
+    let has_table = |name: &str| {
+        tx.prepare_cached("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1")
+            .and_then(|mut st| st.query_row([name], |_| Ok(())))
+            .is_ok()
+    };
+    let has_ann = has_table("paper_annotations");
+    let has_mem = has_table("paper_memory_cards");
+    let has_mem_hist = has_table("paper_memory_history");
+    let has_rlog = has_table("reading_log");
+    let has_plog = has_table("project_log");
 
     for entry in items {
         let key = str_field(entry, "zotero_key");
@@ -2409,27 +2434,30 @@ fn reingest_sidecars_into_db(
         // 1. Re-ingest <ws>/annotations.jsonl
         if has_ann && ws_dir.join("annotations.jsonl").is_file() {
             let active = crate::query_ops::replay_active_annotations(&ws_dir, "");
-            let _ = conn.execute("DELETE FROM paper_annotations WHERE paper_id = ?1", [&key]);
-            for rec in active {
-                let ann_id = rec.get("ann_id").and_then(Value::as_str).unwrap_or("");
-                if ann_id.is_empty() {
-                    continue;
-                }
-                let rects_json = serde_json::to_string(rec.get("rects").unwrap_or(&json!([])))
-                    .unwrap_or_else(|_| "[]".to_string());
-                let tags_json = serde_json::to_string(rec.get("tags").unwrap_or(&json!([])))
-                    .unwrap_or_else(|_| "[]".to_string());
-                let style_json = serde_json::to_string(rec.get("style").unwrap_or(&json!({})))
-                    .unwrap_or_else(|_| "{}".to_string());
-                if conn
-                    .execute(
-                        "INSERT OR REPLACE INTO paper_annotations (
-                            ann_id, paper_id, page, kind, color, intent, author, lens,
-                            grounding_tier, exact_text, comment, section_path, block_id,
-                            figure_id, rects_json, crop_asset_rel, embed_wikilink,
-                            tags_json, style_json, pdf_sha256, created_at, updated_at
-                        ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
-                        params![
+            if let Ok(mut del_st) = tx.prepare_cached("DELETE FROM paper_annotations WHERE paper_id = ?1") {
+                let _ = del_st.execute([&key]);
+            }
+            if let Ok(mut ins_st) = tx.prepare_cached(
+                "INSERT OR REPLACE INTO paper_annotations (
+                    ann_id, paper_id, page, kind, color, intent, author, lens,
+                    grounding_tier, exact_text, comment, section_path, block_id,
+                    figure_id, rects_json, crop_asset_rel, embed_wikilink,
+                    tags_json, style_json, pdf_sha256, created_at, updated_at
+                ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
+            ) {
+                for rec in active {
+                    let ann_id = rec.get("ann_id").and_then(Value::as_str).unwrap_or("");
+                    if ann_id.is_empty() {
+                        continue;
+                    }
+                    let rects_json = serde_json::to_string(rec.get("rects").unwrap_or(&json!([])))
+                        .unwrap_or_else(|_| "[]".to_string());
+                    let tags_json = serde_json::to_string(rec.get("tags").unwrap_or(&json!([])))
+                        .unwrap_or_else(|_| "[]".to_string());
+                    let style_json = serde_json::to_string(rec.get("style").unwrap_or(&json!({})))
+                        .unwrap_or_else(|_| "{}".to_string());
+                    if ins_st
+                        .execute(params![
                             ann_id,
                             key,
                             rec.get("page").and_then(Value::as_i64).unwrap_or(1),
@@ -2452,11 +2480,11 @@ fn reingest_sidecars_into_db(
                             rec.get("pdf_sha256").and_then(Value::as_str).unwrap_or(""),
                             rec.get("created_at").and_then(Value::as_str).unwrap_or(""),
                             rec.get("updated_at").and_then(Value::as_str).unwrap_or(""),
-                        ],
-                    )
-                    .is_ok()
-                {
-                    ann_cnt += 1;
+                        ])
+                        .is_ok()
+                    {
+                        ann_cnt += 1;
+                    }
                 }
             }
         }
@@ -2466,61 +2494,60 @@ fn reingest_sidecars_into_db(
         if has_mem && card_path.is_file() {
             if let Ok(bytes) = fs::read(&card_path) {
                 if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
-                    let _ = conn.execute(
+                    if let Ok(mut del_st) = tx.prepare_cached(
                         "DELETE FROM paper_memory_cards WHERE zotero_key = ?1",
-                        [&key],
-                    );
+                    ) {
+                        let _ = del_st.execute([&key]);
+                    }
                     let facets: Vec<Value> = match val.get("facets") {
                         Some(Value::Array(arr)) => arr.clone(),
                         Some(Value::Object(obj)) => obj.values().cloned().collect(),
                         _ => Vec::new(),
                     };
-                    for f in facets {
-                        let slug = f.get("facet").and_then(Value::as_str).unwrap_or("").trim();
-                        let content = f.get("content").and_then(Value::as_str).unwrap_or("").trim();
-                        if slug.is_empty() || content.is_empty() {
-                            continue;
-                        }
-                        let rev = f.get("revision").and_then(Value::as_i64).unwrap_or(1);
-                        let upd = f.get("updated_at").and_then(Value::as_str).unwrap_or("");
-                        if conn
-                            .execute(
-                                "INSERT OR REPLACE INTO paper_memory_cards (zotero_key, facet, content, revision, updated_at) \
-                                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                                params![key, slug, content, rev, upd],
-                            )
-                            .is_ok()
-                        {
-                            mem_cnt += 1;
+                    if let Ok(mut ins_st) = tx.prepare_cached(
+                        "INSERT OR REPLACE INTO paper_memory_cards (zotero_key, facet, content, revision, updated_at) \
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                    ) {
+                        for f in facets {
+                            let slug = f.get("facet").and_then(Value::as_str).unwrap_or("").trim();
+                            let content = f.get("content").and_then(Value::as_str).unwrap_or("").trim();
+                            if slug.is_empty() || content.is_empty() {
+                                continue;
+                            }
+                            let rev = f.get("revision").and_then(Value::as_i64).unwrap_or(1);
+                            let upd = f.get("updated_at").and_then(Value::as_str).unwrap_or("");
+                            if ins_st.execute(params![key, slug, content, rev, upd]).is_ok() {
+                                mem_cnt += 1;
+                            }
                         }
                     }
                     if has_mem_hist {
-                        let existing_hist: i64 = conn
-                            .query_row(
+                        let existing_hist: i64 = tx
+                            .prepare_cached(
                                 "SELECT COUNT(*) FROM paper_memory_history WHERE zotero_key = ?1",
-                                [&key],
-                                |r| r.get(0),
                             )
+                            .and_then(|mut st| st.query_row([&key], |r| r.get(0)))
                             .unwrap_or(0);
                         if existing_hist == 0 {
                             if let Some(arr) = val.get("history").and_then(Value::as_array) {
-                                for h in arr {
-                                    let slug = h.get("facet").and_then(Value::as_str).unwrap_or("").trim();
-                                    let content = h.get("content").and_then(Value::as_str).unwrap_or("").trim();
-                                    if slug.is_empty() || content.is_empty() {
-                                        continue;
+                                if let Ok(mut h_st) = tx.prepare_cached(
+                                    "INSERT INTO paper_memory_history (zotero_key, facet, content, revision, created_at) \
+                                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                                ) {
+                                    for h in arr {
+                                        let slug = h.get("facet").and_then(Value::as_str).unwrap_or("").trim();
+                                        let content = h.get("content").and_then(Value::as_str).unwrap_or("").trim();
+                                        if slug.is_empty() || content.is_empty() {
+                                            continue;
+                                        }
+                                        let rev = h.get("revision").and_then(Value::as_i64).unwrap_or(1);
+                                        let created = h
+                                            .get("created_at")
+                                            .or_else(|| h.get("updated_at"))
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("");
+                                        let _ = h_st.execute(params![key, slug, content, rev, created]);
                                     }
-                                    let rev = h.get("revision").and_then(Value::as_i64).unwrap_or(1);
-                                    let created = h
-                                        .get("created_at")
-                                        .or_else(|| h.get("updated_at"))
-                                        .and_then(Value::as_str)
-                                        .unwrap_or("");
-                                    let _ = conn.execute(
-                                        "INSERT INTO paper_memory_history (zotero_key, facet, content, revision, created_at) \
-                                         VALUES (?1, ?2, ?3, ?4, ?5)",
-                                        params![key, slug, content, rev, created],
-                                    );
                                 }
                             }
                         }
@@ -2536,40 +2563,41 @@ fn reingest_sidecars_into_db(
         if has_rlog && rlog_path.is_file() {
             if let Ok(bytes) = fs::read(&rlog_path) {
                 let raw = String::from_utf8_lossy(&bytes);
-                for line in raw.lines() {
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    let Ok(rec) = serde_json::from_str::<Value>(trimmed) else {
-                        continue;
-                    };
-                    let id = rec.get("id").and_then(Value::as_str).unwrap_or("");
-                    let pid = rec.get("paper_id").and_then(Value::as_str).unwrap_or("");
-                    if id.is_empty() || pid.is_empty() {
-                        continue;
-                    }
-                    let has_paper = conn
-                        .query_row("SELECT 1 FROM papers WHERE zotero_key = ?1 LIMIT 1", [pid], |_| Ok(()))
-                        .is_ok();
-                    if !has_paper {
-                        continue;
-                    }
-                    let tags_json = serde_json::to_string(rec.get("tags").unwrap_or(&json!([])))
-                        .unwrap_or_else(|_| "[]".to_string());
-                    let verified_int: i64 =
-                        if rec.get("verified").and_then(Value::as_bool).unwrap_or(false) {
-                            1
-                        } else {
-                            0
+                if let (Ok(mut chk_st), Ok(mut ins_st)) = (
+                    tx.prepare_cached("SELECT 1 FROM papers WHERE zotero_key = ?1 LIMIT 1"),
+                    tx.prepare_cached(
+                        "INSERT OR REPLACE INTO reading_log (
+                            id, paper_id, project, section, excerpt, context, usage, note,
+                            tags_json, created_at, agent, verified
+                        ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                    ),
+                ) {
+                    for line in raw.lines() {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let Ok(rec) = serde_json::from_str::<Value>(trimmed) else {
+                            continue;
                         };
-                    if conn
-                        .execute(
-                            "INSERT OR REPLACE INTO reading_log (
-                                id, paper_id, project, section, excerpt, context, usage, note,
-                                tags_json, created_at, agent, verified
-                            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
-                            params![
+                        let id = rec.get("id").and_then(Value::as_str).unwrap_or("");
+                        let pid = rec.get("paper_id").and_then(Value::as_str).unwrap_or("");
+                        if id.is_empty() || pid.is_empty() {
+                            continue;
+                        }
+                        if chk_st.query_row([pid], |_| Ok(())).is_err() {
+                            continue;
+                        }
+                        let tags_json = serde_json::to_string(rec.get("tags").unwrap_or(&json!([])))
+                            .unwrap_or_else(|_| "[]".to_string());
+                        let verified_int: i64 =
+                            if rec.get("verified").and_then(Value::as_bool).unwrap_or(false) {
+                                1
+                            } else {
+                                0
+                            };
+                        if ins_st
+                            .execute(params![
                                 id,
                                 pid,
                                 rec.get("project").and_then(Value::as_str).unwrap_or(""),
@@ -2582,11 +2610,11 @@ fn reingest_sidecars_into_db(
                                 rec.get("created_at").and_then(Value::as_str).unwrap_or(""),
                                 rec.get("agent").and_then(Value::as_str).unwrap_or(""),
                                 verified_int,
-                            ],
-                        )
-                        .is_ok()
-                    {
-                        rlog_cnt += 1;
+                            ])
+                            .is_ok()
+                        {
+                            rlog_cnt += 1;
+                        }
                     }
                 }
             }
@@ -2596,29 +2624,30 @@ fn reingest_sidecars_into_db(
         if has_plog && plog_path.is_file() {
             if let Ok(bytes) = fs::read(&plog_path) {
                 let raw = String::from_utf8_lossy(&bytes);
-                for line in raw.lines() {
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    let Ok(rec) = serde_json::from_str::<Value>(trimmed) else {
-                        continue;
-                    };
-                    let id = rec.get("id").and_then(Value::as_str).unwrap_or("");
-                    if id.is_empty() {
-                        continue;
-                    }
-                    let enc = |k: &str| {
-                        serde_json::to_string(rec.get(k).unwrap_or(&json!([])))
-                            .unwrap_or_else(|_| "[]".to_string())
-                    };
-                    if conn
-                        .execute(
-                            "INSERT OR REPLACE INTO project_log (
-                                id, project, date, type, title, decisions_json, detours_json,
-                                reusable_json, todos_json, related_papers_json, tags_json, created_at, agent
-                            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
-                            params![
+                if let Ok(mut ins_st) = tx.prepare_cached(
+                    "INSERT OR REPLACE INTO project_log (
+                        id, project, date, type, title, decisions_json, detours_json,
+                        reusable_json, todos_json, related_papers_json, tags_json, created_at, agent
+                    ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+                ) {
+                    for line in raw.lines() {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let Ok(rec) = serde_json::from_str::<Value>(trimmed) else {
+                            continue;
+                        };
+                        let id = rec.get("id").and_then(Value::as_str).unwrap_or("");
+                        if id.is_empty() {
+                            continue;
+                        }
+                        let enc = |k: &str| {
+                            serde_json::to_string(rec.get(k).unwrap_or(&json!([])))
+                                .unwrap_or_else(|_| "[]".to_string())
+                        };
+                        if ins_st
+                            .execute(params![
                                 id,
                                 rec.get("project").and_then(Value::as_str).unwrap_or(""),
                                 rec.get("date").and_then(Value::as_str).unwrap_or(""),
@@ -2632,17 +2661,20 @@ fn reingest_sidecars_into_db(
                                 enc("tags"),
                                 rec.get("created_at").and_then(Value::as_str).unwrap_or(""),
                                 rec.get("agent").and_then(Value::as_str).unwrap_or(""),
-                            ],
-                        )
-                        .is_ok()
-                    {
-                        plog_cnt += 1;
+                            ])
+                            .is_ok()
+                        {
+                            plog_cnt += 1;
+                        }
                     }
                 }
             }
         }
     }
 
+    if tx.commit().is_err() {
+        return (0, 0, 0, 0);
+    }
     (ann_cnt, mem_cnt, rlog_cnt, plog_cnt)
 }
 
@@ -2679,7 +2711,49 @@ pub fn get_memory_status(vault: &Path) -> (i32, Value) {
         );
     }
 
-    let Some(conn) = open_readonly_db(&db_path) else {
+    let Some(status) = crate::db_pool::with_readonly_db(&db_path, |conn| {
+        let schema_ver = get_schema_version(conn);
+        let schema_ok = schema_ver == CURRENT_SCHEMA_VERSION;
+        let paper_count_db: i64 = if crate::db_pool::table_exists(&db_path, conn, "papers") {
+            conn.prepare_cached("SELECT COUNT(*) FROM papers")
+                .and_then(|mut st| st.query_row([], |r| r.get(0)))
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let stored_hash: String = conn
+            .prepare_cached("SELECT value FROM meta WHERE key = 'canonical_index_hash'")
+            .and_then(|mut st| st.query_row([], |r| r.get(0)))
+            .unwrap_or_default();
+        let last_full_build: String = conn
+            .prepare_cached(
+                "SELECT value FROM meta WHERE key IN ('last_full_build_at', 'last_full_build') \
+                 ORDER BY CASE key WHEN 'last_full_build_at' THEN 0 ELSE 1 END LIMIT 1",
+            )
+            .and_then(|mut st| st.query_row([], |r| r.get(0)))
+            .unwrap_or_default();
+        let fts_ok = conn
+            .prepare_cached("SELECT zotero_key FROM paper_fts LIMIT 1")
+            .and_then(|mut st| st.query_row([], |_| Ok(())))
+            .is_ok()
+            || crate::db_pool::table_exists(&db_path, conn, "paper_fts");
+        let hash_match = !index_hash.is_empty() && stored_hash == index_hash;
+        let count_match = paper_count_db == paper_count_index;
+        let fresh = schema_ok && count_match && hash_match;
+        json!({
+            "db_exists": true,
+            "schema_ok": schema_ok,
+            "fresh": fresh,
+            "hash_match": hash_match,
+            "count_match": count_match,
+            "paper_count_db": paper_count_db,
+            "paper_count_index": paper_count_index,
+            "needs_rebuild": !fresh,
+            "last_full_build": last_full_build,
+            "schema_version": if schema_ver > 0 { json!(schema_ver) } else { Value::Null },
+            "fts_ok": fts_ok,
+        })
+    }) else {
         return (
             0,
             pf_ok(
@@ -2702,56 +2776,7 @@ pub fn get_memory_status(vault: &Path) -> (i32, Value) {
         );
     };
 
-    let schema_ver = get_schema_version(&conn);
-    let schema_ok = schema_ver == CURRENT_SCHEMA_VERSION;
-    let paper_count_db: i64 = if table_exists(&conn, "papers") {
-        conn.query_row("SELECT COUNT(*) FROM papers", [], |r| r.get(0))
-            .unwrap_or(0)
-    } else {
-        0
-    };
-    let stored_hash: String = conn
-        .query_row(
-            "SELECT value FROM meta WHERE key = 'canonical_index_hash'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or_default();
-    let last_full_build: String = conn
-        .query_row(
-            "SELECT value FROM meta WHERE key IN ('last_full_build_at', 'last_full_build') \
-             ORDER BY CASE key WHEN 'last_full_build_at' THEN 0 ELSE 1 END LIMIT 1",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or_default();
-    let fts_ok = conn
-        .query_row("SELECT zotero_key FROM paper_fts LIMIT 1", [], |_| Ok(()))
-        .is_ok()
-        || table_exists(&conn, "paper_fts");
-    let hash_match = !index_hash.is_empty() && stored_hash == index_hash;
-    let count_match = paper_count_db == paper_count_index;
-    let fresh = schema_ok && count_match && hash_match;
-
-    (
-        0,
-        pf_ok(
-            "memory status",
-            json!({
-                "db_exists": true,
-                "schema_ok": schema_ok,
-                "fresh": fresh,
-                "hash_match": hash_match,
-                "count_match": count_match,
-                "paper_count_db": paper_count_db,
-                "paper_count_index": paper_count_index,
-                "needs_rebuild": !fresh,
-                "last_full_build": last_full_build,
-                "schema_version": if schema_ver > 0 { json!(schema_ver) } else { Value::Null },
-                "fts_ok": fts_ok,
-            }),
-        ),
-    )
+    (0, pf_ok("memory status", status))
 }
 
 /// CLI fast-path for `paperforge memory build [--rebuild] [--json] [--key K...]` and
@@ -3669,7 +3694,7 @@ mod tests {
         let idx_dir = vault.join(".paperforge").join("indexes");
         fs::create_dir_all(&idx_dir).unwrap();
         let db_path = idx_dir.join("paperforge.db");
-        let conn = Connection::open(&db_path).unwrap();
+        let mut conn = Connection::open(&db_path).unwrap();
         conn.execute_batch(
             "CREATE TABLE paper_annotations (
                 ann_id TEXT PRIMARY KEY, paper_id TEXT, page INTEGER, kind TEXT, color TEXT,
@@ -3696,7 +3721,7 @@ mod tests {
             "paper_root": "Resources/Literature/P1"
         })];
         let (ann_cnt, mem_cnt, _, _) =
-            reingest_sidecars_into_db(&conn, &vault, &vault.join(".paperforge"), &items, false);
+            reingest_sidecars_into_db(&mut conn, &vault, &vault.join(".paperforge"), &items, false);
         assert_eq!(ann_cnt, 0);
         assert_eq!(mem_cnt, 0);
         let rem_ann: i64 = conn

@@ -45,9 +45,436 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static SCAN_COUNTER: AtomicU64 = AtomicU64::new(1);
+static HEALTH_CACHE_CLOCK: AtomicU64 = AtomicU64::new(1);
+const MAX_HEALTH_CACHE_ENTRIES: usize = 16;
+const PARALLEL_DIFF_THRESHOLD: usize = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileSig {
+    exists: bool,
+    is_dir: bool,
+    len: u64,
+    mtime_nanos: u128,
+}
+
+impl FileSig {
+    fn from_path(path: &Path) -> Self {
+        match fs::metadata(path) {
+            Ok(md) => {
+                let mtime_nanos = md
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                Self {
+                    exists: true,
+                    is_dir: md.is_dir(),
+                    len: md.len(),
+                    mtime_nanos,
+                }
+            }
+            Err(_) => Self {
+                exists: false,
+                is_dir: false,
+                len: 0,
+                mtime_nanos: 0,
+            },
+        }
+    }
+
+    fn update_hasher(&self, h: &mut Sha256) {
+        h.update([u8::from(self.exists), u8::from(self.is_dir)]);
+        h.update(self.len.to_le_bytes());
+        h.update(self.mtime_nanos.to_le_bytes());
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HealthScanFingerprint {
+    config: FileSig,
+    db: FileSig,
+    wal: FileSig,
+    embed_db: FileSig,
+    formal_lib: FileSig,
+    state_seq: i64,
+    dismissals: FileSig,
+    journal: FileSig,
+    manifest: FileSig,
+    legacy_engine_dirs: [FileSig; 3],
+    lit_dir: FileSig,
+    lit_dirty_epoch: Option<u64>,
+    lit_children_hash: [u8; 32],
+    bases_dir: FileSig,
+    bases_children_hash: [u8; 32],
+    skill_dir: FileSig,
+    skill_children_hash: [u8; 32],
+    backups_dir: FileSig,
+    trash_dir: FileSig,
+}
+
+#[derive(Debug, Clone)]
+struct CachedHealthScan {
+    fingerprint: HealthScanFingerprint,
+    value: Value,
+    last_access: u64,
+}
+
+struct LitWatcherHandle {
+    lit_dir: PathBuf,
+    dirty_epoch: Arc<AtomicU64>,
+    stop: Arc<AtomicBool>,
+    last_access: u64,
+}
+
+const MAX_LIT_WATCHERS: usize = 16;
+static LIT_WATCHER_CLOCK: AtomicU64 = AtomicU64::new(1);
+
+fn lit_watchers() -> &'static Mutex<HashMap<PathBuf, LitWatcherHandle>> {
+    static MAP: OnceLock<Mutex<HashMap<PathBuf, LitWatcherHandle>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn ensure_lit_watcher(vault_key: &Path, lit_dir: &Path) -> Option<u64> {
+    if !lit_dir.is_dir() {
+        return None;
+    }
+    let lit_canon = crate::db_pool::canonical_path_cached(lit_dir);
+    let mut map = lit_watchers().lock().unwrap_or_else(|e| e.into_inner());
+    let tick = LIT_WATCHER_CLOCK.fetch_add(1, Ordering::Relaxed);
+    if let Some(handle) = map.get_mut(vault_key) {
+        if handle.lit_dir == lit_canon {
+            handle.last_access = tick;
+            return Some(handle.dirty_epoch.load(Ordering::Acquire));
+        }
+        handle.stop.store(true, Ordering::Release);
+        map.remove(vault_key);
+    }
+    if map.len() >= MAX_LIT_WATCHERS {
+        if let Some(oldest_key) = map
+            .iter()
+            .min_by_key(|(_, h)| h.last_access)
+            .map(|(k, _)| k.clone())
+        {
+            if let Some(old) = map.remove(&oldest_key) {
+                old.stop.store(true, Ordering::Release);
+            }
+        }
+    }
+    let dirty_epoch = Arc::new(AtomicU64::new(1));
+    let stop = Arc::new(AtomicBool::new(false));
+    let epoch_bg = Arc::clone(&dirty_epoch);
+    let stop_bg = Arc::clone(&stop);
+    let watch_dir = lit_canon.clone();
+    let spawned = std::thread::Builder::new()
+        .name("pf-vh-watch".to_string())
+        .spawn(move || {
+            crate::platform::watch_directory_changes(watch_dir, stop_bg, move |_| {
+                epoch_bg.fetch_add(1, Ordering::AcqRel);
+            });
+        });
+    if spawned.is_err() {
+        return None;
+    }
+    let cur = dirty_epoch.load(Ordering::Acquire);
+    map.insert(
+        vault_key.to_path_buf(),
+        LitWatcherHandle {
+            lit_dir: lit_canon,
+            dirty_epoch,
+            stop,
+            last_access: tick,
+        },
+    );
+    Some(cur)
+}
+
+static HEALTH_SCAN_CACHE: OnceLock<Mutex<HashMap<(PathBuf, String, String), CachedHealthScan>>> =
+    OnceLock::new();
+
+fn health_scan_cache() -> &'static Mutex<HashMap<(PathBuf, String, String), CachedHealthScan>> {
+    HEALTH_SCAN_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn canonical_vault_key(vault: &Path) -> PathBuf {
+    crate::db_pool::canonical_path_cached(vault)
+}
+
+fn categories_cache_key(categories: Option<&HashSet<String>>) -> String {
+    match categories {
+        None => "*".to_string(),
+        Some(set) => {
+            let mut v: Vec<&str> = set.iter().map(String::as_str).collect();
+            v.sort_unstable();
+            v.join(",")
+        }
+    }
+}
+
+fn hash_dir_entries_fast(dir: &Path, filter_ext: Option<&str>) -> [u8; 32] {
+    let mut h = Sha256::new();
+    let Ok(mut entries) = crate::platform::read_dir_fast(dir) else {
+        h.update([0u8]);
+        return h.finalize().into();
+    };
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    for e in entries {
+        if let Some(ext) = filter_ext {
+            if !e.is_dir
+                && !Path::new(&e.name)
+                    .extension()
+                    .and_then(|x| x.to_str())
+                    .is_some_and(|x| x.eq_ignore_ascii_case(ext))
+            {
+                continue;
+            }
+        }
+        h.update(e.name.as_bytes());
+        h.update([u8::from(e.is_dir), u8::from(e.is_reparse_point)]);
+        h.update(e.bytes.to_le_bytes());
+        h.update(e.modified_epoch_secs.to_bits().to_le_bytes());
+    }
+    h.finalize().into()
+}
+
+fn hash_lit_dir_fingerprint(lit_dir: &Path, deep: bool) -> [u8; 32] {
+    let mut h = Sha256::new();
+    let Ok(mut top) = crate::platform::read_dir_fast(lit_dir) else {
+        h.update([0u8]);
+        return h.finalize().into();
+    };
+    top.sort_by(|a, b| a.name.cmp(&b.name));
+    for e in top {
+        h.update(e.name.as_bytes());
+        h.update([u8::from(e.is_dir), u8::from(e.is_reparse_point)]);
+        h.update(e.bytes.to_le_bytes());
+        h.update(e.modified_epoch_secs.to_bits().to_le_bytes());
+        if !e.is_dir || e.is_reparse_point {
+            continue;
+        }
+        let child_path = lit_dir.join(&e.name);
+        if is_same_dir_name(lit_dir, &e.name) {
+            // Nested duplicate dir (e.g. Resources/Literature/Literature): hash its exact children
+            // and for deep scans, hash each nested child folder's direct entries too.
+            h.update(b"NESTED:");
+            if let Ok(mut nch) = crate::platform::read_dir_fast(&child_path) {
+                nch.sort_by(|a, b| a.name.cmp(&b.name));
+                for ne in nch {
+                    h.update(ne.name.as_bytes());
+                    h.update([u8::from(ne.is_dir), u8::from(ne.is_reparse_point)]);
+                    h.update(ne.bytes.to_le_bytes());
+                    h.update(ne.modified_epoch_secs.to_bits().to_le_bytes());
+                    if deep && ne.is_dir && !ne.is_reparse_point {
+                        let nested_sub = child_path.join(&ne.name);
+                        h.update(hash_dir_entries_fast(&nested_sub, None));
+                    }
+                }
+            }
+            continue;
+        }
+        // Always include direct child directory signature; for `deep`, also include
+        // workspace-level file stats so editing a `.md` inside any paper folder invalidates cache.
+        if deep {
+            if extract_zotero_key_from_dir(&e.name).is_some() {
+                h.update(hash_dir_entries_fast(&child_path, None));
+            } else if let Ok(mut sub) = crate::platform::read_dir_fast(&child_path) {
+                sub.sort_by(|a, b| a.name.cmp(&b.name));
+                for se in sub {
+                    h.update(se.name.as_bytes());
+                    h.update([u8::from(se.is_dir), u8::from(se.is_reparse_point)]);
+                    h.update(se.bytes.to_le_bytes());
+                    h.update(se.modified_epoch_secs.to_bits().to_le_bytes());
+                    if se.is_dir && !se.is_reparse_point && extract_zotero_key_from_dir(&se.name).is_some() {
+                        let ws_path = child_path.join(&se.name);
+                        h.update(hash_dir_entries_fast(&ws_path, None));
+                    }
+                }
+            }
+        }
+    }
+    h.finalize().into()
+}
+
+fn compute_health_scan_fingerprint(
+    vault: &Path,
+    vault_key: &Path,
+    engine_root: &Path,
+    lit_dir: &Path,
+    deep: bool,
+) -> HealthScanFingerprint {
+    let indexes = engine_root.join("indexes");
+    let bases_dir = vault.join("Bases");
+    let skill_dir = vault.join(".agents").join("skills").join("paperforge");
+    let bases_children_hash: [u8; 32] = {
+        let mut h = Sha256::new();
+        if let Ok(mut entries) = crate::platform::read_dir_fast(&bases_dir) {
+            entries.sort_by(|a, b| a.name.cmp(&b.name));
+            for e in entries {
+                if !e.is_dir
+                    && Path::new(&e.name)
+                        .extension()
+                        .and_then(|x| x.to_str())
+                        .is_some_and(|x| x.eq_ignore_ascii_case("base"))
+                {
+                    h.update(e.name.as_bytes());
+                    FileSig::from_path(&bases_dir.join(&e.name)).update_hasher(&mut h);
+                }
+            }
+        }
+        h.finalize().into()
+    };
+    let skill_children_hash: [u8; 32] = {
+        let mut h = Sha256::new();
+        if let Ok(mut entries) = crate::platform::read_dir_fast(&skill_dir) {
+            entries.sort_by(|a, b| a.name.cmp(&b.name));
+            for e in entries {
+                h.update(e.name.as_bytes());
+                FileSig::from_path(&skill_dir.join(&e.name)).update_hasher(&mut h);
+            }
+        }
+        h.finalize().into()
+    };
+    // Use OS-native directory watcher epoch on `lit_dir` so warm `deep` scans
+    // skip walking 1,000+ workspace directories (O(1) FileSig check instead).
+    let lit_dirty_epoch = ensure_lit_watcher(vault_key, lit_dir);
+    let lit_children_hash = if lit_dirty_epoch.is_some() {
+        [0u8; 32]
+    } else {
+        hash_lit_dir_fingerprint(lit_dir, deep)
+    };
+    HealthScanFingerprint {
+        config: FileSig::from_path(&vault.join("paperforge.json")),
+        db: FileSig::from_path(&indexes.join("paperforge.db")),
+        wal: FileSig::from_path(&indexes.join("paperforge.db-wal")),
+        embed_db: FileSig::from_path(&indexes.join("embed.db")),
+        formal_lib: FileSig::from_path(&indexes.join("formal-library.json")),
+        state_seq: read_state_seq(engine_root),
+        dismissals: FileSig::from_path(&engine_root.join(DISMISSALS_REL)),
+        journal: FileSig::from_path(&engine_root.join(".migration-journal.json")),
+        manifest: FileSig::from_path(&engine_root.join("vault-manifest.json")),
+        legacy_engine_dirs: [
+            FileSig::from_path(&vault.join("System").join("PaperForge")),
+            FileSig::from_path(&vault.join("00_System").join("PaperForge")),
+            FileSig::from_path(&vault.join("99_System").join("PaperForge")),
+        ],
+        lit_dir: FileSig::from_path(lit_dir),
+        lit_dirty_epoch,
+        lit_children_hash,
+        bases_dir: FileSig::from_path(&bases_dir),
+        bases_children_hash,
+        skill_dir: FileSig::from_path(&skill_dir),
+        skill_children_hash,
+        backups_dir: FileSig::from_path(&engine_root.join("backups")),
+        trash_dir: FileSig::from_path(&engine_root.join("trash")),
+    }
+}
+
+/// Immediately invalidate cached vault health scans (fast & deep) for one vault or all vaults.
+pub fn invalidate_vault_health_cache(vault: Option<&Path>) {
+    let mut cache = health_scan_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(v) = vault {
+        let key = canonical_vault_key(v);
+        cache.retain(|(vp, _, _), _| vp != &key);
+        drop(cache);
+        if let Some(h) = lit_watchers()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+        {
+            h.dirty_epoch.fetch_add(1, Ordering::AcqRel);
+        }
+        let db_path = resolve_engine_dir(v).join("indexes").join("paperforge.db");
+        crate::db_pool::invalidate_db_path(&db_path);
+    } else {
+        cache.clear();
+        drop(cache);
+        for h in lit_watchers()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+        {
+            h.dirty_epoch.fetch_add(1, Ordering::AcqRel);
+        }
+        crate::db_pool::invalidate_all();
+    }
+}
+
+fn mark_cached_flag(mut val: Value, cached: bool, elapsed_ms: f64) -> Value {
+    if let Some(data) = val.get_mut("data").and_then(Value::as_object_mut) {
+        data.insert("cached".to_string(), json!(cached));
+        data.insert("elapsed_ms".to_string(), json!((elapsed_ms * 10.0).round() / 10.0));
+    }
+    val
+}
+
+fn diff_note_files_fast(legacy_path: &Path, canon_path: &Path) -> Result<NoteDiffResult, ()> {
+    let leg_len = fs::metadata(legacy_path).map_err(|_| ())?.len();
+    let canon_len = fs::metadata(canon_path).map_err(|_| ())?.len();
+    if leg_len == 0 && canon_len == 0 {
+        return Ok(NoteDiffResult {
+            has_unique_content: false,
+            unique_lines: Vec::new(),
+        });
+    }
+    if leg_len == canon_len {
+        let leg_bytes = fs::read(legacy_path).map_err(|_| ())?;
+        let canon_bytes = fs::read(canon_path).map_err(|_| ())?;
+        if leg_bytes == canon_bytes && std::str::from_utf8(&leg_bytes).is_ok() {
+            return Ok(NoteDiffResult {
+                has_unique_content: false,
+                unique_lines: Vec::new(),
+            });
+        }
+        let leg_txt = String::from_utf8(leg_bytes).map_err(|_| ())?;
+        let canon_txt = String::from_utf8(canon_bytes).map_err(|_| ())?;
+        return Ok(check_legacy_note_unique_content(&leg_txt, &canon_txt));
+    }
+    let leg_txt = fs::read_to_string(legacy_path).map_err(|_| ())?;
+    let canon_txt = fs::read_to_string(canon_path).map_err(|_| ())?;
+    Ok(check_legacy_note_unique_content(&leg_txt, &canon_txt))
+}
+
+fn diff_legacy_against_loaded_canonical(
+    legacy_path: &Path,
+    canon_bytes: &[u8],
+    canon_txt: &str,
+) -> Result<NoteDiffResult, ()> {
+    let leg_len = fs::metadata(legacy_path).map_err(|_| ())?.len();
+    if leg_len == 0 && canon_bytes.is_empty() {
+        return Ok(NoteDiffResult {
+            has_unique_content: false,
+            unique_lines: Vec::new(),
+        });
+    }
+    if leg_len == canon_bytes.len() as u64 {
+        let leg_bytes = fs::read(legacy_path).map_err(|_| ())?;
+        if leg_bytes == canon_bytes {
+            return Ok(NoteDiffResult {
+                has_unique_content: false,
+                unique_lines: Vec::new(),
+            });
+        }
+        let leg_txt = String::from_utf8(leg_bytes).map_err(|_| ())?;
+        return Ok(check_legacy_note_unique_content(&leg_txt, canon_txt));
+    }
+    let leg_txt = fs::read_to_string(legacy_path).map_err(|_| ())?;
+    Ok(check_legacy_note_unique_content(&leg_txt, canon_txt))
+}
+
+fn parallel_worker_count(len: usize) -> usize {
+    if len < PARALLEL_DIFF_THRESHOLD {
+        return 1;
+    }
+    std::thread::available_parallelism()
+        .map(|n| n.get().min(8))
+        .unwrap_or(4)
+        .min(len)
+        .max(1)
+}
 
 const DISMISSALS_REL: &str = "config/health-dismissals.json";
 const AUDIT_LOG_REL: &str = "logs/health-audit.jsonl";
@@ -577,55 +1004,53 @@ fn inspect_nested_same_name_dirs(
                 &owned_map
             }
         };
-        for child in child_dirs {
+        let eval_child = |child: PathBuf| -> NestedDirInspection {
+            let mut part = NestedDirInspection::default();
             let cname = child
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
             let Some(key) = extract_zotero_key_from_dir(&cname) else {
                 // Fail-closed: custom non-Zotero folders inside nested dir MUST be protected.
-                res.reclaimable_bytes = res.reclaimable_bytes.saturating_add(dir_disk_bytes(&child));
-                res.unique_content_keys.push(cname.clone());
-                if res.unique_samples.len() < 5 {
-                    res.unique_samples
+                part.reclaimable_bytes = part.reclaimable_bytes.saturating_add(dir_disk_bytes(&child));
+                part.unique_content_keys.push(cname.clone());
+                if part.unique_samples.len() < 5 {
+                    part.unique_samples
                         .push(format!("unrecognized folder: {cname}"));
                 }
-                continue;
+                return part;
             };
             let Some(active_md) = canon_map.get(&key) else {
-                res.reclaimable_bytes = res.reclaimable_bytes.saturating_add(dir_disk_bytes(&child));
-                res.missing_keys.push(key);
-                continue;
+                part.reclaimable_bytes = part.reclaimable_bytes.saturating_add(dir_disk_bytes(&child));
+                part.missing_keys.push(key);
+                return part;
             };
             if let Some(extra) = has_unrecognized_user_files(&child, &key) {
-                res.reclaimable_bytes = res.reclaimable_bytes.saturating_add(dir_disk_bytes(&child));
-                res.unique_content_keys.push(key.clone());
-                if res.unique_samples.len() < 5 {
-                    res.unique_samples
+                part.reclaimable_bytes = part.reclaimable_bytes.saturating_add(dir_disk_bytes(&child));
+                part.unique_content_keys.push(key.clone());
+                if part.unique_samples.len() < 5 {
+                    part.unique_samples
                         .push(format!("{key}: extra user file {extra}"));
                 }
-                continue;
+                return part;
             }
             let legacy_md_path = child.join(format!("{key}.md"));
             if !legacy_md_path.is_file() {
                 let sz = dir_disk_bytes(&child);
-                res.reclaimable_bytes = res.reclaimable_bytes.saturating_add(sz);
-                res.safe_reclaimable_bytes = res.safe_reclaimable_bytes.saturating_add(sz);
-                res.safe_child_dirs.push((child, key, sz));
-                continue;
+                part.reclaimable_bytes = part.reclaimable_bytes.saturating_add(sz);
+                part.safe_reclaimable_bytes = part.safe_reclaimable_bytes.saturating_add(sz);
+                part.safe_child_dirs.push((child, key, sz));
+                return part;
             }
-            match (
-                fs::read_to_string(&legacy_md_path),
-                fs::read_to_string(active_md),
-            ) {
-                (Ok(legacy_txt), Ok(canon_txt)) => {
-                    let diff = check_legacy_note_unique_content(&legacy_txt, &canon_txt);
+            match diff_note_files_fast(&legacy_md_path, active_md) {
+                Ok(diff) => {
                     if diff.has_unique_content {
-                        res.reclaimable_bytes = res.reclaimable_bytes.saturating_add(dir_disk_bytes(&child));
-                        res.unique_content_keys.push(key.clone());
-                        if res.unique_samples.len() < 5 {
+                        part.reclaimable_bytes =
+                            part.reclaimable_bytes.saturating_add(dir_disk_bytes(&child));
+                        part.unique_content_keys.push(key.clone());
+                        if part.unique_samples.len() < 5 {
                             if let Some(first) = diff.unique_lines.first() {
-                                res.unique_samples.push(format!(
+                                part.unique_samples.push(format!(
                                     "{key}: {}",
                                     first.chars().take(60).collect::<String>()
                                 ));
@@ -633,18 +1058,73 @@ fn inspect_nested_same_name_dirs(
                         }
                     } else {
                         let sz = dir_disk_bytes(&child);
-                        res.reclaimable_bytes = res.reclaimable_bytes.saturating_add(sz);
-                        res.safe_reclaimable_bytes = res.safe_reclaimable_bytes.saturating_add(sz);
-                        res.safe_child_dirs.push((child, key, sz));
+                        part.reclaimable_bytes = part.reclaimable_bytes.saturating_add(sz);
+                        part.safe_reclaimable_bytes = part.safe_reclaimable_bytes.saturating_add(sz);
+                        part.safe_child_dirs.push((child, key, sz));
                     }
                 }
-                _ => {
+                Err(()) => {
                     // Fail-closed on unreadable or invalid UTF-8 bytes.
-                    res.reclaimable_bytes = res.reclaimable_bytes.saturating_add(dir_disk_bytes(&child));
-                    res.unique_content_keys.push(key.clone());
-                    if res.unique_samples.len() < 5 {
-                        res.unique_samples.push(format!("{key}: unreadable or invalid UTF-8"));
+                    part.reclaimable_bytes =
+                        part.reclaimable_bytes.saturating_add(dir_disk_bytes(&child));
+                    part.unique_content_keys.push(key.clone());
+                    if part.unique_samples.len() < 5 {
+                        part.unique_samples
+                            .push(format!("{key}: unreadable or invalid UTF-8"));
                     }
+                }
+            }
+            part
+        };
+
+        let workers = parallel_worker_count(child_dirs.len());
+        let parts: Vec<NestedDirInspection> = if workers <= 1 {
+            child_dirs.into_iter().map(eval_child).collect()
+        } else {
+            let chunk_size = child_dirs.len().div_ceil(workers);
+            std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(workers);
+                for chunk in child_dirs.chunks(chunk_size) {
+                    let owned_chunk = chunk.to_vec();
+                    let eval_ref = &eval_child;
+                    handles.push(s.spawn(move || {
+                        let mut acc = NestedDirInspection::default();
+                        for ch in owned_chunk {
+                            let part = eval_ref(ch);
+                            acc.safe_child_dirs.extend(part.safe_child_dirs);
+                            acc.reclaimable_bytes =
+                                acc.reclaimable_bytes.saturating_add(part.reclaimable_bytes);
+                            acc.safe_reclaimable_bytes = acc
+                                .safe_reclaimable_bytes
+                                .saturating_add(part.safe_reclaimable_bytes);
+                            acc.missing_keys.extend(part.missing_keys);
+                            acc.unique_content_keys.extend(part.unique_content_keys);
+                            for sample in part.unique_samples {
+                                if acc.unique_samples.len() < 5 {
+                                    acc.unique_samples.push(sample);
+                                }
+                            }
+                        }
+                        acc
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .filter_map(|h| h.join().ok())
+                    .collect()
+            })
+        };
+        for part in parts {
+            res.safe_child_dirs.extend(part.safe_child_dirs);
+            res.reclaimable_bytes = res.reclaimable_bytes.saturating_add(part.reclaimable_bytes);
+            res.safe_reclaimable_bytes = res
+                .safe_reclaimable_bytes
+                .saturating_add(part.safe_reclaimable_bytes);
+            res.missing_keys.extend(part.missing_keys);
+            res.unique_content_keys.extend(part.unique_content_keys);
+            for sample in part.unique_samples {
+                if res.unique_samples.len() < 5 {
+                    res.unique_samples.push(sample);
                 }
             }
         }
@@ -697,23 +1177,52 @@ fn inspect_workspace_legacy_notes(lit_dir: &Path, deep: bool) -> CoexistingLegac
         }
     }
 
-    let mut inspected = 0usize;
-    for ws in workspace_dirs {
-        if !deep && inspected >= 40 {
-            break;
+    if !deep {
+        let mut inspected = 0usize;
+        for ws in workspace_dirs {
+            if inspected >= 40 {
+                break;
+            }
+            inspected += 1;
+            let ws_name = ws
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let Some(key) = extract_zotero_key_from_dir(&ws_name) else {
+                continue;
+            };
+            let prefix = format!("{key} - ");
+            let Ok(files) = fs::read_dir(&ws) else {
+                continue;
+            };
+            let has_legacy = files.flatten().any(|f| {
+                let fp = f.path();
+                if !fp.is_file() {
+                    return false;
+                }
+                let fname = f.file_name().to_string_lossy().into_owned();
+                fname.starts_with(&prefix) && fname.ends_with(".md")
+            });
+            if has_legacy {
+                res.fast_candidate_dirs += 1;
+            }
         }
-        inspected += 1;
+        return res;
+    }
+
+    let eval_ws = |ws: &Path| -> CoexistingLegacyInspection {
+        let mut part = CoexistingLegacyInspection::default();
         let ws_name = ws
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         let Some(key) = extract_zotero_key_from_dir(&ws_name) else {
-            continue;
+            return part;
         };
         let canon_path = ws.join(format!("{key}.md"));
         let prefix = format!("{key} - ");
-        let Ok(files) = fs::read_dir(&ws) else {
-            continue;
+        let Ok(files) = fs::read_dir(ws) else {
+            return part;
         };
         let mut legacy_mds = Vec::new();
         for f in files.flatten() {
@@ -727,52 +1236,103 @@ fn inspect_workspace_legacy_notes(lit_dir: &Path, deep: bool) -> CoexistingLegac
             }
         }
         if legacy_mds.is_empty() {
-            continue;
+            return part;
         }
-        res.fast_candidate_dirs += 1;
-        if !deep {
-            continue;
-        }
+        part.fast_candidate_dirs += 1;
         if !canon_path.is_file() {
             if legacy_mds.len() == 1 {
-                res.orphan_renames
+                part.orphan_renames
                     .push((legacy_mds[0].clone(), canon_path, key));
             }
-            continue;
+            return part;
         }
-        let canon_txt = match fs::read_to_string(&canon_path) {
-            Ok(t) => t,
+        let canon_bytes = match fs::read(&canon_path) {
+            Ok(b) => b,
             Err(_) => {
                 for leg in legacy_mds {
-                    res.unique_files.push((
+                    part.unique_files.push((
                         leg,
                         key.clone(),
                         format!("{key}: canonical unreadable or invalid UTF-8"),
                     ));
                 }
-                continue;
+                return part;
+            }
+        };
+        let canon_txt = match std::str::from_utf8(&canon_bytes) {
+            Ok(t) => t,
+            Err(_) => {
+                for leg in legacy_mds {
+                    part.unique_files.push((
+                        leg,
+                        key.clone(),
+                        format!("{key}: canonical unreadable or invalid UTF-8"),
+                    ));
+                }
+                return part;
             }
         };
         for leg in legacy_mds {
             let sz = fs::metadata(&leg).map(|m| m.len()).unwrap_or(0);
-            let Ok(leg_txt) = fs::read_to_string(&leg) else {
-                res.unique_files
+            let Ok(diff) = diff_legacy_against_loaded_canonical(&leg, &canon_bytes, canon_txt)
+            else {
+                part.unique_files
                     .push((leg, key.clone(), "unreadable".to_string()));
                 continue;
             };
-            let diff = check_legacy_note_unique_content(&leg_txt, &canon_txt);
             if diff.has_unique_content {
                 let sample = diff
                     .unique_lines
                     .first()
                     .map(|s| format!("{key}: {}", s.chars().take(60).collect::<String>()))
                     .unwrap_or_else(|| key.clone());
-                res.unique_files.push((leg, key.clone(), sample));
+                part.unique_files.push((leg, key.clone(), sample));
             } else {
-                res.total_reclaimable_bytes = res.total_reclaimable_bytes.saturating_add(sz);
-                res.safe_files.push((leg, key.clone(), sz));
+                part.total_reclaimable_bytes = part.total_reclaimable_bytes.saturating_add(sz);
+                part.safe_files.push((leg, key.clone(), sz));
             }
         }
+        part
+    };
+
+    let workers = parallel_worker_count(workspace_dirs.len());
+    let parts: Vec<CoexistingLegacyInspection> = if workers <= 1 {
+        workspace_dirs.iter().map(|w| eval_ws(w)).collect()
+    } else {
+        let chunk_size = workspace_dirs.len().div_ceil(workers);
+        std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(workers);
+            for chunk in workspace_dirs.chunks(chunk_size) {
+                let eval_ref = &eval_ws;
+                handles.push(s.spawn(move || {
+                    let mut acc = CoexistingLegacyInspection::default();
+                    for ws in chunk {
+                        let part = eval_ref(ws);
+                        acc.fast_candidate_dirs += part.fast_candidate_dirs;
+                        acc.total_reclaimable_bytes = acc
+                            .total_reclaimable_bytes
+                            .saturating_add(part.total_reclaimable_bytes);
+                        acc.safe_files.extend(part.safe_files);
+                        acc.unique_files.extend(part.unique_files);
+                        acc.orphan_renames.extend(part.orphan_renames);
+                    }
+                    acc
+                }));
+            }
+            handles
+                .into_iter()
+                .filter_map(|h| h.join().ok())
+                .collect()
+        })
+    };
+    for part in parts {
+        res.fast_candidate_dirs += part.fast_candidate_dirs;
+        res.total_reclaimable_bytes = res
+            .total_reclaimable_bytes
+            .saturating_add(part.total_reclaimable_bytes);
+        res.safe_files.extend(part.safe_files);
+        res.unique_files.extend(part.unique_files);
+        res.orphan_renames.extend(part.orphan_renames);
     }
     res
 }
@@ -1546,7 +2106,7 @@ pub fn scan_vault_health(
     mode: &str,
     categories: Option<&HashSet<String>>,
 ) -> Value {
-    let (val, _, _) = scan_vault_health_inner(vault, mode, categories);
+    let (val, _, _) = scan_vault_health_inner(vault, mode, categories, false);
     val
 }
 
@@ -1554,6 +2114,7 @@ fn scan_vault_health_inner(
     vault: &Path,
     mode: &str,
     categories: Option<&HashSet<String>>,
+    bypass_cache: bool,
 ) -> (
     Value,
     Option<NestedDirInspection>,
@@ -1564,6 +2125,32 @@ fn scan_vault_health_inner(
     let effective_mode = if deep { "deep" } else { "fast" };
     let engine_root = resolve_engine_dir(vault);
     let lit_dir = resolve_lit_dir(vault);
+    let vault_key = canonical_vault_key(vault);
+    let cache_key = (
+        vault_key.clone(),
+        effective_mode.to_string(),
+        categories_cache_key(categories),
+    );
+    let fp = if !bypass_cache {
+        Some(compute_health_scan_fingerprint(vault, &vault_key, &engine_root, &lit_dir, deep))
+    } else {
+        None
+    };
+    if let Some(ref cur_fp) = fp {
+        let mut cache = health_scan_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = cache.get_mut(&cache_key) {
+            if &entry.fingerprint == cur_fp {
+                entry.last_access = HEALTH_CACHE_CLOCK.fetch_add(1, Ordering::Relaxed);
+                let val = mark_cached_flag(
+                    entry.value.clone(),
+                    true,
+                    started.elapsed().as_secs_f64() * 1000.0,
+                );
+                return (val, None, None);
+            }
+        }
+    }
+
     let dismissals = load_dismissals(&engine_root);
 
     let want_cat = |cat: &str| categories.is_none_or(|set| set.contains(cat));
@@ -1997,9 +2584,31 @@ fn scan_vault_health_inner(
         },
         "findings": findings,
         "blocked_reason": Value::Null,
-        "vault_state_seq": read_state_seq(&engine_root)
+        "vault_state_seq": read_state_seq(&engine_root),
+        "cached": false
     });
     let res_val = pf_ok("health.scan", data);
+    if let Some(cur_fp) = fp {
+        let tick = HEALTH_CACHE_CLOCK.fetch_add(1, Ordering::Relaxed);
+        let mut cache = health_scan_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= MAX_HEALTH_CACHE_ENTRIES && !cache.contains_key(&cache_key) {
+            if let Some(oldest) = cache
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_access)
+                .map(|(k, _)| k.clone())
+            {
+                cache.remove(&oldest);
+            }
+        }
+        cache.insert(
+            cache_key,
+            CachedHealthScan {
+                fingerprint: cur_fp,
+                value: res_val.clone(),
+                last_access: tick,
+            },
+        );
+    }
     (res_val, cached_nested, cached_legacy)
 }
 
@@ -2045,6 +2654,7 @@ pub fn dismiss_vault_health_finding(vault: &Path, req: &Value) -> Value {
         if let Err(e) = save_dismissals(&engine_root, &doc) {
             return pf_err("health.dismiss", "IO_ERROR", &e, json!({}), &[]);
         }
+        invalidate_vault_health_cache(Some(vault));
     }
     pf_ok(
         "health.dismiss",
@@ -2133,7 +2743,7 @@ pub fn apply_vault_health(
         .map(categories_for_check_ids)
         .filter(|s| !s.is_empty());
     let (pre_scan, mut cached_nested, mut cached_legacy) =
-        scan_vault_health_inner(vault, "deep", target_cats.as_ref());
+        scan_vault_health_inner(vault, "deep", target_cats.as_ref(), true);
     let findings: Vec<HealthFinding> = pre_scan
         .get("data")
         .and_then(|d| d.get("findings"))
@@ -2514,6 +3124,7 @@ pub fn apply_vault_health(
 
     if did_mutate {
         let _ = bump_vault_state_seq(vault, "health.apply", &[]);
+        invalidate_vault_health_cache(Some(vault));
         daemon.invalidate_vault(Some(vault));
         if !trash_batch_ids.is_empty() {
             daemon.vault_world().refresh_trash_and_emit(daemon, vault);
@@ -2548,6 +3159,9 @@ pub fn heal_safe_workspace_issues(vault: &Path) -> (usize, usize) {
         {
             renamed += 1;
         }
+    }
+    if bases_healed > 0 || renamed > 0 {
+        invalidate_vault_health_cache(Some(vault));
     }
     (bases_healed, renamed)
 }
@@ -2994,6 +3608,131 @@ mod tests {
         let busy = apply_vault_health(&daemon, &vault, &json!({ "dry_run": false }));
         assert_eq!(busy["ok"], false);
         assert_eq!(busy["error"]["code"], "HEALTH_APPLY_BUSY");
+
+        let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn health_scan_cache_warm_hit_and_invalidation() {
+        let vault = mk_vault("scan-cache");
+        let lit = vault.join("Resources").join("Literature");
+        let domain_ws = lit.join("Cardio").join("AAA11111 - Active");
+        let nested_dir = lit.join("Literature");
+        fs::create_dir_all(&domain_ws).unwrap();
+        fs::create_dir_all(nested_dir.join("AAA11111 - Active")).unwrap();
+        let note_body = "---\nzotero_key: AAA11111\n---\n\nShared body.\n";
+        fs::write(domain_ws.join("AAA11111.md"), note_body).unwrap();
+        fs::write(
+            nested_dir.join("AAA11111 - Active").join("AAA11111.md"),
+            note_body,
+        )
+        .unwrap();
+
+        // 1. Cold + warm fast scan return identical findings, warm hit reports cached=true.
+        // Warm once after fixture creation so any delayed OS flush of setup writes settles
+        // before asserting the steady-state watcher-backed warm hit.
+        let _ = scan_vault_health(&vault, "fast", None);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let fast_cold = scan_vault_health(&vault, "fast", None);
+        let fast_warm = scan_vault_health(&vault, "fast", None);
+        assert_eq!(fast_warm["data"]["cached"], true);
+        assert_eq!(fast_cold["data"]["findings"], fast_warm["data"]["findings"]);
+
+        // 2. Cold + warm deep scan return identical findings, warm hit reports cached=true.
+        let deep_cold = scan_vault_health(&vault, "deep", None);
+        assert_eq!(deep_cold["data"]["cached"], false);
+        let deep_warm = scan_vault_health(&vault, "deep", None);
+        assert_eq!(deep_warm["data"]["cached"], true);
+        assert_eq!(deep_cold["data"]["findings"], deep_warm["data"]["findings"]);
+
+        // 3. Editing a nested note inside lit_dir invalidates deep cache via OS watcher.
+        fs::write(
+            nested_dir.join("AAA11111 - Active").join("AAA11111.md"),
+            "---\nzotero_key: AAA11111\n---\n\nShared body.\nUnique edited line!\n",
+        )
+        .unwrap();
+        let mut deep_after_edit = scan_vault_health(&vault, "deep", None);
+        for _ in 0..20 {
+            if deep_after_edit["data"]["cached"] == false {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            deep_after_edit = scan_vault_health(&vault, "deep", None);
+        }
+        assert_eq!(deep_after_edit["data"]["cached"], false);
+        assert!(deep_after_edit["data"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["check_id"] == "workspace.nested_same_name_dir" && f["tier"] == 3));
+
+        // 4. Creating and deleting a file in lit_dir invalidates fast cache via OS watcher.
+        let extra = nested_dir.join("BBB22222 - Extra");
+        fs::create_dir_all(&extra).unwrap();
+        let mut fast_after_create = scan_vault_health(&vault, "fast", None);
+        for _ in 0..20 {
+            if fast_after_create["data"]["cached"] == false {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            fast_after_create = scan_vault_health(&vault, "fast", None);
+        }
+        assert_eq!(fast_after_create["data"]["cached"], false);
+        fs::remove_dir_all(&extra).unwrap();
+        let mut fast_after_delete = scan_vault_health(&vault, "fast", None);
+        for _ in 0..20 {
+            if fast_after_delete["data"]["cached"] == false {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            fast_after_delete = scan_vault_health(&vault, "fast", None);
+        }
+        assert_eq!(fast_after_delete["data"]["cached"], false);
+
+        // 5. Creating/editing a broken .base file in Bases/ immediately invalidates cache.
+        let bases = vault.join("Bases");
+        fs::create_dir_all(&bases).unwrap();
+        let bad_base = bases.join("Test Hub.base");
+        fs::write(
+            &bad_base,
+            "# paperforge-managed: true\nviews:\n- type: paperforge-table\nname: \"X\"\n",
+        )
+        .unwrap();
+        let fast_after_base = scan_vault_health(&vault, "fast", None);
+        assert_eq!(fast_after_base["data"]["cached"], false);
+        assert!(fast_after_base["data"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["check_id"] == "bases.broken_indentation"));
+        let _ = fs::remove_file(&bad_base);
+        let fast_after_base_del = scan_vault_health(&vault, "fast", None);
+        assert_eq!(fast_after_base_del["data"]["cached"], false);
+
+        // 6. Dismissing a finding immediately invalidates cache on the very next scan.
+        let fid = fast_after_base_del["data"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["check_id"] == "workspace.nested_same_name_dir")
+            .unwrap()["finding_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let _ = dismiss_vault_health_finding(
+            &vault,
+            &json!({ "finding_id": fid, "scope": "until_changed" }),
+        );
+        let fast_after_dismiss = scan_vault_health(&vault, "fast", None);
+        assert_eq!(fast_after_dismiss["data"]["cached"], false);
+        let dismissed_flag = fast_after_dismiss["data"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["check_id"] == "workspace.nested_same_name_dir")
+            .unwrap()["dismissed"]
+            .clone();
+        assert_eq!(dismissed_flag, true);
 
         let _ = fs::remove_dir_all(&vault);
     }

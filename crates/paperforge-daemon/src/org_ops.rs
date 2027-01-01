@@ -24,10 +24,127 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const DB_WRITE_LOCK_TIMEOUT_MS: u64 = 10_000;
+const MAX_ORG_CACHE_VAULTS: usize = 16;
 static ID_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileSig {
+    exists: bool,
+    len: u64,
+    mtime_nanos: u128,
+}
+
+impl FileSig {
+    fn from_path(path: &Path) -> Self {
+        match fs::metadata(path) {
+            Ok(md) => {
+                let mtime_nanos = md
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                Self {
+                    exists: true,
+                    len: md.len(),
+                    mtime_nanos,
+                }
+            }
+            Err(_) => Self {
+                exists: false,
+                len: 0,
+                mtime_nanos: 0,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OrgTreeFingerprint {
+    db: FileSig,
+    wal: FileSig,
+    formal_lib: FileSig,
+    snapshot: FileSig,
+    state_seq: i64,
+}
+
+#[derive(Debug, Clone)]
+struct CachedOrgTree {
+    fingerprint: OrgTreeFingerprint,
+    envelope: Value,
+    last_access: u64,
+}
+
+static ORG_CACHE_CLOCK: AtomicU64 = AtomicU64::new(1);
+static ORG_TREE_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedOrgTree>>> = OnceLock::new();
+
+fn org_tree_cache() -> &'static Mutex<HashMap<PathBuf, CachedOrgTree>> {
+    ORG_TREE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn canonical_vault_key(vault: &Path) -> PathBuf {
+    crate::db_pool::canonical_path_cached(vault)
+}
+
+fn compute_org_tree_fingerprint(vault: &Path) -> OrgTreeFingerprint {
+    let engine = resolve_engine_dir(vault);
+    let indexes = engine.join("indexes");
+    let db = FileSig::from_path(&indexes.join("paperforge.db"));
+    let wal = FileSig::from_path(&indexes.join("paperforge.db-wal"));
+    let formal_lib = FileSig::from_path(&indexes.join("formal-library.json"));
+    let snapshot = FileSig::from_path(&snapshot_path(vault));
+    let (state_seq, _) = crate::query_ops::read_state_seq(vault);
+    OrgTreeFingerprint {
+        db,
+        wal,
+        formal_lib,
+        snapshot,
+        state_seq,
+    }
+}
+
+/// Immediately invalidate cached `org.tree` responses for one vault or all vaults.
+pub fn invalidate_org_cache(vault: Option<&Path>) {
+    let mut cache = org_tree_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(v) = vault {
+        let key = canonical_vault_key(v);
+        cache.remove(&key);
+        drop(cache);
+        let db_path = resolve_engine_dir(v).join("indexes").join("paperforge.db");
+        crate::db_pool::invalidate_db_path(&db_path);
+    } else {
+        cache.clear();
+        drop(cache);
+        crate::db_pool::invalidate_all();
+    }
+}
+
+fn store_org_tree_cache(vault: &Path, fp: OrgTreeFingerprint, envelope: &Value) {
+    let key = canonical_vault_key(vault);
+    let tick = ORG_CACHE_CLOCK.fetch_add(1, Ordering::Relaxed);
+    let mut cache = org_tree_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= MAX_ORG_CACHE_VAULTS && !cache.contains_key(&key) {
+        if let Some(oldest_key) = cache
+            .iter()
+            .min_by_key(|(_, entry)| entry.last_access)
+            .map(|(k, _)| k.clone())
+        {
+            cache.remove(&oldest_key);
+        }
+    }
+    cache.insert(
+        key,
+        CachedOrgTree {
+            fingerprint: fp,
+            envelope: envelope.clone(),
+            last_access: tick,
+        },
+    );
+}
 
 pub const PF_INBOX_SLOT_KEY: &str = "pf_inbox";
 pub const PF_INBOX_DEFAULT_NAME: &str = "pf-inbox";
@@ -251,39 +368,49 @@ pub fn maybe_restore_org_snapshot(conn: &mut Connection, vault: &Path) -> Result
             .map_err(|e| format!("Failed to begin org snapshot restore tx: {e}"))?;
         if restore_folders {
             let mut valid_folder_ids = HashSet::with_capacity(snap.folders.len());
-            for f in &snap.folders {
-                if f.id.trim().is_empty() || f.name.trim().is_empty() {
-                    continue;
+            {
+                let mut folder_stmt = tx
+                    .prepare_cached(
+                        "INSERT OR IGNORE INTO org_folders (id, parent_id, name, color, sort_order, created_at, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    )
+                    .map_err(|e| format!("Failed to prepare org_folder restore: {e}"))?;
+                for f in &snap.folders {
+                    if f.id.trim().is_empty() || f.name.trim().is_empty() {
+                        continue;
+                    }
+                    folder_stmt
+                        .execute(params![
+                            f.id,
+                            f.parent_id,
+                            f.name,
+                            f.color,
+                            f.sort_order,
+                            f.created_at,
+                            f.updated_at,
+                        ])
+                        .map_err(|e| format!("Failed to restore org_folder {}: {e}", f.id))?;
+                    valid_folder_ids.insert(f.id.as_str());
                 }
-                tx.execute(
-                    "INSERT OR IGNORE INTO org_folders (id, parent_id, name, color, sort_order, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                    params![
-                        f.id,
-                        f.parent_id,
-                        f.name,
-                        f.color,
-                        f.sort_order,
-                        f.created_at,
-                        f.updated_at,
-                    ],
-                )
-                .map_err(|e| format!("Failed to restore org_folder {}: {e}", f.id))?;
-                valid_folder_ids.insert(f.id.as_str());
             }
-            for m in &snap.memberships {
-                if m.folder_id.trim().is_empty()
-                    || m.paper_key.trim().is_empty()
-                    || !valid_folder_ids.contains(m.folder_id.as_str())
-                {
-                    continue;
+            {
+                let mut mem_stmt = tx
+                    .prepare_cached(
+                        "INSERT OR IGNORE INTO org_memberships (folder_id, paper_key, added_at)
+                         VALUES (?1, ?2, ?3)",
+                    )
+                    .map_err(|e| format!("Failed to prepare org_membership restore: {e}"))?;
+                for m in &snap.memberships {
+                    if m.folder_id.trim().is_empty()
+                        || m.paper_key.trim().is_empty()
+                        || !valid_folder_ids.contains(m.folder_id.as_str())
+                    {
+                        continue;
+                    }
+                    mem_stmt
+                        .execute(params![m.folder_id, m.paper_key, m.added_at])
+                        .map_err(|e| format!("Failed to restore org_membership: {e}"))?;
                 }
-                tx.execute(
-                    "INSERT OR IGNORE INTO org_memberships (folder_id, paper_key, added_at)
-                     VALUES (?1, ?2, ?3)",
-                    params![m.folder_id, m.paper_key, m.added_at],
-                )
-                .map_err(|e| format!("Failed to restore org_membership: {e}"))?;
             }
         }
         if restore_inbox {
@@ -317,6 +444,7 @@ pub fn maybe_restore_org_snapshot(conn: &mut Connection, vault: &Path) -> Result
         }
         tx.commit()
             .map_err(|e| format!("Failed to commit org snapshot restore: {e}"))?;
+        invalidate_org_cache(Some(vault));
         Ok(true)
     })();
     let _ = conn.execute_batch("PRAGMA foreign_keys=ON;");
@@ -1024,6 +1152,7 @@ pub fn reconcile_inbox_state(
             if save_inbox_state(&conn, &next).is_ok() {
                 let _ = write_org_snapshot(&conn, vault);
                 let _ = bump_vault_state_seq(vault, "org.inbox.reconcile", &[]);
+                invalidate_org_cache(Some(vault));
             }
         }
     }
@@ -1091,6 +1220,7 @@ pub fn bind_inbox_collection_after_fetch(
                     if save_inbox_state(&conn, &state).is_ok() {
                         let _ = write_org_snapshot(&conn, vault);
                         let _ = bump_vault_state_seq(vault, "org.inbox.bind", &[]);
+                        invalidate_org_cache(Some(vault));
                     }
                 }
             }
@@ -1495,26 +1625,28 @@ pub fn update_frontmatter_projects(content: &str, projects: &[String]) -> Option
 fn lookup_note_path_for_paper(vault: &Path, conn: &Connection, paper_key: &str) -> Option<PathBuf> {
     let mut raw_rel = String::new();
     if table_exists(conn, "papers") {
-        if let Ok((mp, np)) = conn.query_row(
+        if let Ok(mut stmt) = conn.prepare_cached(
             "SELECT COALESCE(main_note_path, ''), COALESCE(note_path, '') FROM papers WHERE zotero_key = ?1",
-            [paper_key],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
         ) {
-            if !mp.trim().is_empty() {
-                raw_rel = mp.trim().to_string();
-            } else if !np.trim().is_empty() {
-                raw_rel = np.trim().to_string();
+            if let Ok((mp, np)) = stmt.query_row([paper_key], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            }) {
+                if !mp.trim().is_empty() {
+                    raw_rel = mp.trim().to_string();
+                } else if !np.trim().is_empty() {
+                    raw_rel = np.trim().to_string();
+                }
             }
         }
     }
     if raw_rel.is_empty() && table_exists(conn, "workspace_registry") {
-        if let Ok(mp) = conn.query_row(
+        if let Ok(mut stmt) = conn.prepare_cached(
             "SELECT COALESCE(main_note_relpath, '') FROM workspace_registry WHERE zotero_key = ?1",
-            [paper_key],
-            |r| r.get::<_, String>(0),
         ) {
-            if !mp.trim().is_empty() {
-                raw_rel = mp.trim().to_string();
+            if let Ok(mp) = stmt.query_row([paper_key], |r| r.get::<_, String>(0)) {
+                if !mp.trim().is_empty() {
+                    raw_rel = mp.trim().to_string();
+                }
             }
         }
     }
@@ -1540,6 +1672,7 @@ fn project_frontmatter_for_keys(
     if affected_keys.is_empty() {
         return (0, Vec::new());
     }
+    let all_projects = read_all_org_project_paths(conn);
     let mut updated = 0usize;
     let mut warnings: Vec<String> = Vec::new();
     for key in affected_keys {
@@ -1560,8 +1693,11 @@ fn project_frontmatter_for_keys(
                 continue;
             }
         };
-        let proj_paths = read_paper_org_project_paths(conn, key);
-        let Some(next_content) = update_frontmatter_projects(&raw, &proj_paths) else {
+        let proj_paths = all_projects
+            .get(key)
+            .map(|(paths, _)| paths.as_slice())
+            .unwrap_or(&[]);
+        let Some(next_content) = update_frontmatter_projects(&raw, proj_paths) else {
             continue;
         };
         match crate::platform::atomic_write_bytes(&note_path, next_content.as_bytes()) {
@@ -1709,9 +1845,22 @@ fn find_folder_json_in_tree(tree: &Value, id: &str) -> Value {
 }
 
 /// RPC `org.tree`: returns `{ folders, memberships, counts }`.
-/// Opens `paperforge.db` read-only WITHOUT acquiring `paperforge.db.write.lock` unless
-/// a disaster-recovery restore from `.paperforge/config/org-snapshot.json` is actually needed.
+/// Uses a fingerprint-validated in-memory cache (`db` + `-wal` + `formal-library.json`
+/// + `org-snapshot.json` mtime/len + `state_seq`) and falls back to read-only SQLite
+/// WITHOUT acquiring `paperforge.db.write.lock` unless snapshot restore is needed.
 pub fn handle_org_tree(vault: &Path) -> Value {
+    let vkey = canonical_vault_key(vault);
+    let fp = compute_org_tree_fingerprint(vault);
+    {
+        let mut cache = org_tree_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = cache.get_mut(&vkey) {
+            if entry.fingerprint == fp {
+                entry.last_access = ORG_CACHE_CLOCK.fetch_add(1, Ordering::Relaxed);
+                return entry.envelope.clone();
+            }
+        }
+    }
+
     let db_path = resolve_engine_dir(vault)
         .join("indexes")
         .join("paperforge.db");
@@ -1719,13 +1868,21 @@ pub fn handle_org_tree(vault: &Path) -> Value {
     if !needs_snapshot_restore_readonly(ro_conn.as_ref(), vault, true, true) {
         if let Some(conn) = ro_conn {
             return match build_tree_value(&conn, vault) {
-                Ok(tree) => pf_ok("org.tree", tree),
+                Ok(tree) => {
+                    let env = pf_ok("org.tree", tree);
+                    store_org_tree_cache(vault, fp, &env);
+                    env
+                }
                 Err(e) => pf_err("org.tree", "DB_ERROR", &e, json!({}), &[]),
             };
         }
         if let Ok(mem_conn) = Connection::open_in_memory() {
             return match build_tree_value(&mem_conn, vault) {
-                Ok(tree) => pf_ok("org.tree", tree),
+                Ok(tree) => {
+                    let env = pf_ok("org.tree", tree);
+                    store_org_tree_cache(vault, fp, &env);
+                    env
+                }
                 Err(e) => pf_err("org.tree", "DB_ERROR", &e, json!({}), &[]),
             };
         }
@@ -1740,7 +1897,12 @@ pub fn handle_org_tree(vault: &Path) -> Value {
         return pf_err("org.tree", "SNAPSHOT_RESTORE_ERROR", &e, json!({}), &[]);
     }
     match build_tree_value(&conn, vault) {
-        Ok(tree) => pf_ok("org.tree", tree),
+        Ok(tree) => {
+            let env = pf_ok("org.tree", tree);
+            let fresh_fp = compute_org_tree_fingerprint(vault);
+            store_org_tree_cache(vault, fresh_fp, &env);
+            env
+        }
         Err(e) => pf_err("org.tree", "DB_ERROR", &e, json!({}), &[]),
     }
 }
@@ -1879,6 +2041,7 @@ pub fn handle_org_folder_create(vault: &Path, req: &Value) -> Value {
 
     let snapshot_warning = write_org_snapshot(&conn, vault).err();
     bump_vault_state_seq(vault, "org.folder.create", &[]);
+    invalidate_org_cache(Some(vault));
 
     let mut warnings: Vec<String> = Vec::new();
     if let Some(ref sw) = snapshot_warning {
@@ -1984,10 +2147,10 @@ pub fn handle_org_folder_rename(vault: &Path, req: &Value) -> Value {
     // (because renaming a parent changes child hierarchical paths!).
     let subtree_ids = collect_descendant_folder_ids(&all_folders, id);
     let mut affected_keys = BTreeSet::new();
-    for fid in &subtree_ids {
-        if let Ok(mut st) =
-            conn.prepare("SELECT paper_key FROM org_memberships WHERE folder_id = ?1")
-        {
+    if let Ok(mut st) =
+        conn.prepare_cached("SELECT paper_key FROM org_memberships WHERE folder_id = ?1")
+    {
+        for fid in &subtree_ids {
             if let Ok(rows) = st.query_map([fid], |r| r.get::<_, String>(0)) {
                 for pk in rows.flatten() {
                     affected_keys.insert(pk);
@@ -2024,6 +2187,7 @@ pub fn handle_org_folder_rename(vault: &Path, req: &Value) -> Value {
         project_frontmatter_for_keys(vault, &conn, &affected_keys);
     let key_refs: Vec<&str> = affected_keys.iter().map(String::as_str).collect();
     bump_vault_state_seq(vault, "org.folder.rename", &key_refs);
+    invalidate_org_cache(Some(vault));
 
     let mut warnings: Vec<String> = Vec::new();
     if let Some(ref sw) = snapshot_warning {
@@ -2089,10 +2253,10 @@ pub fn handle_org_folder_delete(vault: &Path, req: &Value) -> Value {
 
     let deleted_ids = collect_descendant_folder_ids(&all_folders, id);
     let mut affected_keys = BTreeSet::new();
-    for fid in &deleted_ids {
-        if let Ok(mut st) =
-            conn.prepare("SELECT paper_key FROM org_memberships WHERE folder_id = ?1")
-        {
+    if let Ok(mut st) =
+        conn.prepare_cached("SELECT paper_key FROM org_memberships WHERE folder_id = ?1")
+    {
+        for fid in &deleted_ids {
             if let Ok(rows) = st.query_map([fid], |r| r.get::<_, String>(0)) {
                 for pk in rows.flatten() {
                     affected_keys.insert(pk);
@@ -2105,10 +2269,16 @@ pub fn handle_org_folder_delete(vault: &Path, req: &Value) -> Value {
         Ok(t) => t,
         Err(e) => return pf_err("org.folder.delete", "DB_ERROR", &e.to_string(), json!({}), &[]),
     };
-    for fid in &deleted_ids {
-        // Explicit delete cascades `org_memberships` via ON DELETE CASCADE.
-        if let Err(e) = tx.execute("DELETE FROM org_folders WHERE id = ?1", [fid]) {
-            return pf_err("org.folder.delete", "DB_ERROR", &e.to_string(), json!({}), &[]);
+    {
+        let mut del_stmt = match tx.prepare_cached("DELETE FROM org_folders WHERE id = ?1") {
+            Ok(s) => s,
+            Err(e) => return pf_err("org.folder.delete", "DB_ERROR", &e.to_string(), json!({}), &[]),
+        };
+        for fid in &deleted_ids {
+            // Explicit delete cascades `org_memberships` via ON DELETE CASCADE.
+            if let Err(e) = del_stmt.execute([fid]) {
+                return pf_err("org.folder.delete", "DB_ERROR", &e.to_string(), json!({}), &[]);
+            }
         }
     }
     if let Err(e) = tx.commit() {
@@ -2120,6 +2290,7 @@ pub fn handle_org_folder_delete(vault: &Path, req: &Value) -> Value {
         project_frontmatter_for_keys(vault, &conn, &affected_keys);
     let key_refs: Vec<&str> = affected_keys.iter().map(String::as_str).collect();
     bump_vault_state_seq(vault, "org.folder.delete", &key_refs);
+    invalidate_org_cache(Some(vault));
 
     let mut warnings: Vec<String> = Vec::new();
     if let Some(ref sw) = snapshot_warning {
@@ -2204,13 +2375,15 @@ pub fn handle_org_assign(vault: &Path, req: &Value) -> Value {
 
     if !add_keys.is_empty() && table_exists(&conn, "papers") {
         let mut unknown_keys: Vec<String> = Vec::new();
+        let mut check_stmt = match conn
+            .prepare_cached("SELECT 1 FROM papers WHERE zotero_key = ?1")
+        {
+            Ok(s) => s,
+            Err(e) => return pf_err("org.assign", "DB_ERROR", &e.to_string(), json!({}), &[]),
+        };
         for k in &add_keys {
-            let known: bool = conn
-                .query_row(
-                    "SELECT 1 FROM papers WHERE zotero_key = ?1",
-                    [k.as_str()],
-                    |_| Ok(true),
-                )
+            let known: bool = check_stmt
+                .query_row([k.as_str()], |_| Ok(true))
                 .unwrap_or(false);
             if !known {
                 unknown_keys.push(k.clone());
@@ -2238,29 +2411,39 @@ pub fn handle_org_assign(vault: &Path, req: &Value) -> Value {
     let mut removed = 0usize;
     let mut affected_keys = BTreeSet::new();
 
-    for k in &add_keys {
-        match tx.execute(
+    if !add_keys.is_empty() {
+        let mut ins_stmt = match tx.prepare_cached(
             "INSERT OR IGNORE INTO org_memberships (folder_id, paper_key, added_at)
              VALUES (?1, ?2, ?3)",
-            params![folder_id, k, now],
         ) {
-            Ok(n) => {
-                added += n;
-                affected_keys.insert(k.clone());
-            }
+            Ok(s) => s,
             Err(e) => return pf_err("org.assign", "DB_ERROR", &e.to_string(), json!({}), &[]),
+        };
+        for k in &add_keys {
+            match ins_stmt.execute(params![folder_id, k, now]) {
+                Ok(n) => {
+                    added += n;
+                    affected_keys.insert(k.clone());
+                }
+                Err(e) => return pf_err("org.assign", "DB_ERROR", &e.to_string(), json!({}), &[]),
+            }
         }
     }
-    for k in &remove_keys {
-        match tx.execute(
+    if !remove_keys.is_empty() {
+        let mut del_stmt = match tx.prepare_cached(
             "DELETE FROM org_memberships WHERE folder_id = ?1 AND paper_key = ?2",
-            params![folder_id, k],
         ) {
-            Ok(n) => {
-                removed += n;
-                affected_keys.insert(k.clone());
-            }
+            Ok(s) => s,
             Err(e) => return pf_err("org.assign", "DB_ERROR", &e.to_string(), json!({}), &[]),
+        };
+        for k in &remove_keys {
+            match del_stmt.execute(params![folder_id, k]) {
+                Ok(n) => {
+                    removed += n;
+                    affected_keys.insert(k.clone());
+                }
+                Err(e) => return pf_err("org.assign", "DB_ERROR", &e.to_string(), json!({}), &[]),
+            }
         }
     }
     if let Err(e) = tx.commit() {
@@ -2272,6 +2455,7 @@ pub fn handle_org_assign(vault: &Path, req: &Value) -> Value {
         project_frontmatter_for_keys(vault, &conn, &affected_keys);
     let key_refs: Vec<&str> = affected_keys.iter().map(String::as_str).collect();
     bump_vault_state_seq(vault, "org.assign", &key_refs);
+    invalidate_org_cache(Some(vault));
 
     let mut warnings: Vec<String> = Vec::new();
     if let Some(ref sw) = snapshot_warning {
@@ -3114,6 +3298,59 @@ mod tests {
         assert_eq!(tree["data"]["folders"][0]["name"], "FaultTest");
         assert!(tree["data"]["memberships"].get("P1").is_some());
         assert!(tree["data"]["memberships"].get("P2").is_some());
+
+        let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn org_tree_cache_warm_hit_and_mutation_invalidation() {
+        let vault = make_test_vault("org-tree-cache");
+        let vkey = canonical_vault_key(&vault);
+
+        // Cold call populates cache.
+        let t0 = handle_org_tree(&vault);
+        assert_eq!(t0["ok"], true, "{t0}");
+        assert_eq!(t0["data"]["folders"].as_array().unwrap().len(), 0);
+        {
+            let cache = org_tree_cache().lock().unwrap_or_else(|e| e.into_inner());
+            assert!(cache.contains_key(&vkey), "cold org.tree must populate cache");
+        }
+
+        // Warm call hits cache and returns identical tree.
+        let t1 = handle_org_tree(&vault);
+        assert_eq!(t1["data"], t0["data"]);
+
+        // Create invalidates cache immediately; next org.tree sees the new folder.
+        let c = handle_org_folder_create(&vault, &json!({ "name": "CacheFolder" }));
+        assert_eq!(c["ok"], true, "{c}");
+        let fid = c["data"]["folder"]["id"].as_str().unwrap().to_string();
+        {
+            let cache = org_tree_cache().lock().unwrap_or_else(|e| e.into_inner());
+            assert!(!cache.contains_key(&vkey), "create must invalidate cache");
+        }
+        let t2 = handle_org_tree(&vault);
+        assert_eq!(t2["data"]["folders"].as_array().unwrap().len(), 1);
+        assert_eq!(t2["data"]["folders"][0]["name"], "CacheFolder");
+
+        // Assign invalidates cache immediately.
+        let a = handle_org_assign(&vault, &json!({ "folder_id": fid, "add_keys": ["P1"] }));
+        assert_eq!(a["ok"], true, "{a}");
+        let t3 = handle_org_tree(&vault);
+        assert_eq!(t3["data"]["memberships"]["P1"], json!([fid]));
+        assert_eq!(t3["data"]["counts"]["uncategorized"], 1);
+
+        // Rename invalidates cache immediately.
+        let r = handle_org_folder_rename(&vault, &json!({ "id": fid, "name": "CacheRenamed" }));
+        assert_eq!(r["ok"], true, "{r}");
+        let t4 = handle_org_tree(&vault);
+        assert_eq!(t4["data"]["folders"][0]["name"], "CacheRenamed");
+
+        // Delete invalidates cache immediately.
+        let d = handle_org_folder_delete(&vault, &json!({ "id": fid }));
+        assert_eq!(d["ok"], true, "{d}");
+        let t5 = handle_org_tree(&vault);
+        assert_eq!(t5["data"]["folders"].as_array().unwrap().len(), 0);
+        assert_eq!(t5["data"]["counts"]["uncategorized"], 2);
 
         let _ = fs::remove_dir_all(&vault);
     }

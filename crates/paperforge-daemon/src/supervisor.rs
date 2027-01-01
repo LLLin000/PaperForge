@@ -468,6 +468,33 @@ pub struct VaultCacheEntry {
     pub last_access: Instant,
 }
 
+#[derive(Clone)]
+struct VaultLruEntry {
+    vault_key: String,
+    last_seq: i64,
+    workspace_map: Arc<HashMap<String, String>>,
+    ocr_salvage_counts: Arc<HashMap<String, i64>>,
+    hits: u64,
+    misses: u64,
+    refreshed_at: f64,
+    last_access: Instant,
+}
+
+impl VaultLruEntry {
+    fn to_public(&self) -> VaultCacheEntry {
+        VaultCacheEntry {
+            vault_key: self.vault_key.clone(),
+            last_seq: self.last_seq,
+            workspace_map: (*self.workspace_map).clone(),
+            ocr_salvage_counts: (*self.ocr_salvage_counts).clone(),
+            hits: self.hits,
+            misses: self.misses,
+            refreshed_at: self.refreshed_at,
+            last_access: self.last_access,
+        }
+    }
+}
+
 pub struct JobRecord {
     pub job_id: String,
     pub trace_id: String,
@@ -571,7 +598,7 @@ struct CachedBaseSnapshot {
     vault_key: String,
     fingerprint: crate::query_ops::BaseSnapshotFingerprint,
     verify_epoch: u64,
-    payload: (i32, String, String),
+    payload: Arc<(i32, String, String)>,
     last_access: Instant,
 }
 
@@ -584,7 +611,7 @@ struct InnerState {
     trace_counter: u64,
     notice_counter: u64,
     push_sink: Option<PushSink>,
-    vault_lru: VecDeque<VaultCacheEntry>,
+    vault_lru: VecDeque<VaultLruEntry>,
     base_snapshot_cache: VecDeque<CachedBaseSnapshot>,
     verify_epochs: HashMap<String, u64>,
     bg_verify_active: std::collections::HashSet<String>,
@@ -779,7 +806,7 @@ impl NativeControlDaemon {
         (ws_map, ocr_counts)
     }
 
-    pub fn get_or_refresh_vault(&self, vault: &Path) -> VaultCacheEntry {
+    fn get_or_refresh_vault_lru(&self, vault: &Path) -> VaultLruEntry {
         let vkey = Self::norm_vault(vault);
         let (seq, _) = read_state_seq(vault);
         {
@@ -799,6 +826,8 @@ impl NativeControlDaemon {
 
         let _ = crate::sync_ops::heal_broken_paperforge_bases_in_vault(vault);
         let (ws_map, ocr_counts) = Self::query_bounded_sqlite(vault);
+        let ws_arc = Arc::new(ws_map);
+        let ocr_arc = Arc::new(ocr_counts);
         let (out_entry, prev_seq) = {
             let mut g = self.inner.lock_recover();
             if let Some(pos) = g.vault_lru.iter().position(|e| e.vault_key == vkey) {
@@ -806,8 +835,8 @@ impl NativeControlDaemon {
                     let prev = entry.last_seq;
                     entry.misses += 1;
                     entry.last_seq = seq;
-                    entry.workspace_map = ws_map;
-                    entry.ocr_salvage_counts = ocr_counts;
+                    entry.workspace_map = ws_arc;
+                    entry.ocr_salvage_counts = ocr_arc;
                     entry.refreshed_at = now_unix_secs();
                     entry.last_access = Instant::now();
                     let cloned = entry.clone();
@@ -817,11 +846,11 @@ impl NativeControlDaemon {
                     while g.vault_lru.len() >= MAX_CACHED_VAULTS {
                         g.vault_lru.pop_front();
                     }
-                    let entry = VaultCacheEntry {
+                    let entry = VaultLruEntry {
                         vault_key: vkey.clone(),
                         last_seq: seq,
-                        workspace_map: ws_map,
-                        ocr_salvage_counts: ocr_counts,
+                        workspace_map: ws_arc,
+                        ocr_salvage_counts: ocr_arc,
                         hits: 0,
                         misses: 1,
                         refreshed_at: now_unix_secs(),
@@ -835,11 +864,11 @@ impl NativeControlDaemon {
                 while g.vault_lru.len() >= MAX_CACHED_VAULTS {
                     g.vault_lru.pop_front();
                 }
-                let entry = VaultCacheEntry {
+                let entry = VaultLruEntry {
                     vault_key: vkey.clone(),
                     last_seq: seq,
-                    workspace_map: ws_map,
-                    ocr_salvage_counts: ocr_counts,
+                    workspace_map: ws_arc,
+                    ocr_salvage_counts: ocr_arc,
                     hits: 0,
                     misses: 1,
                     refreshed_at: now_unix_secs(),
@@ -860,11 +889,17 @@ impl NativeControlDaemon {
         out_entry
     }
 
+    pub fn get_or_refresh_vault(&self, vault: &Path) -> VaultCacheEntry {
+        // Clone owned maps outside the supervisor mutex to minimize lock hold time.
+        self.get_or_refresh_vault_lru(vault).to_public()
+    }
+
     /// Resolve a `zotero_key` to its `workspace_relpath`: hits bounded in-memory LRU
-    /// first (`<= 2048` entries), and falls back to a direct SQLite point lookup on
-    /// cache miss so large vaults (> 2048 papers) never lose keys.
+    /// first (`<= 2048` entries) via `Arc<HashMap>` (zero full-map clone), and falls
+    /// back to a direct SQLite point lookup on cache miss so large vaults (> 2048 papers)
+    /// never lose keys.
     pub fn resolve_workspace_key(&self, vault: &Path, key: &str) -> (Option<String>, i64) {
-        let c = self.get_or_refresh_vault(vault);
+        let c = self.get_or_refresh_vault_lru(vault);
         if let Some(rel) = c.workspace_map.get(key) {
             return (Some(rel.clone()), c.last_seq);
         }
@@ -888,7 +923,7 @@ impl NativeControlDaemon {
         (None, c.last_seq)
     }
 
-    pub fn get_or_build_base_snapshot(&self, vault: &Path) -> (i32, String, String) {
+    pub fn get_or_build_base_snapshot_arc(&self, vault: &Path) -> Arc<(i32, String, String)> {
         let vkey = Self::norm_vault(vault);
         let fp = crate::query_ops::base_snapshot_fingerprint(vault);
         let cur_epoch =
@@ -900,7 +935,7 @@ impl NativeControlDaemon {
                 }) {
                     if let Some(mut entry) = g.base_snapshot_cache.remove(pos) {
                         entry.last_access = Instant::now();
-                        let res = entry.payload.clone();
+                        let res = Arc::clone(&entry.payload);
                         g.base_snapshot_cache.push_back(entry);
                         return res;
                     }
@@ -909,7 +944,7 @@ impl NativeControlDaemon {
             };
         let (rc, out, err, pending_pdfs) =
             crate::query_ops::handle_base_snapshot_with_bg(vault, true);
-        let fresh = (rc, out, err);
+        let fresh = Arc::new((rc, out, err));
         let mut spawn_bg = false;
         {
             let mut g = self.inner.lock_recover();
@@ -927,7 +962,7 @@ impl NativeControlDaemon {
                 vault_key: vkey.clone(),
                 fingerprint: fp,
                 verify_epoch: cur_epoch,
-                payload: fresh.clone(),
+                payload: Arc::clone(&fresh),
                 last_access: Instant::now(),
             });
             if !pending_pdfs.is_empty() && !g.bg_verify_active.contains(&vkey) {
@@ -977,6 +1012,10 @@ impl NativeControlDaemon {
                 });
         }
         fresh
+    }
+
+    pub fn get_or_build_base_snapshot(&self, vault: &Path) -> (i32, String, String) {
+        (*self.get_or_build_base_snapshot_arc(vault)).clone()
     }
 
     pub fn invalidate_vault(&self, vault: Option<&Path>) -> usize {
@@ -3186,7 +3225,7 @@ impl NativeControlDaemon {
                     sup.invalidate_vault(Some(&vault_owned));
                 }
                 sup.emit_push("task.updated", Some(&vkey_owned), final_snap);
-                let _ = sup.get_or_refresh_vault(&vault_owned);
+                let _ = sup.get_or_refresh_vault_lru(&vault_owned);
                 sup.write_heartbeat(&vault_owned);
 
                 if final_status == JobStatus::Failed {

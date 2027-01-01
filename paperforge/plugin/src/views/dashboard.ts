@@ -277,6 +277,7 @@ export class PaperForgeStatusView extends ItemView {
   // ── Search state ──
   // ── Version state ──
   _versionPapers: PaperVersionInfoDTO[] | null = null;
+  private _versionSearchIndex = new Map<PaperVersionInfoDTO, string>();
   private _versionRestoreFeedback = new Map<string, string>();
   _versionsLoadError: string | null = null;
   _versionFilter: string = "";
@@ -7050,6 +7051,15 @@ export class PaperForgeStatusView extends ItemView {
         .then((papers) => {
           this._versionsLoading = false;
           this._versionPapers = papers;
+          this._versionSearchIndex.clear();
+          if (Array.isArray(papers)) {
+            for (const p of papers) {
+              this._versionSearchIndex.set(
+                p,
+                `${p.key} ${p.title}`.toLowerCase()
+              );
+            }
+          }
           this._versionsLoadError = null;
           if (this._currentMode === "versions") this._renderVersionMode();
         })
@@ -7114,18 +7124,108 @@ export class PaperForgeStatusView extends ItemView {
 
     let pendingRestoreLabel: string | null = null;
     let restoringLabel: string | null = null;
+    let selectedVersionRow: HTMLElement | null = null;
+    let selectedVersionKey: string | null = null;
+    let versionRenderedCount = 0;
+    const VERSION_WINDOW_SIZE = 60;
+
+    const getVersionSearchKey = (p: PaperVersionInfoDTO): string => {
+      let cached = this._versionSearchIndex.get(p);
+      if (cached === undefined) {
+        cached = `${p.key} ${p.title}`.toLowerCase();
+        this._versionSearchIndex.set(p, cached);
+      }
+      return cached;
+    };
+
+    const appendVersionSlice = (
+      filtered: PaperVersionInfoDTO[],
+      targetEl: HTMLElement
+    ) => {
+      const prevBtn = targetEl.querySelector(".pf-version-load-more");
+      if (prevBtn) prevBtn.remove();
+      const doc = targetEl.ownerDocument || document;
+      const frag = doc.createDocumentFragment();
+      const end = Math.min(
+        filtered.length,
+        versionRenderedCount + VERSION_WINDOW_SIZE
+      );
+      for (let i = versionRenderedCount; i < end; i += 1) {
+        const paper = filtered[i];
+        const row = doc.createElement("div");
+        row.className =
+          selectedVersionKey === paper.key
+            ? "paperforge-version-paper-item selected"
+            : "paperforge-version-paper-item";
+        row.setAttribute("role", "button");
+        row.setAttribute("tabindex", "0");
+        row.setAttribute("data-version-key", paper.key);
+        if (selectedVersionKey === paper.key) {
+          selectedVersionRow = row;
+        }
+        const titleEl = doc.createElement("span");
+        titleEl.className = "paperforge-version-paper-title";
+        titleEl.textContent = paper.title;
+        row.appendChild(titleEl);
+        const versEl = doc.createElement("span");
+        versEl.className = "paperforge-version-paper-versions pf-tnum";
+        versEl.textContent = paper.versions.map((v) => v.label).join(" ");
+        row.appendChild(versEl);
+        const selectPaper = () => {
+          if (selectedVersionRow && selectedVersionRow !== row) {
+            selectedVersionRow.classList.remove("selected");
+          }
+          row.classList.add("selected");
+          selectedVersionRow = row;
+          selectedVersionKey = paper.key;
+          pendingRestoreLabel = null;
+          restoringLabel = null;
+          renderTimeline(paper);
+        };
+        row.addEventListener("click", selectPaper);
+        row.addEventListener("keydown", (ev: KeyboardEvent) => {
+          if (ev.isComposing || ev.keyCode === 229) return;
+          if (ev.key === "Enter" || ev.key === " ") {
+            ev.preventDefault();
+            selectPaper();
+          }
+        });
+        frag.appendChild(row);
+      }
+      versionRenderedCount = end;
+      if (versionRenderedCount < filtered.length) {
+        const remaining = filtered.length - versionRenderedCount;
+        const moreBtn = doc.createElement("button");
+        moreBtn.type = "button";
+        moreBtn.className = "pf-btn pf-btn-ghost pf-version-load-more";
+        moreBtn.textContent = isZh
+          ? `加载更多 (${remaining})`
+          : `Load more (${remaining})`;
+        moreBtn.addEventListener("click", () => {
+          appendVersionSlice(filtered, targetEl);
+        });
+        frag.appendChild(moreBtn);
+      }
+      targetEl.appendChild(frag);
+    };
 
     const renderPaperList = () => {
       paperList.empty();
-      const filter = this._versionFilter.toLowerCase();
-      const filtered = this._versionPapers
-        ? this._versionPapers.filter(
-            (p) =>
-              !filter ||
-              p.key.toLowerCase().includes(filter) ||
-              p.title.toLowerCase().includes(filter)
-          )
-        : [];
+      selectedVersionRow = null;
+      versionRenderedCount = 0;
+      const filter = this._versionFilter.trim().toLowerCase();
+      const papers = this._versionPapers;
+      const filtered: PaperVersionInfoDTO[] = [];
+      if (papers) {
+        if (!filter) {
+          for (let i = 0; i < papers.length; i += 1) filtered.push(papers[i]);
+        } else {
+          for (let i = 0; i < papers.length; i += 1) {
+            const p = papers[i];
+            if (getVersionSearchKey(p).includes(filter)) filtered.push(p);
+          }
+        }
+      }
 
       if (filtered.length === 0) {
         if (this._versionsLoading) {
@@ -7169,37 +7269,7 @@ export class PaperForgeStatusView extends ItemView {
         text: t("version_papers_count").replace("{n}", String(filtered.length)),
       });
 
-      for (const paper of filtered) {
-        const row = paperList.createEl("div", {
-          cls: "paperforge-version-paper-item",
-          attr: { role: "button", tabindex: "0" },
-        });
-        row.createEl("span", {
-          cls: "paperforge-version-paper-title",
-          text: paper.title,
-        });
-        row.createEl("span", {
-          cls: "paperforge-version-paper-versions pf-tnum",
-          text: paper.versions.map((v) => v.label).join(" "),
-        });
-        const selectPaper = () => {
-          paperList
-            .querySelectorAll(".paperforge-version-paper-item.selected")
-            .forEach((el) => el.removeClass("selected"));
-          row.addClass("selected");
-          pendingRestoreLabel = null;
-          restoringLabel = null;
-          renderTimeline(paper);
-        };
-        row.addEventListener("click", selectPaper);
-        row.addEventListener("keydown", (ev: KeyboardEvent) => {
-          if (ev.isComposing || ev.keyCode === 229) return;
-          if (ev.key === "Enter" || ev.key === " ") {
-            ev.preventDefault();
-            selectPaper();
-          }
-        });
-      }
+      appendVersionSlice(filtered, paperList);
     };
 
     // Filter on input

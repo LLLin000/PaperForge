@@ -5,7 +5,7 @@
 use crate::config_ops::{
     load_canonical_config, pf_err, pf_ok, resolve_vault_paths, strip_verbatim_prefix,
 };
-use crate::query_ops::{open_readonly_db, replay_active_annotations, table_columns, table_exists};
+use crate::query_ops::{replay_active_annotations, table_columns, table_exists};
 use rusqlite::{params_from_iter, types::Value as SqlValue, Connection};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -273,10 +273,7 @@ pub(crate) fn stat_meta_sig(meta: &fs::Metadata) -> (i64, i64, i64, bool) {
 }
 
 pub(crate) fn file_stat_sig(path: &Path) -> Option<(String, i64, i64, i64, bool)> {
-    let canon = fs::canonicalize(path)
-        .ok()
-        .map(|p| strip_verbatim_prefix(&p))
-        .unwrap_or_else(|| strip_verbatim_prefix(path));
+    let canon = crate::db_pool::canonical_path_cached(path);
     let cache_key = canon.to_string_lossy().to_string();
     let meta = fs::metadata(&canon).ok()?;
     let (size_bytes, mtime_ns, ctime_ns, is_racy) = stat_meta_sig(&meta);
@@ -384,10 +381,7 @@ pub(crate) fn lookup_preloaded_with_meta(
         }
     }
 
-    let canon_key = fs::canonicalize(path)
-        .ok()
-        .map(|p| strip_verbatim_prefix(&p))
-        .unwrap_or_else(|| strip_verbatim_prefix(path))
+    let canon_key = crate::db_pool::canonical_path_cached(path)
         .to_string_lossy()
         .to_string();
     if !is_racy && canon_key != lex_key {
@@ -1418,10 +1412,10 @@ pub(crate) fn resolve_paper_native(vault: &Path, raw_key: &str) -> Result<Resolv
     let mut index_generation = String::new();
     let mut db_has_papers_table = false;
 
-    if let Some(conn) = open_readonly_db(&db_path) {
-        if table_exists(&conn, "papers") {
+    crate::db_pool::with_readonly_db(&db_path, |conn| {
+        if crate::db_pool::table_exists(&db_path, conn, "papers") {
             db_has_papers_table = true;
-            let cols = table_columns(&conn, "papers");
+            let cols = crate::db_pool::table_columns(&db_path, conn, "papers");
             let has = |c: &str| cols.iter().any(|x| x == c);
             let col_s = |c: &str, default_expr: &str| -> String {
                 if has(c) {
@@ -1447,38 +1441,41 @@ pub(crate) fn resolve_paper_native(vault: &Path, raw_key: &str) -> Result<Resolv
                     col_s("paper_root", "''"),
                     col_s("pdf_path", "''"),
                 );
-                conn.query_row(&sql, [arg], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, String>(4)?,
-                        r.get::<_, String>(5)?,
-                        r.get::<_, String>(6)?,
-                        r.get::<_, String>(7)?,
-                        r.get::<_, String>(8)?,
-                        r.get::<_, String>(9)?,
-                        r.get::<_, i64>(10).unwrap_or(0) != 0,
-                        r.get::<_, String>(11)?,
-                        r.get::<_, String>(12)?,
-                        r.get::<_, String>(13)?,
-                    ))
-                })
-                .ok()
+                conn.prepare_cached(&sql)
+                    .and_then(|mut st| {
+                        st.query_row([arg], |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, String>(2)?,
+                                r.get::<_, String>(3)?,
+                                r.get::<_, String>(4)?,
+                                r.get::<_, String>(5)?,
+                                r.get::<_, String>(6)?,
+                                r.get::<_, String>(7)?,
+                                r.get::<_, String>(8)?,
+                                r.get::<_, String>(9)?,
+                                r.get::<_, i64>(10).unwrap_or(0) != 0,
+                                r.get::<_, String>(11)?,
+                                r.get::<_, String>(12)?,
+                                r.get::<_, String>(13)?,
+                            ))
+                        })
+                    })
+                    .ok()
             };
 
             let mut row = query_by_where(
                 "zotero_key = ?1 OR citation_key = ?1 OR LOWER(COALESCE(doi,'')) = LOWER(?1)",
                 key,
             );
-            if row.is_none() && table_exists(&conn, "paper_aliases") {
-                if let Ok(pid) = conn.query_row(
+            if row.is_none() && crate::db_pool::table_exists(&db_path, conn, "paper_aliases") {
+                if let Ok(mut st) = conn.prepare_cached(
                     "SELECT paper_id FROM paper_aliases WHERE alias = ?1 OR alias_norm = LOWER(?1) LIMIT 1",
-                    [key],
-                    |r| r.get::<_, String>(0),
                 ) {
-                    row = query_by_where("zotero_key = ?1", &pid);
+                    if let Ok(pid) = st.query_row([key], |r| r.get::<_, String>(0)) {
+                        row = query_by_where("zotero_key = ?1", &pid);
+                    }
                 }
             }
             if let Some((zk, ck, t, y, _d, j, fa, dom, os, ds, hp, mn, pr, pp)) = row {
@@ -1499,124 +1496,124 @@ pub(crate) fn resolve_paper_native(vault: &Path, raw_key: &str) -> Result<Resolv
         }
 
         if !zotero_key.is_empty() {
-            if paper_root.is_empty() && table_exists(&conn, "workspace_registry") {
-                if let Ok((ws_rel, mn_rel)) = conn.query_row(
+            if paper_root.is_empty()
+                && crate::db_pool::table_exists(&db_path, conn, "workspace_registry")
+            {
+                if let Ok(mut st) = conn.prepare_cached(
                     "SELECT COALESCE(workspace_relpath,''), COALESCE(main_note_relpath,'') FROM workspace_registry WHERE zotero_key = ?1 LIMIT 1",
-                    [&zotero_key],
-                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
                 ) {
-                    if !ws_rel.is_empty() {
-                        paper_root = ws_rel;
-                    }
-                    if main_note_path.is_empty() && !mn_rel.is_empty() {
-                        main_note_path = mn_rel;
+                    if let Ok((ws_rel, mn_rel)) =
+                        st.query_row([&zotero_key], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                    {
+                        if !ws_rel.is_empty() {
+                            paper_root = ws_rel;
+                        }
+                        if main_note_path.is_empty() && !mn_rel.is_empty() {
+                            main_note_path = mn_rel;
+                        }
                     }
                 }
             }
-            if table_exists(&conn, "body_units") {
+            if crate::db_pool::table_exists(&db_path, conn, "body_units") {
                 body_units_count = conn
-                    .query_row(
+                    .prepare_cached(
                         "SELECT COUNT(*) FROM body_units WHERE paper_id = ?1 AND indexable = 1",
-                        [&zotero_key],
-                        |r| r.get::<_, i64>(0),
                     )
+                    .and_then(|mut st| st.query_row([&zotero_key], |r| r.get::<_, i64>(0)))
                     .unwrap_or(0);
             }
-            if table_exists(&conn, "object_units") {
+            if crate::db_pool::table_exists(&db_path, conn, "object_units") {
                 object_units_count = conn
-                    .query_row(
+                    .prepare_cached(
                         "SELECT COUNT(*) FROM object_units WHERE paper_id = ?1 AND indexable = 1",
-                        [&zotero_key],
-                        |r| r.get::<_, i64>(0),
                     )
+                    .and_then(|mut st| st.query_row([&zotero_key], |r| r.get::<_, i64>(0)))
                     .unwrap_or(0);
             }
-            if table_exists(&conn, "vec_body_meta") {
+            if crate::db_pool::table_exists(&db_path, conn, "vec_body_meta") {
                 vector_metadata_count += conn
-                    .query_row(
+                    .prepare_cached(
                         "SELECT COUNT(*) FROM vec_body_meta WHERE paper_id = ?1 AND unit_id <> ''",
-                        [&zotero_key],
-                        |r| r.get::<_, i64>(0),
                     )
+                    .and_then(|mut st| st.query_row([&zotero_key], |r| r.get::<_, i64>(0)))
                     .unwrap_or(0);
             }
-            if table_exists(&conn, "vec_objects_meta") {
+            if crate::db_pool::table_exists(&db_path, conn, "vec_objects_meta") {
                 vector_metadata_count += conn
-                    .query_row(
+                    .prepare_cached(
                         "SELECT COUNT(*) FROM vec_objects_meta WHERE paper_id = ?1 AND unit_id <> ''",
-                        [&zotero_key],
-                        |r| r.get::<_, i64>(0),
                     )
+                    .and_then(|mut st| st.query_row([&zotero_key], |r| r.get::<_, i64>(0)))
                     .unwrap_or(0);
             }
 
             let mut valid_body_cnt: i64 = 0;
-            if table_exists(&conn, "vec_body_meta")
-                && table_exists(&conn, "vec_body_rowids")
-                && table_exists(&conn, "body_units")
+            if crate::db_pool::table_exists(&db_path, conn, "vec_body_meta")
+                && crate::db_pool::table_exists(&db_path, conn, "vec_body_rowids")
+                && crate::db_pool::table_exists(&db_path, conn, "body_units")
             {
                 valid_body_cnt = conn
-                    .query_row(
+                    .prepare_cached(
                         "SELECT COUNT(DISTINCT m.unit_id) \
                          FROM vec_body_meta m \
                          JOIN vec_body_rowids vr ON vr.rowid = m.rowid \
                          JOIN body_units b ON b.unit_id = m.unit_id AND b.paper_id = m.paper_id AND b.indexable = 1 \
                          WHERE m.paper_id = ?1 AND m.unit_id <> ''",
-                        [&zotero_key],
-                        |r| r.get::<_, i64>(0),
                     )
+                    .and_then(|mut st| st.query_row([&zotero_key], |r| r.get::<_, i64>(0)))
                     .unwrap_or(0);
             }
             let mut valid_obj_cnt: i64 = 0;
-            if table_exists(&conn, "vec_objects_meta")
-                && table_exists(&conn, "vec_objects_rowids")
-                && table_exists(&conn, "object_units")
+            if crate::db_pool::table_exists(&db_path, conn, "vec_objects_meta")
+                && crate::db_pool::table_exists(&db_path, conn, "vec_objects_rowids")
+                && crate::db_pool::table_exists(&db_path, conn, "object_units")
             {
                 valid_obj_cnt = conn
-                    .query_row(
+                    .prepare_cached(
                         "SELECT COUNT(DISTINCT m.unit_id) \
                          FROM vec_objects_meta m \
                          JOIN vec_objects_rowids vr ON vr.rowid = m.rowid \
                          JOIN object_units o ON o.unit_id = m.unit_id AND o.paper_id = m.paper_id AND o.indexable = 1 \
                          WHERE m.paper_id = ?1 AND m.unit_id <> ''",
-                        [&zotero_key],
-                        |r| r.get::<_, i64>(0),
                     )
+                    .and_then(|mut st| st.query_row([&zotero_key], |r| r.get::<_, i64>(0)))
                     .unwrap_or(0);
             }
 
             let mut ret_identity = String::new();
-            if table_exists(&conn, "meta") {
-                if let Ok(raw_m) = conn.query_row(
-                    "SELECT value FROM meta WHERE key = ?1",
-                    [format!("manifest:{zotero_key}")],
-                    |r| r.get::<_, String>(0),
-                ) {
-                    if let Ok(mv) = serde_json::from_str::<Value>(&raw_m) {
-                        ret_identity = mv
-                            .get("retrieval_identity")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        manifest_ocr_hash = mv
-                            .get("ocr_result_hash")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string();
+            if crate::db_pool::table_exists(&db_path, conn, "meta") {
+                if let Ok(mut st) = conn.prepare_cached("SELECT value FROM meta WHERE key = ?1") {
+                    if let Ok(raw_m) =
+                        st.query_row([format!("manifest:{zotero_key}")], |r| r.get::<_, String>(0))
+                    {
+                        if let Ok(mv) = serde_json::from_str::<Value>(&raw_m) {
+                            ret_identity = mv
+                                .get("retrieval_identity")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            manifest_ocr_hash = mv
+                                .get("ocr_result_hash")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                        }
                     }
                 }
             }
             let mut lin_derived = String::new();
             let mut lin_emb = String::new();
-            if table_exists(&conn, "lineage") {
-                if let Ok((df, ei)) = conn.query_row(
+            if crate::db_pool::table_exists(&db_path, conn, "lineage") {
+                if let Ok(mut st) = conn.prepare_cached(
                     "SELECT COALESCE(derived_from,''), COALESCE(embedding_identity,'') \
                      FROM lineage WHERE paper_id = ?1 AND layer = 'vector'",
-                    [&zotero_key],
-                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
                 ) {
-                    lin_derived = df;
-                    lin_emb = ei;
+                    if let Ok((df, ei)) = st.query_row([&zotero_key], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    }) {
+                        lin_derived = df;
+                        lin_emb = ei;
+                    }
                 }
             }
             lineage_stale = !lin_derived.is_empty()
@@ -1645,7 +1642,7 @@ pub(crate) fn resolve_paper_native(vault: &Path, raw_key: &str) -> Result<Resolv
                 valid_body_cnt = embed_body_cnt;
                 valid_obj_cnt = embed_obj_cnt;
             }
-            let (sub_ok, fallback_vec_id) = check_substrate_compatible(&conn, &loaded.doc);
+            let (sub_ok, fallback_vec_id) = check_substrate_compatible(conn, &loaded.doc);
             let effective_sub_ok = sub_ok || used_embed_db;
             vector_identity = if !lin_emb.is_empty() {
                 lin_emb
@@ -1674,7 +1671,7 @@ pub(crate) fn resolve_paper_native(vault: &Path, raw_key: &str) -> Result<Resolv
                         && valid_body_units >= body_units_count);
             }
         }
-    }
+    });
 
     // Fallback to formal-library.json only when SQLite `papers` table does not exist
     // yet (never resurrect deleted papers from stale JSON when SQLite SSOT is present).
@@ -2931,13 +2928,147 @@ fn count_blocks_pages(ocr_dir: &Path, meta_page_count: i64) -> (bool, i64) {
     (any_text, max_page)
 }
 
+struct CachedPaperBoard {
+    epoch: u64,
+    db_path: PathBuf,
+    db_fp: (u64, u64, u64, u64),
+    embed_path: PathBuf,
+    embed_fp: (u64, u64, u64, u64),
+    cfg_path: PathBuf,
+    cfg_fp: (u64, u64),
+    json_path: PathBuf,
+    json_fp: (u64, u64),
+    state_seq: i64,
+    extra_stats: Vec<(PathBuf, (u64, u64))>,
+    value: Value,
+}
+
+const PAPER_BOARD_CACHE_CAP: usize = 128;
+
+fn paper_board_cache() -> &'static Mutex<crate::db_pool::BoundedLru<(PathBuf, String), CachedPaperBoard>> {
+    static CACHE: OnceLock<Mutex<crate::db_pool::BoundedLru<(PathBuf, String), CachedPaperBoard>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(crate::db_pool::BoundedLru::new(PAPER_BOARD_CACHE_CAP)))
+}
+
+fn board_sidecar_stats(
+    ocr_dir: &Path,
+    ws_dir: Option<&Path>,
+    pdf_path: Option<&Path>,
+) -> Vec<(PathBuf, (u64, u64))> {
+    let mut paths = vec![
+        ocr_dir.join("meta.json"),
+        ocr_dir.join("bundle.manifest.json"),
+        ocr_dir.join("blocks.structured.jsonl"),
+        ocr_dir.join("result.sha256"),
+    ];
+    if let Some(ws) = ws_dir {
+        paths.push(ws.join("annotations.jsonl"));
+        paths.push(ws.join("ai").join("memory-card.json"));
+    }
+    if let Some(pdf) = pdf_path {
+        paths.push(pdf.to_path_buf());
+    }
+    paths
+        .into_iter()
+        .map(|p| {
+            let fp = crate::db_pool::file_mtime_len_fast(&p);
+            (p, fp)
+        })
+        .collect()
+}
+
+fn sidecar_stats_match(saved: &[(PathBuf, (u64, u64))]) -> bool {
+    saved
+        .iter()
+        .all(|(p, fp)| crate::db_pool::file_mtime_len_fast(p) == *fp)
+}
+
 /// 1. Lightweight Swarm-style Paper Board (`paperforge_paper_board`).
 /// Exposes Tier 1 inventory (structure + objects), Tier 2 user signals, and
 /// Tier 3 artifact *pointers only* (no prior AI prose pollution).
 pub fn build_paper_board_native(vault: &Path, key: &str) -> Result<Value, String> {
+    let vault_canon = crate::db_pool::canonical_path_cached(vault);
+    let cache_key = (vault_canon.clone(), key.trim().to_string());
+    let cur_epoch = crate::db_pool::cache_epoch();
+    let cur_seq = crate::query_ops::read_state_seq(&vault_canon).0;
+    {
+        let mut guard = match paper_board_cache().lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(hit) = guard.get(&cache_key) {
+            if hit.epoch == cur_epoch
+                && hit.state_seq == cur_seq
+                && crate::db_pool::db_and_wal_fingerprint(&hit.db_path) == hit.db_fp
+                && crate::db_pool::db_and_wal_fingerprint(&hit.embed_path) == hit.embed_fp
+                && crate::db_pool::file_mtime_len_fast(&hit.cfg_path) == hit.cfg_fp
+                && crate::db_pool::file_mtime_len_fast(&hit.json_path) == hit.json_fp
+                && sidecar_stats_match(&hit.extra_stats)
+            {
+                return Ok(hit.value.clone());
+            }
+        }
+    }
+
     let resolved = resolve_paper_native(vault, key)?;
-    let conn_opt = open_readonly_db(&resolved.db_path);
-    let conn_ref = conn_opt.as_ref();
+    let embed_path = resolved
+        .db_path
+        .parent()
+        .map(|d| d.join("embed.db"))
+        .unwrap_or_else(|| PathBuf::from("embed.db"));
+    let cfg_path = vault_canon.join(crate::config_ops::CONFIG_FILE);
+    let json_path = resolved
+        .db_path
+        .parent()
+        .map(|d| d.join("formal-library.json"))
+        .unwrap_or_else(|| PathBuf::from("formal-library.json"));
+    let db_fp = crate::db_pool::db_and_wal_fingerprint(&resolved.db_path);
+    let embed_fp = crate::db_pool::db_and_wal_fingerprint(&embed_path);
+    let cfg_fp = crate::db_pool::file_mtime_len_fast(&cfg_path);
+    let json_fp = crate::db_pool::file_mtime_len_fast(&json_path);
+    let extra_stats = board_sidecar_stats(
+        &resolved.ocr_dir,
+        resolved.ws_dir.as_deref(),
+        resolved.pdf_path.as_deref(),
+    );
+
+    let board_val = crate::db_pool::with_readonly_db(&resolved.db_path, |conn| {
+        build_paper_board_inner(vault, &resolved, Some(conn))
+    })
+    .unwrap_or_else(|| build_paper_board_inner(vault, &resolved, None));
+
+    {
+        let mut guard = match paper_board_cache().lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.put(
+            cache_key,
+            CachedPaperBoard {
+                epoch: cur_epoch,
+                db_path: resolved.db_path.clone(),
+                db_fp,
+                embed_path,
+                embed_fp,
+                cfg_path,
+                cfg_fp,
+                json_path,
+                json_fp,
+                state_seq: cur_seq,
+                extra_stats,
+                value: board_val.clone(),
+            },
+        );
+    }
+    Ok(board_val)
+}
+
+fn build_paper_board_inner(
+    vault: &Path,
+    resolved: &ResolvedPaper,
+    conn_ref: Option<&Connection>,
+) -> Value {
 
     let validity = inspect_ocr_asset_validity(
         &resolved.ocr_dir,
@@ -3168,7 +3299,7 @@ pub fn build_paper_board_native(vault: &Path, key: &str) -> Result<Value, String
         Some(vault),
     );
 
-    Ok(json!({
+    json!({
         "native_rust": true,
         "paper": {
             "zotero_key": resolved.zotero_key,
@@ -3238,7 +3369,7 @@ pub fn build_paper_board_native(vault: &Path, key: &str) -> Result<Value, String
             },
             "pull_hint": "Historical AI notes and logs are folded here to prevent anchoring bias. Use paperforge_pull(paper_key, kind='memory'|'annotations'|'reading_log', ids=[...]) only if needed.",
         },
-    }))
+    })
 }
 
 /// 2. Pull-by-ID endpoint (`paperforge_pull`) for lazy artifact hydration.
@@ -3252,8 +3383,43 @@ pub fn pull_paper_artifacts_native(
     page_filter: Option<i64>,
 ) -> Result<Value, String> {
     let resolved = resolve_paper_native(vault, key)?;
-    let conn_opt = open_readonly_db(&resolved.db_path);
-    let conn_ref = conn_opt.as_ref();
+    crate::db_pool::with_readonly_db(&resolved.db_path, |conn| {
+        pull_paper_artifacts_inner(
+            vault,
+            &resolved,
+            Some(conn),
+            kind,
+            ids,
+            author_filter,
+            lens_filter,
+            page_filter,
+        )
+    })
+    .unwrap_or_else(|| {
+        pull_paper_artifacts_inner(
+            vault,
+            &resolved,
+            None,
+            kind,
+            ids,
+            author_filter,
+            lens_filter,
+            page_filter,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pull_paper_artifacts_inner(
+    vault: &Path,
+    resolved: &ResolvedPaper,
+    conn_ref: Option<&Connection>,
+    kind: &str,
+    ids: &[String],
+    author_filter: Option<&str>,
+    lens_filter: Option<&str>,
+    page_filter: Option<i64>,
+) -> Result<Value, String> {
     let id_set: BTreeSet<String> = ids
         .iter()
         .map(|s| s.trim().to_string())
@@ -4623,6 +4789,37 @@ pub(crate) fn compute_retrieval_coverage(
     })
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Bm25CacheKey {
+    epoch: u64,
+    vault: PathBuf,
+    query: String,
+    limit: usize,
+    paper_key: String,
+    domain: String,
+    org_folder: String,
+    force_bm25: bool,
+    evidence_type: String,
+    degraded_reason: String,
+    db_fp: (u64, u64, u64, u64),
+    embed_fp: (u64, u64, u64, u64),
+    cfg_fp: (u64, u64),
+    state_seq: i64,
+}
+
+struct CachedBm25 {
+    extra_stats: Vec<(PathBuf, (u64, u64))>,
+    value: Value,
+}
+
+const BM25_CACHE_CAP: usize = 128;
+
+fn bm25_cache() -> &'static Mutex<crate::db_pool::BoundedLru<Bm25CacheKey, CachedBm25>> {
+    static CACHE: OnceLock<Mutex<crate::db_pool::BoundedLru<Bm25CacheKey, CachedBm25>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(crate::db_pool::BoundedLru::new(BM25_CACHE_CAP)))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn try_retrieve_bm25_native_with_filter(
     vault: &Path,
@@ -4645,8 +4842,97 @@ pub fn try_retrieve_bm25_native_with_filter(
         .map(PathBuf::from)
         .unwrap_or_else(|| engine_dir.join("ocr"));
     let db_path = engine_dir.join("indexes").join("paperforge.db");
-    let conn = open_readonly_db(&db_path)?;
+    let embed_path = engine_dir.join("indexes").join("embed.db");
+    let cfg_path = vault_root.join(crate::config_ops::CONFIG_FILE);
+    let db_fp = crate::db_pool::db_and_wal_fingerprint(&db_path);
+    let embed_fp = crate::db_pool::db_and_wal_fingerprint(&embed_path);
+    let cfg_fp = crate::db_pool::file_mtime_len_fast(&cfg_path);
+    let state_seq = crate::query_ops::read_state_seq(&vault_root).0;
+    let epoch = crate::db_pool::cache_epoch();
 
+    let cache_key = Bm25CacheKey {
+        epoch,
+        vault: vault_root.clone(),
+        query: query.trim().to_string(),
+        limit,
+        paper_key: paper_key.unwrap_or("").trim().to_string(),
+        domain: domain.unwrap_or("").trim().to_string(),
+        org_folder: org_folder.unwrap_or("").trim().to_string(),
+        force_bm25,
+        evidence_type: evidence_type.unwrap_or("").trim().to_ascii_lowercase(),
+        degraded_reason: degraded_reason.unwrap_or("").to_string(),
+        db_fp,
+        embed_fp,
+        cfg_fp,
+        state_seq,
+    };
+    {
+        let mut guard = match bm25_cache().lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(hit) = guard.get(&cache_key) {
+            if sidecar_stats_match(&hit.extra_stats) {
+                return Some(Ok(hit.value.clone()));
+            }
+        }
+    }
+
+    let (res, extra_stats) = crate::db_pool::with_readonly_db(&db_path, |conn| {
+        try_retrieve_bm25_inner(
+            &vault_root,
+            &loaded.doc,
+            &engine_dir,
+            &ocr_root,
+            &db_path,
+            &embed_path,
+            conn,
+            query,
+            limit,
+            paper_key,
+            domain,
+            org_folder,
+            force_bm25,
+            evidence_type,
+            degraded_reason,
+        )
+    })?;
+
+    if let Some(Ok(ref val)) = res {
+        let mut guard = match bm25_cache().lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.put(
+            cache_key,
+            CachedBm25 {
+                extra_stats,
+                value: val.clone(),
+            },
+        );
+    }
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_retrieve_bm25_inner(
+    vault_root: &Path,
+    cfg_doc: &Map<String, Value>,
+    _engine_dir: &Path,
+    ocr_root: &Path,
+    db_path: &Path,
+    embed_path: &Path,
+    conn: &Connection,
+    query: &str,
+    limit: usize,
+    paper_key: Option<&str>,
+    domain: Option<&str>,
+    org_folder: Option<&str>,
+    force_bm25: bool,
+    evidence_type: Option<&str>,
+    degraded_reason: Option<&str>,
+) -> (Option<Result<Value, String>>, Vec<(PathBuf, (u64, u64))>) {
+    let mut extra_stats: Vec<(PathBuf, (u64, u64))> = Vec::new();
     let ev_norm = evidence_type
         .map(|s| s.trim().to_ascii_lowercase())
         .unwrap_or_default();
@@ -4654,66 +4940,71 @@ pub fn try_retrieve_bm25_native_with_filter(
     let wants_body_only = matches!(ev_norm.as_str(), "body" | "text");
 
     if wants_object {
-        if !table_exists(&conn, "object_units") {
-            return None;
+        if !crate::db_pool::table_exists(db_path, conn, "object_units") {
+            return (None, extra_stats);
         }
-    } else if !table_exists(&conn, "body_units") || !table_exists(&conn, "body_units_fts") {
-        return None;
+    } else if !crate::db_pool::table_exists(db_path, conn, "body_units")
+        || !crate::db_pool::table_exists(db_path, conn, "body_units_fts")
+    {
+        return (None, extra_stats);
     }
 
-    let embed_snap = crate::embed_bridge::read_embed_db_coverage_from_path(
-        &engine_dir.join("indexes").join("embed.db"),
-    );
+    let embed_snap = crate::embed_bridge::read_embed_db_coverage_from_path(embed_path);
     let mut valid_vecs: i64 = if embed_snap.has_vectors() {
         embed_snap.total_units
     } else {
         0
     };
     if valid_vecs == 0 {
-        let (sub_ok, _) = check_substrate_compatible(&conn, &loaded.doc);
+        let (sub_ok, _) = check_substrate_compatible(conn, cfg_doc);
         if sub_ok {
-            if table_exists(&conn, "vec_body_meta")
-                && table_exists(&conn, "vec_body_rowids")
-                && table_exists(&conn, "body_units")
+            if crate::db_pool::table_exists(db_path, conn, "vec_body_meta")
+                && crate::db_pool::table_exists(db_path, conn, "vec_body_rowids")
+                && crate::db_pool::table_exists(db_path, conn, "body_units")
             {
                 valid_vecs += conn
-                    .query_row(
+                    .prepare_cached(
                         "SELECT COUNT(DISTINCT m.unit_id) \
                          FROM vec_body_meta m \
                          JOIN vec_body_rowids vr ON vr.rowid = m.rowid \
                          JOIN body_units b ON b.unit_id = m.unit_id AND b.paper_id = m.paper_id AND b.indexable = 1 \
                          WHERE m.unit_id <> ''",
-                        [],
-                        |r| r.get::<_, i64>(0),
                     )
+                    .and_then(|mut st| st.query_row([], |r| r.get::<_, i64>(0)))
                     .unwrap_or(0);
             }
-            if table_exists(&conn, "vec_objects_meta")
-                && table_exists(&conn, "vec_objects_rowids")
-                && table_exists(&conn, "object_units")
+            if crate::db_pool::table_exists(db_path, conn, "vec_objects_meta")
+                && crate::db_pool::table_exists(db_path, conn, "vec_objects_rowids")
+                && crate::db_pool::table_exists(db_path, conn, "object_units")
             {
                 valid_vecs += conn
-                    .query_row(
+                    .prepare_cached(
                         "SELECT COUNT(DISTINCT m.unit_id) \
                          FROM vec_objects_meta m \
                          JOIN vec_objects_rowids vr ON vr.rowid = m.rowid \
                          JOIN object_units o ON o.unit_id = m.unit_id AND o.paper_id = m.paper_id AND o.indexable = 1 \
                          WHERE m.unit_id <> ''",
-                        [],
-                        |r| r.get::<_, i64>(0),
                     )
+                    .and_then(|mut st| st.query_row([], |r| r.get::<_, i64>(0)))
                     .unwrap_or(0);
             }
         }
     }
     if !force_bm25 && valid_vecs > 0 {
-        return None;
+        return (None, extra_stats);
     }
 
     let resolved_paper = if let Some(pk) = paper_key.map(str::trim).filter(|s| !s.is_empty()) {
-        match resolve_paper_native(&vault_root, pk) {
-            Ok(r) => Some(r),
-            Err(e) => return Some(Err(e)),
+        match resolve_paper_native(vault_root, pk) {
+            Ok(r) => {
+                extra_stats = board_sidecar_stats(
+                    &r.ocr_dir,
+                    r.ws_dir.as_deref(),
+                    r.pdf_path.as_deref(),
+                );
+                Some(r)
+            }
+            Err(e) => return (Some(Err(e)), extra_stats),
         }
     } else {
         None
@@ -4721,45 +5012,48 @@ pub fn try_retrieve_bm25_native_with_filter(
 
     let clean_q = query.trim();
     if clean_q.is_empty() {
-        return Some(Err("`query` is required.".into()));
+        return (Some(Err("`query` is required.".into())), extra_stats);
     }
-    let coverage = compute_retrieval_coverage(&conn, &embed_snap);
+    let coverage = compute_retrieval_coverage(conn, &embed_snap);
     if let Some(ref rp) = resolved_paper {
         let (scoped_usable, scoped_ocr_state) =
-            is_paper_retrieval_usable(&conn, &vault_root, &ocr_root, &rp.zotero_key);
+            is_paper_retrieval_usable(conn, vault_root, ocr_root, &rp.zotero_key);
         if (!wants_object && rp.body_units_count == 0) || !scoped_usable {
-            return Some(Ok(json!({
-                "query": clean_q,
-                "matches": [],
-                "count": 0,
-                "fulltext_unavailable": true,
-                "ocr_asset_state": scoped_ocr_state,
-                "scoped_paper": rp.zotero_key,
-                "native_rust": true,
-                "coverage": coverage,
-                "route_explanation": {
-                    "primary_arm": "rust_bm25_fts",
-                    "mode_effective": "bm25",
-                    "hybrid": false,
-                    "crosslingual_effective": false,
-                    "degraded": true,
-                    "degraded_reason": degraded_reason.unwrap_or("fulltext_unavailable"),
-                },
-                "runtime": {
-                    "backend": "rust-native",
-                    "package_version": crate::config_ops::PF_VERSION,
-                    "capabilities": {
-                        "crosslingual_retrieval": true,
+            return (
+                Some(Ok(json!({
+                    "query": clean_q,
+                    "matches": [],
+                    "count": 0,
+                    "fulltext_unavailable": true,
+                    "ocr_asset_state": scoped_ocr_state,
+                    "scoped_paper": rp.zotero_key,
+                    "native_rust": true,
+                    "coverage": coverage,
+                    "route_explanation": {
+                        "primary_arm": "rust_bm25_fts",
+                        "mode_effective": "bm25",
+                        "hybrid": false,
+                        "crosslingual_effective": false,
+                        "degraded": true,
+                        "degraded_reason": degraded_reason.unwrap_or("fulltext_unavailable"),
                     },
-                },
-            })));
+                    "runtime": {
+                        "backend": "rust-native",
+                        "package_version": crate::config_ops::PF_VERSION,
+                        "capabilities": {
+                            "crosslingual_retrieval": true,
+                        },
+                    },
+                }))),
+                extra_stats,
+            );
         }
     }
     let resolved_pk = resolved_paper.map(|r| r.zotero_key);
     let org_folder_ids: Option<Vec<String>> = org_folder
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|f| crate::org_ops::resolve_matching_folder_ids(&conn, f));
+        .map(|f| crate::org_ops::resolve_matching_folder_ids(conn, f));
     let lim = limit.clamp(1, 500);
     let fetch_lim = if resolved_pk.is_some() {
         lim
@@ -4769,7 +5063,7 @@ pub fn try_retrieve_bm25_native_with_filter(
 
     let mut matches = if wants_object {
         let mut obj_hits = run_object_fts_query(
-            &conn,
+            conn,
             clean_q,
             resolved_pk.as_deref(),
             domain,
@@ -4777,7 +5071,7 @@ pub fn try_retrieve_bm25_native_with_filter(
             fetch_lim,
         )
         .filter(|v| !v.is_empty())
-        .map(|v| filter_valid_retrieval_hits(&conn, &vault_root, &ocr_root, v, lim))
+        .map(|v| filter_valid_retrieval_hits(conn, vault_root, ocr_root, v, lim))
         .unwrap_or_default();
         if obj_hits.is_empty() {
             let tokens = tokenize_fts_terms(clean_q);
@@ -4788,7 +5082,7 @@ pub fn try_retrieve_bm25_native_with_filter(
                     .collect::<Vec<_>>()
                     .join(" OR ");
                 obj_hits = run_object_fts_query(
-                    &conn,
+                    conn,
                     &quoted_expr,
                     resolved_pk.as_deref(),
                     domain,
@@ -4796,25 +5090,25 @@ pub fn try_retrieve_bm25_native_with_filter(
                     fetch_lim,
                 )
                 .filter(|v| !v.is_empty())
-                .map(|v| filter_valid_retrieval_hits(&conn, &vault_root, &ocr_root, v, lim))
+                .map(|v| filter_valid_retrieval_hits(conn, vault_root, ocr_root, v, lim))
                 .unwrap_or_default();
             }
         }
         if obj_hits.is_empty() {
             let raw_like = run_object_like_query(
-                &conn,
+                conn,
                 clean_q,
                 resolved_pk.as_deref(),
                 domain,
                 org_folder_ids.as_deref(),
                 fetch_lim,
             );
-            obj_hits = filter_valid_retrieval_hits(&conn, &vault_root, &ocr_root, raw_like, lim);
+            obj_hits = filter_valid_retrieval_hits(conn, vault_root, ocr_root, raw_like, lim);
         }
         obj_hits
     } else {
         let mut body_hits = run_body_fts_query(
-            &conn,
+            conn,
             clean_q,
             resolved_pk.as_deref(),
             domain,
@@ -4822,7 +5116,7 @@ pub fn try_retrieve_bm25_native_with_filter(
             fetch_lim,
         )
         .filter(|v| !v.is_empty())
-        .map(|v| filter_valid_retrieval_hits(&conn, &vault_root, &ocr_root, v, lim))
+        .map(|v| filter_valid_retrieval_hits(conn, vault_root, ocr_root, v, lim))
         .unwrap_or_default();
 
         if body_hits.is_empty() {
@@ -4834,7 +5128,7 @@ pub fn try_retrieve_bm25_native_with_filter(
                     .collect::<Vec<_>>()
                     .join(" OR ");
                 body_hits = run_body_fts_query(
-                    &conn,
+                    conn,
                     &quoted_expr,
                     resolved_pk.as_deref(),
                     domain,
@@ -4842,34 +5136,37 @@ pub fn try_retrieve_bm25_native_with_filter(
                     fetch_lim,
                 )
                 .filter(|v| !v.is_empty())
-                .map(|v| filter_valid_retrieval_hits(&conn, &vault_root, &ocr_root, v, lim))
+                .map(|v| filter_valid_retrieval_hits(conn, vault_root, ocr_root, v, lim))
                 .unwrap_or_default();
             }
         }
 
         if body_hits.is_empty() {
             let raw_like = run_body_like_query(
-                &conn,
+                conn,
                 clean_q,
                 resolved_pk.as_deref(),
                 domain,
                 org_folder_ids.as_deref(),
                 fetch_lim,
             );
-            body_hits = filter_valid_retrieval_hits(&conn, &vault_root, &ocr_root, raw_like, lim);
+            body_hits = filter_valid_retrieval_hits(conn, vault_root, ocr_root, raw_like, lim);
         }
 
-        if !wants_body_only && body_hits.len() < lim && table_exists(&conn, "object_units") {
+        if !wants_body_only
+            && body_hits.len() < lim
+            && crate::db_pool::table_exists(db_path, conn, "object_units")
+        {
             let rem = lim - body_hits.len();
             let raw_obj = run_object_like_query(
-                &conn,
+                conn,
                 clean_q,
                 resolved_pk.as_deref(),
                 domain,
                 org_folder_ids.as_deref(),
                 rem * 2,
             );
-            let obj_hits = filter_valid_retrieval_hits(&conn, &vault_root, &ocr_root, raw_obj, rem);
+            let obj_hits = filter_valid_retrieval_hits(conn, vault_root, ocr_root, raw_obj, rem);
             body_hits.extend(obj_hits);
         }
         body_hits
@@ -4877,6 +5174,27 @@ pub fn try_retrieve_bm25_native_with_filter(
 
     if matches.len() > lim {
         matches.truncate(lim);
+    }
+
+    // Track OCR sidecar stats for matched papers so out-of-band OCR artifact edits invalidate cache.
+    if extra_stats.is_empty() {
+        let mut seen_pks: BTreeSet<String> = BTreeSet::new();
+        for h in &matches {
+            if let Some(pk) = h
+                .get("paper_id")
+                .or_else(|| h.get("zotero_key"))
+                .and_then(Value::as_str)
+            {
+                if seen_pks.insert(pk.to_string()) {
+                    let od = ocr_root.join(pk);
+                    for name in ["meta.json", "bundle.manifest.json", "blocks.structured.jsonl", "result.sha256"] {
+                        let p = od.join(name);
+                        let fp = crate::db_pool::file_mtime_len_fast(&p);
+                        extra_stats.push((p, fp));
+                    }
+                }
+            }
+        }
     }
 
     let eff_reason = degraded_reason.unwrap_or(if valid_vecs == 0 {
@@ -4921,7 +5239,7 @@ pub fn try_retrieve_bm25_native_with_filter(
             obj.insert("evidence_type".into(), json!(ev_norm));
         }
     }
-    Some(Ok(out))
+    (Some(Ok(out)), extra_stats)
 }
 
 /// 5. Native CLI fast-path for `memory-card get <KEY> --json` and `memory-card history <KEY> [--facet F] --json`.
@@ -4973,21 +5291,30 @@ pub fn try_handle_memory_card_cli(vault: &Path, argv: &[String]) -> Option<(i32,
             return Some((1, format!("{err}\n"), String::new()));
         }
     };
-    let conn_opt = open_readonly_db(&resolved.db_path);
-    let data = if verb == "get" {
-        load_memory_card_native(
-            resolved.ws_dir.as_deref(),
-            conn_opt.as_ref(),
-            &resolved.zotero_key,
-        )
-    } else {
-        load_memory_history_native(
-            resolved.ws_dir.as_deref(),
-            conn_opt.as_ref(),
-            &resolved.zotero_key,
-            &facet,
-        )
-    };
+    let data = crate::db_pool::with_readonly_db(&resolved.db_path, |conn| {
+        if verb == "get" {
+            load_memory_card_native(resolved.ws_dir.as_deref(), Some(conn), &resolved.zotero_key)
+        } else {
+            load_memory_history_native(
+                resolved.ws_dir.as_deref(),
+                Some(conn),
+                &resolved.zotero_key,
+                &facet,
+            )
+        }
+    })
+    .unwrap_or_else(|| {
+        if verb == "get" {
+            load_memory_card_native(resolved.ws_dir.as_deref(), None, &resolved.zotero_key)
+        } else {
+            load_memory_history_native(
+                resolved.ws_dir.as_deref(),
+                None,
+                &resolved.zotero_key,
+                &facet,
+            )
+        }
+    });
     let ok = pf_ok("memory-card", data);
     Some((0, format!("{ok}\n"), String::new()))
 }
@@ -6162,6 +6489,39 @@ mod tests {
         assert_eq!(res["coverage"]["vector_indexed_papers"], 0);
         assert_eq!(res["coverage"]["unindexed_papers"], 3);
         assert_eq!(res["coverage"]["complete"], false);
+
+        // Warm cache hit returns identical result.
+        let res2 = try_retrieve_bm25_native_with_filter(
+            &vault, "kinase", 10, None, None, None, true, None, None,
+        )
+        .expect("bm25 warm")
+        .expect("bm25 warm ok");
+        assert_eq!(res, res2);
+
+        // Paper board warm hit & invalidation on SQLite write.
+        let b1 = build_paper_board_native(&vault, "P1").expect("board cold");
+        let b2 = build_paper_board_native(&vault, "P1").expect("board warm");
+        assert_eq!(b1, b2);
+        assert_eq!(b1["paper"]["title"], "Paper 1");
+        {
+            let rw = Connection::open(&db_path).unwrap();
+            rw.execute("UPDATE papers SET title = 'Paper 1 Updated' WHERE zotero_key = 'P1'", [])
+                .unwrap();
+            rw.execute(
+                "INSERT INTO papers VALUES ('P6','p62024','Paper 6','2024','','J','F','AI','pending',0,'','')",
+                [],
+            )
+            .unwrap();
+        }
+        crate::db_pool::invalidate_db_path(&db_path);
+        let b3 = build_paper_board_native(&vault, "P1").expect("board after write");
+        assert_eq!(b3["paper"]["title"], "Paper 1 Updated");
+        let res3 = try_retrieve_bm25_native_with_filter(
+            &vault, "kinase", 10, None, None, None, true, None, None,
+        )
+        .expect("bm25 after write")
+        .expect("bm25 after write ok");
+        assert_eq!(res3["coverage"]["total_papers"], 6);
 
         let _ = fs::remove_dir_all(&root);
     }

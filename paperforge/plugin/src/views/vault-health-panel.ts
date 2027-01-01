@@ -281,6 +281,8 @@ export function renderVaultHealthPanel(
   let currentReport: VaultHealthScanDto | null = host.getCachedHealth();
   let lastError: { code?: string; message: string } | null = null;
   let historyLoaded = false;
+  let lastRenderSig = "";
+  let lastRenderedReportRef: VaultHealthScanDto | null = null;
 
   const removeFindingOptimistically = (findingId: string) => {
     if (!currentReport) return;
@@ -553,31 +555,6 @@ export function renderVaultHealthPanel(
     }
   };
 
-  const renderErrorBanner = () => {
-    if (!lastError) return;
-    const banner = mkEl(body, "div", {
-      cls: "pf-vh-error",
-      attr: {
-        role: "alert",
-        "data-pf-testid": "vault-health-error",
-      },
-    });
-    const icon = mkEl(banner, "span", { cls: "pf-vh-error-icon" });
-    appendPfIcon(icon, "alert-circle", 14);
-    mkEl(banner, "span", {
-      cls: "pf-vh-error-text",
-      text: formatHealthError(lastError, isZh),
-    });
-    const retryBtn = mkEl(banner, "button", {
-      cls: "pf-set-btn",
-      text: isZh ? "重试" : "Retry",
-      attr: { type: "button", "data-pf-testid": "vault-health-retry" },
-    });
-    retryBtn.addEventListener("click", () => {
-      void refresh("deep");
-    });
-  };
-
   const renderSummaryBar = (all: VaultHealthFindingDto[]) => {
     const manualCnt = all.filter((f) => f.tier === 3).length;
     const archiveItems = all.filter((f) => f.tier === 2);
@@ -627,13 +604,51 @@ export function renderVaultHealthPanel(
     }
   };
 
-  const renderBody = () => {
-    body.replaceChildren();
-    renderErrorBanner();
+  const renderBody = (force = false) => {
+    const renderSig = `${activeMode ?? ""}|${mutating ? 1 : 0}|${busyFindingId ?? ""}|${confirmingId ?? ""}|${lastError?.code ?? ""}:${lastError?.message ?? ""}`;
+    if (
+      !force &&
+      lastRenderedReportRef === currentReport &&
+      lastRenderSig === renderSig &&
+      body.childNodes.length > 0
+    ) {
+      return;
+    }
+    lastRenderedReportRef = currentReport;
+    lastRenderSig = renderSig;
+
+    const frag = document.createDocumentFragment();
+    const mountTarget = frag as unknown as HTMLElement;
+    const renderErrInto = (parent: HTMLElement) => {
+      if (!lastError) return;
+      const banner = mkEl(parent, "div", {
+        cls: "pf-vh-error",
+        attr: {
+          role: "alert",
+          "data-pf-testid": "vault-health-error",
+        },
+      });
+      const icon = mkEl(banner, "span", { cls: "pf-vh-error-icon" });
+      appendPfIcon(icon, "alert-circle", 14);
+      mkEl(banner, "span", {
+        cls: "pf-vh-error-text",
+        text: formatHealthError(lastError, isZh),
+      });
+      const retryBtn = mkEl(banner, "button", {
+        cls: "pf-set-btn",
+        text: isZh ? "重试" : "Retry",
+        attr: { type: "button", "data-pf-testid": "vault-health-retry" },
+      });
+      retryBtn.addEventListener("click", () => {
+        void refresh("deep");
+      });
+    };
+
+    renderErrInto(mountTarget);
 
     if (!currentReport) {
       if (!lastError) {
-        const empty = mkEl(body, "div", { cls: "pf-vh-empty" });
+        const empty = mkEl(mountTarget, "div", { cls: "pf-vh-empty" });
         mkEl(empty, "span", {
           text: isZh
             ? activeMode
@@ -644,6 +659,7 @@ export function renderVaultHealthPanel(
               : 'Click "Full check" to inspect folders, duplicate notes, indexes, and settings.',
         });
       }
+      body.replaceChildren(frag);
       return;
     }
 
@@ -661,7 +677,7 @@ export function renderVaultHealthPanel(
 
     const all = currentReport.findings || [];
     if (all.length === 0) {
-      const clean = mkEl(body, "div", { cls: "pf-vh-clean" });
+      const clean = mkEl(mountTarget, "div", { cls: "pf-vh-clean" });
       const icon = mkEl(clean, "span", { cls: "pf-vh-summary-icon is-ok" });
       appendPfIcon(icon, "check-circle", 14);
       mkEl(clean, "span", {
@@ -669,10 +685,14 @@ export function renderVaultHealthPanel(
           ? "文献库状态健康，未发现重复目录、异常旧笔记或待修复项。"
           : "Your library is healthy — no duplicate folders, stray legacy notes, or pending fixes.",
       });
+      body.replaceChildren(frag);
       return;
     }
 
+    body.replaceChildren(frag);
     renderSummaryBar(all);
+    const listFrag = document.createDocumentFragment();
+    const listTarget = listFrag as unknown as HTMLElement;
 
     const t3 = all.filter((f) => f.tier === 3);
     const t2 = all.filter((f) => f.tier === 2);
@@ -700,7 +720,7 @@ export function renderVaultHealthPanel(
     for (const grp of groups) {
       if (grp.items.length === 0) continue;
       if (grp.collapsed) {
-        const disc = mkEl(body, "details", { cls: "pf-vh-sub-disc" });
+        const disc = mkEl(listTarget, "details", { cls: "pf-vh-sub-disc" });
         const sum = mkEl(disc, "summary", { cls: "pf-vh-sub-summary" });
         const chev = mkEl(sum, "span", { cls: "pf-vh-chev" });
         appendPfIcon(chev, "chevron-right", 13);
@@ -711,7 +731,7 @@ export function renderVaultHealthPanel(
         const inner = mkEl(disc, "div", { cls: "pf-vh-list" });
         for (const f of grp.items) renderFindingRow(inner, f);
       } else {
-        const list = mkEl(body, "div", { cls: "pf-vh-list" });
+        const list = mkEl(listTarget, "div", { cls: "pf-vh-list" });
         mkEl(list, "div", {
           cls: "pf-vh-subhead pf-tnum",
           text: `${grp.label} · ${grp.items.length}`,
@@ -719,6 +739,7 @@ export function renderVaultHealthPanel(
         for (const f of grp.items) renderFindingRow(list, f);
       }
     }
+    body.appendChild(listFrag);
   };
 
   const loadHistory = () => {

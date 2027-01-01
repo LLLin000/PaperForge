@@ -14,6 +14,7 @@ mod auth_ops;
 mod board_ops;
 mod brief;
 mod config_ops;
+mod db_pool;
 mod deep_read_ops;
 mod embed_bridge;
 mod fs_arena;

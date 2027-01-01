@@ -542,6 +542,21 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   private _lastPersistedCapJson: string | null = null;
   private _quickFilterQuery: string = "";
   private _lastRenderedTab: string = "overview";
+  private _shellCache: {
+    containerEl: HTMLElement;
+    lang: string;
+    version: string;
+    topbarHost: HTMLElement;
+    bannersHost: HTMLElement;
+    contentHost: HTMLElement;
+    tabButtons: HTMLButtonElement[];
+    quickInput: HTMLInputElement | null;
+    bannerSig: string;
+    tabPanels: Map<string, { el: HTMLElement; sig: string }>;
+  } | null = null;
+  private _invalidateSettingsCache(): void {
+    this._shellCache = null;
+  }
   _detailReturn: { tab: string; selector: string } | null = null;
   private _agentPresenceCache: AgentPresenceSnapshotDto | null = null;
   private _agentPresenceProbedThisSession = false;
@@ -974,9 +989,10 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       : 0;
     this._lastRenderedTab = this.activeTab;
     this._runV21Cleanups();
-    containerEl.empty();
     containerEl.classList?.add("pf-settings-shell", "pf-settings-scope");
     if (!this.plugin?.settings) {
+      this._invalidateSettingsCache();
+      containerEl.empty();
       const isZhBoot = getActiveLang(this.app) === "zh";
       const bootBar = containerEl.createDiv({
         cls: "pf-set-topbar pf-cc-topbar",
@@ -1028,37 +1044,18 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       !this._setupJourneyDismissedForSession &&
       !legacyVaultBypass
     ) {
+      this._invalidateSettingsCache();
+      containerEl.empty();
       this._renderSetupJourney(containerEl);
       return;
     }
-    this._renderConfigMigrationBanner(containerEl);
     if (this.activeTab === "help" && !this._attemptedProbes.has("help")) {
       this._attemptedProbes.add("help");
       this._probeModule("help");
     }
 
-    // Issue #79: render persisted migration warnings (visible after restart)
     const warnings = this.plugin.settings._migration_warnings;
-    if (Array.isArray(warnings) && warnings.length > 0) {
-      const banner = containerEl.createDiv({
-        cls: "paperforge-migration-warning",
-      });
-      const keyNames = warnings
-        .map((k: string) =>
-          k === "paddleocr_api_key" ? "OCR" : "Smart Retrieval"
-        )
-        .join(", ");
-      banner.createEl("strong", {
-        text: t("migration_banner_title"),
-      });
-      banner.createEl("p", {
-        text: t("migration_banner_body").replace("{modules}", keyNames),
-      });
-      banner.createEl("p", {
-        text: t("migration_banner_next"),
-        cls: "paperforge-manual-links",
-      });
-    }
+    const warningsSig = Array.isArray(warnings) ? warnings.join(",") : "";
 
     const pfHost = this.plugin as unknown as {
       getPendingReleaseNotesVersion?: () => string | null;
@@ -1081,6 +1078,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         }
       },
       saveSettings: async () => {
+        this._invalidateSettingsCache();
         await this.plugin.saveSettings();
         const ws = this.app?.workspace as unknown as {
           trigger?: (name: string, payload?: unknown) => void;
@@ -1091,7 +1089,10 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           // Non-fatal
         }
       },
-      refresh: () => this.display(),
+      refresh: () => {
+        this._invalidateSettingsCache();
+        this.display();
+      },
       setActiveTab: (tabId: V21SettingsTabId) => {
         this._detailReturn = null;
         this.activeTab = tabId;
@@ -1470,120 +1471,252 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       },
     };
 
-    // --- v2.1.0 Topbar: 6 flat segmented tabs (no redundant activity button) ---
-    const topbar = renderV21TopBar(containerEl, v21Host, activeV21Tab);
-    const pendingRelVer = pfHost.getPendingReleaseNotesVersion?.();
-    if (pendingRelVer) {
-      const brandLeft = topbar.querySelector<HTMLElement>(".pf-set-brand");
-      if (brandLeft) {
-        const relPill = brandLeft.createEl("button", {
-          cls: "pf-cc-topbar-whatsnew",
-          type: "button",
-          text: t("topbar_whats_new"),
-          attr: { "data-pf-testid": "release-notes-banner-open" },
-        });
-        relPill.addEventListener("click", () => {
-          pfHost.openReleaseNotesModal?.();
-        });
-      }
-    }
-    const row1 =
-      topbar.querySelector<HTMLElement>(".pf-set-topbar-row1") ?? topbar;
-    const quickWrap = row1.createDiv({
-      cls: "pf-set-topbar-right pf-cc-topbar-right",
-    });
-    const quickInput = quickWrap.createEl("input", {
-      cls: "pf-cc-quick-filter",
-      type: "search",
-      placeholder: t("cc_quick_filter_placeholder") || "Quick filter…",
-      attr: {
-        "aria-label": t("cc_quick_filter_aria") || "Quick filter modules",
-        "data-pf-testid": "cc-quick-filter",
-      },
-    }) as HTMLInputElement;
-    quickInput.value = this._quickFilterQuery;
-    quickInput.addEventListener("input", () => {
-      this._quickFilterQuery = quickInput.value.trim().toLowerCase();
-      this._applyControlCenterQuickFilter(containerEl);
-    });
+    // --- Persistent Topbar + Banners + Content Shell (avoids full containerEl.empty() on tab switch) ---
+    const curLang = isZh ? "zh" : "en";
+    const curVer = this.plugin.manifest?.version ?? "2.1.14";
+    const pendingRelVer = pfHost.getPendingReleaseNotesVersion?.() ?? "";
+    const shellValid =
+      this._shellCache !== null &&
+      this._shellCache.containerEl === containerEl &&
+      this._shellCache.lang === curLang &&
+      this._shellCache.version === curVer &&
+      this._shellCache.topbarHost.parentElement === containerEl &&
+      this._shellCache.bannersHost.parentElement === containerEl &&
+      this._shellCache.contentHost.parentElement === containerEl;
 
-    // --- Calm degraded-only kernel alert (healthy telemetry lives in Tab 6 diagnostics) ---
-    renderKernelDegradedBanner(containerEl, v21Host);
-    if (!v21Host.hasPendingUpgrade?.()) {
-      const pluginAny = this.plugin as unknown as {
-        getVaultHealth?: () =>
-          | import("./client/paperforge-client").VaultHealthScanDto
-          | null;
-        refreshVaultHealth?: (opts?: {
-          mode?: "fast" | "deep";
-        }) => Promise<
-          import("./client/paperforge-client").VaultHealthScanDto | null
-        >;
-        getClient?: () => import("./client/paperforge-client").PaperForgeClient;
-      };
-      renderVaultHealthBar(
-        containerEl,
-        {
-          isZh: v21Host.isZh,
-          getCachedHealth: () => pluginAny.getVaultHealth?.() ?? null,
-          scanHealth: (mode) =>
-            pluginAny.refreshVaultHealth?.({ mode }) ?? Promise.resolve(null),
-          applyHealth: (opts) =>
-            pluginAny.getClient?.()?.vaultHealthApply(opts) ??
-            Promise.resolve(null),
-          dismissFinding: (fid, scope) =>
-            pluginAny.getClient?.()?.vaultHealthDismiss(fid, scope) ??
-            Promise.resolve(false),
-          getHistory: (limit) =>
-            pluginAny.getClient?.()?.vaultHealthHistory(limit) ??
-            Promise.resolve([]),
-        },
-        () => {
-          this.activeTab = "kernel_storage";
-          this.display();
+    if (!shellValid) {
+      containerEl.empty();
+      const topbarHost = containerEl.createDiv({ cls: "pf-set-topbar-host" });
+      const bannersHost = containerEl.createDiv({ cls: "pf-set-banners-host" });
+      const contentHost = containerEl.createDiv({ cls: "pf-set-content-host" });
+
+      const topbar = renderV21TopBar(topbarHost, v21Host, activeV21Tab);
+      if (pendingRelVer) {
+        const brandLeft = topbar.querySelector<HTMLElement>(".pf-set-brand");
+        if (brandLeft) {
+          const relPill = brandLeft.createEl("button", {
+            cls: "pf-cc-topbar-whatsnew",
+            type: "button",
+            text: t("topbar_whats_new"),
+            attr: { "data-pf-testid": "release-notes-banner-open" },
+          });
+          relPill.addEventListener("click", () => {
+            pfHost.openReleaseNotesModal?.();
+          });
         }
+      }
+      const row1 =
+        topbar.querySelector<HTMLElement>(".pf-set-topbar-row1") ?? topbar;
+      const quickWrap = row1.createDiv({
+        cls: "pf-set-topbar-right pf-cc-topbar-right",
+      });
+      const quickInput = quickWrap.createEl("input", {
+        cls: "pf-cc-quick-filter",
+        type: "search",
+        placeholder: t("cc_quick_filter_placeholder") || "Quick filter…",
+        attr: {
+          "aria-label": t("cc_quick_filter_aria") || "Quick filter modules",
+          "data-pf-testid": "cc-quick-filter",
+        },
+      }) as HTMLInputElement;
+      quickInput.value = this._quickFilterQuery;
+      quickInput.addEventListener("input", () => {
+        this._quickFilterQuery = quickInput.value.trim().toLowerCase();
+        this._applyControlCenterQuickFilter(containerEl);
+      });
+
+      const tabButtons = Array.from(
+        topbarHost.querySelectorAll<HTMLButtonElement>("button[data-pf-tab]")
       );
+      this._shellCache = {
+        containerEl,
+        lang: curLang,
+        version: curVer,
+        topbarHost,
+        bannersHost,
+        contentHost,
+        tabButtons,
+        quickInput,
+        bannerSig: "",
+        tabPanels: new Map(),
+      };
+    } else {
+      // Update active tab indicator in place without rebuilding topbar DOM
+      for (const btn of this._shellCache!.tabButtons) {
+        const isActive = btn.getAttribute("data-pf-tab") === activeV21Tab;
+        btn.classList.toggle("pf-cc-topbar-tab--active", isActive);
+        btn.setAttribute("aria-selected", String(isActive));
+        btn.setAttribute("tabindex", isActive ? "0" : "-1");
+      }
+      if (
+        this._shellCache!.quickInput &&
+        this._shellCache!.quickInput.value !== this._quickFilterQuery
+      ) {
+        this._shellCache!.quickInput.value = this._quickFilterQuery;
+      }
     }
 
-    // --- Active Tab Content Container ---
-    const contentEl = containerEl.createDiv({
-      cls: "paperforge-tab-content paperforge-tab-content--active",
-    });
+    const shell = this._shellCache!;
 
-    try {
-      if (this.activeTab === "overview") {
-        renderV21OverviewTab(contentEl, v21Host);
-      } else if (this.activeTab === "zotero") {
-        renderV21ZoteroTab(contentEl, v21Host);
-      } else if (this.activeTab === "ocr_embed") {
-        renderV21OcrEmbedTab(contentEl, v21Host);
-      } else if (this.activeTab === "reading_trans") {
-        renderV21ReadingTransTab(contentEl, v21Host);
-      } else if (this.activeTab === "fetch") {
-        renderV21FetchTab(contentEl, v21Host);
-      } else if (this.activeTab === "kernel_storage") {
-        renderV21KernelStorageTab(contentEl, v21Host);
-      } else if (
-        process.env.PF_INCLUDE_GALLERY !== "0" &&
-        this.activeTab === "module-detail"
-      ) {
-        this._renderModuleDetailTab(contentEl);
-      } else if (this.activeTab === "storage") {
-        this._renderStorageTab(contentEl);
-      } else if (this.activeTab === "appearance") {
-        this._renderAppearanceTab(contentEl);
-      } else if (this.activeTab === "help") {
-        this._renderHelpTab(contentEl);
-      } else {
-        renderV21OverviewTab(contentEl, v21Host);
+    // --- Banners host (re-rendered only when banner visibility/content changes) ---
+    // Confirmed fix: do NOT render the Vault Health top bar when already inside Tab 6 (`kernel_storage`).
+    const pluginHealthAny = this.plugin as unknown as {
+      getVaultHealth?: () =>
+        | import("./client/paperforge-client").VaultHealthScanDto
+        | null;
+      refreshVaultHealth?: (opts?: {
+        mode?: "fast" | "deep";
+      }) => Promise<
+        import("./client/paperforge-client").VaultHealthScanDto | null
+      >;
+      getClient?: () => import("./client/paperforge-client").PaperForgeClient;
+    };
+    const showHealthBar =
+      this.activeTab !== "kernel_storage" && !v21Host.hasPendingUpgrade?.();
+    const cachedHealth = showHealthBar
+      ? (pluginHealthAny.getVaultHealth?.() ?? null)
+      : null;
+    const activeHealthItems = cachedHealth?.findings
+      ? cachedHealth.findings.filter((f) => f.tier >= 1 && !f.dismissed)
+      : [];
+    const activeHealthCount = activeHealthItems.length;
+    const leadHealthSig =
+      activeHealthItems.length > 0
+        ? `${activeHealthItems[0].finding_id}:${activeHealthItems[0].tier}`
+        : "";
+    const kernelAvailable =
+      this._kernelStateCache?.engine_capabilities?.daemon?.available === true;
+    const bannerSig = [
+      this._configMigrationRequired || this._pluginNeedsConfigMigration()
+        ? "m1"
+        : "m0",
+      warningsSig,
+      kernelAvailable ? "k1" : "k0",
+      showHealthBar ? `vh:${activeHealthCount}:${leadHealthSig}` : "vh:off",
+    ].join("|");
+
+    if (shell.bannerSig !== bannerSig) {
+      shell.bannerSig = bannerSig;
+      shell.bannersHost.empty();
+      this._renderConfigMigrationBanner(shell.bannersHost);
+      if (Array.isArray(warnings) && warnings.length > 0) {
+        const banner = shell.bannersHost.createDiv({
+          cls: "paperforge-migration-warning",
+        });
+        const keyNames = warnings
+          .map((k: string) =>
+            k === "paddleocr_api_key" ? "OCR" : "Smart Retrieval"
+          )
+          .join(", ");
+        banner.createEl("strong", {
+          text: t("migration_banner_title"),
+        });
+        banner.createEl("p", {
+          text: t("migration_banner_body").replace("{modules}", keyNames),
+        });
+        banner.createEl("p", {
+          text: t("migration_banner_next"),
+          cls: "paperforge-manual-links",
+        });
       }
-    } catch (err) {
-      contentEl.createEl("p", {
-        cls: "pf-set-note",
-        text: isZh
-          ? `渲染失败：${formatHumanError(err)}`
-          : `Render failed: ${formatHumanError(err)}`,
-      });
+      renderKernelDegradedBanner(shell.bannersHost, v21Host);
+      if (showHealthBar) {
+        renderVaultHealthBar(
+          shell.bannersHost,
+          {
+            isZh: v21Host.isZh,
+            getCachedHealth: () => pluginHealthAny.getVaultHealth?.() ?? null,
+            scanHealth: (mode) =>
+              pluginHealthAny.refreshVaultHealth?.({ mode }) ??
+              Promise.resolve(null),
+            applyHealth: (opts) =>
+              pluginHealthAny.getClient?.()?.vaultHealthApply(opts) ??
+              Promise.resolve(null),
+            dismissFinding: (fid, scope) =>
+              pluginHealthAny.getClient?.()?.vaultHealthDismiss(fid, scope) ??
+              Promise.resolve(false),
+            getHistory: (limit) =>
+              pluginHealthAny.getClient?.()?.vaultHealthHistory(limit) ??
+              Promise.resolve([]),
+          },
+          () => {
+            this.activeTab = "kernel_storage";
+            this.display();
+          }
+        );
+      }
+    }
+
+    // --- Active Tab Content Container (reuses detached subtree when state is unchanged) ---
+    const tabKey = `${this.activeTab}:${this._selectedDetailModule || ""}`;
+    let settingsSig = "";
+    try {
+      settingsSig = JSON.stringify(this.plugin.settings);
+    } catch {
+      settingsSig = String(Date.now());
+    }
+    const tabStateSig = [
+      curLang,
+      this.activeTab,
+      this._selectedDetailModule || "",
+      this._setupOperation,
+      this._setupPhase,
+      this._configMigrationRequired ? "1" : "0",
+      kernelAvailable ? "1" : "0",
+      this._kernelStateCache?.engine_capabilities?.daemon?.version || "",
+      activeHealthCount,
+      this._agentPresenceCache ? "ap1" : "ap0",
+      settingsSig,
+    ].join("|");
+
+    const cachedPanel = shell.tabPanels.get(tabKey);
+    let contentEl: HTMLElement;
+    if (cachedPanel && cachedPanel.sig === tabStateSig) {
+      contentEl = cachedPanel.el;
+      if (shell.contentHost.firstChild !== contentEl) {
+        shell.contentHost.replaceChildren(contentEl);
+      }
+    } else {
+      contentEl = document.createElement("div");
+      contentEl.className =
+        "paperforge-tab-content paperforge-tab-content--active";
+      try {
+        if (this.activeTab === "overview") {
+          renderV21OverviewTab(contentEl, v21Host);
+        } else if (this.activeTab === "zotero") {
+          renderV21ZoteroTab(contentEl, v21Host);
+        } else if (this.activeTab === "ocr_embed") {
+          renderV21OcrEmbedTab(contentEl, v21Host);
+        } else if (this.activeTab === "reading_trans") {
+          renderV21ReadingTransTab(contentEl, v21Host);
+        } else if (this.activeTab === "fetch") {
+          renderV21FetchTab(contentEl, v21Host);
+        } else if (this.activeTab === "kernel_storage") {
+          renderV21KernelStorageTab(contentEl, v21Host);
+        } else if (
+          process.env.PF_INCLUDE_GALLERY !== "0" &&
+          this.activeTab === "module-detail"
+        ) {
+          this._renderModuleDetailTab(contentEl);
+        } else if (this.activeTab === "storage") {
+          this._renderStorageTab(contentEl);
+        } else if (this.activeTab === "appearance") {
+          this._renderAppearanceTab(contentEl);
+        } else if (this.activeTab === "help") {
+          this._renderHelpTab(contentEl);
+        } else {
+          renderV21OverviewTab(contentEl, v21Host);
+        }
+      } catch (err) {
+        contentEl.createEl("p", {
+          cls: "pf-set-note",
+          text: isZh
+            ? `渲染失败：${formatHumanError(err)}`
+            : `Render failed: ${formatHumanError(err)}`,
+        });
+      }
+      shell.tabPanels.set(tabKey, { el: contentEl, sig: tabStateSig });
+      shell.contentHost.replaceChildren(contentEl);
     }
 
     // Focus restoration after render (Issue #77)
@@ -14974,6 +15107,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
    * resume the Setup Journey at the stage the user left. */
   hide(): void {
     this._isOpen = false;
+    this._invalidateSettingsCache();
     this._expressAiDraftKeys = { ocr: "", embed: "", easyscholar: "" };
     this._runV21Cleanups();
     this._cancelScheduledDisplay();

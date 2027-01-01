@@ -931,6 +931,24 @@ export class PaperForgeBasesView extends RuntimeBasesView {
   private _filterOptionSig = "";
   private _sidebarSig = "";
   private _lastRawItems: RenderItem[] = [];
+  private _rawItemByKey = new Map<string, RenderItem>();
+  private _flatItemByKey = new Map<string, RenderItem>();
+  private _rowElByKey = new Map<string, HTMLTableRowElement>();
+  private _rowCbByKey = new Map<string, HTMLInputElement>();
+  private _rowIdxByKey = new Map<string, number>();
+  private _renderedSelectedKeys = new Set<string>();
+  private _lastFocusedRenderedKey: string | null = null;
+  private _searchTextByRow = new WeakMap<BasePaperRowDto, string>();
+  private _rawSearchTexts: string[] = [];
+  private _lastHeaderSig = "";
+  private _lastGroupCache: {
+    snapshot: BaseTableSnapshotDto | null;
+    data: obsidian.BasesQueryResult | undefined;
+    dataSig: string;
+    groups: RenderGroup[];
+    flatItems: RenderItem[];
+    searchTexts: string[];
+  } | null = null;
   private _collapsedGroups = new Set<string>();
   private _collapsedGroupsLoaded = false;
   private _localSort: { key: string; dir: "ASC" | "DESC" } | null = null;
@@ -1509,7 +1527,16 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     );
   }
 
-  private _matchesFilters(row: BasePaperRowDto, f: BaseFilterState): boolean {
+  private _matchesFilters(
+    row: BasePaperRowDto,
+    f: BaseFilterState,
+    pre?: {
+      queryLower?: string;
+      quartileLower?: string;
+      curYr?: number;
+      haystack?: string;
+    }
+  ): boolean {
     if (f.orgFolderId && !this._isPaperInFolder(row, f.orgFolderId)) {
       return false;
     }
@@ -1606,7 +1633,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     }
     if (f.year) {
       const rowYr = Number.parseInt(String(row.year || ""), 10);
-      const curYr = new Date().getFullYear();
+      const curYr = pre?.curYr ?? new Date().getFullYear();
       if (f.year === "3y") {
         if (!Number.isFinite(rowYr) || rowYr < curYr - 2) return false;
       } else if (f.year === "5y") {
@@ -1618,7 +1645,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     if (f.quartile) {
       const parsed = parsePartitionParts(row.journal_partition);
       const raw = String(row.journal_partition || "").toLowerCase();
-      const targetQ = f.quartile.toLowerCase();
+      const targetQ = pre?.quartileLower ?? f.quartile.toLowerCase();
       if (parsed.jcr) {
         if (parsed.jcr.toLowerCase() !== targetQ) return false;
       } else if (!raw || !raw.includes(targetQ)) {
@@ -1641,11 +1668,104 @@ export class PaperForgeBasesView extends RuntimeBasesView {
         (row.memory_facet_count || 0);
       if (count <= 0) return false;
     }
-    if (f.query && f.query.trim()) {
-      const q = f.query.trim().toLowerCase();
-      if (!getSearchHaystack(row).includes(q)) return false;
+    const q =
+      pre?.queryLower !== undefined
+        ? pre.queryLower
+        : f.query
+          ? f.query.trim().toLowerCase()
+          : "";
+    if (q) {
+      const hay = pre?.haystack ?? this._getRowSearchText(row);
+      if (!hay.includes(q)) return false;
     }
     return true;
+  }
+
+  private _getRowSearchText(row: BasePaperRowDto): string {
+    let hay = this._searchTextByRow.get(row);
+    if (hay === undefined) {
+      hay = getSearchHaystack(row);
+      this._searchTextByRow.set(row, hay);
+    }
+    return hay;
+  }
+
+  private _resetRenderedRowMaps(): void {
+    this._rowElByKey.clear();
+    this._rowCbByKey.clear();
+    this._rowIdxByKey.clear();
+    this._renderedSelectedKeys.clear();
+    this._lastFocusedRenderedKey = null;
+  }
+
+  private _buildFilterPrecompute(f: BaseFilterState): {
+    queryLower: string;
+    quartileLower: string;
+    curYr: number;
+    hasNonQueryCond: boolean;
+  } {
+    const queryLower = f.query ? f.query.trim().toLowerCase() : "";
+    const quartileLower = f.quartile ? f.quartile.toLowerCase() : "";
+    const hasNonQueryCond = Boolean(
+      f.domain ||
+      f.collection ||
+      (f.status && f.status !== "all") ||
+      (f.minIf && f.minIf > 0) ||
+      f.year ||
+      f.quartile ||
+      f.casZone ||
+      f.hasPdfOnly ||
+      f.hasAnnotations ||
+      f.orgFolderId ||
+      (f.smartView && f.smartView !== "all")
+    );
+    return {
+      queryLower,
+      quartileLower,
+      curYr: f.year === "3y" || f.year === "5y" ? new Date().getFullYear() : 0,
+      hasNonQueryCond,
+    };
+  }
+
+  private _filterItemsFast(
+    items: RenderItem[],
+    filters: BaseFilterState,
+    pre: {
+      queryLower: string;
+      quartileLower: string;
+      curYr: number;
+      hasNonQueryCond: boolean;
+    },
+    searchTexts?: string[]
+  ): RenderItem[] {
+    if (!pre.hasNonQueryCond && !pre.queryLower) return items;
+    const out: RenderItem[] = [];
+    const useFlatHay =
+      searchTexts !== undefined && searchTexts.length === items.length;
+    if (!pre.hasNonQueryCond && pre.queryLower) {
+      const q = pre.queryLower;
+      for (let i = 0; i < items.length; i += 1) {
+        const hay = useFlatHay
+          ? searchTexts[i]
+          : this._getRowSearchText(items[i].row);
+        if (hay.includes(q)) out.push(items[i]);
+      }
+      return out;
+    }
+    for (let i = 0; i < items.length; i += 1) {
+      const it = items[i];
+      if (
+        this._matchesFilters(it.row, filters, {
+          queryLower: pre.queryLower,
+          quartileLower: pre.quartileLower,
+          curYr: pre.curYr,
+          haystack: useFlatHay ? searchTexts[i] : undefined,
+        })
+      ) {
+        out.push(it);
+      }
+    }
+    return out;
   }
 
   constructor(
@@ -1960,19 +2080,21 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     for (const key of changedKeys) {
       const fresh = rowsByKey[key];
       if (!fresh) continue;
-      const rawItem = this._lastRawItems.find(
-        (it) => it.row.zotero_key === key
-      );
+      const rawItem =
+        this._rawItemByKey.get(key) ??
+        this._lastRawItems.find((it) => it.row.zotero_key === key);
       if (rawItem) rawItem.row = fresh;
-      const flatItem = this._currentFlatItems.find(
-        (it) => it.row.zotero_key === key
-      );
+      const flatItem =
+        this._flatItemByKey.get(key) ??
+        this._currentFlatItems.find((it) => it.row.zotero_key === key);
       const previousRow = flatItem?.row;
       if (flatItem) flatItem.row = fresh;
       if (this._selectedKeys.has(key)) touchedSelected = true;
-      const tr = tbody.querySelector<HTMLTableRowElement>(
-        `tr.pf-base-row[data-paper-key="${CSS?.escape ? CSS.escape(key) : key.replace(/"/g, '\\"')}"]`
-      );
+      const tr =
+        this._rowElByKey.get(key) ??
+        tbody.querySelector<HTMLTableRowElement>(
+          `tr.pf-base-row[data-paper-key="${CSS?.escape ? CSS.escape(key) : key.replace(/"/g, '\\"')}"]`
+        );
       if (!tr) {
         if (flatItem) patchedAny = true;
         continue;
@@ -2121,6 +2243,11 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     this._sidePeekKey = null;
     this.containerEl?.classList.remove("is-sidepeek-open");
     this._disconnectLoadMoreObserver();
+    this._resetRenderedRowMaps();
+    this._rawItemByKey.clear();
+    this._flatItemByKey.clear();
+    this._lastGroupCache = null;
+    this._lastHeaderSig = "";
     this._shellMounted = false;
     const app = this.app ?? this.plugin.app;
     const ws = app?.workspace as unknown as {
@@ -4208,30 +4335,40 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     const folders = this._orgTree?.folders ?? [];
     const totalCount = rawItems.length;
     const inboxPool = this._getManagedInboxPoolName();
-    const inboxCount = rawItems.filter((it) =>
-      this._isPaperInManagedInbox(it.row)
-    ).length;
-    const missingPdfCount = rawItems.filter((it) =>
-      this._isRowMissingPdf(it.row)
-    ).length;
-    const uncategorizedCount = rawItems.filter((it) =>
-      this._isPaperUncategorized(it.row)
-    ).length;
-
-    const zoteroSet = new Map<string, Set<string>>();
+    let inboxCount = 0;
+    let missingPdfCount = 0;
+    let uncategorizedCount = 0;
+    const zoteroCountMap = new Map<string, number>();
+    const seenColsPerPaper = new Set<string>();
     for (const it of rawItems) {
-      for (const rawCol of it.row.collections ?? []) {
-        const parts = String(rawCol || "")
-          .split("/")
-          .map((s) => s.trim())
-          .filter(Boolean);
-        let acc = "";
-        for (const p of parts) {
-          acc = acc ? `${acc}/${p}` : p;
-          if (!zoteroSet.has(acc)) zoteroSet.set(acc, new Set());
-          zoteroSet.get(acc)!.add(it.row.zotero_key);
+      const row = it.row;
+      if (this._isPaperInManagedInbox(row)) inboxCount += 1;
+      if (this._isRowMissingPdf(row)) missingPdfCount += 1;
+      if (this._isPaperUncategorized(row)) uncategorizedCount += 1;
+      const cols = row.collections;
+      if (cols && cols.length > 0) {
+        seenColsPerPaper.clear();
+        for (const rawCol of cols) {
+          if (!rawCol) continue;
+          const parts = String(rawCol)
+            .split("/")
+            .map((s) => s.trim())
+            .filter(Boolean);
+          let acc = "";
+          for (const p of parts) {
+            acc = acc ? `${acc}/${p}` : p;
+            if (!seenColsPerPaper.has(acc)) {
+              seenColsPerPaper.add(acc);
+              zoteroCountMap.set(acc, (zoteroCountMap.get(acc) ?? 0) + 1);
+            }
+          }
         }
       }
+    }
+    // Lightweight adapter so downstream tree rendering reads sizes unchanged
+    const zoteroSet = new Map<string, { size: number }>();
+    for (const [k, v] of zoteroCountMap.entries()) {
+      zoteroSet.set(k, { size: v });
     }
 
     // Build parent-child lookup for Zotero tree so we know expandable parents
@@ -4317,7 +4454,8 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       label: string,
       count: number,
       iconName: "layers" | "inbox" | "folder" | "alert-triangle",
-      tooltip?: string
+      tooltip?: string,
+      tooltipPos: "top" | "bottom" = "bottom"
     ) => {
       const isAllActive =
         id === "all" &&
@@ -4334,7 +4472,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       };
       if (tooltip) {
         btnAttr["aria-label"] = tooltip;
-        btnAttr["data-tooltip-position"] = "bottom";
+        btnAttr["data-tooltip-position"] = tooltipPos;
         btnAttr["data-tooltip-delay"] = "500";
       }
       const btn = mkEl(viewsCard, "button", {
@@ -4376,7 +4514,8 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       "folder",
       isZh
         ? "全库中尚未归入任何项目文件夹的文献"
-        : "Papers not yet assigned to any project folder"
+        : "Papers not yet assigned to any project folder",
+      "top"
     );
     addSmart(
       "missing_pdf",
@@ -5683,8 +5822,8 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     }
   }
 
-  /** Surgical selection update: updates only selection dock + affected row/card classes (<0.4ms). */
-  private _syncSelectionUi(): void {
+  /** Surgical selection update: O(1) delta update on affected row/checkbox nodes only (<0.05ms). */
+  private _syncSelectionUi(changedKeys?: Iterable<string>): void {
     const flatItems = this._currentFlatItems;
     if (this._selectedKeys.size === 0 && this._openDockPopover) {
       const prev = this._openDockPopover;
@@ -5692,19 +5831,27 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       this.plugin.layerStack?.unregister(`pf-base-dock-${prev}`);
     }
     if (this._tbodyEl) {
-      const rows =
-        this._tbodyEl.querySelectorAll<HTMLTableRowElement>("tr.pf-base-row");
-      for (const tr of Array.from(rows)) {
-        const key = tr.getAttribute("data-paper-key") || "";
+      const syncKey = (key: string) => {
         const sel = this._selectedKeys.has(key);
-        tr.classList.toggle("is-selected", sel);
-        const cb = tr.querySelector<HTMLInputElement>(
-          "input[data-pf-select-key]"
-        );
+        const tr = this._rowElByKey.get(key);
+        if (tr) tr.classList.toggle("is-selected", sel);
+        const cb = this._rowCbByKey.get(key);
         if (cb && cb.checked !== sel) cb.checked = sel;
+        if (sel && tr) this._renderedSelectedKeys.add(key);
+        else this._renderedSelectedKeys.delete(key);
+      };
+      if (changedKeys) {
+        for (const k of changedKeys) syncKey(k);
+      } else {
+        for (const k of Array.from(this._renderedSelectedKeys)) {
+          if (!this._selectedKeys.has(k)) syncKey(k);
+        }
+        for (const k of this._selectedKeys) {
+          if (!this._renderedSelectedKeys.has(k)) syncKey(k);
+        }
       }
     }
-    if (this._cardsWrapEl) {
+    if (this._viewMode === "cards" && this._cardsWrapEl) {
       const cards =
         this._cardsWrapEl.querySelectorAll<HTMLElement>(".pf-paper-card");
       for (const card of Array.from(cards)) {
@@ -5732,9 +5879,21 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     slot: HTMLElement,
     flatItems: RenderItem[]
   ): void {
-    const selectedItems = flatItems.filter((it) =>
-      this._selectedKeys.has(it.row.zotero_key)
-    );
+    let selectedItems: RenderItem[];
+    if (
+      this._flatItemByKey.size > 0 &&
+      this._selectedKeys.size < flatItems.length / 4
+    ) {
+      selectedItems = [];
+      for (const k of this._selectedKeys) {
+        const it = this._flatItemByKey.get(k);
+        if (it) selectedItems.push(it);
+      }
+    } else {
+      selectedItems = flatItems.filter((it) =>
+        this._selectedKeys.has(it.row.zotero_key)
+      );
+    }
     const selectedKeys = selectedItems.map((it) => it.row.zotero_key);
     this._dockSelectedItems = selectedItems;
 
@@ -7094,6 +7253,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     tr.addEventListener("contextmenu", (e) => this._openRowContextMenu(e, row));
     this._bindPaperDragSource(tr, row);
 
+    let rowCbRef: HTMLInputElement | null = null;
     if (showCheckboxes) {
       const checkTd = mkEl(tr, "td", { cls: "pf-base-cell-check" });
       const rowCb = mkEl(checkTd, "input", {
@@ -7103,15 +7263,18 @@ export class PaperForgeBasesView extends RuntimeBasesView {
           "aria-label": row.title || row.zotero_key,
         },
       }) as HTMLInputElement;
+      rowCbRef = rowCb;
       rowCb.checked = isSelected;
       rowCb.addEventListener("click", (e) => {
         this._pendingShiftKey = e.shiftKey;
       });
       rowCb.addEventListener("change", () => {
         const checked = rowCb.checked;
+        let changed: string[] | undefined;
         if (this._pendingShiftKey && this._lastSelectedIdx !== null) {
           const start = Math.min(this._lastSelectedIdx, flatIndex);
           const end = Math.max(this._lastSelectedIdx, flatIndex);
+          changed = [];
           // Iterate visible row slots only so collapsed-group hidden papers are never selected
           for (const s of this._currentSlots) {
             if (s.kind !== "row") continue;
@@ -7120,15 +7283,27 @@ export class PaperForgeBasesView extends RuntimeBasesView {
             if (!targetKey) continue;
             if (checked) this._selectedKeys.add(targetKey);
             else this._selectedKeys.delete(targetKey);
+            changed.push(targetKey);
           }
         } else {
           if (checked) this._selectedKeys.add(row.zotero_key);
           else this._selectedKeys.delete(row.zotero_key);
+          changed = [row.zotero_key];
         }
         this._pendingShiftKey = false;
         this._lastSelectedIdx = flatIndex;
-        this._syncSelectionUi();
+        this._syncSelectionUi(changed);
       });
+    }
+
+    // Register O(1) DOM lookup maps for surgical selection/focus/status updates
+    if (row.zotero_key) {
+      this._rowElByKey.set(row.zotero_key, tr);
+      this._rowIdxByKey.set(row.zotero_key, flatIndex);
+      if (rowCbRef) this._rowCbByKey.set(row.zotero_key, rowCbRef);
+      if (isSelected) this._renderedSelectedKeys.add(row.zotero_key);
+      else this._renderedSelectedKeys.delete(row.zotero_key);
+      if (isKbActive) this._lastFocusedRenderedKey = row.zotero_key;
     }
 
     for (const col of columns) {
@@ -7147,10 +7322,12 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     const total = this._currentSlots.length;
     if (total === 0) {
       tbody.textContent = "";
+      this._resetRenderedRowMaps();
       this._virtualRange = { start: -1, end: -1 };
       return;
     }
 
+    // Batch all DOM reads before any DOM writes
     const sampleRow = tbody.querySelector<HTMLElement>("tr.pf-base-row");
     if (sampleRow) {
       const measured = sampleRow.offsetHeight;
@@ -7159,7 +7336,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       }
     }
     const rowH = this._virtualRowHeight || 32;
-    const VIRTUAL_OVERSCAN = 30;
+    const VIRTUAL_OVERSCAN = 16;
     const VIRTUAL_HYSTERESIS = 12;
 
     const viewportH = Math.max(320, wrap.clientHeight || 600);
@@ -7205,21 +7382,35 @@ export class PaperForgeBasesView extends RuntimeBasesView {
           if (idx >= start && idx < end) {
             existingBySlot.set(idx, ch);
           } else {
+            const pKey = ch.getAttribute("data-paper-key");
+            if (pKey) {
+              this._rowElByKey.delete(pKey);
+              this._rowCbByKey.delete(pKey);
+              this._rowIdxByKey.delete(pKey);
+              this._renderedSelectedKeys.delete(pKey);
+              if (this._lastFocusedRenderedKey === pKey) {
+                this._lastFocusedRenderedKey = null;
+              }
+            }
             ch.remove();
           }
         }
       }
     } else {
       tbody.textContent = "";
+      this._resetRenderedRowMaps();
     }
 
+    const isFreshWindow = existingBySlot.size === 0;
     const ensureSpacer = (
       cls: "top" | "bottom",
       heightPx: number
     ): HTMLElement | null => {
-      let sp = tbody.querySelector<HTMLElement>(
-        `tr.pf-base-virtual-spacer[data-spacer="${cls}"]`
-      );
+      let sp = isFreshWindow
+        ? null
+        : tbody.querySelector<HTMLElement>(
+            `tr.pf-base-virtual-spacer[data-spacer="${cls}"]`
+          );
       if (heightPx <= 0) {
         sp?.remove();
         return null;
@@ -7243,7 +7434,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     const topSpacer = ensureSpacer("top", start * rowH);
     const botSpacer = ensureSpacer("bottom", (total - end) * rowH);
 
-    if (existingBySlot.size === 0) {
+    if (isFreshWindow) {
       // Full fresh window build (first render or huge jump beyond overlap)
       const frag = doc.createDocumentFragment();
       if (topSpacer) frag.appendChild(topSpacer);
@@ -8881,14 +9072,23 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       );
     }
     if (!this._tbodyEl) return;
+    const prevKey = this._lastFocusedRenderedKey;
+    if (prevKey) {
+      const prevTr = this._rowElByKey.get(prevKey);
+      prevTr?.classList.remove("is-kb-active");
+      this._lastFocusedRenderedKey = null;
+    }
+    const nextKey =
+      this._focusedRowIdx >= 0
+        ? this._currentFlatItems[this._focusedRowIdx]?.row.zotero_key || null
+        : null;
     let activeTr: HTMLTableRowElement | null = null;
-    const rows =
-      this._tbodyEl.querySelectorAll<HTMLTableRowElement>("tr.pf-base-row");
-    for (const tr of Array.from(rows)) {
-      const idx = Number(tr.getAttribute("data-flat-idx") ?? "-1");
-      const active = this._focusedRowIdx >= 0 && idx === this._focusedRowIdx;
-      tr.classList.toggle("is-kb-active", active);
-      if (active) activeTr = tr;
+    if (nextKey) {
+      activeTr = this._rowElByKey.get(nextKey) ?? null;
+      if (activeTr) {
+        activeTr.classList.add("is-kb-active");
+        this._lastFocusedRenderedKey = nextKey;
+      }
     }
     if (scrollIntoView && activeTr) {
       activeTr.scrollIntoView?.({ block: "nearest" });
@@ -9474,6 +9674,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     snapshot: BaseTableSnapshotDto | null;
     rawGroups: Array<{ groupLabel: string | null; items: RenderItem[] }>;
     rawFlatItems: RenderItem[];
+    rawSearchTexts?: string[];
     filters: BaseFilterState;
   }): void {
     const root = this.containerEl;
@@ -9498,29 +9699,85 @@ export class PaperForgeBasesView extends RuntimeBasesView {
         ? formatHumanError(this.plugin.lastBaseSnapshotError)
         : null);
     this._renderedSnapshotKeyCount = Object.keys(snapshot?.rows ?? {}).length;
-    const rawGroups = precollected
-      ? precollected.rawGroups
-      : this._collectGroups(snapshot);
-    const rawFlatItems = precollected
-      ? precollected.rawFlatItems
-      : rawGroups.flatMap((g) => g.items);
+    const curDataSig = this._dataRenderSig();
+    let rawGroups: RenderGroup[];
+    let rawFlatItems: RenderItem[];
+    if (precollected) {
+      rawGroups = precollected.rawGroups;
+      rawFlatItems = precollected.rawFlatItems;
+      this._rawSearchTexts =
+        precollected.rawSearchTexts ??
+        rawFlatItems.map((it) => this._getRowSearchText(it.row));
+      this._rawItemByKey.clear();
+      for (const it of rawFlatItems) {
+        if (it.row.zotero_key) this._rawItemByKey.set(it.row.zotero_key, it);
+      }
+      this._lastGroupCache = {
+        snapshot,
+        data: this.data,
+        dataSig: curDataSig,
+        groups: rawGroups,
+        flatItems: rawFlatItems,
+        searchTexts: this._rawSearchTexts,
+      };
+    } else if (
+      this._lastGroupCache &&
+      this._lastGroupCache.snapshot === snapshot &&
+      this._lastGroupCache.data === this.data &&
+      this._lastGroupCache.dataSig === curDataSig
+    ) {
+      rawGroups = this._lastGroupCache.groups;
+      rawFlatItems = this._lastGroupCache.flatItems;
+      this._rawSearchTexts = this._lastGroupCache.searchTexts;
+    } else {
+      rawGroups = this._collectGroups(snapshot);
+      rawFlatItems = rawGroups.flatMap((g) => g.items);
+      this._rawSearchTexts = rawFlatItems.map((it) =>
+        this._getRowSearchText(it.row)
+      );
+      this._rawItemByKey.clear();
+      for (const it of rawFlatItems) {
+        if (it.row.zotero_key) this._rawItemByKey.set(it.row.zotero_key, it);
+      }
+      this._lastGroupCache = {
+        snapshot,
+        data: this.data,
+        dataSig: curDataSig,
+        groups: rawGroups,
+        flatItems: rawFlatItems,
+        searchTexts: this._rawSearchTexts,
+      };
+    }
     this._lastRawItems = rawFlatItems;
     const filters = precollected ? precollected.filters : this._getFilters();
+    const filterPre = this._buildFilterPrecompute(filters);
     const activeSort = this._getActiveSort();
     const groups = rawGroups
-      .map((g) => ({
-        groupLabel: g.groupLabel,
-        items: this._sortItems(
-          g.items.filter((it) => this._matchesFilters(it.row, filters)),
-          activeSort
-        ),
-      }))
+      .map((g, gIdx) => {
+        const filtered = this._filterItemsFast(
+          g.items,
+          filters,
+          filterPre,
+          rawGroups.length === 1 && gIdx === 0
+            ? this._rawSearchTexts
+            : undefined
+        );
+        return {
+          groupLabel: g.groupLabel,
+          items: this._sortItems(filtered, activeSort),
+        };
+      })
       .filter((g) => g.items.length > 0);
-    const flatItems = groups.flatMap((g) => g.items);
-    const visibleKeySet = new Set(flatItems.map((it) => it.row.zotero_key));
-
-    for (const k of Array.from(this._selectedKeys)) {
-      if (!visibleKeySet.has(k)) this._selectedKeys.delete(k);
+    const flatItems =
+      groups.length === 1 ? groups[0].items : groups.flatMap((g) => g.items);
+    this._flatItemByKey.clear();
+    for (const it of flatItems) {
+      if (it.row.zotero_key) this._flatItemByKey.set(it.row.zotero_key, it);
+    }
+    if (this._selectedKeys.size > 0) {
+      for (const k of Array.from(this._selectedKeys)) {
+        if (!this._flatItemByKey.has(k)) this._selectedKeys.delete(k);
+      }
     }
     this._currentFlatItems = flatItems;
 
@@ -9827,171 +10084,198 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     const colWidths = computeColumnWidths(columns);
     const savedSizes = this._readSavedColumnSizes();
 
+    const isNarrowForHeader = this._isNarrowMainPane();
+    const headerSig = [
+      showCheckboxes ? "1" : "0",
+      isNarrowForHeader ? "n" : "w",
+      activeSort ? `${activeSort.key}:${activeSort.dir}` : "",
+      columns.map((c) => `${c.id}:${c.label}`).join("|"),
+      Object.entries(savedSizes)
+        .map(([k, v]) => `${k}=${v}`)
+        .join(","),
+    ].join("::");
+
     if (this._colgroupEl && this._theadEl) {
-      const doc = this._theadEl.ownerDocument || document;
-      const focusedHeaderCol = (doc.activeElement as HTMLElement | null)
-        ?.closest?.("th[data-pf-col]")
-        ?.getAttribute("data-pf-col");
-      this._colgroupEl.textContent = "";
-      this._theadEl.textContent = "";
-      const allColEls: HTMLElement[] = [];
-      const allThEls: HTMLElement[] = [];
-      let allExplicitPx = true;
-      let explicitPxSum = 0;
-
-      if (showCheckboxes) {
-        const checkCol = mkEl(this._colgroupEl, "col", {
-          cls: "pf-base-colgroup-check",
-        });
-        checkCol.classList.add("pf-col-checkbox");
-        allColEls.push(checkCol);
-        explicitPxSum += 34;
-      }
-      const colEls: HTMLElement[] = [];
-      columns.forEach((col, i) => {
-        const colEl = mkEl(this._colgroupEl!, "col", {
-          cls: `pf-base-colgroup-${col.key.replace(/[^a-z0-9_-]/gi, "-")}`,
-        });
-        const savedW = savedSizes[String(col.id)] ?? savedSizes[col.key];
-        const wStr = savedW ? `${savedW}px` : colWidths[i];
-        colEl.style.width = wStr;
-        if (wStr.endsWith("px")) {
-          explicitPxSum += Math.round(parseFloat(wStr) || 0);
-        } else {
-          allExplicitPx = false;
+      if (
+        headerSig === this._lastHeaderSig &&
+        this._theadEl.childNodes.length > 0
+      ) {
+        if (this._selectAllCbEl) {
+          this._selectAllCbEl.checked =
+            flatItems.length > 0 &&
+            this._selectedKeys.size === flatItems.length;
+          this._selectAllCbEl.indeterminate =
+            this._selectedKeys.size > 0 &&
+            this._selectedKeys.size < flatItems.length;
         }
-        colEls.push(colEl);
-        allColEls.push(colEl);
-      });
-      if (this._tableEl) {
-        if (allExplicitPx && explicitPxSum > 0) {
-          this._lastExplicitTablePx = explicitPxSum;
-          if (this._isNarrowMainPane()) {
+      } else {
+        this._lastHeaderSig = headerSig;
+        const doc = this._theadEl.ownerDocument || document;
+        const focusedHeaderCol = (doc.activeElement as HTMLElement | null)
+          ?.closest?.("th[data-pf-col]")
+          ?.getAttribute("data-pf-col");
+        this._colgroupEl.textContent = "";
+        this._theadEl.textContent = "";
+        const allColEls: HTMLElement[] = [];
+        const allThEls: HTMLElement[] = [];
+        let allExplicitPx = true;
+        let explicitPxSum = 0;
+
+        if (showCheckboxes) {
+          const checkCol = mkEl(this._colgroupEl, "col", {
+            cls: "pf-base-colgroup-check",
+          });
+          checkCol.classList.add("pf-col-checkbox");
+          allColEls.push(checkCol);
+          explicitPxSum += 34;
+        }
+        const colEls: HTMLElement[] = [];
+        columns.forEach((col, i) => {
+          const colEl = mkEl(this._colgroupEl!, "col", {
+            cls: `pf-base-colgroup-${col.key.replace(/[^a-z0-9_-]/gi, "-")}`,
+          });
+          const savedW = savedSizes[String(col.id)] ?? savedSizes[col.key];
+          const wStr = savedW ? `${savedW}px` : colWidths[i];
+          colEl.style.width = wStr;
+          if (wStr.endsWith("px")) {
+            explicitPxSum += Math.round(parseFloat(wStr) || 0);
+          } else {
+            allExplicitPx = false;
+          }
+          colEls.push(colEl);
+          allColEls.push(colEl);
+        });
+        if (this._tableEl) {
+          if (allExplicitPx && explicitPxSum > 0) {
+            this._lastExplicitTablePx = explicitPxSum;
+            if (isNarrowForHeader) {
+              this._tableEl.style.removeProperty("width");
+            } else {
+              this._tableEl.style.width = `${explicitPxSum}px`;
+            }
+            this._tableEl.style.setProperty(
+              "--pf-base-table-min-w",
+              `${explicitPxSum}px`
+            );
+          } else {
+            this._lastExplicitTablePx = null;
             this._tableEl.style.removeProperty("width");
-          } else {
-            this._tableEl.style.width = `${explicitPxSum}px`;
+            const minTablePx = computeTableMinWidthPx(
+              columns,
+              savedSizes,
+              showCheckboxes
+            );
+            this._tableEl.style.setProperty(
+              "--pf-base-table-min-w",
+              `${minTablePx}px`
+            );
           }
-          this._tableEl.style.setProperty(
-            "--pf-base-table-min-w",
-            `${explicitPxSum}px`
-          );
-        } else {
-          this._lastExplicitTablePx = null;
-          this._tableEl.style.removeProperty("width");
-          const minTablePx = computeTableMinWidthPx(
-            columns,
-            savedSizes,
-            showCheckboxes
-          );
-          this._tableEl.style.setProperty(
-            "--pf-base-table-min-w",
-            `${minTablePx}px`
-          );
         }
-      }
 
-      const headRow = mkEl(this._theadEl, "tr");
-      this._selectAllCbEl = null;
-      if (showCheckboxes) {
-        const checkTh = mkEl(headRow, "th", { cls: "pf-base-col-check" });
-        allThEls.push(checkTh);
-        const selectAllCb = mkEl(checkTh, "input", {
-          attr: {
-            type: "checkbox",
-            "aria-label": t("base_select_all_aria"),
-            "data-pf-testid": "base-select-all",
-          },
-        }) as HTMLInputElement;
-        this._selectAllCbEl = selectAllCb;
-        selectAllCb.checked =
-          flatItems.length > 0 && this._selectedKeys.size === flatItems.length;
-        selectAllCb.indeterminate =
-          this._selectedKeys.size > 0 &&
-          this._selectedKeys.size < flatItems.length;
-        selectAllCb.addEventListener("change", () => {
-          if (selectAllCb.checked) {
-            for (const it of flatItems)
-              this._selectedKeys.add(it.row.zotero_key);
-          } else {
-            this._selectedKeys.clear();
-          }
-          this._lastSelectedIdx = null;
-          this._syncSelectionUi();
-        });
-      }
-
-      const dataThEls: HTMLElement[] = [];
-      columns.forEach((col) => {
-        const isSorted = activeSort?.key === col.key;
-        const th = mkEl(headRow, "th", {
-          cls: [
-            `pf-base-th-${col.key.replace(/[^a-z0-9_-]/gi, "-")}`,
-            col.numeric ? "is-num" : "",
-            "is-sortable",
-            isSorted ? "is-sorted" : "",
-          ]
-            .filter(Boolean)
-            .join(" "),
-          attr: {
-            tabindex: "0",
-            role: "columnheader",
-            "data-pf-col": col.key,
-            "aria-sort": isSorted
-              ? activeSort!.dir === "DESC"
-                ? "descending"
-                : "ascending"
-              : "none",
-          },
-        });
-        const inner = mkEl(th, "span", { cls: "pf-base-th-inner" });
-        mkEl(inner, "span", { cls: "pf-base-th-label", text: col.label });
-        if (isSorted) {
-          mkEl(inner, "span", {
-            cls: "pf-base-sort-ind",
-            text: activeSort!.dir === "DESC" ? "↓" : "↑",
+        const headRow = mkEl(this._theadEl, "tr");
+        this._selectAllCbEl = null;
+        if (showCheckboxes) {
+          const checkTh = mkEl(headRow, "th", { cls: "pf-base-col-check" });
+          allThEls.push(checkTh);
+          const selectAllCb = mkEl(checkTh, "input", {
+            attr: {
+              type: "checkbox",
+              "aria-label": t("base_select_all_aria"),
+              "data-pf-testid": "base-select-all",
+            },
+          }) as HTMLInputElement;
+          this._selectAllCbEl = selectAllCb;
+          selectAllCb.checked =
+            flatItems.length > 0 &&
+            this._selectedKeys.size === flatItems.length;
+          selectAllCb.indeterminate =
+            this._selectedKeys.size > 0 &&
+            this._selectedKeys.size < flatItems.length;
+          selectAllCb.addEventListener("change", () => {
+            if (selectAllCb.checked) {
+              for (const it of this._currentFlatItems)
+                this._selectedKeys.add(it.row.zotero_key);
+            } else {
+              this._selectedKeys.clear();
+            }
+            this._lastSelectedIdx = null;
+            this._syncSelectionUi();
           });
         }
-        th.addEventListener("click", () => {
-          this._toggleColumnSort(col);
-        });
-        th.addEventListener("keydown", (e: KeyboardEvent) => {
-          if (e.isComposing || e.keyCode === 229) return;
-          if (e.key === "Enter" || e.key === " ") {
-            e.preventDefault();
-            e.stopPropagation();
-            this._toggleColumnSort(col);
+
+        const dataThEls: HTMLElement[] = [];
+        columns.forEach((col) => {
+          const isSorted = activeSort?.key === col.key;
+          const th = mkEl(headRow, "th", {
+            cls: [
+              `pf-base-th-${col.key.replace(/[^a-z0-9_-]/gi, "-")}`,
+              col.numeric ? "is-num" : "",
+              "is-sortable",
+              isSorted ? "is-sorted" : "",
+            ]
+              .filter(Boolean)
+              .join(" "),
+            attr: {
+              tabindex: "0",
+              role: "columnheader",
+              "data-pf-col": col.key,
+              "aria-sort": isSorted
+                ? activeSort!.dir === "DESC"
+                  ? "descending"
+                  : "ascending"
+                : "none",
+            },
+          });
+          const inner = mkEl(th, "span", { cls: "pf-base-th-inner" });
+          mkEl(inner, "span", { cls: "pf-base-th-label", text: col.label });
+          if (isSorted) {
+            mkEl(inner, "span", {
+              cls: "pf-base-sort-ind",
+              text: activeSort!.dir === "DESC" ? "↓" : "↑",
+            });
           }
+          th.addEventListener("click", () => {
+            this._toggleColumnSort(col);
+          });
+          th.addEventListener("keydown", (e: KeyboardEvent) => {
+            if (e.isComposing || e.keyCode === 229) return;
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              e.stopPropagation();
+              this._toggleColumnSort(col);
+            }
+          });
+          dataThEls.push(th);
+          allThEls.push(th);
         });
-        dataThEls.push(th);
-        allThEls.push(th);
-      });
 
-      columns.forEach((col, idx) => {
-        const th = dataThEls[idx];
-        const resizer = mkEl(th, "span", {
-          cls: "pf-base-col-resizer",
-          attr: { "aria-hidden": "true" },
+        columns.forEach((col, idx) => {
+          const th = dataThEls[idx];
+          const resizer = mkEl(th, "span", {
+            cls: "pf-base-col-resizer",
+            attr: { "aria-hidden": "true" },
+          });
+          this._bindColumnResize(
+            resizer,
+            th,
+            colEls[idx],
+            col,
+            allColEls,
+            allThEls,
+            columns
+          );
         });
-        this._bindColumnResize(
-          resizer,
-          th,
-          colEls[idx],
-          col,
-          allColEls,
-          allThEls,
-          columns
-        );
-      });
 
-      if (focusedHeaderCol) {
-        const restoredTh = dataThEls.find(
-          (thEl) => thEl.getAttribute("data-pf-col") === focusedHeaderCol
-        );
-        if (restoredTh) {
-          try {
-            restoredTh.focus({ preventScroll: true });
-          } catch {
-            restoredTh.focus();
+        if (focusedHeaderCol) {
+          const restoredTh = dataThEls.find(
+            (thEl) => thEl.getAttribute("data-pf-col") === focusedHeaderCol
+          );
+          if (restoredTh) {
+            try {
+              restoredTh.focus({ preventScroll: true });
+            } catch {
+              restoredTh.focus();
+            }
           }
         }
       }
@@ -10031,11 +10315,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     this._lastNarrowMode = isNarrowPane;
     // GAP-BASE-14: At <=540px narrow mode rows wrap to variable heights; disable fixed-row-height
     // virtualization and use clean chunked rendering so rows never clip or misalign.
-    const useVirtual =
-      !isNarrowPane &&
-      slots.length > 500 &&
-      ((this._tableWrapEl?.clientHeight ?? 0) > 0 ||
-        this.config?.get?.("virtual_scroll") === true);
+    const useVirtual = !isNarrowPane && slots.length > 500;
     this._virtualActive = useVirtual;
     this._virtualRange = { start: -1, end: -1 };
     if (this._tbodyEl) {
@@ -10043,6 +10323,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
         this._renderVirtualWindow(true, savedTableTop);
       } else {
         this._tbodyEl.textContent = "";
+        this._resetRenderedRowMaps();
         this._appendNextChunk(INITIAL_CHUNK_SIZE);
       }
     }
@@ -10098,8 +10379,15 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     const rawFlatItems = rawGroups.flatMap((g) => g.items);
     this._lastRawItems = rawFlatItems;
     const filters = this._getFilters();
-    const matchedCount = rawFlatItems.filter((it) =>
-      this._matchesFilters(it.row, filters)
+    const filterPre = this._buildFilterPrecompute(filters);
+    const searchTexts = rawFlatItems.map((it) =>
+      this._getRowSearchText(it.row)
+    );
+    const matchedCount = this._filterItemsFast(
+      rawFlatItems,
+      filters,
+      filterPre,
+      searchTexts
     ).length;
 
     this._renderActivityStrip(rawFlatItems);
@@ -10179,7 +10467,13 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       }
     }
 
-    this._renderBodyOnly({ snapshot, rawGroups, rawFlatItems, filters });
+    this._renderBodyOnly({
+      snapshot,
+      rawGroups,
+      rawFlatItems,
+      rawSearchTexts: searchTexts,
+      filters,
+    });
     this._lastHandledDataRef = this.data;
     this._lastHandledDataSig = this._dataRenderSig();
   }
