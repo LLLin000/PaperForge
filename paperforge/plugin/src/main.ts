@@ -635,6 +635,8 @@ export default class PaperForgePlugin extends Plugin {
   private _unsubscribeDaemon: (() => void) | null = null;
   private _upgradePlanCache: VaultUpgradePlanDto | null = null;
   private _upgradePlanLoaded = false;
+  private _upgradePlanInFlight: Promise<VaultUpgradePlanDto | null> | null =
+    null;
   private _syncAfterHealVault: string | null = null;
   private _healResumeAttempted = false;
   private _healResumeAttempts = 0;
@@ -1255,12 +1257,11 @@ export default class PaperForgePlugin extends Plugin {
       ) {
         const pending = this._pendingStateSeq;
         this._pendingStateSeq = pending === null ? seq : Math.max(pending, seq);
-        this._client?.invalidateCache();
         const hint = this._readStateSeqHint();
         const keys = hint && hint.seq === seq ? hint.changedKeys : [];
         void refreshBaseSnapshotLogged(this, keys, "daemon.state.changed");
       }
-      void this.refreshAgentPresence();
+      void this.refreshAgentPresence({ minIntervalMs: 3000 });
     }
   }
 
@@ -1388,96 +1389,117 @@ export default class PaperForgePlugin extends Plugin {
     if (this.isRuntimeUpdating() || this.isDaemonUpdating()) {
       return this._upgradePlanCache;
     }
-    try {
-      const plan = await this.getClient().vaultUpgradePlan(
-        opts?.full ? undefined : { fast: true }
-      );
-      this._upgradePlanCache = plan;
-      this._upgradePlanLoaded = true;
-      this._emitStateChanged();
-      const vaultBase = (
-        this.app?.vault?.adapter as unknown as { basePath?: string } | undefined
-      )?.basePath;
-      if (
-        plan?.provenance?.needs_upgrade === false &&
-        !plan.manifest_state?.heavy_cutover_pending &&
-        vaultBase &&
-        !this._unloaded
-      ) {
+    if (!opts?.full && this._upgradePlanInFlight) {
+      return this._upgradePlanInFlight;
+    }
+    let run!: Promise<VaultUpgradePlanDto | null>;
+    run = (async (): Promise<VaultUpgradePlanDto | null> => {
+      try {
+        const plan = await this.getClient().vaultUpgradePlan(
+          opts?.full ? undefined : { fast: true }
+        );
+        this._upgradePlanCache = plan;
+        this._upgradePlanLoaded = true;
+        this._emitStateChanged();
+        const vaultBase = (
+          this.app?.vault?.adapter as unknown as
+            | { basePath?: string }
+            | undefined
+        )?.basePath;
         if (
-          plan.manifest_state?.heal_pending === true &&
-          !this.isHealing() &&
-          !this._healResumeAttempted &&
-          (this._healResumeAttempts ?? 0) < 3
+          plan?.provenance?.needs_upgrade === false &&
+          !plan.manifest_state?.heavy_cutover_pending &&
+          vaultBase &&
+          !this._unloaded
         ) {
-          this._healResumeAttempted = true;
-          this._healResumeAttempts = (this._healResumeAttempts ?? 0) + 1;
-          this._syncAfterHealVault = vaultBase;
-          void this.getClient()
-            .daemonSubmitJob("upgrade.heal", { backfillOcr: true })
-            .then(async (sub) => {
-              if (!sub?.accepted) {
+          if (
+            plan.manifest_state?.heal_pending === true &&
+            !this.isHealing() &&
+            !this._healResumeAttempted &&
+            (this._healResumeAttempts ?? 0) < 3
+          ) {
+            this._healResumeAttempted = true;
+            this._healResumeAttempts = (this._healResumeAttempts ?? 0) + 1;
+            this._syncAfterHealVault = vaultBase;
+            void this.getClient()
+              .daemonSubmitJob("upgrade.heal", { backfillOcr: true })
+              .then(async (sub) => {
+                if (!sub?.accepted) {
+                  this._syncAfterHealVault = null;
+                  await this.getClient().vaultUpgradeHeal({
+                    backfillOcr: true,
+                  });
+                  await this.refreshUpgradePlan({ full: true });
+                }
+              })
+              .catch(() => {
                 this._syncAfterHealVault = null;
-                await this.getClient().vaultUpgradeHeal({
-                  backfillOcr: true,
-                });
-                await this.refreshUpgradePlan();
-              }
-            })
-            .catch(() => {
-              this._syncAfterHealVault = null;
-              this._healResumeAttempted = false;
-            });
-        } else if (
-          plan.manifest_state?.heal_pending !== true &&
-          plan.manifest_state?.post_upgrade_sync_pending === true &&
-          !this.isHealing() &&
-          !this._autoSyncRunning &&
-          !this._postUpgradeSyncAttempted &&
-          this.settings?.autoSyncEnabled !== false
-        ) {
-          this._postUpgradeSyncAttempted = true;
-          this._maybeAutoSync(vaultBase);
-        } else if (
-          plan.manifest_state?.heal_pending !== true &&
-          plan.manifest_state?.ocr_page_cache_audit_pending === true &&
-          !this.isHealing() &&
-          !this._pageCacheAuditAttempted
-        ) {
-          this._pageCacheAuditAttempted = true;
-          const client = this.getClient();
-          void client
-            .daemonSubmitJob("upgrade.heal", {
-              argv: ["upgrade", "--heal", "--page-cache-audit-only", "--json"],
-            })
-            .then(async (sub) => {
-              if (sub?.reason === "rpc_unavailable") {
-                await client.vaultUpgradeHeal({ pageCacheAuditOnly: true });
-                await this.refreshUpgradePlan();
-              }
-            })
-            .catch((err) => logBackgroundError(this, "vaultUpgradeHeal", err));
-        } else if (
-          plan.manifest_state?.heal_pending !== true &&
-          !this.isHealing() &&
-          !this._autoSyncRunning
-        ) {
-          const staleLocalCount = this._countStaleLocalOcrAssets(plan);
-          if (staleLocalCount > 0) {
-            this._scheduleBgAssetRefresh(
-              staleLocalCount,
-              this._bgAssetRefreshHasRun ? 15000 : 0
-            );
-          } else {
-            this._bgAssetRefreshStopped = true;
-            this._clearBgAssetRefreshTimer();
+                this._healResumeAttempted = false;
+              });
+          } else if (
+            plan.manifest_state?.heal_pending !== true &&
+            plan.manifest_state?.post_upgrade_sync_pending === true &&
+            !this.isHealing() &&
+            !this._autoSyncRunning &&
+            !this._postUpgradeSyncAttempted &&
+            this.settings?.autoSyncEnabled !== false
+          ) {
+            this._postUpgradeSyncAttempted = true;
+            this._maybeAutoSync(vaultBase);
+          } else if (
+            plan.manifest_state?.heal_pending !== true &&
+            plan.manifest_state?.ocr_page_cache_audit_pending === true &&
+            !this.isHealing() &&
+            !this._pageCacheAuditAttempted
+          ) {
+            this._pageCacheAuditAttempted = true;
+            const client = this.getClient();
+            void client
+              .daemonSubmitJob("upgrade.heal", {
+                argv: [
+                  "upgrade",
+                  "--heal",
+                  "--page-cache-audit-only",
+                  "--json",
+                ],
+              })
+              .then(async (sub) => {
+                if (sub?.reason === "rpc_unavailable") {
+                  await client.vaultUpgradeHeal({ pageCacheAuditOnly: true });
+                  await this.refreshUpgradePlan({ full: true });
+                }
+              })
+              .catch((err) =>
+                logBackgroundError(this, "vaultUpgradeHeal", err)
+              );
+          } else if (
+            plan.manifest_state?.heal_pending !== true &&
+            !this.isHealing() &&
+            !this._autoSyncRunning
+          ) {
+            const staleLocalCount = this._countStaleLocalOcrAssets(plan);
+            if (staleLocalCount > 0) {
+              this._scheduleBgAssetRefresh(
+                staleLocalCount,
+                this._bgAssetRefreshHasRun ? 15000 : 0
+              );
+            } else {
+              this._bgAssetRefreshStopped = true;
+              this._clearBgAssetRefreshTimer();
+            }
           }
         }
+        return plan;
+      } catch {
+        return this._upgradePlanCache;
+      } finally {
+        if (this._upgradePlanInFlight === run) {
+          this._upgradePlanInFlight = null;
+        }
       }
-      return plan;
-    } catch {
-      return this._upgradePlanCache;
-    }
+    })();
+    this._upgradePlanInFlight = run;
+    return run;
   }
 
   private _clearBgAssetRefreshTimer(): void {
@@ -9741,7 +9763,7 @@ export default class PaperForgePlugin extends Plugin {
       initialTab,
       version,
       ocrConfigured: Boolean(
-        settingsRec.paddleocr_configured || settingsRec.mineru_configured
+        settingsRec._paddleocr_configured || settingsRec.mineru_configured
       ),
       onComplete: () => {
         if (this.settings._onboarding_guide_seen !== true) {
@@ -9813,16 +9835,22 @@ export default class PaperForgePlugin extends Plugin {
   openQuickKeyModal(onSaved?: () => void): void {
     const settingsRec = this.settings as unknown as Record<string, unknown>;
     new QuickKeyModal(this.app, {
-      hasExistingToken: Boolean(settingsRec.paddleocr_configured),
+      hasExistingToken: Boolean(settingsRec._paddleocr_configured),
       notifyHost: this,
       onSaved,
       onSaveToken: async (sanitizedToken: string) => {
         const cli = this.getClient?.();
-        if (cli && typeof cli.configSet === "function") {
-          await cli.configSet("paddleocr_token", sanitizedToken);
+        if (!cli || typeof cli.configSet !== "function") {
+          const isZh = getActiveLang() === "zh";
+          throw new Error(
+            isZh
+              ? "本地服务尚未启动，请先在「概览」点击开启后再保存密钥"
+              : "Local service is not running. Start it in Overview before saving the key."
+          );
         }
+        await cli.configSet("paddleocr_token", sanitizedToken);
         this.settings.ocr_provider = "paddleocr";
-        settingsRec.paddleocr_configured = true;
+        settingsRec._paddleocr_configured = true;
         await this.saveSettings();
       },
     }).open();
@@ -9856,7 +9884,7 @@ export default class PaperForgePlugin extends Plugin {
     new FeedbackModal(this.app, {
       pluginVersion: this.manifest?.version ?? "unknown",
       ocrConfigured: Boolean(
-        settingsRec.paddleocr_configured || settingsRec.mineru_configured
+        settingsRec._paddleocr_configured || settingsRec.mineru_configured
       ),
       ocrEngine: String(this.settings.ocr_provider ?? "native_pdf"),
       fetchMode: String(settingsRec.fetch_identity ?? "auto"),

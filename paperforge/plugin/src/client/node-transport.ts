@@ -1084,11 +1084,17 @@ export class NodeProcessTransport implements Transport {
           rpc.resolve(stdout);
         } else {
           const err = new Error(
-            `PaperForge command failed (exit code ${code}): ${stderr || "daemon rpc"}`
-          ) as Error & { exitCode: number; stderr: string; stdout: string };
+            stderr ? `${stderr}` : "本地服务命令执行失败，请稍后重试"
+          ) as Error & {
+            exitCode: number;
+            stderr: string;
+            stdout: string;
+            technicalDetail: string;
+          };
           err.exitCode = code;
           err.stderr = stderr;
           err.stdout = stdout;
+          err.technicalDetail = `PaperForge command failed (exit code ${code}): ${stderr || "daemon rpc"}`;
           rpc.reject(err);
         }
         // An RPC reply confirms the transport even when the command failed.

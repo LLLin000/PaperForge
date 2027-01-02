@@ -475,7 +475,7 @@ export function renderWebVpnProofCard(
         : "unknown";
   const levelTextMap: Record<string, string> = {
     verified: "通道已实测生效",
-    partial: "部分验证（需留意未完成层）",
+    partial: "结论：还差一步（点击上方按钮实测）",
     not_working: "当前通道未生效",
     untested: "尚未完成实测",
   };
@@ -1481,7 +1481,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           void panel.refresh("fast");
         }
       },
-      renderHelpBody: (el) => this._renderHelpTab(el),
+      renderHelpBody: (el) => this._renderHelpTab(el, { embedded: true }),
       copyDiagnostic: () => {
         this._buildAndCopyDiagnostic(this.containerEl);
       },
@@ -2022,7 +2022,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       initialTab,
       version,
       ocrConfigured: Boolean(
-        settingsRec.paddleocr_configured || settingsRec.mineru_configured
+        this.plugin.settings._paddleocr_configured ||
+        settingsRec.mineru_configured
       ),
       onComplete: () => {
         if (this.plugin.settings._onboarding_guide_seen !== true) {
@@ -2049,7 +2050,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       unknown
     >;
     new QuickKeyModal(this.app, {
-      hasExistingToken: Boolean(settingsRec.paddleocr_configured),
+      hasExistingToken: Boolean(this.plugin.settings._paddleocr_configured),
       notifyHost: this.plugin,
       onSaved,
       onSaveToken: async (sanitizedToken: string) => {
@@ -2060,7 +2061,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           await pluginAny._saveSecret("paddleocr_token", sanitizedToken);
         }
         this.plugin.settings.ocr_provider = "paddleocr";
-        settingsRec.paddleocr_configured = true;
+        this.plugin.settings._paddleocr_configured = true;
         await this.plugin.saveSettings();
         this.display();
       },
@@ -2110,7 +2111,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       daemonVersion:
         this._kernelStateCache?.engine_capabilities?.daemon?.version ?? null,
       ocrConfigured: Boolean(
-        settingsRec.paddleocr_configured || settingsRec.mineru_configured
+        this.plugin.settings._paddleocr_configured ||
+        settingsRec.mineru_configured
       ),
       ocrEngine: String(this.plugin.settings.ocr_provider ?? "native_pdf"),
       fetchMode: String(settingsRec.fetch_identity ?? "auto"),
@@ -2138,14 +2140,24 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   }
 
   private _handleActionableErrorAction(kind: string, targetTab?: string): void {
+    const normalizeTargetTab = (raw?: string): string => {
+      if (!raw) return "overview";
+      if (raw === "ocr") return "ocr_embed";
+      if (raw === "general") return "overview";
+      return CC_NAV_DESTINATIONS.includes(raw) ? raw : "overview";
+    };
     if (kind === "open_quick_key") {
       this._openQuickKeyModal();
     } else if (kind === "open_quick_guide") {
       this._openQuickGuide("troubleshoot");
-    } else if (kind === "open_feedback_modal" || kind === "copy_diagnostics") {
+    } else if (kind === "open_feedback_modal") {
       this._openFeedbackModal("bug", true);
-    } else if (kind === "open_settings_tab" && targetTab) {
-      this.activeTab = targetTab;
+    } else if (kind === "copy_diagnostics") {
+      const hostEl = document.createElement("div");
+      this._buildAndCopyDiagnostic(hostEl);
+      pfNotify(this.plugin, "已复制诊断信息", 3500);
+    } else if (kind === "open_settings_tab") {
+      this.activeTab = normalizeTargetTab(targetTab);
       this.display();
     } else if (kind === "run_webvpn_verify") {
       this.activeTab = "fetch";
@@ -2430,7 +2442,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       getClient?: () => PaperForgeClient | null;
     };
     const verifyBtn = actionsEl.createEl("button", {
-      cls: "pf-set-btn mod-cta",
+      cls: "pf-set-btn",
       text: "实测通道是否真生效",
       attr: { type: "button", "data-pf-testid": "webvpn-live-verify-btn" },
     }) as HTMLButtonElement;
@@ -7017,7 +7029,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   private _renderAgentPresenceBadge(
     parent: HTMLElement,
     presence: AgentPresenceSnapshotDto,
-    includeTool = false
+    includeTool = false,
+    opts?: { compactOverview?: boolean }
   ): HTMLElement {
     const clsMap: Record<AgentPresenceSnapshotDto["state"], string> = {
       unconnected: "pf-agent-badge pf-agent-badge--unconnected",
@@ -7039,9 +7052,18 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         attr: { "aria-hidden": "true" },
       });
     }
+    const isZhBadge = getActiveLang(this.app) === "zh";
+    const text =
+      opts?.compactOverview &&
+      presence.state === "configured_idle" &&
+      !presence.has_connected_before
+        ? isZhBadge
+          ? "已配置"
+          : "Configured"
+        : this._formatAgentPresenceBadgeText(presence, includeTool);
     badge.createEl("span", {
       cls: "pf-agent-badge-text",
-      text: this._formatAgentPresenceBadgeText(presence, includeTool),
+      text,
     });
     return badge;
   }
@@ -8563,7 +8585,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           const reason =
             typeof result.payload?.availability_reason === "string"
               ? result.payload.availability_reason
-              : `exit code ${result.exitCode}`;
+              : "操作未完成，请重试或复制诊断信息";
           pfNotify(
             this,
             (t("repair_failed") || "Repair failed") + ": " + reason
@@ -8865,11 +8887,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           const detail =
             skippedCount > 0
               ? `${base ? base + " " : ""}(${skippedCount} skipped)`
-              : base ||
-                formatHumanError(
-                  `exit code ${result.exitCode}`,
-                  "ocr_error_notice"
-                );
+              : base || "操作未完成，请重试或复制诊断信息";
           pfNotify(this, t("ocr_failed_notice") + ": " + detail, 8000);
         }
         this._refreshAllReadModels();
@@ -9023,7 +9041,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
               ? payload.availability_reason
               : typeof payloadError?.message === "string"
                 ? payloadError.message
-                : `exit code ${result.exitCode}`;
+                : "操作未完成，请重试或复制诊断信息";
           pfNotify(
             this,
             (t("sr_build_failed_notice") || "Build failed: {detail}").replace(
@@ -9213,24 +9231,30 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   }
 
   /** Render the Help tab — fetches Markdown from GitHub for live-editable docs. */
-  _renderHelpTab(containerEl: HTMLElement): void {
+  _renderHelpTab(
+    containerEl: HTMLElement,
+    opts?: { embedded?: boolean }
+  ): void {
+    const embedded = opts?.embedded === true;
     if (this.plugin?.settings?.language) {
       setLanguage(this.app, this.plugin.settings.language);
     }
-    containerEl.createEl("div", {
-      cls: "pf-cc-eyebrow",
-      text: t("help_section_label"),
-    });
-    new Setting(containerEl)
-      .setName(t("help_title") || "Help")
-      .setHeading()
-      .setClass("pf-cc-title");
-    containerEl.createEl("p", {
-      cls: "pf-cc-lede",
-      text:
-        t("help_lede") ||
-        "Open the relevant module, or copy a diagnostic for support.",
-    });
+    if (!embedded) {
+      containerEl.createEl("div", {
+        cls: "pf-cc-eyebrow",
+        text: t("help_section_label"),
+      });
+      new Setting(containerEl)
+        .setName(t("help_title") || "Help")
+        .setHeading()
+        .setClass("pf-cc-title");
+      containerEl.createEl("p", {
+        cls: "pf-cc-lede",
+        text:
+          t("help_lede") ||
+          "Open the relevant module, or copy a diagnostic for support.",
+      });
+    }
 
     const helpEnvelope = this._capabilityState?.help;
     const helpAction = helpEnvelope?.action?.primary;
@@ -9254,11 +9278,16 @@ export class PaperForgeSettingTab extends PluginSettingTab {
 
     // Support & Diagnostics section is rendered FIRST locally BEFORE remote doc fetch
     // so users offline or behind firewalls immediately see Support & Guide (PF-UI-004).
-    const supportCard = containerEl.createEl("details", {
-      cls: "pf-help-section pf-help-support-card",
-      attr: { open: "true", "data-pf-testid": "help-support-section" },
-    });
-    supportCard.createEl("summary", {
+    const supportCard = embedded
+      ? containerEl.createDiv({
+          cls: "pf-help-section pf-help-support-card is-embedded",
+          attr: { "data-pf-testid": "help-support-section" },
+        })
+      : containerEl.createEl("details", {
+          cls: "pf-help-section pf-help-support-card",
+          attr: { open: "true", "data-pf-testid": "help-support-section" },
+        });
+    supportCard.createEl(embedded ? "div" : "summary", {
       cls: "pf-help-section-title",
       text: t("help_support") || "Support & Diagnostics",
     });
@@ -11099,8 +11128,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           : "Status updates automatically when sync finishes"
         : this._silentRevalidating
           ? isZh
-            ? "正在后台轻检…"
-            : "Revalidating…"
+            ? "正在检查状态…"
+            : "Checking status…"
           : latest
             ? (t("cc_last_checked") || "Checked: ") +
               new Date(latest).toLocaleString()
@@ -11504,7 +11533,9 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     });
     row.createEl("span", { cls: "pf-cc-card-name", text: label });
     if (agentPresence) {
-      this._renderAgentPresenceBadge(row, agentPresence, false);
+      this._renderAgentPresenceBadge(row, agentPresence, false, {
+        compactOverview: true,
+      });
     } else {
       const badgeEl = renderStatusBadge(
         row,
@@ -11520,9 +11551,20 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         );
       }
     }
+    const agentCompactSentence =
+      agentPresence &&
+      agentPresence.state === "configured_idle" &&
+      !agentPresence.has_connected_before
+        ? isZhRow
+          ? "打开 AI 对话即生效"
+          : "Active when AI chat opens"
+        : undefined;
     row.createEl("span", {
       cls: "pf-cc-card-sentence",
-      text: sentenceOverride ?? this._getModuleConsequence(mod, env),
+      text:
+        sentenceOverride ??
+        agentCompactSentence ??
+        this._getModuleConsequence(mod, env),
     });
     const metricText =
       env.user_state === "ready" &&

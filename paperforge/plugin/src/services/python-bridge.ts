@@ -146,7 +146,8 @@ const SETUP_FAILURE_PATTERNS: Array<[RegExp, ErrorClassification]> = [
     /(?:no matching distribution found for|could not find a version that satisfies the requirement)\s*paperforge(?:\b|\[)/,
     {
       type: "artifact_unavailable",
-      message: "This PaperForge version is not available from the package index",
+      message:
+        "This PaperForge version is not available from the package index",
       recoverable: true,
       action: "check-release",
     },
@@ -239,30 +240,64 @@ function dirLooksLikeBetterBibtexFolder(entryName: string): boolean {
   return compact.includes("betterbibtex");
 }
 
+const _bbtScanCache = new Map<
+  string,
+  { result: boolean; expiresAt: number; mtimeMs: number }
+>();
+const BBT_SCAN_CACHE_TTL_MS = 10_000;
+
+function readCachedBbtScan(
+  key: string,
+  dir: string,
+  compute: () => boolean
+): boolean {
+  if (!dir) return false;
+  const now = Date.now();
+  let mtimeMs = -1;
+  try {
+    mtimeMs = fs.statSync(dir).mtimeMs;
+  } catch {
+    return false;
+  }
+  const hit = _bbtScanCache.get(key);
+  if (hit && hit.expiresAt > now && hit.mtimeMs === mtimeMs) {
+    return hit.result;
+  }
+  const result = compute();
+  _bbtScanCache.set(key, {
+    result,
+    expiresAt: now + BBT_SCAN_CACHE_TTL_MS,
+    mtimeMs,
+  });
+  return result;
+}
+
 export function scanBbtDirectChildren(dir: string): boolean {
   if (!dir) return false;
-  try {
-    if (!fs.existsSync(dir)) return false;
-    for (const entry of fs.readdirSync(dir)) {
-      if (dirLooksLikeBetterBibtexFolder(entry)) return true;
-    }
-  } catch (_) {}
-  return false;
+  return readCachedBbtScan(`direct:${dir}`, dir, () => {
+    try {
+      for (const entry of fs.readdirSync(dir)) {
+        if (dirLooksLikeBetterBibtexFolder(entry)) return true;
+      }
+    } catch (_) {}
+    return false;
+  });
 }
 
 export function scanBbtUnderProfiles(profilesDir: string): boolean {
   if (!profilesDir) return false;
-  try {
-    if (!fs.existsSync(profilesDir)) return false;
-    for (const prof of fs.readdirSync(profilesDir)) {
-      const extDir = path.join(profilesDir, prof, "extensions");
-      try {
-        if (!fs.existsSync(extDir)) continue;
-        for (const entry of fs.readdirSync(extDir)) {
-          if (dirLooksLikeBetterBibtexFolder(entry)) return true;
-        }
-      } catch (_) {}
-    }
-  } catch (_) {}
-  return false;
+  return readCachedBbtScan(`profiles:${profilesDir}`, profilesDir, () => {
+    try {
+      for (const prof of fs.readdirSync(profilesDir)) {
+        const extDir = path.join(profilesDir, prof, "extensions");
+        try {
+          if (!fs.existsSync(extDir)) continue;
+          for (const entry of fs.readdirSync(extDir)) {
+            if (dirLooksLikeBetterBibtexFolder(entry)) return true;
+          }
+        } catch (_) {}
+      }
+    } catch (_) {}
+    return false;
+  });
 }

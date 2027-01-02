@@ -378,9 +378,10 @@ describe("feedback sanitizeApiKeyInput & resolveActionableError", () => {
       expect(resolved.summary).not.toContain("高清 OCR 重解析");
     }
 
-    // OCR categories must accurately describe real engines
+    // OCR categories must accurately describe real engines in plain Chinese
     const ocrMissing = resolveActionableError("ocr_token_missing");
-    expect(ocrMissing.summary).toContain("native_pdf");
+    expect(ocrMissing.summary).toContain("本地离线（免密钥）");
+    expect(ocrMissing.summary).not.toContain("native_pdf");
     expect(ocrMissing.summary).toContain("PaddleOCR");
     expect(ocrMissing.summary).toContain("MinerU");
 

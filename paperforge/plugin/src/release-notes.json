@@ -4,12 +4,12 @@
       "version": "1.0.0",
       "date": "2027-01-02",
       "tier": "major",
-      "title": "PaperForge 1.0 正式起航：纯 Rust 文献引擎、双语精读、OCR 检索与 AI 助手联动",
+      "title": "PaperForge 1.0 正式起航：本地文献引擎、双语精读、OCR 检索与 AI 助手联动",
       "highlights": [
         {
           "tab": "文献中心",
-          "title": "纯 Rust 守护进程与文献中心",
-          "desc": "零 Python 依赖，只读同步 Zotero 文献和 PDF；统一文献库总表、项目树与全面体检自愈引擎。",
+          "title": "本地零依赖文献引擎与文献中心",
+          "desc": "无需安装 Python，只读同步 Zotero 文献和 PDF；统一文献库总表、项目树与全面体检自愈引擎。",
           "image": "hub",
           "actionLabel": "前往概览",
           "actionTab": "overview"
@@ -17,13 +17,13 @@
         {
           "tab": "双语阅读器",
           "title": "2-Tier PDF 瓦片引擎与沉浸双语",
-          "desc": "高倍率缩放依然锐利，支持原文 / 覆盖 / 双语 / 并排切换、自动续读与无损侧边栏批注。",
+          "desc": "高倍率缩放依然锐利，支持原文 / 译文 / 并排切换、自动续读与无损侧边栏批注。",
           "image": "reader"
         },
         {
           "tab": "OCR 与检索",
           "title": "版面解析（OCR）与语义检索",
-          "desc": "纯文字 PDF 本地提取；扫描件、公式与表格支持 PaddleOCR 或 MinerU，自动构建 FTS5 + 向量检索。",
+          "desc": "纯文字 PDF 本地提取；扫描件、公式与表格支持 PaddleOCR 或 MinerU，自动构建全文关键词 + 向量检索。",
           "image": "ocr",
           "actionLabel": "前往解析与检索",
           "actionTab": "ocr_embed"

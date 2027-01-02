@@ -45,17 +45,17 @@ export class QuickKeyModal extends PaperForgeModal {
 
     contentEl.createEl("h2", {
       attr: { id: "pf-quick-key-modal-title" },
-      text: "配置 PaddleOCR 令牌",
+      text: "配置免费 OCR 密钥（Access Token）",
     });
 
     const steps = contentEl.createDiv({ cls: "pf-quick-key-steps" });
     const step1 = steps.createEl("p");
     step1.createEl("span", {
-      text: "1. 前往百度 AI Studio 复制你的 Access Token（每日自带免费额度）",
+      text: "1. 登录百度 AI Studio 获取每日免费额度：",
     });
     const link = step1.createEl("a", {
       cls: "pf-help-link",
-      text: "打开令牌页面",
+      text: "前往百度 AI Studio 复制 Access Token ↗",
       href: PADDLEOCR_TOKEN_PAGE_URL,
       attr: {
         target: "_blank",
@@ -71,19 +71,23 @@ export class QuickKeyModal extends PaperForgeModal {
     });
 
     steps.createEl("p", {
-      text: "2. 粘贴到下方保存即可。",
+      text: "2. 直接复制粘贴到下方输入框，点击保存即可自动去除多余空格。",
+    });
+    steps.createEl("p", {
+      cls: "setting-item-description",
+      text: "隐私说明：密钥仅保存在本机系统钥匙串中，不会上传或写入笔记文件。",
     });
 
     const input = contentEl.createEl("input", {
       cls: "pf-quick-key-input",
       type: "password",
       placeholder: this.opts.hasExistingToken
-        ? "已保存令牌，粘贴新令牌即可覆盖"
-        : "在此粘贴 PaddleOCR Access Token",
+        ? "已保存密钥，粘贴新密钥即可覆盖"
+        : "在此粘贴免费 OCR 密钥（Access Token）",
       attr: {
         autocomplete: "off",
         spellcheck: "false",
-        "aria-label": "PaddleOCR Access Token",
+        "aria-label": "免费 OCR 密钥（Access Token）",
         "data-pf-testid": "quick-key-input",
       },
     }) as HTMLInputElement;
@@ -114,7 +118,7 @@ export class QuickKeyModal extends PaperForgeModal {
 
     const saveBtn = actions.createEl("button", {
       cls: "pf-set-btn mod-cta",
-      text: "保存令牌",
+      text: "保存密钥",
       attr: { type: "button", "data-pf-testid": "quick-key-save" },
     }) as HTMLButtonElement;
 
@@ -122,23 +126,19 @@ export class QuickKeyModal extends PaperForgeModal {
       if (this._saving) return;
       const sanitized = sanitizeApiKeyInput(input.value);
       if (!sanitized) {
-        setStatus("请先粘贴有效的 PaddleOCR Access Token。", "err");
+        setStatus("请先粘贴有效的免费 OCR 密钥（Access Token）。", "err");
         return;
       }
       this._saving = true;
       saveBtn.disabled = true;
       cancelBtn.disabled = true;
-      setStatus("正在安全保存令牌…", "idle");
+      setStatus("正在安全保存到本机钥匙串…", "idle");
       try {
         await this.opts.onSaveToken(sanitized);
         input.value = "";
-        setStatus("已保存 PaddleOCR 令牌。", "ok");
+        setStatus("已保存免费 OCR 密钥。", "ok");
         this.opts.onSaved?.();
-        pfNotify(
-          this.opts.notifyHost ?? this.app,
-          "已保存 PaddleOCR 令牌",
-          4000
-        );
+        pfNotify(this.opts.notifyHost ?? this.app, "已保存免费 OCR 密钥", 4000);
         this.close();
       } catch (err) {
         const msg =

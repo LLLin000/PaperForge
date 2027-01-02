@@ -997,10 +997,6 @@ impl NativeControlDaemon {
                         processed += 1;
                         if processed % 50 == 0 {
                             cache.flush_writes();
-                            let mut g = inner.lock_recover();
-                            let ep = g.verify_epochs.entry(vk.clone()).or_insert(0);
-                            *ep += 1;
-                            g.base_snapshot_cache.retain(|c| c.vault_key != vk);
                         }
                     }
                     cache.flush_writes();

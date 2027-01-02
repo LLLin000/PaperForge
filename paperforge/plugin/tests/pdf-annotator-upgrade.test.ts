@@ -1705,4 +1705,76 @@ describe("PDF Reader UX polish regressions", () => {
     expect(standaloneAnnTab.classList.contains("is-active")).toBe(true);
     await standalone.view.onClose();
   });
+
+  it("destroys superseded PDFDocumentLoadingTask and clears all canvas backing stores on teardown", async () => {
+    const firstDestroy = vi.fn();
+    const firstTaskDestroy = vi.fn();
+    const secondDestroy = vi.fn();
+    let resolveFirst!: (doc: any) => void;
+    let markFirstStarted!: () => void;
+    const firstStarted = new Promise<void>((res) => {
+      markFirstStarted = res;
+    });
+    let callIdx = 0;
+
+    mockLoadPdfJs.mockResolvedValue({
+      getDocument: () => {
+        callIdx += 1;
+        if (callIdx === 1) {
+          markFirstStarted();
+          return {
+            destroy: firstTaskDestroy,
+            promise: new Promise((res) => {
+              resolveFirst = res;
+            }),
+          };
+        }
+        return {
+          destroy: vi.fn(),
+          promise: Promise.resolve({
+            numPages: 2,
+            destroy: secondDestroy,
+            getPage: async () => ({
+              getViewport: ({ scale }: { scale: number }) => ({
+                width: 600 * scale,
+                height: 800 * scale,
+                transform: [scale, 0, 0, scale, 0, 0],
+              }),
+              render: () => ({ promise: Promise.resolve() }),
+              getTextContent: async () => ({ items: [] }),
+            }),
+          }),
+        };
+      },
+    });
+
+    const { view } = makeView();
+    const firstLoad = view.setState(
+      { paperKey: "P_ONE", page: 1 },
+      { history: false }
+    );
+    await firstStarted;
+    // Switch rapidly before first loading task settles
+    await view.setState({ paperKey: "P_TWO", page: 1 }, { history: false });
+    expect(firstTaskDestroy).toHaveBeenCalledTimes(1);
+
+    // Late resolution of superseded doc must destroy immediately (no worker leak)
+    resolveFirst({ numPages: 1, destroy: firstDestroy });
+    await firstLoad;
+    await Promise.resolve();
+    expect(firstDestroy).toHaveBeenCalledTimes(1);
+
+    // Inject extra non-primary canvas (e.g. translated overlay) to verify full cleanup
+    const page1 = view.contentEl.querySelector(".pf-pdf-page") as HTMLElement;
+    const extraCanvas = dom.window.document.createElement("canvas");
+    extraCanvas.className = "pf-trans-pdf-canvas";
+    extraCanvas.width = 400;
+    extraCanvas.height = 600;
+    page1.appendChild(extraCanvas);
+
+    await view.onClose();
+    expect(extraCanvas.width).toBe(0);
+    expect(extraCanvas.height).toBe(0);
+    expect(secondDestroy).toHaveBeenCalledTimes(1);
+  });
 });

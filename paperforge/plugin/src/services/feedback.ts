@@ -658,7 +658,7 @@ export function resolveActionableError(
       id: "daemon_missing_or_blocked",
       title: "本地核心服务缺失或被安全软件拦截",
       summary:
-        "未能启动 paperforge-daemon，常见原因是下载失败或被 Windows Defender / 安全软件误报隔离。你可以将该目录加入信任列表后重试，或直接导入官方离线核心程序包。",
+        "未能启动本地辅助服务，常见原因是下载失败或被安全软件误报隔离。你可以将该目录加入信任列表后重试，或直接导入官方离线安装包。",
       dataSafetyNote: DEFAULT_DATA_SAFETY_NOTE,
       rawDetail,
       retryable: true,
@@ -776,18 +776,18 @@ export function resolveActionableError(
   ) {
     return {
       id: "ocr_token_missing",
-      title: "尚未配置云端 OCR Token",
+      title: "尚未配置云端 OCR 密钥（Access Token）",
       summary:
-        "本地免费引擎 native_pdf 无需任何 Token 即可直接提取文字层；如需使用云端版面解析引擎 PaddleOCR（含免费每日额度）或 MinerU，请先填入对应 Token。",
+        "「本地离线（免密钥）」模式无需任何密钥即可直接提取文字层；如需使用云端版面解析引擎 PaddleOCR（含免费每日额度）或 MinerU，请先填入对应密钥（Access Token）。",
       dataSafetyNote: DEFAULT_DATA_SAFETY_NOTE,
       rawDetail,
       retryable: false,
       actions: [
-        { label: "快速填写 OCR Token", kind: "open_quick_key", primary: true },
+        { label: "快速填写 OCR 密钥", kind: "open_quick_key", primary: true },
         {
           label: "打开 OCR 设置",
           kind: "open_settings_tab",
-          targetTab: "ocr",
+          targetTab: "ocr_embed",
         },
         { label: "查看配置说明", kind: "open_quick_guide" },
       ],
@@ -808,18 +808,18 @@ export function resolveActionableError(
   ) {
     return {
       id: "ocr_token_invalid",
-      title: "云端 OCR Token 无效或已失效",
+      title: "云端 OCR 密钥（Access Token）无效或已失效",
       summary:
-        "请检查粘贴的 PaddleOCR（含免费每日额度）或 MinerU Token 是否完整、未包含多余空格或过期。你也可以暂时切换回本地免费引擎 native_pdf 继续阅读。",
+        "请检查粘贴的 PaddleOCR（含免费每日额度）或 MinerU 密钥是否完整、未包含多余空格或过期。你也可以暂时切换回「本地离线（免密钥）」模式继续阅读。",
       dataSafetyNote: DEFAULT_DATA_SAFETY_NOTE,
       rawDetail,
       retryable: false,
       actions: [
-        { label: "重新填写 OCR Token", kind: "open_quick_key", primary: true },
+        { label: "重新填写 OCR 密钥", kind: "open_quick_key", primary: true },
         {
           label: "打开 OCR 设置",
           kind: "open_settings_tab",
-          targetTab: "ocr",
+          targetTab: "ocr_embed",
         },
       ],
     };
@@ -840,16 +840,16 @@ export function resolveActionableError(
       id: "ocr_quota_exhausted",
       title: "云端 OCR 额度已用尽",
       summary:
-        "当前 PaddleOCR（免费每日额度）或 MinerU 账户额度不足或触发频次限制。请等待额度重置、切换其他云端 Token，或临时使用本地免费引擎 native_pdf。",
+        "当前 PaddleOCR（免费每日额度）或 MinerU 账户额度不足或触发频次限制。请等待额度重置、切换其他云端密钥，或临时使用「本地离线（免密钥）」模式。",
       dataSafetyNote: DEFAULT_DATA_SAFETY_NOTE,
       rawDetail,
       retryable: true,
       actions: [
-        { label: "更换 OCR Token", kind: "open_quick_key", primary: true },
+        { label: "更换 OCR 密钥", kind: "open_quick_key", primary: true },
         {
           label: "打开 OCR 设置",
           kind: "open_settings_tab",
-          targetTab: "ocr",
+          targetTab: "ocr_embed",
         },
         { label: "稍后重试", kind: "retry_action" },
       ],
@@ -888,7 +888,7 @@ export function resolveActionableError(
         {
           label: "检查网络设置",
           kind: "open_settings_tab",
-          targetTab: "general",
+          targetTab: "fetch",
         },
         { label: "复制诊断信息", kind: "copy_diagnostics" },
       ],

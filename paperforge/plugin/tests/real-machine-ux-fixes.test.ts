@@ -430,9 +430,68 @@ describe("Real-machine UX fixes (missing-PDF SSOT, Fetch Details live streaming,
       path.resolve(__dirname, "../src/views/dashboard.ts"),
       "utf8"
     );
-    expect(dashSrc).toContain("在 AI 助手中精读");
+    expect(dashSrc).toContain(
+      "粘贴到 Claude / Cursor / Codex 等 AI 助手即可开始"
+    );
+    expect(dashSrc).toContain("点开查看详情，原始 PDF 与笔记未受损");
     expect(dashSrc).toContain("pf-living-memory-facet-grid");
     expect(dashSrc).not.toContain('label: "PaperForge Settings"');
     expect(dashSrc).not.toContain('label: "Refresh"');
+    expect(dashSrc).not.toContain("No paper data available.");
+    expect(dashSrc).not.toContain("fs.readFileSync(pathsA.source_path");
+  });
+
+  it("Wave 3: main.ts IPC dedup + QuickKey _paddleocr_configured + release-notes + i18n copy", () => {
+    const mainSrc = fs.readFileSync(
+      path.resolve(__dirname, "../src/main.ts"),
+      "utf8"
+    );
+    expect(mainSrc).toContain(
+      "this.refreshAgentPresence({ minIntervalMs: 3000 })"
+    );
+    expect(mainSrc).toContain("this._upgradePlanInFlight");
+    expect(mainSrc).toContain("settingsRec._paddleocr_configured");
+    expect(mainSrc).not.toContain("settingsRec.paddleocr_configured");
+    expect(mainSrc).toContain(
+      "本地服务尚未启动，请先在「概览」点击开启后再保存密钥"
+    );
+
+    const rn = fs.readFileSync(
+      path.resolve(__dirname, "../src/release-notes.json"),
+      "utf8"
+    );
+    expect(rn).not.toContain("纯 Rust 守护进程");
+    expect(rn).not.toContain("FTS5");
+    expect(rn).not.toContain("原文 / 覆盖 / 双语 / 并排");
+    expect(rn).toContain("原文 / 译文 / 并排");
+
+    const i18nSrc = fs.readFileSync(
+      path.resolve(__dirname, "../src/i18n.ts"),
+      "utf8"
+    );
+    expect(i18nSrc).toContain('dash_row_memory: "阅读记忆"');
+    expect(i18nSrc).not.toContain("记忆数据库结构不兼容");
+    expect(i18nSrc).not.toContain("向量存储结构不兼容");
+    expect(i18nSrc).toContain("更新语义搜索索引（按含义搜论文）");
+    expect(i18nSrc).toContain("本地服务正在更新重启，几秒后自动恢复。");
+  });
+
+  it("Wave 3: virtual scroll reuses pooled TR elements and quick-switcher caches normalized index", () => {
+    const baseSrc = fs.readFileSync(
+      path.resolve(__dirname, "../src/views/paperforge-base-view.ts"),
+      "utf8"
+    );
+    expect(baseSrc).toContain("_virtualRowPool");
+    expect(baseSrc).toContain("_reuseOrCreateRow");
+    expect(baseSrc).toContain("_virtualLastIsScrolled");
+
+    const qsSrc = fs.readFileSync(
+      path.resolve(__dirname, "../src/views/quick-switcher.ts"),
+      "utf8"
+    );
+    expect(qsSrc).toContain("_getSearchEntries");
+    expect(qsSrc).toContain("scoreIndexedPaperQuickMatch");
+    expect(qsSrc).toContain('command: "Esc"');
+    expect(qsSrc).not.toMatch(/scored\.sort[\s\S]*?localeCompare/);
   });
 });

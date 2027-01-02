@@ -589,8 +589,8 @@ describe("PaperForge 2.1.0 Settings UI & SDK Canonical Alignment", () => {
     const viewBtns = Array.from(viewSeg.querySelectorAll("button"));
     expect(viewBtns.map((b) => b.textContent)).toEqual([
       "原文",
-      "原位译文",
-      "对照并排",
+      "译文",
+      "并排",
     ]);
     expect(viewBtns[1].getAttribute("aria-pressed")).toBe("true");
     expect(root.textContent).not.toContain("沉浸双语");

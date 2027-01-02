@@ -1672,7 +1672,7 @@ export class PaperForgeStatusView extends ItemView {
       tone: string;
       label: string;
       count: number;
-      action: string;
+      tooltip: string;
       onClick: () => void;
     }> = [];
     if (missingPdf > 0) {
@@ -1681,7 +1681,9 @@ export class PaperForgeStatusView extends ItemView {
         tone: "is-warning",
         label: isZh ? "无 PDF" : "No PDF",
         count: missingPdf,
-        action: isZh ? "抓取 →" : "Fetch →",
+        tooltip: isZh
+          ? `无 PDF · ${missingPdf}（点击筛选并补抓）`
+          : `No PDF · ${missingPdf} (click to fetch)`,
         onClick: () => {
           const ws = this.app?.workspace as unknown as {
             trigger?: (name: string, payload?: unknown) => void;
@@ -1699,7 +1701,9 @@ export class PaperForgeStatusView extends ItemView {
         tone: "is-accent",
         label: isZh ? "待 OCR" : "Pending OCR",
         count: pendingOcr,
-        action: isZh ? "运行 →" : "Run →",
+        tooltip: isZh
+          ? `待 OCR · ${pendingOcr}（点击运行全文解析）`
+          : `Pending OCR · ${pendingOcr} (click to run)`,
         onClick: () => {
           const pf = this._pf() as
             | { requestOcrRun?: (scope?: unknown) => void }
@@ -1715,7 +1719,9 @@ export class PaperForgeStatusView extends ItemView {
         label:
           t("index_status_needs_repair") || (isZh ? "待修复" : "Needs repair"),
         count: needsRepairCount,
-        action: isZh ? "查看 →" : "Review →",
+        tooltip: isZh
+          ? "点开查看详情，原始 PDF 与笔记未受损"
+          : "Click to review — original PDFs and notes are safe",
         onClick: () => {
           const pf = this._pf() as
             | {
@@ -1743,7 +1749,9 @@ export class PaperForgeStatusView extends ItemView {
         tone: "is-danger",
         label: isZh ? "冲突" : "Conflicts",
         count: sourceConflict,
-        action: isZh ? "处理 →" : "Fix →",
+        tooltip: isZh
+          ? `冲突 · ${sourceConflict}（点击打开处理队列）`
+          : `Conflicts · ${sourceConflict} (click to fix)`,
         onClick: () => {
           const ws = this.app?.workspace as unknown as {
             trigger?: (name: string, payload?: unknown) => void;
@@ -1787,21 +1795,17 @@ export class PaperForgeStatusView extends ItemView {
     } else {
       for (const r of radarRows) {
         const chip = radarStrip.createEl("button", {
-          cls: "pf-lib-todo-chip",
+          cls: "pf-lib-todo-chip is-compact",
           attr: {
             type: "button",
             "data-pf-testid": `library-radar-${r.id}`,
-            title: `${r.label} · ${r.count} (${r.action})`,
+            title: r.tooltip,
           },
         });
         chip.createEl("span", { cls: `pf-lib-radar-dot ${r.tone}` });
         chip.createEl("span", {
           cls: "pf-lib-todo-chip-label pf-tnum",
           text: `${r.label} ${r.count}`,
-        });
-        chip.createEl("span", {
-          cls: "pf-lib-todo-chip-act",
-          text: r.action,
         });
         chip.addEventListener("click", r.onClick);
       }
@@ -2065,8 +2069,8 @@ export class PaperForgeStatusView extends ItemView {
                 cls: "pf-sb-index-link is-repair",
                 testid: "sidebar-filter-needs-repair",
                 title: isZhSnap
-                  ? "点击在文献中心筛选待修复文献"
-                  : "Filter papers needing repair in Hub",
+                  ? "点开查看详情，原始 PDF 与笔记未受损"
+                  : "Click to review — original PDFs and notes are safe",
                 onClick: () => {
                   const pf = this._pf() as
                     | {
@@ -2567,7 +2571,10 @@ export class PaperForgeStatusView extends ItemView {
     const key = this._currentPaperKey;
     if (!this._contentEl) return;
     if (!key) {
-      this._renderEmptyState(this._contentEl, "No paper data available.");
+      this._renderEmptyState(
+        this._contentEl,
+        t("pdf_select_paper_hint") || "Select a paper to view details."
+      );
       return;
     }
     if (!entry) {
@@ -6745,7 +6752,7 @@ export class PaperForgeStatusView extends ItemView {
       });
       labelEl.setText(
         isZh && platformName === defaultAssistant
-          ? "在 AI 助手中精读"
+          ? "粘贴到 Claude / Cursor / Codex 等 AI 助手即可开始"
           : t("run_in_agent").replace("{0}", platformName)
       );
     } else if (nextStep === "ready") {
@@ -7689,12 +7696,10 @@ export class PaperForgeStatusView extends ItemView {
         // reads them for presentation and diffs the two texts (pure).
         const pathsA = await client.versionsPaths(paper.key, vA);
         const pathsB = await client.versionsPaths(paper.key, vB);
-        const textA = fs.existsSync(pathsA.source_path)
-          ? fs.readFileSync(pathsA.source_path, "utf-8")
-          : "";
-        const textB = fs.existsSync(pathsB.source_path)
-          ? fs.readFileSync(pathsB.source_path, "utf-8")
-          : "";
+        const [textA, textB] = await Promise.all([
+          fs.promises.readFile(pathsA.source_path, "utf-8").catch(() => ""),
+          fs.promises.readFile(pathsB.source_path, "utf-8").catch(() => ""),
+        ]);
         diffs = diffFulltext(textA, textB);
       } catch (err: any) {
         this._setRecoveryError(

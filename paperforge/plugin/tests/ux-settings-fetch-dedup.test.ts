@@ -168,6 +168,11 @@ function ensureDomHelpers(): void {
       return node;
     };
   }
+  if (!proto.setAttr) {
+    proto.setAttr = function (this: HTMLElement, k: string, v: string) {
+      this.setAttribute(k, v);
+    };
+  }
   const g = globalThis as Record<string, unknown>;
   if (!g.createDiv) {
     g.createDiv = (opts?: {
@@ -402,5 +407,60 @@ describe("Settings UX fixes — Fetch deduplication, cold-open timeout, rollback
     expect(rbBtn.classList.contains("mod-cta")).toBe(false);
     expect(rbBtn.classList.contains("pf-action-btn--secondary")).toBe(true);
     expect(rbBtn.classList.contains("pf-btn-warn-subtle")).toBe(true);
+  });
+
+  it("Wave 3: embedded Overview Help flattens nested <details>, normalizes legacy targetTab, copies diagnostics cleanly, and shortens Overview Agent pill", async () => {
+    const { tab, root } = makeFullTabHarness();
+    tab.activeTab = "overview";
+    tab.display();
+
+    // Open Overview help disclosure -> embedded Help omits eyebrow/heading/nested <details>
+    const disc = root.querySelector<HTMLDetailsElement>(
+      '[data-pf-testid="v21-overview-help-disclosure"]'
+    )!;
+    expect(disc).not.toBeNull();
+    disc.open = true;
+    disc.dispatchEvent(new Event("toggle"));
+    const body = disc.querySelector(".pf-set-disclosure-body")!;
+    expect(body.querySelector(".pf-cc-eyebrow")).toBeNull();
+    expect(body.querySelector("details.pf-help-support-card")).toBeNull();
+    expect(
+      body.querySelector("div.pf-help-support-card.is-embedded")
+    ).not.toBeNull();
+
+    // Legacy targetTab "ocr" normalizes to "ocr_embed", unknown falls back to "overview"
+    const handle = (
+      tab as unknown as {
+        _handleActionableErrorAction: (kind: string, tab?: string) => void;
+      }
+    )._handleActionableErrorAction.bind(tab);
+    handle("open_settings_tab", "ocr");
+    expect(tab.activeTab).toBe("ocr_embed");
+    handle("open_settings_tab", "nonexistent_tab_xyz");
+    expect(tab.activeTab).toBe("overview");
+
+    // Compact Overview Agent badge pill shortens configured_idle text
+    const hostEl = document.createElement("div");
+    (
+      tab as unknown as {
+        _renderAgentPresenceBadge: (
+          el: HTMLElement,
+          p: Record<string, unknown>,
+          includeTool: boolean,
+          opts?: { compactOverview?: boolean }
+        ) => void;
+      }
+    )._renderAgentPresenceBadge(
+      hostEl,
+      {
+        state: "configured_idle",
+        has_connected_before: false,
+        active_sessions: [],
+        configured_platforms: ["claude"],
+      },
+      false,
+      { compactOverview: true }
+    );
+    expect(hostEl.textContent?.trim()).toBe("已配置");
   });
 });

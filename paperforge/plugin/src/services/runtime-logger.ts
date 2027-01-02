@@ -286,6 +286,7 @@ export class RuntimeLogger {
   private _ring: RuntimeLogEntry[] = [];
   private _pendingLines: string[] = [];
   private _flushTimer: ReturnType<typeof setTimeout> | null = null;
+  private _flushPromise: Promise<void> | null = null;
   private _globalErrorCleanup: (() => void) | null = null;
   private _globalErrorTarget: GlobalErrorTargetLike | null = null;
 
@@ -635,7 +636,7 @@ export class RuntimeLogger {
       clearTimeout(this._flushTimer);
       this._flushTimer = null;
     }
-    this._flushSync();
+    await this._flushAsync();
   }
 
   clear(): void {
@@ -651,7 +652,7 @@ export class RuntimeLogger {
     if (this._flushTimer !== null) return;
     this._flushTimer = setTimeout(() => {
       this._flushTimer = null;
-      this._flushSync();
+      void this._flushAsync();
     }, 10);
     if (
       typeof this._flushTimer === "object" &&
@@ -662,17 +663,107 @@ export class RuntimeLogger {
     }
   }
 
-  private _flushSync(): void {
-    const logPath = this.getLogPath();
-    if (!logPath || this._pendingLines.length === 0) {
-      if (!logPath) this._pendingLines = [];
-      return;
+  private _flushAsync(): Promise<void> {
+    if (this._flushPromise) {
+      return this._flushPromise.then(() => {
+        if (this._pendingLines.length > 0) {
+          return this._flushAsync();
+        }
+      });
     }
+    const task = this._drainAsync().finally(() => {
+      if (this._flushPromise === task) {
+        this._flushPromise = null;
+      }
+    });
+    this._flushPromise = task;
+    return task;
+  }
 
+  private async _drainAsync(): Promise<void> {
     const fs = getNodeFs();
     const nodePath = getNodePath();
     if (!fs || !nodePath) {
       this._pendingLines = [];
+      return;
+    }
+
+    const fsp = fs.promises;
+    if (!fsp) {
+      this._flushSyncFallback(fs, nodePath);
+      return;
+    }
+
+    while (this._pendingLines.length > 0) {
+      const logPath = this.getLogPath();
+      if (!logPath) {
+        this._pendingLines = [];
+        return;
+      }
+      const lines = this._pendingLines.splice(0, this._pendingLines.length);
+      try {
+        const dir = nodePath.dirname(logPath);
+        await fsp.mkdir(dir, { recursive: true });
+        const backupPath = `${logPath}.1`;
+
+        let currentSize = 0;
+        try {
+          currentSize = (await fsp.stat(logPath)).size;
+        } catch {
+          currentSize = 0;
+        }
+
+        let batch = "";
+        let batchBytes = 0;
+
+        const writeBatch = async () => {
+          if (!batch) return;
+          await fsp.appendFile(logPath, batch, "utf-8");
+          currentSize += batchBytes;
+          batch = "";
+          batchBytes = 0;
+        };
+
+        const rotate = async () => {
+          try {
+            await fsp.unlink(backupPath);
+          } catch {
+            // Best-effort cleanup of old rotated file
+          }
+          try {
+            await fsp.rename(logPath, backupPath);
+          } catch {
+            // Best-effort rotation
+          }
+          currentSize = 0;
+        };
+
+        for (const line of lines) {
+          const lineBytes = Buffer.byteLength(line, "utf-8");
+          if (
+            currentSize + batchBytes > 0 &&
+            currentSize + batchBytes + lineBytes > this._maxBytes
+          ) {
+            await writeBatch();
+            await rotate();
+          }
+          batch += line;
+          batchBytes += lineBytes;
+        }
+        await writeBatch();
+      } catch {
+        // Safely ignore filesystem errors in browser/mocked environments
+      }
+    }
+  }
+
+  private _flushSyncFallback(
+    fs: typeof FsType,
+    nodePath: typeof PathType
+  ): void {
+    const logPath = this.getLogPath();
+    if (!logPath || this._pendingLines.length === 0) {
+      if (!logPath) this._pendingLines = [];
       return;
     }
 
@@ -702,16 +793,12 @@ export class RuntimeLogger {
 
       const rotate = () => {
         try {
-          if (fs.existsSync(backupPath)) {
-            fs.unlinkSync(backupPath);
-          }
+          if (fs.existsSync(backupPath)) fs.unlinkSync(backupPath);
         } catch {
-          // Best-effort cleanup of old rotated file
+          // Best-effort cleanup
         }
         try {
-          if (fs.existsSync(logPath)) {
-            fs.renameSync(logPath, backupPath);
-          }
+          if (fs.existsSync(logPath)) fs.renameSync(logPath, backupPath);
         } catch {
           // Best-effort rotation
         }

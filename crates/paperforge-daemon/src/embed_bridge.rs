@@ -141,21 +141,128 @@ impl EmbedDbSnapshot {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EmbedDbCacheKey {
+    db_mtime: u64,
+    db_len: u64,
+    db_change_counter: u32,
+    wal_mtime: u64,
+    wal_len: u64,
+    wal_sig: [u8; 32],
+}
+
+fn read_header_bytes_32(path: &Path) -> [u8; 32] {
+    use std::io::Read;
+    let mut buf = [0u8; 32];
+    if let Ok(mut f) = std::fs::File::open(path) {
+        let _ = f.read(&mut buf);
+    }
+    buf
+}
+
+fn embed_db_cache_key(embed_db_path: &Path) -> Option<(u64, EmbedDbCacheKey)> {
+    let meta = std::fs::metadata(embed_db_path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let db_len = meta.len();
+    let db_mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let hdr = if db_len >= 28 {
+        read_header_bytes_32(embed_db_path)
+    } else {
+        [0u8; 32]
+    };
+    let db_change_counter = u32::from_be_bytes([hdr[24], hdr[25], hdr[26], hdr[27]]);
+
+    let mut wal_os = embed_db_path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let wal_path = PathBuf::from(wal_os);
+    let (wal_mtime, wal_len, wal_sig) = match std::fs::metadata(&wal_path) {
+        Ok(wm) if wm.is_file() => {
+            let wm_ns = wm
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0);
+            let wl = wm.len();
+            let ws = if wl >= 32 {
+                read_header_bytes_32(&wal_path)
+            } else {
+                [0u8; 32]
+            };
+            (wm_ns, wl, ws)
+        }
+        _ => (0, 0, [0u8; 32]),
+    };
+
+    Some((
+        db_len,
+        EmbedDbCacheKey {
+            db_mtime,
+            db_len,
+            db_change_counter,
+            wal_mtime,
+            wal_len,
+            wal_sig,
+        },
+    ))
+}
+
+const EMBED_DB_SNAPSHOT_CACHE_CAP: usize = 64;
+
+fn embed_db_snapshot_cache(
+) -> &'static Mutex<HashMap<PathBuf, (EmbedDbCacheKey, Arc<EmbedDbSnapshot>)>> {
+    static CACHE: std::sync::OnceLock<
+        Mutex<HashMap<PathBuf, (EmbedDbCacheKey, Arc<EmbedDbSnapshot>)>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 /// Read the canonical `EmbedDbSnapshot` for `vault` (`<engine_dir>/indexes/embed.db`).
 pub fn read_embed_db_coverage(vault: &Path) -> EmbedDbSnapshot {
     read_embed_db_coverage_from_path(&resolve_embed_db_path(vault))
 }
 
+/// Read the canonical `EmbedDbSnapshot` from an explicit `embed.db` path (read-only),
+/// returning a shared `Arc` cached by `(db_mtime, db_len, db_change_counter, wal_mtime, wal_len, wal_sig)`.
+pub fn read_embed_db_coverage_arc_from_path(embed_db_path: &Path) -> Arc<EmbedDbSnapshot> {
+    let Some((size_bytes, key)) = embed_db_cache_key(embed_db_path) else {
+        if let Ok(mut g) = embed_db_snapshot_cache().lock() {
+            g.remove(embed_db_path);
+        }
+        return Arc::new(EmbedDbSnapshot::default());
+    };
+    if let Ok(g) = embed_db_snapshot_cache().lock() {
+        if let Some((cached_key, cached_snap)) = g.get(embed_db_path) {
+            if cached_key == &key {
+                return Arc::clone(cached_snap);
+            }
+        }
+    }
+    let snap = Arc::new(read_embed_db_coverage_uncached(embed_db_path, size_bytes));
+    if let Ok(mut g) = embed_db_snapshot_cache().lock() {
+        if g.len() >= EMBED_DB_SNAPSHOT_CACHE_CAP && !g.contains_key(embed_db_path) {
+            g.clear();
+        }
+        g.insert(embed_db_path.to_path_buf(), (key, Arc::clone(&snap)));
+    }
+    snap
+}
+
 /// Read the canonical `EmbedDbSnapshot` from an explicit `embed.db` path (read-only).
 pub fn read_embed_db_coverage_from_path(embed_db_path: &Path) -> EmbedDbSnapshot {
+    (*read_embed_db_coverage_arc_from_path(embed_db_path)).clone()
+}
+
+fn read_embed_db_coverage_uncached(embed_db_path: &Path, size_bytes: u64) -> EmbedDbSnapshot {
     let mut snap = EmbedDbSnapshot::default();
-    let Ok(meta) = std::fs::metadata(embed_db_path) else {
-        return snap;
-    };
-    if !meta.is_file() {
-        return snap;
-    }
-    snap.size_bytes = meta.len();
+    snap.size_bytes = size_bytes;
     let Some(conn) = crate::query_ops::open_readonly_db(embed_db_path) else {
         return snap;
     };
@@ -2905,6 +3012,30 @@ for line in sys.stdin:
         assert_eq!(snap.dimension, 256);
         assert_eq!(read_embed_db_unit_counts_for_paper(&embed_db, "P1"), (2, 1));
         assert_eq!(read_embed_db_unit_counts_for_paper(&embed_db, "P2"), (1, 0));
+
+        // Second call hits cache and returns the same Arc instance.
+        let arc1 = read_embed_db_coverage_arc_from_path(&embed_db);
+        let arc2 = read_embed_db_coverage_arc_from_path(&embed_db);
+        assert!(Arc::ptr_eq(&arc1, &arc2));
+
+        // Write a new valid unit -> SQLite change counter / mtime invalidates cache immediately.
+        let conn = rusqlite::Connection::open(&embed_db).unwrap();
+        conn.execute(
+            "INSERT INTO units VALUES ('P3:b1', 'P3', 'body', X'01020304', 256)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        let arc3 = read_embed_db_coverage_arc_from_path(&embed_db);
+        assert!(!Arc::ptr_eq(&arc1, &arc3));
+        assert_eq!(arc3.total_units, 5);
+        assert_eq!(arc3.paper_count(), 3);
+
+        // Removing embed.db clears the cache entry immediately.
+        let _ = fs::remove_file(&embed_db);
+        let arc4 = read_embed_db_coverage_arc_from_path(&embed_db);
+        assert!(!arc4.has_vectors());
+        assert_eq!(arc4.total_units, 0);
 
         let _ = fs::remove_dir_all(&dir);
     }

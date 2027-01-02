@@ -3112,6 +3112,199 @@ fn lookup_zotero_key_by_title(
 /// Companion bridge for `paperforge-fetch` Chrome-backed acquisition -> Zotero -> auto sync.
 pub struct FetchBridge;
 
+const FETCH_DIAG_CACHE_TTL: Duration = Duration::from_secs(30);
+const FETCH_DIAG_SWR_TTL: Duration = Duration::from_secs(300);
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct FetchDiagCacheKey {
+    bin_path: Option<PathBuf>,
+    bin_len: u64,
+    bin_mtime_ns: u128,
+    data_dir: Option<PathBuf>,
+    cfg_hash: u64,
+    env_hash: u64,
+}
+
+struct FetchDiagCacheEntry {
+    key: FetchDiagCacheKey,
+    stored_at: Instant,
+    doctor_val: Option<Value>,
+    sessions_val: Option<Value>,
+}
+
+static FETCH_DIAG_CACHE: std::sync::LazyLock<Mutex<Option<FetchDiagCacheEntry>>> =
+    std::sync::LazyLock::new(|| Mutex::new(None));
+static FETCH_DIAG_REFRESHING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn hash_str_pairs(pairs: &[(&str, &str)]) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    for (k, v) in pairs {
+        k.hash(&mut h);
+        0u8.hash(&mut h);
+        v.hash(&mut h);
+        1u8.hash(&mut h);
+    }
+    h.finish()
+}
+
+fn build_fetch_diag_cache_key(
+    bin: Option<&Path>,
+    data_dir: Option<&Path>,
+    cfg_map: &std::collections::BTreeMap<String, String>,
+) -> FetchDiagCacheKey {
+    let (bin_len, bin_mtime_ns) = bin
+        .and_then(|p| fs::metadata(p).ok())
+        .map(|m| {
+            let ns = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            (m.len(), ns)
+        })
+        .unwrap_or((0, 0));
+
+    let cfg_pairs: Vec<(&str, &str)> = cfg_map
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let cfg_hash = hash_str_pairs(&cfg_pairs);
+
+    const DIAG_ENV_KEYS: &[&str] = &[
+        "PAPERFORGE_FETCH_SCHOOL_ID",
+        "PAPERFORGE_FETCH_SCHOOL_NAME",
+        "PAPERFORGE_FETCH_INSTITUTION_MODE",
+        "PAPERFORGE_FETCH_INSTITUTION_ENABLED",
+        "PAPERFORGE_FETCH_WEBVPN_BASE",
+        "PAPERFORGE_FETCH_NETWORK_PROXY",
+        "PAPERFORGE_FETCH_EMAIL",
+        "PAPERFORGE_FETCH_CONTACT",
+        "UNPAYWALL_EMAIL",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "OPENALEX_API_KEY",
+        "ELSEVIER_API_KEY",
+        "ELSEVIER_TDM_KEY",
+        "WILEY_TDM_TOKEN",
+        "SPRINGER_API_KEY",
+    ];
+    let env_owned: Vec<(&str, String)> = DIAG_ENV_KEYS
+        .iter()
+        .map(|k| (*k, env::var(k).unwrap_or_default()))
+        .collect();
+    let env_refs: Vec<(&str, &str)> = env_owned
+        .iter()
+        .map(|(k, v)| (*k, v.as_str()))
+        .collect();
+    let env_hash = hash_str_pairs(&env_refs);
+
+    FetchDiagCacheKey {
+        bin_path: bin.map(Path::to_path_buf),
+        bin_len,
+        bin_mtime_ns,
+        data_dir: data_dir.map(Path::to_path_buf),
+        cfg_hash,
+        env_hash,
+    }
+}
+
+pub(crate) fn invalidate_fetch_diagnostics_cache() {
+    let mut guard = FETCH_DIAG_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = None;
+}
+
+fn run_fetch_diag_subprocs(exe: &Path) -> (Option<Value>, Option<Value>) {
+    let diag_timeout = resolve_timeout_with_env_ms(
+        "PAPERFORGE_FETCH_DIAG_TIMEOUT_MS",
+        Duration::from_secs(15),
+    );
+    thread::scope(|s| {
+        let doc_handle = s.spawn(|| {
+            let _iso_cwd = IsolatedTempCwd::new("diag-doc");
+            let mut dcmd = Command::new(exe);
+            if let Some(ref iso) = _iso_cwd {
+                dcmd.current_dir(iso.path());
+            }
+            dcmd.args(["doctor", "--json"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            configure_worker_command(&mut dcmd);
+            if let Ok(BoundedCommandResult::Exited { stdout, .. }) =
+                run_command_with_timeout(&mut dcmd, diag_timeout)
+            {
+                parse_json_stdout(&stdout)
+            } else {
+                None
+            }
+        });
+
+        let ses_handle = s.spawn(|| {
+            let _iso_cwd = IsolatedTempCwd::new("diag-ses");
+            let mut scmd = Command::new(exe);
+            if let Some(ref iso) = _iso_cwd {
+                scmd.current_dir(iso.path());
+            }
+            scmd.args(["sessions", "--local", "--json"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            configure_worker_command(&mut scmd);
+            if let Ok(BoundedCommandResult::Exited { stdout, .. }) =
+                run_command_with_timeout(&mut scmd, diag_timeout)
+            {
+                parse_json_stdout(&stdout)
+            } else {
+                None
+            }
+        });
+
+        let doc_val = doc_handle.join().unwrap_or(None);
+        let ses_val = ses_handle.join().unwrap_or(None);
+        (doc_val, ses_val)
+    })
+}
+
+fn spawn_fetch_diag_refresh(exe: PathBuf, key: FetchDiagCacheKey) {
+    if FETCH_DIAG_REFRESHING
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return;
+    }
+    let spawned = thread::Builder::new()
+        .name("pf-fetch-diag-swr".to_string())
+        .spawn(move || {
+            let (doc_val, ses_val) = run_fetch_diag_subprocs(&exe);
+            {
+                let mut guard = FETCH_DIAG_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+                *guard = Some(FetchDiagCacheEntry {
+                    key,
+                    stored_at: Instant::now(),
+                    doctor_val: doc_val,
+                    sessions_val: ses_val,
+                });
+            }
+            FETCH_DIAG_REFRESHING.store(false, std::sync::atomic::Ordering::Release);
+        });
+    if spawned.is_err() {
+        FETCH_DIAG_REFRESHING.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 impl FetchBridge {
     /// Zero-spawn status probe for `native.fetch.status` and `kernel.state`.
     pub fn status() -> Value {
@@ -3596,46 +3789,59 @@ impl FetchBridge {
 
         let bin = resolve_fetch_binary();
         let available = bin.is_some();
+        let live_verify = params
+            .get("live_verify")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
 
         let mut doctor_val: Option<Value> = None;
         let mut sessions_val: Option<Value> = None;
 
         if let Some(ref exe) = bin {
-            // Isolate CWD so read-only `doctor`/`sessions` never pollute daemon CWD with `./out/`.
-            let _iso_cwd = IsolatedTempCwd::new("diag");
-            let diag_timeout = resolve_timeout_with_env_ms(
-                "PAPERFORGE_FETCH_DIAG_TIMEOUT_MS",
-                Duration::from_secs(15),
-            );
+            let cache_key =
+                build_fetch_diag_cache_key(Some(exe.as_path()), data_dir.as_deref(), &cfg_map);
+            let mut served_from_cache = false;
 
-            let mut dcmd = Command::new(exe);
-            if let Some(ref iso) = _iso_cwd {
-                dcmd.current_dir(iso.path());
-            }
-            dcmd.args(["doctor", "--json"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            configure_worker_command(&mut dcmd);
-            if let Ok(BoundedCommandResult::Exited { stdout, .. }) =
-                run_command_with_timeout(&mut dcmd, diag_timeout)
-            {
-                doctor_val = parse_json_stdout(&stdout);
+            if !live_verify {
+                let maybe_hit = {
+                    let guard = FETCH_DIAG_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.as_ref().and_then(|entry| {
+                        if entry.key == cache_key {
+                            Some((
+                                entry.stored_at.elapsed(),
+                                entry.doctor_val.clone(),
+                                entry.sessions_val.clone(),
+                            ))
+                        } else {
+                            None
+                        }
+                    })
+                };
+                if let Some((age, cached_doc, cached_ses)) = maybe_hit {
+                    if age < FETCH_DIAG_CACHE_TTL {
+                        doctor_val = cached_doc;
+                        sessions_val = cached_ses;
+                        served_from_cache = true;
+                    } else if age < FETCH_DIAG_SWR_TTL {
+                        doctor_val = cached_doc;
+                        sessions_val = cached_ses;
+                        served_from_cache = true;
+                        spawn_fetch_diag_refresh(exe.clone(), cache_key.clone());
+                    }
+                }
             }
 
-            let mut scmd = Command::new(exe);
-            if let Some(ref iso) = _iso_cwd {
-                scmd.current_dir(iso.path());
-            }
-            scmd.args(["sessions", "--local", "--json"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            configure_worker_command(&mut scmd);
-            if let Ok(BoundedCommandResult::Exited { stdout, .. }) =
-                run_command_with_timeout(&mut scmd, diag_timeout)
-            {
-                sessions_val = parse_json_stdout(&stdout);
+            if !served_from_cache {
+                let (fresh_doc, fresh_ses) = run_fetch_diag_subprocs(exe);
+                doctor_val = fresh_doc.clone();
+                sessions_val = fresh_ses.clone();
+                let mut guard = FETCH_DIAG_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+                *guard = Some(FetchDiagCacheEntry {
+                    key: cache_key,
+                    stored_at: Instant::now(),
+                    doctor_val: fresh_doc,
+                    sessions_val: fresh_ses,
+                });
             }
         }
 
@@ -3819,10 +4025,6 @@ impl FetchBridge {
             "oa_only"
         };
 
-        let live_verify = params
-            .get("live_verify")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
         let explicit_probe_url = params
             .get("probe_url")
             .and_then(Value::as_str)
@@ -4352,6 +4554,7 @@ impl FetchBridge {
             );
         }
 
+        invalidate_fetch_diagnostics_cache();
         let cfg_map = read_config_env_map(&env_path);
         pf_ok(
             "native.fetch.configure",
@@ -4450,14 +4653,17 @@ impl FetchBridge {
         };
 
         match spawn_detached_fetch_login(&bin, &args) {
-            Ok(DetachedLoginOutcome::Launched(pid)) => pf_ok(
-                "native.fetch.login",
-                json!({
-                    "launched": true,
-                    "kind": kind,
-                    "pid": pid,
-                }),
-            ),
+            Ok(DetachedLoginOutcome::Launched(pid)) => {
+                invalidate_fetch_diagnostics_cache();
+                pf_ok(
+                    "native.fetch.login",
+                    json!({
+                        "launched": true,
+                        "kind": kind,
+                        "pid": pid,
+                    }),
+                )
+            }
             Ok(DetachedLoginOutcome::FailedEarly { exit_code, stderr }) => pf_ok(
                 "native.fetch.login",
                 json!({

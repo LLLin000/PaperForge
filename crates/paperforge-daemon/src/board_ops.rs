@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 
 /// Returns true only when `ocr_status` claims OCR has already completed.
 /// Used to distinguish missing OCR artifacts on a claimed-done paper (`needs_repair`)
@@ -984,12 +984,159 @@ pub(crate) struct OcrAssetSummaryProbe {
     pub pdf_probe: PdfProbeState,
 }
 
-pub(crate) fn probe_ocr_asset_summary_readonly(
-    ocr_dir: &Path,
-    pdf_with_meta: Option<(&Path, &fs::Metadata)>,
-    preloaded: &PreloadedStatCache,
-) -> OcrAssetSummaryProbe {
-    let manifest_opt = crate::ocr_artifact::read_ocr_manifest(ocr_dir);
+#[derive(Debug, Clone)]
+struct CachedOcrDirSummary {
+    dir_mtime_ns: u64,
+    nested_dir_mtime_ns: u64,
+    index_dir_mtime_ns: u64,
+    nested_index_dir_mtime_ns: u64,
+    meta_sig: (u64, u64),
+    manifest_sig: (u64, u64),
+    meta_corrupt: bool,
+    page_count: i64,
+    meta_derived_stale: bool,
+    meta_status: String,
+    stored_fp: String,
+    sb_exists: bool,
+    sb_ok: bool,
+    tree_exists: bool,
+    tree_ok: bool,
+    has_ft: bool,
+}
+
+const OCR_ASSET_PROBE_CACHE_CAP: usize = 8192;
+
+fn ocr_asset_probe_cache() -> &'static RwLock<HashMap<PathBuf, CachedOcrDirSummary>> {
+    static CACHE: OnceLock<RwLock<HashMap<PathBuf, CachedOcrDirSummary>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn dir_mtime_ns(p: &Path) -> Option<u64> {
+    let meta = fs::metadata(p).ok()?;
+    if !meta.is_dir() {
+        return None;
+    }
+    let ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    Some(ns)
+}
+
+fn file_sig_if_file(p: &Path) -> Option<(u64, u64)> {
+    let meta = fs::metadata(p).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    Some((ns, meta.len()))
+}
+
+fn resolve_artifact_with_meta_in_roots(
+    roots: &[PathBuf],
+    candidates: &[&str],
+) -> (bool, bool) {
+    for root in roots {
+        for rel in candidates {
+            if let Ok(meta) = fs::metadata(root.join(rel)) {
+                if meta.is_file() {
+                    return (true, meta.len() > 0);
+                }
+            }
+        }
+    }
+    (false, false)
+}
+
+fn has_nonempty_fulltext_in_roots(roots: &[PathBuf]) -> bool {
+    for root in roots {
+        for rel in ["exports/fulltext.md", "render/fulltext.md", "fulltext.md"] {
+            if fs::metadata(root.join(rel))
+                .map(|m| m.is_file() && m.len() > 0)
+                .unwrap_or(false)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn load_ocr_dir_summary_cached(ocr_dir: &Path) -> CachedOcrDirSummary {
+    let dir_mtime = dir_mtime_ns(ocr_dir).unwrap_or(0);
+    let nested = ocr_dir.join(".pfocr-bundle");
+    let nested_mtime = dir_mtime_ns(&nested).unwrap_or(0);
+    let has_nested = nested_mtime != 0;
+
+    let root_meta_path = ocr_dir.join("meta.json");
+    let nested_meta_path = nested.join("meta.json");
+    let (effective_meta_path, meta_sig) = if let Some(sig) = file_sig_if_file(&root_meta_path) {
+        (Some(root_meta_path), sig)
+    } else if has_nested {
+        if let Some(sig) = file_sig_if_file(&nested_meta_path) {
+            (Some(nested_meta_path), sig)
+        } else {
+            (None, (0, 0))
+        }
+    } else {
+        (None, (0, 0))
+    };
+
+    let root_manifest_path = ocr_dir.join("bundle.manifest.json");
+    let nested_manifest_path = nested.join("bundle.manifest.json");
+    let (effective_manifest_path, manifest_sig) =
+        if let Some(sig) = file_sig_if_file(&root_manifest_path) {
+            (Some(root_manifest_path), sig)
+        } else if has_nested {
+            if let Some(sig) = file_sig_if_file(&nested_manifest_path) {
+                (Some(nested_manifest_path), sig)
+            } else {
+                (None, (0, 0))
+            }
+        } else {
+            (None, (0, 0))
+        };
+
+    // Fast read-locked cache check: only stat legacy `index/` dir when it existed previously.
+    if dir_mtime != 0 {
+        if let Ok(guard) = ocr_asset_probe_cache().read() {
+            if let Some(cached) = guard.get(ocr_dir) {
+                let top_matches = cached.dir_mtime_ns == dir_mtime
+                    && cached.nested_dir_mtime_ns == nested_mtime
+                    && cached.meta_sig == meta_sig
+                    && cached.manifest_sig == manifest_sig;
+                if top_matches {
+                    let idx_ok = if cached.index_dir_mtime_ns == 0 {
+                        true
+                    } else {
+                        dir_mtime_ns(&ocr_dir.join("index")).unwrap_or(0)
+                            == cached.index_dir_mtime_ns
+                    };
+                    let nidx_ok = if cached.nested_index_dir_mtime_ns == 0 {
+                        true
+                    } else {
+                        dir_mtime_ns(&nested.join("index")).unwrap_or(0)
+                            == cached.nested_index_dir_mtime_ns
+                    };
+                    if idx_ok && nidx_ok {
+                        return cached.clone();
+                    }
+                }
+            }
+        }
+    }
+
+    let manifest_opt = crate::ocr_artifact::read_ocr_manifest_from_paths(
+        effective_meta_path.as_deref(),
+        effective_manifest_path.as_deref(),
+    );
     let meta_corrupt = manifest_opt.as_ref().map(|m| m.corrupt).unwrap_or(false);
     let page_count: i64 = manifest_opt
         .as_ref()
@@ -1011,14 +1158,91 @@ pub(crate) fn probe_ocr_asset_summary_readonly(
         .filter(|m| !m.corrupt)
         .map(|m| m.pdf_fingerprint.clone())
         .unwrap_or_default();
-    // A complete-looking set of files is not usable until its publisher commits.
-    meta_derived_stale |= crate::ocr_artifact::is_result_hash_pending(ocr_dir);
 
-    let pdf_probe = if stored_fp.starts_with("sha256:") {
+    let index_dir_mtime_ns = if dir_mtime != 0 {
+        dir_mtime_ns(&ocr_dir.join("index")).unwrap_or(0)
+    } else {
+        0
+    };
+    let nested_index_dir_mtime_ns = if has_nested {
+        dir_mtime_ns(&nested.join("index")).unwrap_or(0)
+    } else {
+        0
+    };
+
+    let roots: Vec<PathBuf> = if has_nested {
+        vec![ocr_dir.to_path_buf(), nested]
+    } else {
+        vec![ocr_dir.to_path_buf()]
+    };
+    let pending = roots.iter().any(|root| {
+        root.join("result-hash.pending").exists()
+            || root.join("index").join("result-hash.pending").exists()
+    });
+    // A complete-looking set of files is not usable until its publisher commits.
+    meta_derived_stale |= pending;
+
+    let (sb_exists, sb_ok) = resolve_artifact_with_meta_in_roots(
+        &roots,
+        &[
+            "derived/blocks.structured.jsonl",
+            "structure/blocks.structured.jsonl",
+            "blocks.structured.jsonl",
+        ],
+    );
+    let (tree_exists, tree_ok) = resolve_artifact_with_meta_in_roots(
+        &roots,
+        &[
+            "exports/structure-tree.json",
+            "index/structure-tree.json",
+            "structure-tree.json",
+        ],
+    );
+    let has_ft = has_nonempty_fulltext_in_roots(&roots);
+
+    let summary = CachedOcrDirSummary {
+        dir_mtime_ns: dir_mtime,
+        nested_dir_mtime_ns: nested_mtime,
+        index_dir_mtime_ns,
+        nested_index_dir_mtime_ns,
+        meta_sig,
+        manifest_sig,
+        meta_corrupt,
+        page_count,
+        meta_derived_stale,
+        meta_status,
+        stored_fp,
+        sb_exists,
+        sb_ok,
+        tree_exists,
+        tree_ok,
+        has_ft,
+    };
+
+    if dir_mtime != 0 {
+        if let Ok(mut guard) = ocr_asset_probe_cache().write() {
+            if guard.len() >= OCR_ASSET_PROBE_CACHE_CAP && !guard.contains_key(ocr_dir) {
+                guard.clear();
+            }
+            guard.insert(ocr_dir.to_path_buf(), summary.clone());
+        }
+    }
+
+    summary
+}
+
+pub(crate) fn probe_ocr_asset_summary_readonly(
+    ocr_dir: &Path,
+    pdf_with_meta: Option<(&Path, &fs::Metadata)>,
+    preloaded: &PreloadedStatCache,
+) -> OcrAssetSummaryProbe {
+    let summary = load_ocr_dir_summary_cached(ocr_dir);
+
+    let pdf_probe = if summary.stored_fp.starts_with("sha256:") {
         if let Some((pp, meta)) = pdf_with_meta {
             match lookup_preloaded_with_meta(pp, meta, preloaded) {
                 StatCacheLookup::HitCached(cur_fp) => {
-                    if cur_fp == stored_fp {
+                    if cur_fp == summary.stored_fp {
                         PdfProbeState::MatchedCached
                     } else {
                         PdfProbeState::ReplacedCached
@@ -1047,29 +1271,17 @@ pub(crate) fn probe_ocr_asset_summary_readonly(
         PdfProbeState::NotApplicable
     };
 
-    let sb_meta =
-        crate::ocr_artifact::resolve_structured_blocks(ocr_dir).and_then(|p| fs::metadata(p).ok());
-    let sb_exists = sb_meta.as_ref().map(|m| m.is_file()).unwrap_or(false);
-    let sb_ok = sb_exists && sb_meta.map(|m| m.len() > 0).unwrap_or(false);
-
-    let tree_meta =
-        crate::ocr_artifact::resolve_structure_tree(ocr_dir).and_then(|p| fs::metadata(p).ok());
-    let tree_exists = tree_meta.as_ref().map(|m| m.is_file()).unwrap_or(false);
-    let tree_ok = tree_exists && tree_meta.map(|m| m.len() > 0).unwrap_or(false);
-
-    let has_ft = crate::ocr_artifact::has_nonempty_fulltext(ocr_dir);
-
     OcrAssetSummaryProbe {
-        meta_corrupt,
-        page_count,
-        meta_derived_stale,
-        meta_status,
-        stored_fp,
-        sb_exists,
-        sb_ok,
-        tree_exists,
-        tree_ok,
-        has_ft,
+        meta_corrupt: summary.meta_corrupt,
+        page_count: summary.page_count,
+        meta_derived_stale: summary.meta_derived_stale,
+        meta_status: summary.meta_status,
+        stored_fp: summary.stored_fp,
+        sb_exists: summary.sb_exists,
+        sb_ok: summary.sb_ok,
+        tree_exists: summary.tree_exists,
+        tree_ok: summary.tree_ok,
+        has_ft: summary.has_ft,
         pdf_probe,
     }
 }
@@ -5896,6 +6108,64 @@ mod tests {
         assert_eq!(validity.state, "not_applicable");
         assert!(!validity.usable);
         assert!(deferred.is_none());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn ocr_asset_summary_probe_cache_invalidates_on_meta_manifest_and_dir_changes() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pf-ocr-probe-cache-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let ocr_dir = tmp.join("CACHE1");
+        fs::create_dir_all(&ocr_dir).unwrap();
+        fs::write(
+            ocr_dir.join("meta.json"),
+            r#"{"ocr_status":"done","page_count":3}"#,
+        )
+        .unwrap();
+
+        let empty = PreloadedStatCache::default();
+        let p1 = probe_ocr_asset_summary_readonly(&ocr_dir, None, &empty);
+        assert_eq!(p1.page_count, 3);
+        assert_eq!(p1.meta_status, "done");
+        assert!(!p1.meta_derived_stale);
+
+        // Warm hit returns identical metadata.
+        let p2 = probe_ocr_asset_summary_readonly(&ocr_dir, None, &empty);
+        assert_eq!(p2.page_count, 3);
+        assert_eq!(p2.meta_status, "done");
+
+        // Update meta.json (different length + content) -> invalidates immediately.
+        fs::write(
+            ocr_dir.join("meta.json"),
+            r#"{"ocr_status":"done_degraded","page_count":12}"#,
+        )
+        .unwrap();
+        let p3 = probe_ocr_asset_summary_readonly(&ocr_dir, None, &empty);
+        assert_eq!(p3.page_count, 12);
+        assert_eq!(p3.meta_status, "done_degraded");
+
+        // Add bundle.manifest.json with derived_stale -> invalidates immediately.
+        fs::write(
+            ocr_dir.join("bundle.manifest.json"),
+            r#"{"schema_version":"2.0.0","derived_stale":true}"#,
+        )
+        .unwrap();
+        let p4 = probe_ocr_asset_summary_readonly(&ocr_dir, None, &empty);
+        assert!(p4.meta_derived_stale);
+
+        // Remove pending / manifest and add result-hash.pending -> invalidates on dir change.
+        fs::remove_file(ocr_dir.join("bundle.manifest.json")).unwrap();
+        let p5 = probe_ocr_asset_summary_readonly(&ocr_dir, None, &empty);
+        assert!(!p5.meta_derived_stale);
+        fs::write(ocr_dir.join("result-hash.pending"), b"1").unwrap();
+        let p6 = probe_ocr_asset_summary_readonly(&ocr_dir, None, &empty);
+        assert!(p6.meta_derived_stale);
+
         let _ = fs::remove_dir_all(&tmp);
     }
 

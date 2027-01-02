@@ -512,8 +512,54 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     out
 }
 
+const COMPANION_VERSION_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2000);
+const COMPANION_VERSION_FAILURE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn read_trans_meta_version_fallback(path: &Path) -> Option<String> {
+    let mut candidates = Vec::with_capacity(2);
+    if let Some(parent) = path.parent() {
+        candidates.push(parent.join(".trans-meta.json"));
+    }
+    if let Some(home) = paperforge_home_dir() {
+        let managed = home.join("bin").join(".trans-meta.json");
+        if !candidates.iter().any(|p| p == &managed) {
+            candidates.push(managed);
+        }
+    }
+    for meta_path in candidates {
+        let Ok(raw) = fs::read_to_string(meta_path) else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let Some(tag) = parsed.get("tag").and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        let norm = tag.trim_start_matches(['v', 'V']).trim();
+        let safe = redact_sensitive_text(norm);
+        if !safe.is_empty() {
+            return Some(truncate_chars(&safe, 64));
+        }
+    }
+    None
+}
+
+fn lookup_cached_companion_version(
+    cache: &HashMap<(PathBuf, u64, u64), (Option<String>, Instant)>,
+    key: &(PathBuf, u64, u64),
+    now: Instant,
+) -> Option<Option<String>> {
+    let (val, stored_at) = cache.get(key)?;
+    if val.is_some() || now.saturating_duration_since(*stored_at) < COMPANION_VERSION_FAILURE_TTL {
+        Some(val.clone())
+    } else {
+        None
+    }
+}
+
 fn probe_companion_version_cached(path: &Path) -> Option<String> {
-    type CacheMap = HashMap<(PathBuf, u64, u64), Option<String>>;
+    type CacheMap = HashMap<(PathBuf, u64, u64), (Option<String>, Instant)>;
     static CACHE: OnceLock<Mutex<CacheMap>> = OnceLock::new();
 
     let meta = fs::metadata(path).ok()?;
@@ -527,12 +573,18 @@ fn probe_companion_version_cached(path: &Path) -> Option<String> {
     let key = (path.to_path_buf(), len, mtime_secs);
 
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(cached) = lock_or_recover(cache).get(&key) {
-        return cached.clone();
+    let now = Instant::now();
+    if let Some(cached) = lookup_cached_companion_version(&lock_or_recover(cache), &key, now) {
+        return cached;
     }
 
-    let version = probe_binary_version_with_timeout(path, std::time::Duration::from_millis(400));
-    lock_or_recover(cache).insert(key, version.clone());
+    let is_trans = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.to_ascii_lowercase().contains("paperforge-trans"));
+    let version = probe_binary_version_with_timeout(path, COMPANION_VERSION_TIMEOUT)
+        .or_else(|| if is_trans { read_trans_meta_version_fallback(path) } else { None });
+    lock_or_recover(cache).insert(key, (version.clone(), Instant::now()));
     version
 }
 
@@ -607,38 +659,108 @@ fn build_companion_entry(resolved: Option<PathBuf>, fallback: Option<PathBuf>) -
     })
 }
 
+fn resolve_managed_companion_bin(env_var: &str, base_names: &[&str]) -> Option<PathBuf> {
+    if let Ok(raw) = std::env::var(env_var) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if is_file_executable(&p) {
+                return Some(p);
+            }
+        }
+    }
+    if let Ok(cur_exe) = std::env::current_exe() {
+        if let Some(dir) = cur_exe.parent() {
+            for base in base_names {
+                for name in companion_names(base) {
+                    let cand = dir.join(name);
+                    if is_file_executable(&cand) {
+                        return Some(cand);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(home_bin) = paperforge_home_dir().map(|h| h.join("bin")) {
+        for base in base_names {
+            for name in companion_names(base) {
+                let cand = home_bin.join(name);
+                if is_file_executable(&cand) {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn collect_companion_inventory() -> Value {
-    let ocr_resolved = crate::sdk_bridge::resolve_standalone_ocr_rs_bin();
-    let ocr_entry = build_companion_entry(
-        ocr_resolved,
-        find_unverified_companion_path("PAPERFORGE_OCR_BIN", &["paperforge-ocr-rs", "paperforge-ocr"]),
-    );
-
-    let trans_resolved = crate::tool_bridges::resolve_trans_binary();
-    let trans_entry = build_companion_entry(
-        trans_resolved,
-        find_unverified_companion_path("PAPERFORGE_TRANS_BIN", &["paperforge-trans"]),
-    );
-
-    let fetch_env = std::env::var("PAPERFORGE_FETCH_BIN").ok();
-    let cur_exe = std::env::current_exe().ok();
-    let path_env = std::env::var_os("PATH");
-    let fetch_resolved = crate::tool_bridges::resolve_companion_binary_with(
-        fetch_env.as_deref(),
-        cur_exe.as_deref(),
-        path_env.as_deref(),
-        "paperforge-fetch",
-    );
-    let fetch_entry = build_companion_entry(
-        fetch_resolved,
-        find_unverified_companion_path("PAPERFORGE_FETCH_BIN", &["paperforge-fetch"]),
-    );
-
-    let embed_resolved = crate::embed_bridge::resolve_embed_binary();
-    let embed_entry = build_companion_entry(
-        embed_resolved,
-        find_unverified_companion_path("PAPERFORGE_EMBED_BIN", &["paperforge-embed"]),
-    );
+    let (ocr_entry, trans_entry, fetch_entry, embed_entry) = std::thread::scope(|s| {
+        let ocr_h = s.spawn(|| {
+            let ocr_resolved = resolve_managed_companion_bin(
+                "PAPERFORGE_OCR_BIN",
+                &["paperforge-ocr-rs", "paperforge-ocr"],
+            )
+            .or_else(crate::sdk_bridge::resolve_standalone_ocr_rs_bin);
+            build_companion_entry(
+                ocr_resolved,
+                find_unverified_companion_path(
+                    "PAPERFORGE_OCR_BIN",
+                    &["paperforge-ocr-rs", "paperforge-ocr"],
+                ),
+            )
+        });
+        let trans_h = s.spawn(|| {
+            let trans_resolved =
+                resolve_managed_companion_bin("PAPERFORGE_TRANS_BIN", &["paperforge-trans"])
+                    .or_else(crate::tool_bridges::resolve_trans_binary);
+            build_companion_entry(
+                trans_resolved,
+                find_unverified_companion_path("PAPERFORGE_TRANS_BIN", &["paperforge-trans"]),
+            )
+        });
+        let fetch_h = s.spawn(|| {
+            let fetch_env = std::env::var("PAPERFORGE_FETCH_BIN").ok();
+            let cur_exe = std::env::current_exe().ok();
+            let path_env = std::env::var_os("PATH");
+            let fetch_resolved =
+                resolve_managed_companion_bin("PAPERFORGE_FETCH_BIN", &["paperforge-fetch"])
+                    .or_else(|| {
+                        crate::tool_bridges::resolve_companion_binary_with(
+                            fetch_env.as_deref(),
+                            cur_exe.as_deref(),
+                            path_env.as_deref(),
+                            "paperforge-fetch",
+                        )
+                    });
+            build_companion_entry(
+                fetch_resolved,
+                find_unverified_companion_path("PAPERFORGE_FETCH_BIN", &["paperforge-fetch"]),
+            )
+        });
+        let embed_h = s.spawn(|| {
+            let embed_resolved =
+                resolve_managed_companion_bin("PAPERFORGE_EMBED_BIN", &["paperforge-embed"])
+                    .or_else(crate::embed_bridge::resolve_embed_binary);
+            build_companion_entry(
+                embed_resolved,
+                find_unverified_companion_path("PAPERFORGE_EMBED_BIN", &["paperforge-embed"]),
+            )
+        });
+        let missing = || {
+            json!({
+                "installed": false,
+                "executable": false,
+                "version": Value::Null,
+            })
+        };
+        (
+            ocr_h.join().unwrap_or_else(|_| missing()),
+            trans_h.join().unwrap_or_else(|_| missing()),
+            fetch_h.join().unwrap_or_else(|_| missing()),
+            embed_h.join().unwrap_or_else(|_| missing()),
+        )
+    });
 
     json!({
         "paperforge-ocr": ocr_entry,
@@ -1817,5 +1939,42 @@ mod tests {
         assert!(!red.contains("Alice"), "{red}");
         assert!(red.contains("http://[REDACTED]@proxy.internal:8080"), "{red}");
         assert!(red.contains(r"<USER_HOME>\\vault\\paper.pdf"), "{red}");
+    }
+
+    #[test]
+    fn trans_meta_fallback_and_non_permanent_failure_cache() {
+        let dir = temp_log_dir("trans_meta");
+        let bin = dir.join("paperforge-trans.exe");
+        fs::write(&bin, b"").unwrap();
+        fs::write(
+            dir.join(".trans-meta.json"),
+            r#"{"tag":"v0.4.4","sha256":"abc"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            read_trans_meta_version_fallback(&bin).as_deref(),
+            Some("0.4.4")
+        );
+
+        let key = (bin.clone(), 0u64, 0u64);
+        let mut cache: HashMap<(PathBuf, u64, u64), (Option<String>, Instant)> = HashMap::new();
+        let t0 = Instant::now();
+        cache.insert(key.clone(), (None, t0));
+        assert_eq!(
+            lookup_cached_companion_version(&cache, &key, t0 + std::time::Duration::from_secs(5)),
+            Some(None)
+        );
+        assert_eq!(
+            lookup_cached_companion_version(&cache, &key, t0 + std::time::Duration::from_secs(31)),
+            None
+        );
+
+        cache.insert(key.clone(), (Some("0.4.4".to_string()), t0));
+        assert_eq!(
+            lookup_cached_companion_version(&cache, &key, t0 + std::time::Duration::from_secs(600)),
+            Some(Some("0.4.4".to_string()))
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

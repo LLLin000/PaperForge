@@ -2993,8 +2993,8 @@ export function renderV21OcrEmbedTab(
       });
       el(urlDisc, "summary", {
         text: isZh
-          ? "高级：自定义 PaddleOCR Job URL"
-          : "Advanced: PaddleOCR Job URL",
+          ? "高级：自定义接口地址（普通用户无需修改）"
+          : "Advanced: Custom endpoint URL",
       });
       const urlBody = el(urlDisc, "div", { cls: "pf-set-disclosure-body" });
       const uRow = createRow(urlBody, {
@@ -3439,10 +3439,11 @@ export function renderV21OcrEmbedTab(
           ? st.paper_count_index
           : undefined);
       if (typeof cnt === "number" && cnt > 0) {
+        const formattedCnt = cnt.toLocaleString();
         setInlineStatus(
           idxStatus,
           "ok",
-          isZh ? `已索引 ${cnt} 段` : `${cnt} vectors indexed`
+          isZh ? `已索引 ${formattedCnt} 段` : `${formattedCnt} vectors indexed`
         );
       } else if (st.vector_state === "ready" || st.embed_db_exists) {
         setInlineStatus(idxStatus, "ok", isZh ? "已就绪" : "Ready");
@@ -3695,8 +3696,8 @@ export function renderV21ReadingTransTab(
     viewRow.ctrl,
     [
       { value: "original", label: isZh ? "原文" : "Original" },
-      { value: "translated", label: isZh ? "原位译文" : "Translated" },
-      { value: "side_by_side", label: isZh ? "对照并排" : "Side-by-Side" },
+      { value: "translated", label: isZh ? "译文" : "Translated" },
+      { value: "side_by_side", label: isZh ? "并排" : "Side-by-Side" },
     ],
     activeView,
     (next) => {
@@ -3716,11 +3717,16 @@ export function renderV21ReadingTransTab(
     isZh ? "默认翻译视图" : "Default translation view",
     "v21-trans-default-view"
   );
+  viewRow.row.title = isZh
+    ? "阅读时按住 Alt 可临时查看原文"
+    : "Hold Alt while reading to peek at the original text";
 
   // trans_target_lang
   const langRow = createRow(trSec, {
     label: isZh ? "目标翻译语言" : "Target language",
-    desc: isZh ? "常用语言或自定义 ISO 代码" : "Preset or custom ISO code",
+    desc: isZh
+      ? "常用语言，或输入语言缩写（如 de、fr）"
+      : "Preset or short language code (e.g. de, fr)",
     field: "trans_target_lang",
   });
   const curLang = readStringSetting(s, "trans_target_lang", "zh");
@@ -4034,8 +4040,8 @@ export function renderV21FetchTab(
       type: "button",
       "data-pf-testid": "v21-fetch-chrome-login-btn",
       title: isZh
-        ? "打开 Chrome 登录校园网/WebVPN，仅存加密会话 Cookie，绝不存密码"
-        : "Opens Chrome for campus/WebVPN SSO; stores encrypted cookies only, never passwords",
+        ? "打开 Chrome 登录校园网/WebVPN，仅保存登录状态，绝不保存密码"
+        : "Opens Chrome for campus/WebVPN SSO; saves sign-in session only, never passwords",
     },
   }) as HTMLButtonElement;
   const probeBtn = el(statusActions, "button", {

@@ -64,6 +64,23 @@ const CATEGORY_LABELS: Record<FeedbackCategory, string> = {
   fetch_ocr: "下载/OCR 异常",
 };
 
+function formatHumanBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 KB";
+  if (bytes >= 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+  return `${Math.max(0.1, bytes / 1024).toFixed(1)} KB`;
+}
+
+function humanizeBundleFileName(name: string): string {
+  if (name === "report.md") return "问题说明";
+  if (name === "summary.json") return "环境信息（已隐藏密钥与笔记内容）";
+  if (name === "logs.txt") return "运行日志";
+  if (name === "daemon-diagnostics.json") return "本地服务状态";
+  if (name.startsWith("screenshot.")) return "截图附件";
+  return name;
+}
+
 function mimeToScreenshotExt(mime: string): "png" | "jpg" | "webp" {
   const lower = mime.toLowerCase();
   if (lower.includes("jpeg") || lower.includes("jpg")) return "jpg";
@@ -241,7 +258,7 @@ export class FeedbackModal extends PaperForgeModal {
     if (!this.includeDiagnostics) {
       this.previewEl.textContent = redactSensitiveText(
         [
-          "# 仅发送反馈正文（未附带诊断日志）",
+          "# 仅导出反馈说明（未附带诊断日志）",
           `类型：${CATEGORY_LABELS[this.category]}`,
           `标题：${this.titleValue.trim() || "（未填写）"}`,
           `描述：${this.descValue.trim() || "（未填写）"}`,
@@ -250,7 +267,18 @@ export class FeedbackModal extends PaperForgeModal {
       return;
     }
     const bundle = this.buildBundle();
-    this.previewEl.textContent = bundle.previewMarkdown;
+    const contents = bundle.fileNames.map(humanizeBundleFileName).join(" / ");
+    const lines = [
+      "将生成的脱敏诊断包内容预览：",
+      `- 文件名：${bundle.filename}`,
+      `- 包含内容：${contents}`,
+      `- 大小：约 ${formatHumanBytes(bundle.totalBytes)}`,
+      `- 类型：${CATEGORY_LABELS[this.category]}`,
+      `- 标题：${this.titleValue.trim() || "（未填写）"}`,
+      `- 描述：${this.descValue.trim() || "（未填写）"}`,
+      "- 隐私保护：已自动隐藏密钥、密码、邮箱、本地用户名与笔记正文",
+    ];
+    this.previewEl.textContent = redactSensitiveText(lines.join("\n"));
   }
 
   private setStatus(
@@ -457,28 +485,40 @@ export class FeedbackModal extends PaperForgeModal {
       },
     });
 
-    // Actions
+    const hasRelay = Boolean(String(this.opts.relayUrl ?? "").trim());
+
+    // Actions (sticky footer — offline helper sits inside so it is never clipped)
     const actions = contentEl.createDiv({ cls: "pf-feedback-actions" });
 
-    const downloadBtn = actions.createEl("button", {
-      cls: "pf-set-btn is-ghost",
-      text: "下载脱敏诊断包 (.zip)",
-      attr: { type: "button", "data-pf-testid": "feedback-download-zip" },
-    }) as HTMLButtonElement;
+    if (!hasRelay) {
+      actions.createDiv({
+        cls: "pf-feedback-status",
+        text: "当前为离线模式：点击生成压缩包后，可发给开发者或提交到 GitHub Issues",
+        attr: { "data-pf-testid": "feedback-offline-hint" },
+      });
+    }
+
+    const downloadBtn = hasRelay
+      ? (actions.createEl("button", {
+          cls: "pf-set-btn is-ghost",
+          text: "下载脱敏诊断包 (.zip)",
+          attr: { type: "button", "data-pf-testid": "feedback-download-zip" },
+        }) as HTMLButtonElement)
+      : null;
 
     const submitBtn = actions.createEl("button", {
       cls: "pf-set-btn mod-cta",
-      text: "发送反馈",
+      text: hasRelay ? "发送反馈" : "保存诊断包 (.zip)",
       attr: { type: "button", "data-pf-testid": "feedback-submit-btn" },
     }) as HTMLButtonElement;
 
     const setBusy = (busy: boolean) => {
       this._busy = busy;
-      downloadBtn.disabled = busy;
+      if (downloadBtn) downloadBtn.disabled = busy;
       submitBtn.disabled = busy;
     };
 
-    downloadBtn.addEventListener("click", () => {
+    downloadBtn?.addEventListener("click", () => {
       if (this._busy) return;
       setBusy(true);
       this.setStatus("正在生成脱敏诊断包…", "idle");
@@ -493,11 +533,11 @@ export class FeedbackModal extends PaperForgeModal {
         })
         .then(({ bundle, savedPath }) => {
           if (savedPath) {
-            const msg = `已导出脱敏诊断包：${savedPath}`;
+            const msg = `已保存脱敏诊断包：${savedPath}（${formatHumanBytes(bundle.totalBytes)}）`;
             this.setStatus(msg, "ok");
             pfNotify(this.opts.notifyHost ?? this.app, msg, 5000);
           } else {
-            const msg = `已生成脱敏诊断包（${bundle.filename} · ${bundle.totalBytes} bytes）。`;
+            const msg = `已生成脱敏诊断包：${bundle.filename}（${formatHumanBytes(bundle.totalBytes)}）`;
             this.setStatus(msg, "warn");
             pfNotify(this.opts.notifyHost ?? this.app, msg, 5000);
           }
@@ -526,9 +566,9 @@ export class FeedbackModal extends PaperForgeModal {
         if (!relayUrl) {
           const savedPath = await this.exportOfflineZip(bundle);
           const msg = savedPath
-            ? `尚未配置在线反馈中继，已自动转为离线导出：${savedPath}`
-            : `尚未配置在线反馈中继，已生成离线诊断包：${bundle.filename}`;
-          this.setStatus(msg, "warn");
+            ? `已保存脱敏诊断包：${savedPath}（${formatHumanBytes(bundle.totalBytes)}）`
+            : `已生成离线诊断包：${bundle.filename}（${formatHumanBytes(bundle.totalBytes)}）`;
+          this.setStatus(msg, "ok");
           pfNotify(this.opts.notifyHost ?? this.app, msg, 6000);
           this.opts.onSubmitted?.({
             ok: true,

@@ -294,11 +294,25 @@ describe("Zero-Support Release Pack: QuickGuide / QuickKey / Feedback / Proof Ca
     expect(preview).not.toContain("sk-secretkey999999999999");
     expect(preview).not.toContain("user@university.edu");
     expect(preview).toContain("<REDACTED");
+    expect(preview).toContain("问题说明");
+    expect(preview).toContain("环境信息（已隐藏密钥与笔记内容）");
+    expect(preview).toContain("运行日志");
+    expect(preview).toContain("KB");
+    expect(preview).not.toContain("bytes");
+    expect(preview).not.toContain("daemon-diagnostics.json");
 
-    // Submit with empty relayUrl -> offline ZIP fallback
+    // Offline mode relabels primary CTA, hides duplicate zip button, and shows helper line
+    expect(
+      modal.contentEl.querySelector('[data-pf-testid="feedback-offline-hint"]')
+        ?.textContent ?? ""
+    ).toContain("当前为离线模式");
+    expect(
+      modal.contentEl.querySelector('[data-pf-testid="feedback-download-zip"]')
+    ).toBeNull();
     const submitBtn = modal.contentEl.querySelector<HTMLButtonElement>(
       '[data-pf-testid="feedback-submit-btn"]'
     )!;
+    expect(submitBtn.textContent).toBe("保存诊断包 (.zip)");
     submitBtn.click();
 
     await vi.waitFor(() => {

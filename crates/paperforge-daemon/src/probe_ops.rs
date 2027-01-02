@@ -2985,6 +2985,167 @@ fn probe_lineage_native(vault: &Path) -> Value {
     env
 }
 
+// ── `probe all` TTL cache ──────────────────────────────────────────────────
+
+const PROBE_ALL_CACHE_TTL: Duration = Duration::from_secs(20);
+const PROBE_ALL_CACHE_CAP: usize = 16;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProbeAllCacheKey {
+    python_available: bool,
+    last_exit_code: Option<i32>,
+    state_seq: i64,
+    cfg_sig: (u64, u64, [u8; 32]),
+    db_sig: (u64, u64, u64, u64),
+    emb_sig: (u64, u64, u64, u64),
+    json_sig: (u64, u64),
+    ocr_root_mtime: u64,
+    companion_sigs: Vec<(String, u64, u64)>,
+}
+
+struct CachedProbeAll {
+    key: ProbeAllCacheKey,
+    built_at: Instant,
+    payload: String,
+}
+
+fn probe_all_cache() -> &'static std::sync::Mutex<HashMap<PathBuf, CachedProbeAll>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<PathBuf, CachedProbeAll>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn path_mtime_len(path: &Path) -> (u64, u64) {
+    let Ok(meta) = fs::metadata(path) else {
+        return (0, 0);
+    };
+    let ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    (ns, meta.len())
+}
+
+fn build_probe_all_cache_key(
+    vault: &Path,
+    python_available: bool,
+    last_exit_code: Option<i32>,
+) -> ProbeAllCacheKey {
+    use sha2::{Digest, Sha256};
+
+    let (engine, ocr_root, index_path) = resolve_engine_and_ocr(vault);
+    let idx = engine.join("indexes");
+    let (state_seq, _) = crate::query_ops::read_state_seq(vault);
+
+    let cfg_path = vault.join(crate::config_ops::CONFIG_FILE);
+    let (cm, cl) = path_mtime_len(&cfg_path);
+    let cfg_hash = match fs::read(&cfg_path) {
+        Ok(bytes) => {
+            let d = Sha256::digest(&bytes);
+            let mut out = [0u8; 32];
+            out.copy_from_slice(&d);
+            out
+        }
+        Err(_) => [0u8; 32],
+    };
+
+    let (db_m, db_l) = path_mtime_len(&idx.join("paperforge.db"));
+    let (wal_m, wal_l) = path_mtime_len(&idx.join("paperforge.db-wal"));
+    let (emb_m, emb_l) = path_mtime_len(&idx.join("embed.db"));
+    let (ewal_m, ewal_l) = path_mtime_len(&idx.join("embed.db-wal"));
+    let json_sig = path_mtime_len(&index_path);
+    let (ocr_root_mtime, _) = path_mtime_len(&ocr_root);
+
+    let mut companion_sigs = Vec::with_capacity(6);
+    if let Some(ocr_bin) = crate::tool_bridges::resolve_sibling_ocr_rs_bin(None) {
+        let (m, l) = path_mtime_len(&ocr_bin);
+        companion_sigs.push((format!("ocr:{}", ocr_bin.display()), m, l));
+    }
+    if let Some(embed_bin) = resolve_embed_binary() {
+        let (m, l) = path_mtime_len(&embed_bin);
+        companion_sigs.push((format!("embed:{}", embed_bin.display()), m, l));
+    }
+    if let Some(exe_dir) = env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from)) {
+        for name in [
+            "paperforge-trans.exe",
+            "paperforge-trans",
+            "paperforge-fetch.exe",
+            "paperforge-fetch",
+        ] {
+            let cand = exe_dir.join(name);
+            let (m, l) = path_mtime_len(&cand);
+            if m != 0 || l != 0 {
+                companion_sigs.push((format!("sib:{name}"), m, l));
+            }
+        }
+    }
+
+    ProbeAllCacheKey {
+        python_available,
+        last_exit_code,
+        state_seq,
+        cfg_sig: (cm, cl, cfg_hash),
+        db_sig: (db_m, db_l, wal_m, wal_l),
+        emb_sig: (emb_m, emb_l, ewal_m, ewal_l),
+        json_sig,
+        ocr_root_mtime,
+        companion_sigs,
+    }
+}
+
+fn build_probe_all_json(
+    vault: &Path,
+    python_available: bool,
+    last_exit_code: Option<i32>,
+) -> String {
+    let key = build_probe_all_cache_key(vault, python_available, last_exit_code);
+    if let Ok(g) = probe_all_cache().lock() {
+        if let Some(entry) = g.get(vault) {
+            if entry.built_at.elapsed() < PROBE_ALL_CACHE_TTL && entry.key == key {
+                return entry.payload.clone();
+            }
+        }
+    }
+
+    let mut modules = Map::new();
+    modules.insert(
+        "installation".into(),
+        probe_installation_native(python_available),
+    );
+    modules.insert(
+        "library".into(),
+        probe_library_native(vault, last_exit_code),
+    );
+    modules.insert("ocr".into(), probe_ocr_native(vault));
+    modules.insert("memory".into(), probe_memory_native(vault));
+    modules.insert("help".into(), probe_help_native(vault));
+    let maint = derive_maintenance_native(&modules);
+    modules.insert("maintenance".into(), maint);
+    let env = json!({
+        "schema_version": SCHEMA_VERSION,
+        "module": "all",
+        "updated_at": utcnow_z(),
+        "modules": modules,
+    });
+    let pretty = serde_json::to_string_pretty(&env).unwrap_or_else(|_| env.to_string());
+    if let Ok(mut g) = probe_all_cache().lock() {
+        if g.len() >= PROBE_ALL_CACHE_CAP && !g.contains_key(vault) {
+            g.clear();
+        }
+        g.insert(
+            vault.to_path_buf(),
+            CachedProbeAll {
+                key,
+                built_at: Instant::now(),
+                payload: pretty.clone(),
+            },
+        );
+    }
+    pretty
+}
+
 // ── Unified CLI dispatcher ─────────────────────────────────────────────────
 
 /// Handle `probe`, `ocr list|test-connection`, and `embed status|test-connection|list-models`
@@ -3079,29 +3240,11 @@ pub fn try_handle_probe_cli(
             let module = argv.get(1).map(|s| s.as_str()).unwrap_or("all");
             let last_exit_code = parse_flag_value(&argv[2..], "--last-operation-exit-code")
                 .and_then(|s| s.parse::<i32>().ok());
+            if module == "all" {
+                let pretty = build_probe_all_json(vault, python_available, last_exit_code);
+                return Some((0, format!("{pretty}\n"), String::new()));
+            }
             let env = match module {
-                "all" => {
-                    let mut modules = Map::new();
-                    modules.insert(
-                        "installation".into(),
-                        probe_installation_native(python_available),
-                    );
-                    modules.insert(
-                        "library".into(),
-                        probe_library_native(vault, last_exit_code),
-                    );
-                    modules.insert("ocr".into(), probe_ocr_native(vault));
-                    modules.insert("memory".into(), probe_memory_native(vault));
-                    modules.insert("help".into(), probe_help_native(vault));
-                    let maint = derive_maintenance_native(&modules);
-                    modules.insert("maintenance".into(), maint);
-                    json!({
-                        "schema_version": SCHEMA_VERSION,
-                        "module": "all",
-                        "updated_at": utcnow_z(),
-                        "modules": modules,
-                    })
-                }
                 "installation" => probe_installation_native(python_available),
                 "library" => probe_library_native(vault, last_exit_code),
                 "lineage" => probe_lineage_native(vault),
@@ -3278,6 +3421,52 @@ mod tests {
         )
         .unwrap();
         dir
+    }
+
+    #[test]
+    fn probe_all_ttl_cache_hits_and_invalidates_on_config_change() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = setup_vault("probe-ttl-cache", json!({ "ocr_provider": "mineru" }));
+        let (rc1, out1, _) = try_handle_probe_cli(
+            &dir,
+            &["probe".into(), "all".into(), "--json".into()],
+            false,
+        )
+        .unwrap();
+        assert_eq!(rc1, 0);
+        let (rc2, out2, _) = try_handle_probe_cli(
+            &dir,
+            &["probe".into(), "all".into(), "--json".into()],
+            false,
+        )
+        .unwrap();
+        assert_eq!(rc2, 0);
+        // Exact same payload proves TTL cache hit (including identical `updated_at`).
+        assert_eq!(out1, out2);
+
+        // Changing paperforge.json invalidates immediately.
+        fs::write(
+            dir.join("paperforge.json"),
+            serde_json::to_string_pretty(&json!({
+                "schema_version": 2,
+                "vault_config": { "system_dir": ".paperforge" },
+                "zotero_data_dir": dir.join("Zotero").to_string_lossy(),
+                "ocr_provider": "native_pdf"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let (rc3, out3, _) = try_handle_probe_cli(
+            &dir,
+            &["probe".into(), "all".into(), "--json".into()],
+            false,
+        )
+        .unwrap();
+        assert_eq!(rc3, 0);
+        let p3: Value = serde_json::from_str(&out3).unwrap();
+        assert_eq!(p3["modules"]["ocr"]["details"]["ocr_provider"], "native_pdf");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

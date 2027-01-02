@@ -97,6 +97,11 @@ export class PaperForgeWelcomeModal extends PaperForgeModal {
     });
 
     const footer = contentEl.createDiv({ cls: "pf-welcome-footer" });
+    const consentHint = consentCard.createEl("p", {
+      cls: "setting-item-description pf-welcome-consent-hint",
+      text: isZh ? "勾选上方允许后即可继续" : "Check the box above to continue",
+      attr: { "data-pf-testid": "welcome-consent-hint" },
+    });
     const laterBtn = footer.createEl("button", {
       cls: "pf-btn pf-btn-ghost",
       text: isZh ? "稍后设置" : "Remind me later",
@@ -124,6 +129,8 @@ export class PaperForgeWelcomeModal extends PaperForgeModal {
       const allowed = consentCheckbox.checked;
       startBtn.disabled = !allowed;
       startBtn.setAttribute("aria-disabled", String(!allowed));
+      consentHint.hidden = allowed;
+      consentHint.classList.toggle("pf-is-hidden", allowed);
     };
     syncStartState();
     consentCheckbox.addEventListener("change", syncStartState);
