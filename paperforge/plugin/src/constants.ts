@@ -187,6 +187,8 @@ export interface PaperForgeSettings {
     }
   >;
   last_seen_version: string;
+  /** True once the user has seen/completed the one-time onboarding QuickGuideModal. */
+  _onboarding_guide_seen?: boolean;
   capabilityState: Record<string, ProbeEnvelope>;
   autoSyncEnabled?: boolean;
   autoSyncIntervalSeconds?: number;
@@ -254,6 +256,7 @@ export const DEFAULT_SETTINGS: PaperForgeSettings = {
   base_dir: "",
   capabilityState: {},
   last_seen_version: "",
+  _onboarding_guide_seen: false,
   _migrated_keys: [],
   _migration_warnings: [],
   autoSyncEnabled: true,
@@ -287,7 +290,12 @@ export const SCHEMA_VERSION = 2;
 declare function __omp_shell(expr: string): boolean;
 
 export type CapabilityModule =
-  "installation" | "help" | "library" | "ocr" | "memory" | "maintenance";
+  | "installation"
+  | "help"
+  | "library"
+  | "ocr"
+  | "memory"
+  | "maintenance";
 
 export const CAPABILITY_MODULES: readonly CapabilityModule[] = [
   "installation",
