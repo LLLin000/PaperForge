@@ -350,6 +350,41 @@ describe("Zero-Support Release Pack: QuickGuide / QuickKey / Feedback / Proof Ca
     ).toContain("已自动导出离线诊断包");
   });
 
+  it("FeedbackModal puts only compact daemon_summary in summary.json without duplicating daemon_diagnostics", () => {
+    const modal = new FeedbackModal({} as never, {
+      pluginVersion: "2.1.15",
+      relayUrl: "",
+    });
+    const bundle = modal.buildBundle({
+      ok: true,
+      daemon_version: "2.1.15",
+      os: "windows",
+      arch: "x86_64",
+      recent_errors: [{ event: "request_failed", code: "TIMEOUT" }],
+      log_tail: [{ message: "heavy log line" }],
+      vault_stats: {
+        paperforge_db_exists: true,
+        paperforge_db_bytes: 12345,
+        paper_count: 973,
+      },
+      companions: {
+        "paperforge-ocr": { installed: true, executable: true },
+        "paperforge-trans": { installed: true, executable: true },
+        "paperforge-fetch": { installed: false, executable: false },
+        "paperforge-embed": { installed: true, executable: true },
+      },
+    });
+    expect(bundle.fileNames).toContain("summary.json");
+    expect(bundle.fileNames).toContain("daemon-diagnostics.json");
+    expect(bundle.previewMarkdown).toContain('"daemon_summary"');
+    expect(bundle.previewMarkdown).not.toContain('"daemon_diagnostics"');
+    expect(bundle.previewMarkdown).toContain('"paper_count": 973');
+    expect(bundle.previewMarkdown).toContain('"companions_ready": 3');
+    expect(bundle.previewMarkdown).toContain('"recent_error_count": 1');
+    expect(bundle.previewMarkdown).toContain('"has_errors": true');
+    expect(bundle.previewMarkdown).not.toContain("heavy log line");
+  });
+
   it("renderWebVpnProofCard renders honest partial / verified / not_working badges accurately", () => {
     const partialHost = document.createElement("div");
     renderWebVpnProofCard(partialHost, {

@@ -2037,6 +2037,13 @@ export class PaperForgeBasesView extends RuntimeBasesView {
               orgFolderId: "",
               collection: "",
             });
+          } else if (p.filter === "needs_repair") {
+            this._updateFilters({
+              smartView: "all",
+              status: "needs_repair",
+              orgFolderId: "",
+              collection: "",
+            });
           } else if (p.filter === "inbox") {
             this._updateFilters({
               smartView: "inbox",
@@ -6347,6 +6354,8 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     this._dockSelectedItems = selectedItems;
 
     if (selectedKeys.length === 0) {
+      this._tableWrapEl?.classList.remove("has-bulk-dock");
+      this._cardsWrapEl?.classList.remove("has-bulk-dock");
       if (this._openDockPopover) {
         const prev = this._openDockPopover;
         this._openDockPopover = null;
@@ -6367,6 +6376,8 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       this._dockPopoverEl = null;
       return;
     }
+    this._tableWrapEl?.classList.add("has-bulk-dock");
+    this._cardsWrapEl?.classList.add("has-bulk-dock");
 
     const isZh = getActiveLang(this.app ?? this.plugin.app) === "zh";
     const selectedRows = selectedItems.map((it) => it.row);
@@ -8466,8 +8477,13 @@ export class PaperForgeBasesView extends RuntimeBasesView {
 
     const endSlot = mkEl(footer, "div", { cls: "pf-card-end-slot" });
     const totalAnns = (row.user_ann_count || 0) + (row.agent_ann_count || 0);
-    mkEl(endSlot, "span", {
-      cls: "pf-card-end-rest pf-tnum",
+    const endRestBtn = mkEl(endSlot, "button", {
+      cls: "pf-card-end-rest pf-tnum is-clickable",
+      attr: {
+        type: "button",
+        "data-pf-testid": "card-quick-preview",
+        title: isZh ? "打开侧滑预览与快捷操作" : "Open preview & quick actions",
+      },
       text:
         totalAnns > 0
           ? isZh
@@ -8476,6 +8492,10 @@ export class PaperForgeBasesView extends RuntimeBasesView {
           : isZh
             ? "预览 / 操作"
             : "Quick actions",
+    });
+    endRestBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      this._toggleSidePeekForRow(row);
     });
 
     const acts = mkEl(endSlot, "div", { cls: "pf-card-hover-actions" });
@@ -10375,6 +10395,8 @@ export class PaperForgeBasesView extends RuntimeBasesView {
         this.plugin.layerStack?.unregister(`pf-base-dock-${prev}`);
       }
       if (this._selectionSlotEl) this._selectionSlotEl.textContent = "";
+      this._tableWrapEl?.classList.remove("has-bulk-dock");
+      this._cardsWrapEl?.classList.remove("has-bulk-dock");
       this._dockBarEl = null;
       this._dockCountTextEl = null;
       this._dockMoveBtnEl = null;

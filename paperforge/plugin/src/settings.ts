@@ -1656,6 +1656,11 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         detail: this._setupFailureDetail,
       }),
       getCachedCollectionsDir: () => this._zoteroDetectData?.zotero_dir || "",
+      mountFetchIntro: (el) => this._mountFetchIntro(el),
+      mountFetchIdentityAndDetect: (el, sync) =>
+        this._mountFetchIdentityAndDetect(el, sync),
+      mountFetchVerifyButton: (actionsEl, proofHost) =>
+        this._mountFetchVerifyButton(actionsEl, proofHost),
       recordDetectedCollections: (zoteroDir, cols) => {
         const prevTotal = this._zoteroDetectData?.total_papers ?? 0;
         const sumCols = cols.reduce(
@@ -1949,7 +1954,6 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           renderV21ReadingTransTab(contentEl, v21Host);
         } else if (this.activeTab === "fetch") {
           renderV21FetchTab(contentEl, v21Host);
-          this._augmentFetchTab(contentEl);
         } else if (this.activeTab === "kernel_storage") {
           renderV21KernelStorageTab(contentEl, v21Host);
           this._augmentKernelStorageTab(contentEl);
@@ -2197,32 +2201,15 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       });
   }
 
-  private _augmentFetchTab(contentEl: HTMLElement): void {
-    if (contentEl.querySelector("[data-pf-testid='fetch-honest-note']")) {
-      return;
-    }
-    const panel =
-      contentEl.querySelector<HTMLElement>(".pf-set-panel") ?? contentEl;
-    const settingsRec = this.plugin.settings as unknown as Record<
-      string,
-      unknown
-    >;
-    const pluginAny = this.plugin as unknown as {
-      getClient?: () => PaperForgeClient | null;
-    };
-
-    const wrap = document.createElement("div");
-
-    // 1. Honest external-limits notice
-    const honest = wrap.createDiv({
-      cls: "pf-fetch-honest-note",
-      attr: { "data-pf-testid": "fetch-honest-note" },
-    });
-    honest.createEl("strong", { text: "下载说明" });
-    honest.createEl("p", {
+  private _mountFetchIntro(introEl: HTMLElement): void {
+    introEl.empty();
+    introEl.createEl("strong", { text: "下载说明" });
+    introEl.createEl("p", {
       text: "开放获取自动下载；订阅文献需校园网或 WebVPN；无权限或遇网站验证时可稍后重试或手动拖入 PDF。",
     });
-    const fetchHelpRow = honest.createDiv({ cls: "pf-settings-topbar-help" });
+    const fetchHelpRow = introEl.createDiv({
+      cls: "pf-settings-topbar-help pf-fetch-honest-links",
+    });
     const fetchGuideLink = fetchHelpRow.createEl("button", {
       cls: "pf-help-link",
       text: "? 查看校园网与下载说明",
@@ -2239,8 +2226,28 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     fetchFeedbackLink.addEventListener("click", () =>
       this._openFeedbackModal("fetch_ocr")
     );
+  }
 
-    // 2. 4-identity selector
+  private _mountFetchIdentityAndDetect(
+    wrap: HTMLElement,
+    sync: {
+      applyConfigState: (patch: {
+        school_id?: string;
+        institution_mode?: "auto" | "direct" | "webvpn";
+        webvpn_base?: string;
+      }) => void;
+      refreshDiagnostics: (force?: boolean) => void;
+    }
+  ): void {
+    const settingsRec = this.plugin.settings as unknown as Record<
+      string,
+      unknown
+    >;
+    const pluginAny = this.plugin as unknown as {
+      getClient?: () => PaperForgeClient | null;
+    };
+
+    // 4-identity selector
     const grid = wrap.createDiv({
       cls: "pf-fetch-identity-grid",
       attr: {
@@ -2275,18 +2282,21 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         settingsRec.fetch_identity = ident.id;
         syncIdentityActive();
         void this.plugin.saveSettings();
+        const cfgPatch: {
+          institution_mode: "auto" | "direct" | "webvpn";
+          institution_enabled: boolean;
+        } =
+          ident.id === "campus_direct"
+            ? { institution_mode: "direct", institution_enabled: true }
+            : ident.id === "webvpn"
+              ? { institution_mode: "webvpn", institution_enabled: true }
+              : { institution_mode: "auto", institution_enabled: false };
+        sync.applyConfigState({ institution_mode: cfgPatch.institution_mode });
         const cli = pluginAny.getClient?.();
         if (cli && typeof cli.nativeFetchConfigure === "function") {
-          const modeMap: Record<string, string> = {
-            campus_direct: "campus_direct",
-            webvpn: "auto",
-            oa_only: "disabled",
-            manual: "disabled",
-          };
           void cli
-            .nativeFetchConfigure({
-              institution_mode: modeMap[ident.id] ?? "auto",
-            })
+            .nativeFetchConfigure(cfgPatch)
+            .then(() => sync.refreshDiagnostics(true))
             .catch(() => undefined);
         }
         pfNotify(this.plugin, `已切换下载身份：${ident.label}`, 3500);
@@ -2294,13 +2304,15 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       identityButtons.push({ id: ident.id, btn });
     }
 
-    // 3. WebVPN URL smart detector
-    const detectCard = wrap.createDiv({ cls: "pf-feedback-field" });
+    // Inline WebVPN URL smart detector inside the same card
+    const detectCard = wrap.createDiv({ cls: "pf-fetch-detect-row" });
     detectCard.createEl("label", {
+      cls: "pf-set-row-label",
       text: "粘贴学校 WebVPN / 图书馆链接，一键智能识别",
     });
-    const detectRow = detectCard.createDiv({ cls: "pf-feedback-actions" });
+    const detectRow = detectCard.createDiv({ cls: "pf-fetch-detect-inline" });
     const detectInput = detectRow.createEl("input", {
+      cls: "pf-set-input is-mono pf-fetch-detect-input",
       type: "url",
       placeholder: "https://webvpn.example.edu.cn/...",
       attr: { "data-pf-testid": "webvpn-detect-input" },
@@ -2311,7 +2323,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       attr: { type: "button", "data-pf-testid": "webvpn-detect-btn" },
     }) as HTMLButtonElement;
     const detectOut = detectCard.createDiv({
-      cls: "pf-feedback-status",
+      cls: "pf-feedback-status pf-fetch-detect-result",
       attr: { "data-pf-testid": "webvpn-detect-result" },
     });
     detectBtn.addEventListener("click", () => {
@@ -2362,20 +2374,36 @@ export class PaperForgeSettingTab extends PluginSettingTab {
               },
             });
             applyBtn.addEventListener("click", () => {
+              const rawMode = String(suggested.institution_mode ?? "auto");
+              const instMode: "auto" | "direct" | "webvpn" =
+                rawMode === "direct" || rawMode === "webvpn" ? rawMode : "auto";
+              const webvpnBase = suggested.webvpn_base
+                ? String(suggested.webvpn_base)
+                : undefined;
+              const schoolId = suggested.school_id
+                ? String(suggested.school_id)
+                : undefined;
               if (typeof cli.nativeFetchConfigure === "function") {
                 void cli
                   .nativeFetchConfigure({
-                    institution_mode: String(
-                      suggested.institution_mode ?? "auto"
-                    ),
-                    webvpn_base: suggested.webvpn_base
-                      ? String(suggested.webvpn_base)
-                      : undefined,
-                    school_id: suggested.school_id
-                      ? String(suggested.school_id)
-                      : undefined,
+                    institution_mode: instMode,
+                    institution_enabled: true,
+                    webvpn_base: webvpnBase,
+                    school_id: schoolId,
                   })
                   .then(() => {
+                    const nextIdent =
+                      instMode === "direct" ? "campus_direct" : "webvpn";
+                    currentIdentity = nextIdent;
+                    settingsRec.fetch_identity = nextIdent;
+                    syncIdentityActive();
+                    void this.plugin.saveSettings();
+                    sync.applyConfigState({
+                      institution_mode: instMode,
+                      school_id: schoolId ?? "",
+                      webvpn_base: webvpnBase ?? "",
+                    });
+                    sync.refreshDiagnostics(true);
                     pfNotify(this.plugin, "已应用识别出的校园网配置", 4000);
                   })
                   .catch((err: unknown) => {
@@ -2392,17 +2420,20 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           detectBtn.disabled = false;
         });
     });
+  }
 
-    // 4. Live 3-layer WebVPN proof verification
-    const verifyRow = wrap.createDiv({ cls: "pf-feedback-actions" });
-    const verifyBtn = verifyRow.createEl("button", {
+  private _mountFetchVerifyButton(
+    actionsEl: HTMLElement,
+    proofHost: HTMLElement
+  ): void {
+    const pluginAny = this.plugin as unknown as {
+      getClient?: () => PaperForgeClient | null;
+    };
+    const verifyBtn = actionsEl.createEl("button", {
       cls: "pf-set-btn mod-cta",
       text: "实测通道是否真生效",
       attr: { type: "button", "data-pf-testid": "webvpn-live-verify-btn" },
     }) as HTMLButtonElement;
-    const proofHost = wrap.createDiv({
-      attr: { "data-pf-testid": "webvpn-proof-host" },
-    });
     verifyBtn.addEventListener("click", () => {
       const cli = pluginAny.getClient?.();
       if (!cli || typeof cli.fetchDiagnostics !== "function") {
@@ -2437,8 +2468,6 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           verifyBtn.disabled = false;
         });
     });
-
-    panel.insertBefore(wrap, panel.firstChild);
   }
 
   private _augmentKernelStorageTab(contentEl: HTMLElement): void {

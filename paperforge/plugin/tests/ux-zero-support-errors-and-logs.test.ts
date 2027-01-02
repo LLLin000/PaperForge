@@ -550,4 +550,109 @@ describe("PaperForgeClient RPC logging and zero-support helpers", () => {
     ).toBe(true);
     expect(JSON.stringify(entries)).not.toContain("sk-1234567890");
   });
+
+  it("logs RPC failures at level error (not warn) so summary has_errors is honest", async () => {
+    const transport: Transport = {
+      execute: vi.fn(async () => "{}"),
+      stream: vi.fn(),
+      rpc: vi
+        .fn()
+        .mockResolvedValueOnce(
+          JSON.stringify({
+            ok: false,
+            error: {
+              code: "AUTH_FAIL",
+              message: "invalid key sk-1234567890abcdef",
+            },
+          })
+        )
+        .mockRejectedValueOnce(new Error("RPC connection dropped")),
+    };
+    const client = new PaperForgeClient({ transport });
+
+    await client.nativeProviderModels({
+      baseUrl: "https://example.test",
+      service: "trans",
+    });
+    expect(await client.nativeFetchDiagnostics()).toBeNull();
+
+    const errs = runtimeLogger.recentErrors(10);
+    expect(errs.length).toBe(2);
+    expect(
+      errs.every((e) => e.level === "error" && e.component === "rpc")
+    ).toBe(true);
+    expect(JSON.stringify(errs)).not.toContain("1234567890abcdef");
+  });
+
+  it("captures bounded redacted global error and unhandledrejection breadcrumbs and removes listeners cleanly", () => {
+    const listeners = new Map<string, Set<(ev: Event) => void>>();
+    const fakeTarget = {
+      addEventListener: (type: string, fn: (ev: Event) => void) => {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type)!.add(fn);
+      },
+      removeEventListener: (type: string, fn: (ev: Event) => void) => {
+        listeners.get(type)?.delete(fn);
+      },
+    };
+    const dispatch = (type: string, ev: unknown) => {
+      for (const fn of listeners.get(type) ?? []) fn(ev as Event);
+    };
+
+    const logger = new RuntimeLogger();
+    const dispose = logger.installGlobalErrorCapture({
+      target: fakeTarget,
+      maxPerMinute: 3,
+      maxTotal: 3,
+    });
+
+    dispatch("error", {
+      message:
+        "Boom at C:\\Users\\Alice\\vault\\p.pdf with sk-1234567890abcdef alice@example.edu",
+      filename: "C:\\Users\\Alice\\plugin\\main.js",
+      lineno: 12,
+      colno: 4,
+      error: new Error("err token=secret999"),
+    });
+    dispatch("unhandledrejection", {
+      reason: new TypeError(
+        "Bearer mysecretbearertoken12345 http://u:p@proxy.local:8080"
+      ),
+    });
+    dispatch("error", { message: "third error" });
+    dispatch("error", { message: "fourth error should be dropped by cap" });
+
+    const errs = logger.recentErrors(10);
+    expect(errs.length).toBe(3);
+    expect(errs[0].component).toBe("window");
+    expect(errs[0].event).toBe("unhandled_error");
+    expect(errs[1].event).toBe("unhandled_rejection");
+    const serialized = JSON.stringify(errs);
+    expect(serialized).not.toContain("Alice");
+    expect(serialized).not.toContain("1234567890abcdef");
+    expect(serialized).not.toContain("alice@example.edu");
+    expect(serialized).not.toContain("mysecretbearertoken12345");
+    expect(serialized).not.toContain("u:p@proxy.local");
+    expect(serialized).not.toContain("fourth error");
+
+    dispose();
+    expect(listeners.get("error")?.size ?? 0).toBe(0);
+    expect(listeners.get("unhandledrejection")?.size ?? 0).toBe(0);
+    dispatch("error", { message: "after dispose" });
+    expect(logger.recentErrors(10).length).toBe(3);
+  });
+
+  it("redacts JSON-escaped Windows paths, proxy URL credentials, PHPSESSID, and ghu_ tokens", () => {
+    const raw =
+      'path="C:\\\\Users\\\\Alice\\\\vault\\\\a.pdf" proxy=http://bob:pass123@proxy.corp:8080 PHPSESSID=php999 ghu_1234567890abcdef1234';
+    const safe = redactSensitiveText(raw);
+    expect(safe).not.toContain("Alice");
+    expect(safe).not.toContain("pass123");
+    expect(safe).not.toContain("php999");
+    expect(safe).not.toContain("ghu_1234567890abcdef1234");
+    expect(safe).toContain("<USER_HOME>\\\\");
+    expect(safe).toContain("http://<REDACTED>@proxy.corp:8080");
+    expect(safe).toContain("PHPSESSID=<REDACTED>");
+    expect(safe).toContain("<REDACTED_TOKEN>");
+  });
 });

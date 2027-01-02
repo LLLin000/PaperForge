@@ -23,6 +23,7 @@ import {
   ACTIONS,
   DEFAULT_SETTINGS,
   PaperForgeSettings,
+  isPaperMissingPdf,
 } from "./constants";
 
 const LEGACY_PLAINTEXT_SECRET_KEYS: ReadonlySet<string> = new Set([
@@ -6100,19 +6101,31 @@ export default class PaperForgePlugin extends Plugin {
     let snapOcrDone = 0;
     let snapIndexed = 0;
     let snapPendingVec = 0;
+    let snapNeedsRepair = 0;
     if (snapRowsArr && snapRowsArr.length > 0) {
       for (const r of snapRowsArr) {
-        const hasPdf = Boolean(r.has_pdf);
-        const ocrDone = r.ocr_status === "done";
-        const hasVec =
-          (r.valid_vector_count ?? 0) > 0 || r.index_status === "indexed";
-        if (hasPdf || ocrDone) snapWithPdf += 1;
-        else snapNoPdf += 1;
-        if (ocrDone) {
-          snapOcrDone += 1;
-          if (hasVec) snapIndexed += 1;
-          else snapPendingVec += 1;
-        }
+        const missingPdf = isPaperMissingPdf(r);
+        const ocrDone = !missingPdf && r.ocr_status === "done";
+        const hasValidVec = (r.valid_vector_count ?? 0) > 0;
+        const derivedStatus =
+          r.index_status &&
+          !(r.index_status === "indexed_text_only" && hasValidVec)
+            ? r.index_status
+            : missingPdf
+              ? "no_pdf"
+              : r.ocr_status === "done" || hasValidVec
+                ? hasValidVec
+                  ? "indexed"
+                  : "indexed_text_only"
+                : "pdf_only";
+        if (missingPdf) snapNoPdf += 1;
+        else snapWithPdf += 1;
+        if (ocrDone) snapOcrDone += 1;
+        if (!missingPdf && derivedStatus === "indexed") snapIndexed += 1;
+        else if (!missingPdf && derivedStatus === "needs_repair")
+          snapNeedsRepair += 1;
+        else if (!missingPdf && derivedStatus === "indexed_text_only")
+          snapPendingVec += 1;
       }
     }
     const ocrOnCur = Number(ocrEnv?.pipeline_version_summary?.on_current ?? 0);
@@ -6238,9 +6251,33 @@ export default class PaperForgePlugin extends Plugin {
       Number(local.ocr_done) > 0 &&
       local.pending_papers === 0
     ) {
-      embedStatusText = isZh
-        ? `已索引 ${local.embedded_papers ?? local.ocr_done} 篇`
-        : `${local.embedded_papers ?? local.ocr_done} indexed`;
+      if (
+        snapRowsArr &&
+        snapRowsArr.length > 0 &&
+        (snapNeedsRepair > 0 || snapPendingVec > 0)
+      ) {
+        const parts = [
+          isZh ? `已索引 ${snapIndexed} 篇` : `${snapIndexed} indexed`,
+        ];
+        if (snapPendingVec > 0) {
+          parts.push(
+            isZh ? `${snapPendingVec} 篇待补` : `${snapPendingVec} pending`
+          );
+        }
+        if (snapNeedsRepair > 0) {
+          parts.push(
+            isZh
+              ? `待修复 ${snapNeedsRepair}`
+              : `${snapNeedsRepair} need repair`
+          );
+          embedStatusTone = "warn";
+        }
+        embedStatusText = parts.join(" · ");
+      } else {
+        embedStatusText = isZh
+          ? `已索引 ${local.embedded_papers ?? local.ocr_done} 篇`
+          : `${local.embedded_papers ?? local.ocr_done} indexed`;
+      }
     } else if (memStatus === "interrupted" && !local) {
       embedStatusText = t("activity_interrupted");
       embedStatusTone = "warn";
@@ -6261,15 +6298,32 @@ export default class PaperForgePlugin extends Plugin {
         ? "模型已变更 · 待重建"
         : "Model changed · Rebuild needed";
       embedStatusTone = "warn";
-    } else if (snapRowsArr && snapOcrDone > 0) {
-      embedStatusText =
-        snapPendingVec > 0
-          ? isZh
-            ? `已索引 ${snapIndexed}/${snapOcrDone} 篇 · ${snapPendingVec} 篇待补`
-            : `${snapIndexed}/${snapOcrDone} indexed · ${snapPendingVec} pending`
-          : isZh
-            ? `已索引 ${snapIndexed} 篇`
-            : `${snapIndexed} indexed`;
+    } else if (
+      snapRowsArr &&
+      (snapOcrDone > 0 || snapIndexed > 0 || snapNeedsRepair > 0)
+    ) {
+      const parts: string[] = [];
+      if (snapPendingVec > 0 && snapOcrDone > 0) {
+        parts.push(
+          isZh
+            ? `已索引 ${snapIndexed}/${snapOcrDone} 篇`
+            : `${snapIndexed}/${snapOcrDone} indexed`
+        );
+        parts.push(
+          isZh ? `${snapPendingVec} 篇待补` : `${snapPendingVec} pending`
+        );
+      } else {
+        parts.push(
+          isZh ? `已索引 ${snapIndexed} 篇` : `${snapIndexed} indexed`
+        );
+      }
+      if (snapNeedsRepair > 0) {
+        parts.push(
+          isZh ? `待修复 ${snapNeedsRepair}` : `${snapNeedsRepair} need repair`
+        );
+        embedStatusTone = "warn";
+      }
+      embedStatusText = parts.join(" · ");
     } else if (
       memStatus === "completed" &&
       typeof memBuild?.total === "number" &&
@@ -6763,7 +6817,8 @@ export default class PaperForgePlugin extends Plugin {
     return {
       syncZotero: () => this.triggerManualSync(),
       backfillEmbeddings: () => this.resumeEmbedBuild(),
-      openLiteratureBase: () => this.openLiteratureBase(),
+      openLiteratureBase: (opts?: { filter?: string }) =>
+        this.openLiteratureBase(opts),
       openHealthCheck: () => this.openOcrDiagnostic(),
       openSettings: () => this.openSettingsControlCenter(),
       getReaderAppearance: () => {
@@ -9222,6 +9277,7 @@ export default class PaperForgePlugin extends Plugin {
   onunload() {
     this._unloaded = true;
     runtimeLogger.info("plugin", "plugin.unload", "PaperForge plugin unloaded");
+    runtimeLogger.uninstallGlobalErrorCapture?.();
     void runtimeLogger.flush().catch(() => undefined);
     this.vaultStore?.reset();
     if (this._cssChangeRef) {

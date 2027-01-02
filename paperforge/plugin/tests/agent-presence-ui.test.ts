@@ -555,7 +555,7 @@ describe("Real-Time Poki Agent Presence & 4-State Onboarding UI", () => {
       '[data-pf-testid="agent-status-badge"]'
     );
     expect(badge?.getAttribute("data-agent-state")).toBe("configured_idle");
-    expect(badge?.textContent).toContain("已配置 · 等待首次握手");
+    expect(badge?.textContent).toContain("已配置 · 打开 AI 对话即生效");
     expect(detailEl.textContent).toContain("Claude Code");
     expect(detailEl.textContent).toContain("打开或重启你的 AI 助手会话");
     expect(
@@ -822,7 +822,7 @@ describe("Real-Time Poki Agent Presence & 4-State Onboarding UI", () => {
     expect(
       firstEl.querySelector('[data-pf-testid="agent-status-badge"]')
         ?.textContent
-    ).toContain("已配置 · 等待首次握手");
+    ).toContain("已配置 · 打开 AI 对话即生效");
     expect(tab._getAgentPlaceholderEnvelope().user_state).toBe(
       "action_required"
     );

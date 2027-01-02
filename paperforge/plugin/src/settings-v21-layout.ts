@@ -376,6 +376,25 @@ export interface V21SettingsHost {
   ) => void;
   /** Optional directory associated with host.getCachedCollections(). */
   getCachedCollectionsDir?: () => string;
+  /** Optional Fetch Tab intro notice slot (honest limits + help/feedback links). */
+  mountFetchIntro?: (el: HTMLElement) => void;
+  /** Optional Fetch Tab unified identity cards + inline smart-paste detector slot. */
+  mountFetchIdentityAndDetect?: (
+    el: HTMLElement,
+    sync: {
+      applyConfigState: (patch: {
+        school_id?: string;
+        institution_mode?: "auto" | "direct" | "webvpn";
+        webvpn_base?: string;
+      }) => void;
+      refreshDiagnostics: (force?: boolean) => void;
+    }
+  ) => void;
+  /** Optional Fetch Tab live 3-layer verification button mounted cleanly inside the status row. */
+  mountFetchVerifyButton?: (
+    actionsEl: HTMLElement,
+    proofHost: HTMLElement
+  ) => void;
 }
 
 /** Map legacy `activeTab` + `_selectedDetailModule` to the active v2.1.0 tab highlight. */
@@ -3889,7 +3908,9 @@ export function renderV21ReadingTransTab(
   host.renderAppearanceBody(appBody);
 }
 
-/** Tab 5: 抓取 (`fetch`) — Ultra-minimal institutional/network view (details in hover!). */
+const FETCH_DIAG_TIMEOUT_MS = 8000;
+
+/** Tab 5: 抓取 (`fetch`) — Single unified card-wrapped flow (zero duplicate top/bottom controls). */
 export function renderV21FetchTab(
   containerEl: HTMLElement,
   host: V21SettingsHost
@@ -3907,25 +3928,96 @@ export function renderV21FetchTab(
     },
   });
 
-  const sec = createSection(
+  // Top concise honest-limits notice (populated by host if available)
+  const introEl = el(panel, "div", {
+    cls: "pf-fetch-honest-note",
+    attr: { "data-pf-testid": "fetch-honest-note" },
+  });
+  if (host.mountFetchIntro) {
+    host.mountFetchIntro(introEl);
+  } else {
+    el(introEl, "strong", { text: isZh ? "文献抓取" : "Paper Fetching" });
+    el(introEl, "p", {
+      text: isZh
+        ? "开放获取自动下载；订阅文献需校园网或 WebVPN；无权限或遇网站验证时可稍后重试或手动拖入 PDF。"
+        : "OA papers download automatically; subscribed papers need campus network or WebVPN; retry or drop a PDF when restricted.",
+    });
+  }
+
+  // ── Card 1: Unified identity selection + inline smart-paste + collapsible manual school picker ──
+  const modeSec = createSection(
     panel,
-    isZh ? "文献抓取" : "Paper Fetching",
+    isZh ? "选择下载方式" : "Download Mode",
     "v21-fetch-section"
   );
+  let manualHost: HTMLElement = modeSec;
+  if (host.mountFetchIdentityAndDetect) {
+    const identWrap = el(modeSec, "div", { cls: "pf-fetch-card-section" });
+    host.mountFetchIdentityAndDetect(identWrap, {
+      applyConfigState: (patch) => {
+        if (typeof patch.school_id === "string") {
+          lastSchoolId = patch.school_id;
+          const resolvedId =
+            schoolAliasToCanonical.get(patch.school_id) ?? patch.school_id;
+          if (
+            resolvedId &&
+            schoolSelect.querySelector(`option[value="${resolvedId}"]`)
+          ) {
+            schoolSelect.value = resolvedId;
+          } else if (!resolvedId) {
+            schoolSelect.value = "";
+          }
+        }
+        if (typeof patch.webvpn_base === "string") {
+          customWebvpnInput.value = patch.webvpn_base;
+        }
+        if (
+          patch.institution_mode === "auto" ||
+          patch.institution_mode === "direct" ||
+          patch.institution_mode === "webvpn"
+        ) {
+          instSeg.setActive(patch.institution_mode);
+        }
+        syncCustomWebvpnVisibility();
+      },
+      refreshDiagnostics: (force = true) => {
+        if (netPill.isConnected) runDiag(force);
+      },
+    });
+    const manualDisc = el(modeSec, "details", {
+      cls: "pf-set-disclosure pf-fetch-manual-disclosure",
+      attr: { "data-pf-testid": "v21-fetch-manual-disclosure" },
+    });
+    el(manualDisc, "summary", {
+      text: isZh
+        ? "手动选择高校或自定义地址"
+        : "Choose school or custom URL manually",
+    });
+    manualHost = el(manualDisc, "div", { cls: "pf-set-disclosure-body" });
+  }
 
-  // Row 1: Network & session status (hover tooltip carries full diagnostics!)
-  const netRow = createRow(sec, {
+  // ── Card 2: Network status, Chrome login, Re-check & Live 3-layer verification ──
+  const statusSec = createSection(
+    panel,
+    isZh ? "网络状态与实测验证" : "Network Status & Verification",
+    "v21-fetch-status-section"
+  );
+  const netRow = createRow(statusSec, {
     label: isZh ? "网络与会话" : "Network & session",
     testId: "v21-fetch-status-row",
   });
-  const netPill = el(netRow.ctrl, "span", {
+  netRow.row.classList.add("pf-fetch-status-row");
+  const statusActions = el(netRow.ctrl, "div", {
+    cls: "pf-fetch-status-actions",
+  });
+  const netPill = el(statusActions, "span", {
     cls: "pf-set-inline-status pf-set-fetch-status",
     attr: {
       "data-pf-testid": "v21-fetch-companion-status",
       title: isZh ? "点击检测查看完整诊断" : "Click Check for full diagnostics",
     },
   });
-  const fetchInstallBtn = el(netRow.ctrl, "button", {
+  const fetchInstallBtn = el(statusActions, "button", {
     cls: "pf-set-btn pf-is-hidden",
     text: isZh ? "安装组件" : "Install",
     attr: { type: "button", "data-pf-testid": "v21-fetch-install-btn" },
@@ -3935,11 +4027,40 @@ export function renderV21FetchTab(
     fetchInstallBtn.classList.toggle("pf-is-hidden", !show);
     fetchInstallBtn.hidden = !show;
   };
-  const probeBtn = el(netRow.ctrl, "button", {
+  const loginBtn = el(statusActions, "button", {
+    cls: "pf-set-btn",
+    text: isZh ? "Chrome 登录" : "Chrome Login",
+    attr: {
+      type: "button",
+      "data-pf-testid": "v21-fetch-chrome-login-btn",
+      title: isZh
+        ? "打开 Chrome 登录校园网/WebVPN，仅存加密会话 Cookie，绝不存密码"
+        : "Opens Chrome for campus/WebVPN SSO; stores encrypted cookies only, never passwords",
+    },
+  }) as HTMLButtonElement;
+  const probeBtn = el(statusActions, "button", {
     cls: "pf-set-btn is-ghost",
     text: isZh ? "重新检测" : "Re-check",
     attr: { type: "button", "data-pf-testid": "v21-fetch-diagnostics-btn" },
   }) as HTMLButtonElement;
+  const proofHost = el(statusSec, "div", {
+    cls: "pf-fetch-proof-host",
+    attr: { "data-pf-testid": "webvpn-proof-host" },
+  });
+  if (host.mountFetchVerifyButton) {
+    host.mountFetchVerifyButton(statusActions, proofHost);
+  }
+  const loginStatus = el(statusSec, "div", {
+    cls: "pf-set-inline-status pf-fetch-login-status",
+    attr: { "data-pf-testid": "v21-fetch-login-status" },
+  });
+
+  // ── Card 3: Default Zotero inbox & collapsed proxy/publisher keys ──
+  const advSec = createSection(
+    panel,
+    isZh ? "收件夹与高级密钥" : "Inbox & Advanced Keys",
+    "v21-fetch-inbox-section"
+  );
 
   const paintDiag = (
     d: NativeFetchDiagnosticsDto | null,
@@ -4065,19 +4186,45 @@ export function renderV21FetchTab(
       }
       return;
     }
-    setFetchInstallVisible(!fallback?.available);
-    if (!fallback?.available) {
-      setInlineStatus(netPill, "idle", isZh ? "未安装" : "Not installed");
-    } else if (fallback.chrome_session_ready) {
-      setInlineStatus(netPill, "ok", isZh ? "Chrome 会话就绪" : "Chrome ready");
-    } else {
-      setInlineStatus(netPill, "warn", isZh ? "待登录 Chrome" : "Chrome login");
+    if (fallback) {
+      setFetchInstallVisible(!fallback.available);
+      if (!fallback.available) {
+        setInlineStatus(netPill, "idle", isZh ? "未安装" : "Not installed");
+      } else if (fallback.chrome_session_ready) {
+        setInlineStatus(
+          netPill,
+          "ok",
+          isZh ? "Chrome 会话就绪" : "Chrome ready"
+        );
+      } else {
+        setInlineStatus(
+          netPill,
+          "warn",
+          isZh ? "待登录 Chrome" : "Chrome login"
+        );
+      }
+      return;
     }
+    setFetchInstallVisible(false);
+    setInlineStatus(
+      netPill,
+      "idle",
+      isZh ? "暂未获取状态 · 点击重试" : "Status unavailable · Retry",
+      true
+    );
   };
 
   const settingsOriginId = `settings-fetch-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   let lastObservedDiagSig: string | null = null;
   let lastObservedWebvpnValid: boolean | undefined;
+  let diagReqId = 0;
+  let diagTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
+  const clearDiagTimer = () => {
+    if (diagTimeoutTimer !== null) {
+      clearTimeout(diagTimeoutTimer);
+      diagTimeoutTimer = null;
+    }
+  };
   const computeDiagSig = (d: NativeFetchDiagnosticsDto): string =>
     [
       d.available ? "1" : "0",
@@ -4101,40 +4248,82 @@ export function renderV21FetchTab(
   };
 
   const runDiag = (force = false, broadcast = force) => {
-    const cachedDiag = cli ? fetchTabCacheByClient.get(cli)?.diag : undefined;
+    clearDiagTimer();
+    const myReqId = ++diagReqId;
+    if (!cli) {
+      setFetchInstallVisible(false);
+      setInlineStatus(
+        netPill,
+        "warn",
+        isZh ? "本地引擎未连接" : "Engine offline"
+      );
+      if (broadcast) dispatchFetchStatusChanged();
+      return;
+    }
+    const cachedDiag = fetchTabCacheByClient.get(cli)?.diag;
     if (force || !cachedDiag) {
       setInlineStatus(netPill, "idle", isZh ? "检测中…" : "Checking…");
     }
-    if (cli && typeof cli.nativeFetchDiagnostics === "function") {
-      void fetchDiagCached(cli, force).then((d) => {
-        if (d) {
-          lastObservedDiagSig = computeDiagSig(d);
-          lastObservedWebvpnValid = d.webvpn_valid;
-          paintDiag(d);
-        } else {
-          void safeRpcJson<CompanionStatusSnapshot>(
-            cli,
-            "native.fetch.status"
-          ).then((st) => paintDiag(null, st));
-        }
-        if (broadcast) {
-          dispatchFetchStatusChanged();
-        }
-      });
+    let settled = false;
+    diagTimeoutTimer = setTimeout(() => {
+      if (settled || myReqId !== diagReqId || !netPill.isConnected) return;
+      settled = true;
+      diagTimeoutTimer = null;
+      setFetchInstallVisible(false);
+      setInlineStatus(
+        netPill,
+        "warn",
+        isZh ? "检测超时 · 点击重试" : "Check timed out · Retry"
+      );
+    }, FETCH_DIAG_TIMEOUT_MS);
+
+    if (typeof cli.nativeFetchDiagnostics === "function") {
+      void fetchDiagCached(cli, force)
+        .then((d) => {
+          if (settled || myReqId !== diagReqId) return;
+          if (d) {
+            settled = true;
+            clearDiagTimer();
+            lastObservedDiagSig = computeDiagSig(d);
+            lastObservedWebvpnValid = d.webvpn_valid;
+            paintDiag(d);
+            if (broadcast) dispatchFetchStatusChanged();
+          } else {
+            void safeRpcJson<CompanionStatusSnapshot>(
+              cli,
+              "native.fetch.status"
+            ).then((st) => {
+              if (settled || myReqId !== diagReqId) return;
+              settled = true;
+              clearDiagTimer();
+              paintDiag(null, st);
+              if (broadcast) dispatchFetchStatusChanged();
+            });
+          }
+        })
+        .catch(() => {
+          if (settled || myReqId !== diagReqId) return;
+          settled = true;
+          clearDiagTimer();
+          paintDiag(null, null);
+        });
     } else {
       void safeRpcJson<CompanionStatusSnapshot>(
         cli,
         "native.fetch.status"
-      ).then((st) => paintDiag(null, st));
-      if (broadcast) {
-        dispatchFetchStatusChanged();
-      }
+      ).then((st) => {
+        if (settled || myReqId !== diagReqId) return;
+        settled = true;
+        clearDiagTimer();
+        paintDiag(null, st);
+        if (broadcast) dispatchFetchStatusChanged();
+      });
     }
   };
   probeBtn.addEventListener("click", () => runDiag(true));
 
-  // Row 2: School + institution mode + Chrome login
-  const schoolRow = createRow(sec, {
+  // Manual row: School + institution mode (inside collapsible disclosure when unified host is mounted)
+  const schoolRow = createRow(manualHost, {
     label: isZh ? "高校机构" : "Institution",
     testId: "v21-fetch-school-row",
   });
@@ -4291,24 +4480,10 @@ export function renderV21FetchTab(
       });
     }
   });
-  const loginBtn = el(schoolRow.ctrl, "button", {
-    cls: "pf-set-btn",
-    text: isZh ? "Chrome 登录" : "Chrome Login",
-    attr: {
-      type: "button",
-      "data-pf-testid": "v21-fetch-chrome-login-btn",
-      title: isZh
-        ? "打开 Chrome 登录校园网/WebVPN，仅存加密会话 Cookie，绝不存密码"
-        : "Opens Chrome for campus/WebVPN SSO; stores encrypted cookies only, never passwords",
-    },
-  }) as HTMLButtonElement;
-  const loginStatus = el(schoolRow.ctrl, "span", {
-    cls: "pf-set-inline-status",
-    attr: { "data-pf-testid": "v21-fetch-login-status" },
-  });
   let focusRefreshHandler: (() => void) | null = null;
   let loginPollTimer: ReturnType<typeof setInterval> | null = null;
   const stopLoginWatch = () => {
+    clearDiagTimer();
     if (loginPollTimer) {
       clearInterval(loginPollTimer);
       loginPollTimer = null;
@@ -4418,7 +4593,7 @@ export function renderV21FetchTab(
   });
 
   // Row 2b: Custom WebVPN URL (visible only when "自定义" is active)
-  const customWebvpnRow = createRow(sec, {
+  const customWebvpnRow = createRow(manualHost, {
     label: isZh ? "自定义 WebVPN 地址" : "Custom WebVPN URL",
     testId: "v21-fetch-custom-webvpn-row",
   });
@@ -4506,11 +4681,11 @@ export function renderV21FetchTab(
   syncCustomWebvpnVisibility();
 
   // Row 3: Default Zotero inbox collection
-  const colRow = createRow(sec, {
+  const colRow = createRow(advSec, {
     label: isZh ? "Zotero 默认收件夹" : "Zotero default inbox",
     desc: isZh
-      ? "抓文献默认写入该 Zotero 文件夹，再在 Obsidian 按「我的项目」分类，两边解耦互不影响。"
-      : "Fetched papers land in this Zotero folder by default; organize them into Obsidian Projects independently.",
+      ? "抓到的新文献默认放入 Zotero「pf-inbox」，在文献中心再自由归入项目。"
+      : 'New papers are saved to Zotero "pf-inbox" by default; organize them into projects freely in Literature Hub.',
     field: "fetch_default_collection",
   });
   const colSelect = el(colRow.ctrl, "select", {
@@ -4574,7 +4749,7 @@ export function renderV21FetchTab(
   });
 
   // Row 4: Collapsed disclosure — Proxy, Unpaywall & Publisher TDM keys
-  const advDisc = el(sec, "details", {
+  const advDisc = el(advSec, "details", {
     cls: "pf-set-disclosure",
     attr: { "data-pf-testid": "v21-fetch-advanced-disclosure" },
   });

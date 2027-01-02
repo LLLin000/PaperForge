@@ -7654,7 +7654,7 @@ export class PaperForgeClient {
         : /timed?\s*out|timeout/i.test(msg)
           ? "TIMEOUT"
           : "RPC_ERROR";
-      runtimeLogger.warn("rpc", "error", `RPC ${op} failed: ${msg}`, {
+      runtimeLogger.error("rpc", "error", `RPC ${op} failed: ${msg}`, {
         req_id: reqId,
         duration_ms: Date.now() - startedAt,
         code,
@@ -7684,7 +7684,7 @@ export class PaperForgeClient {
       const raw = await this._transport.rpc(payload, timeoutMs);
       const res = unwrapNativeRpcWithError(raw);
       if (res && !res.ok) {
-        runtimeLogger.warn(
+        runtimeLogger.error(
           "rpc",
           "error",
           `RPC ${op} returned error: ${res.error_message || res.error_code || "error"}`,
@@ -7712,7 +7712,7 @@ export class PaperForgeClient {
         : /timed?\s*out|timeout/i.test(msg)
           ? "TIMEOUT"
           : "RPC_ERROR";
-      runtimeLogger.warn("rpc", "error", `RPC ${op} failed: ${msg}`, {
+      runtimeLogger.error("rpc", "error", `RPC ${op} failed: ${msg}`, {
         req_id: reqId,
         duration_ms: Date.now() - startedAt,
         code,

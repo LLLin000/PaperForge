@@ -657,6 +657,7 @@ describe("PaperForge PDF Real-Runtime Performance & Memory Benchmark", () => {
     });
 
     // Fire 15 Ctrl+wheel events evenly over 150ms (10ms interval)
+    const burstStartMs = performance.now();
     for (let i = 0; i < 15; i++) {
       scrollEl.dispatchEvent(
         new WheelEvent("wheel", {
@@ -668,6 +669,7 @@ describe("PaperForge PDF Real-Runtime Performance & Memory Benchmark", () => {
       );
       await new Promise((r) => setTimeout(r, 10));
     }
+    const burstElapsedMs = performance.now() - burstStartMs;
 
     // Flush mutation records right at end of the 150ms burst (before 120ms debounce commit)
     await Promise.resolve();
@@ -707,16 +709,26 @@ describe("PaperForge PDF Real-Runtime Performance & Memory Benchmark", () => {
       "<= 3 concurrent"
     );
     recordMetric(
-      "Ctrl+wheel zoom burst page layout writes (100p DOM reflows)",
-      `${burstPageLayoutWrites} layout writes (${burstCssTransformWrites} CSS transform previews)`,
-      "0 layout writes during burst"
+      "Ctrl+wheel zoom burst page-box updates (100p synchronous scaling)",
+      `${burstPageLayoutWrites} box updates (${burstCssTransformWrites} CSS transforms, ${burstElapsedMs.toFixed(1)} ms)`,
+      "0 CSS transforms, <= 1 update/page/tick"
     );
 
     expect(totalRenderCalls).toBeGreaterThan(0);
 
     if (enforceBudgets) {
       expect(peakConcurrentUncancelled).toBeLessThanOrEqual(4);
-      expect(burstPageLayoutWrites).toBe(0);
+      // Synchronous PDF.js-style page-box scaling avoids CSS transform preview jumps:
+      // enforce zero CSS transform previews, zero leftover inline transforms, and
+      // bounded single-pass page-box updates per tick.
+      expect(burstCssTransformWrites).toBe(0);
+      expect(rendersDuringBurst).toBeLessThanOrEqual(3);
+      expect(burstPageLayoutWrites).toBeLessThanOrEqual(15 * 100);
+      expect(burstElapsedMs).toBeLessThan(2000);
+      const leftoverTransforms = Array.from(
+        scrollEl.querySelectorAll<HTMLElement>(".pf-pdf-page")
+      ).filter((el) => Boolean(el.style.transform));
+      expect(leftoverTransforms).toHaveLength(0);
     }
   });
 

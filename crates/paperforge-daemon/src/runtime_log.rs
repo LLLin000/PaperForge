@@ -10,7 +10,7 @@ use crate::mcp::{format_unix_iso_utc, paperforge_home_dir};
 use crate::platform::lock_or_recover;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -395,8 +395,27 @@ fn collect_safe_config_summary(vault: Option<&Path>) -> Value {
     redact_sensitive_value(&Value::Object(summary))
 }
 
+fn locate_paperforge_db(vault: &Path) -> (PathBuf, &'static str) {
+    let engine_dir = crate::query_ops::resolve_engine_dir(vault);
+    let candidates = [
+        (engine_dir.join("indexes").join("paperforge.db"), "engine_indexes"),
+        (engine_dir.join("paperforge.db"), "engine_root"),
+        (
+            vault.join(".paperforge").join("indexes").join("paperforge.db"),
+            "dot_paperforge_indexes",
+        ),
+        (vault.join("System").join("paperforge.db"), "legacy_system"),
+    ];
+    for (path, label) in &candidates {
+        if path.is_file() {
+            return (path.clone(), label);
+        }
+    }
+    (candidates[0].0.clone(), "missing")
+}
+
 fn collect_vault_stats(vault: &Path) -> Value {
-    let db_path = crate::query_ops::resolve_engine_dir(vault).join("paperforge.db");
+    let (db_path, db_location) = locate_paperforge_db(vault);
     let db_exists = db_path.is_file();
     let db_bytes = fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
     let config_exists = vault.join("paperforge.json").is_file();
@@ -416,8 +435,469 @@ fn collect_vault_stats(vault: &Path) -> Value {
         "config_exists": config_exists,
         "paperforge_db_exists": db_exists,
         "paperforge_db_bytes": db_bytes,
+        "paperforge_db_location": db_location,
         "paper_count": paper_count,
     })
+}
+
+fn is_file_executable(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path)
+            .map(|m| m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn companion_names(base_name: &str) -> Vec<String> {
+    if cfg!(windows) {
+        vec![format!("{base_name}.exe"), base_name.to_string()]
+    } else {
+        vec![base_name.to_string()]
+    }
+}
+
+fn find_unverified_companion_path(env_var: &str, base_names: &[&str]) -> Option<PathBuf> {
+    if let Ok(raw) = std::env::var(env_var) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    if let Ok(cur_exe) = std::env::current_exe() {
+        if let Some(dir) = cur_exe.parent() {
+            for base in base_names {
+                for name in companion_names(base) {
+                    let cand = dir.join(name);
+                    if cand.is_file() {
+                        return Some(cand);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(home_bin) = paperforge_home_dir().map(|h| h.join("bin")) {
+        for base in base_names {
+            for name in companion_names(base) {
+                let cand = home_bin.join(name);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (idx, ch) in s.chars().enumerate() {
+        if idx >= max_chars {
+            out.push_str("...");
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn probe_companion_version_cached(path: &Path) -> Option<String> {
+    type CacheMap = HashMap<(PathBuf, u64, u64), Option<String>>;
+    static CACHE: OnceLock<Mutex<CacheMap>> = OnceLock::new();
+
+    let meta = fs::metadata(path).ok()?;
+    let len = meta.len();
+    let mtime_secs = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let key = (path.to_path_buf(), len, mtime_secs);
+
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(cached) = lock_or_recover(cache).get(&key) {
+        return cached.clone();
+    }
+
+    let version = probe_binary_version_with_timeout(path, std::time::Duration::from_millis(400));
+    lock_or_recover(cache).insert(key, version.clone());
+    version
+}
+
+fn probe_binary_version_with_timeout(path: &Path, timeout: std::time::Duration) -> Option<String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+
+    let mut cmd = Command::new(path);
+    cmd.arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+
+    let mut child = cmd.spawn().ok()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let mut buf = String::new();
+                if let Some(stdout) = child.stdout.take() {
+                    let _ = stdout.take(512).read_to_string(&mut buf);
+                }
+                let first_line = buf.lines().map(str::trim).find(|l| !l.is_empty())?;
+                let safe = redact_sensitive_text(first_line);
+                return (!safe.is_empty()).then(|| truncate_chars(&safe, 64));
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+fn build_companion_entry(resolved: Option<PathBuf>, fallback: Option<PathBuf>) -> Value {
+    let candidate = resolved.or(fallback);
+    let Some(path) = candidate else {
+        return json!({
+            "installed": false,
+            "executable": false,
+            "version": Value::Null,
+        });
+    };
+    let installed = path.is_file();
+    let executable = installed && is_file_executable(&path);
+    let version = if executable {
+        probe_companion_version_cached(&path)
+    } else {
+        None
+    };
+    json!({
+        "installed": installed,
+        "executable": executable,
+        "version": version,
+    })
+}
+
+fn collect_companion_inventory() -> Value {
+    let ocr_resolved = crate::sdk_bridge::resolve_standalone_ocr_rs_bin();
+    let ocr_entry = build_companion_entry(
+        ocr_resolved,
+        find_unverified_companion_path("PAPERFORGE_OCR_BIN", &["paperforge-ocr-rs", "paperforge-ocr"]),
+    );
+
+    let trans_resolved = crate::tool_bridges::resolve_trans_binary();
+    let trans_entry = build_companion_entry(
+        trans_resolved,
+        find_unverified_companion_path("PAPERFORGE_TRANS_BIN", &["paperforge-trans"]),
+    );
+
+    let fetch_env = std::env::var("PAPERFORGE_FETCH_BIN").ok();
+    let cur_exe = std::env::current_exe().ok();
+    let path_env = std::env::var_os("PATH");
+    let fetch_resolved = crate::tool_bridges::resolve_companion_binary_with(
+        fetch_env.as_deref(),
+        cur_exe.as_deref(),
+        path_env.as_deref(),
+        "paperforge-fetch",
+    );
+    let fetch_entry = build_companion_entry(
+        fetch_resolved,
+        find_unverified_companion_path("PAPERFORGE_FETCH_BIN", &["paperforge-fetch"]),
+    );
+
+    let embed_resolved = crate::embed_bridge::resolve_embed_binary();
+    let embed_entry = build_companion_entry(
+        embed_resolved,
+        find_unverified_companion_path("PAPERFORGE_EMBED_BIN", &["paperforge-embed"]),
+    );
+
+    json!({
+        "paperforge-ocr": ocr_entry,
+        "paperforge-trans": trans_entry,
+        "paperforge-fetch": fetch_entry,
+        "paperforge-embed": embed_entry,
+    })
+}
+
+fn collect_environment_summary(vault: Option<&Path>) -> Value {
+    let zotero_dir = if let Some(vp) = vault {
+        let (configured, explicit) = match crate::config_ops::load_canonical_config(vp) {
+            Ok(loaded) => {
+                let raw = loaded
+                    .doc
+                    .get("zotero_data_dir")
+                    .or_else(|| loaded.doc.get("zotero_dir"))
+                    .and_then(Value::as_str)
+                    .map(|s| s.to_string());
+                let is_explicit = raw.as_deref().is_some_and(|s| !s.trim().is_empty());
+                (raw, is_explicit)
+            }
+            Err(_) => (None, false),
+        };
+        crate::sync_ops::resolve_zotero_dir_for_vault(vp, configured.as_deref(), explicit)
+    } else {
+        crate::native_engines::env_or_auto_detect_zotero_data_dir()
+    };
+    let zotero_dir_readable = zotero_dir
+        .as_deref()
+        .is_some_and(|p| p.is_dir() && fs::read_dir(p).is_ok());
+
+    let proxy_env_configured = [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ]
+    .iter()
+    .any(|k| {
+        std::env::var(k)
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+    });
+
+    let probe_target = vault
+        .map(Path::to_path_buf)
+        .or_else(paperforge_home_dir)
+        .or_else(|| std::env::current_dir().ok());
+    let free_disk_mb = probe_target
+        .as_deref()
+        .and_then(crate::platform::disk_space_stats)
+        .map(|(avail_bytes, _)| avail_bytes / (1024 * 1024));
+
+    json!({
+        "zotero_dir_readable": zotero_dir_readable,
+        "proxy_env_configured": proxy_env_configured,
+        "free_disk_mb": free_disk_mb,
+    })
+}
+
+fn collect_health_audit_summary(vault: &Path) -> Value {
+    let engine_dir = crate::query_ops::resolve_engine_dir(vault);
+    let primary = engine_dir.join("logs").join("health-audit.jsonl");
+    let fallback = vault
+        .join(".paperforge")
+        .join("logs")
+        .join("health-audit.jsonl");
+    let audit_path = if primary.is_file() {
+        primary
+    } else if fallback.is_file() {
+        fallback
+    } else {
+        return json!({
+            "present": false,
+            "count": 0,
+            "last_ts": Value::Null,
+            "last_ok": Value::Null,
+            "last_finding_count": Value::Null,
+        });
+    };
+
+    let Ok(raw) = fs::read_to_string(&audit_path) else {
+        return json!({
+            "present": true,
+            "readable": false,
+            "count": 0,
+            "last_ts": Value::Null,
+            "last_ok": Value::Null,
+            "last_finding_count": Value::Null,
+        });
+    };
+
+    let mut count: usize = 0;
+    let mut last_event: Option<Value> = None;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+            count += 1;
+            last_event = Some(parsed);
+        }
+    }
+
+    let (last_ts, last_ok, last_finding_count, last_action) = match last_event {
+        Some(ev) => {
+            let ts = ev
+                .get("timestamp")
+                .or_else(|| ev.get("ts"))
+                .and_then(Value::as_str)
+                .map(redact_sensitive_text);
+            let ok = ev.get("ok").and_then(Value::as_bool).or_else(|| {
+                ev.get("status").and_then(Value::as_str).map(|s| {
+                    matches!(
+                        s.trim().to_ascii_lowercase().as_str(),
+                        "ok" | "success" | "completed" | "applied" | "clean"
+                    )
+                })
+            });
+            let finding_count = ev
+                .get("finding_count")
+                .or_else(|| ev.get("affected_count"))
+                .and_then(Value::as_u64);
+            let action = ev
+                .get("action")
+                .and_then(Value::as_str)
+                .map(redact_sensitive_text);
+            (ts, ok, finding_count, action)
+        }
+        None => (None, None, None, None),
+    };
+
+    json!({
+        "present": true,
+        "readable": true,
+        "count": count,
+        "last_ts": last_ts,
+        "last_ok": last_ok,
+        "last_finding_count": last_finding_count,
+        "last_action": last_action,
+    })
+}
+
+fn is_noisy_rpc_unknown_ok(entry: &Value) -> bool {
+    let comp = entry.get("component").and_then(Value::as_str).unwrap_or("");
+    if !comp.eq_ignore_ascii_case("rpc") {
+        return false;
+    }
+    let msg = entry
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if msg.eq_ignore_ascii_case("rpc unknown ok") {
+        return true;
+    }
+    let event = entry.get("event").and_then(Value::as_str).unwrap_or("");
+    let op = entry
+        .get("meta")
+        .and_then(|m| m.get("op"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let ok = entry
+        .get("meta")
+        .and_then(|m| m.get("ok"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    event == "request" && op.eq_ignore_ascii_case("unknown") && ok
+}
+
+fn is_failed_rpc_entry(entry: &Value) -> bool {
+    let comp = entry.get("component").and_then(Value::as_str).unwrap_or("");
+    if !comp.eq_ignore_ascii_case("rpc") {
+        return false;
+    }
+    let event = entry.get("event").and_then(Value::as_str).unwrap_or("");
+    let meta_failed = entry
+        .get("meta")
+        .and_then(|m| m.get("ok"))
+        .and_then(Value::as_bool)
+        == Some(false);
+    event == "request_failed" || event == "request_panic" || meta_failed
+}
+
+fn enrich_failed_rpc_entry(mut entry: Value) -> Value {
+    if !is_failed_rpc_entry(&entry) {
+        return entry;
+    }
+    let Some(obj) = entry.as_object_mut() else {
+        return entry;
+    };
+    if !obj.contains_key("code") {
+        if let Some(code) = obj
+            .get("meta")
+            .and_then(|m| m.get("code").or_else(|| m.get("error_code")))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            obj.insert("code".to_string(), json!(redact_sensitive_text(code)));
+        }
+    }
+    if !obj.contains_key("stderr_snippet") {
+        let snippet_src = obj.get("meta").and_then(|m| {
+            m.get("stderr_snippet")
+                .or_else(|| m.get("stderr"))
+                .or_else(|| m.get("error_message"))
+                .or_else(|| m.get("error"))
+                .and_then(Value::as_str)
+        });
+        if let Some(raw) = snippet_src.map(str::trim).filter(|s| !s.is_empty()) {
+            let red = redact_sensitive_text(raw)
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !red.is_empty() {
+                obj.insert(
+                    "stderr_snippet".to_string(),
+                    json!(truncate_chars(&red, 200)),
+                );
+            }
+        }
+    }
+    entry
+}
+
+fn filter_and_enrich_log_tail(entries: Vec<Value>, limit: usize) -> Vec<Value> {
+    let mut filtered: Vec<Value> = entries
+        .into_iter()
+        .filter(|e| !is_noisy_rpc_unknown_ok(e))
+        .map(enrich_failed_rpc_entry)
+        .collect();
+    if filtered.len() > limit {
+        let drop_n = filtered.len() - limit;
+        filtered.drain(0..drop_n);
+    }
+    filtered
+}
+
+fn collect_recent_error_entries(entries: &[Value], limit: usize) -> Vec<Value> {
+    let mut errs: Vec<Value> = entries
+        .iter()
+        .filter(|e| {
+            let lvl = e.get("level").and_then(Value::as_str).unwrap_or("");
+            lvl.eq_ignore_ascii_case("error") || is_failed_rpc_entry(e)
+        })
+        .cloned()
+        .map(enrich_failed_rpc_entry)
+        .collect();
+    if errs.len() > limit {
+        let drop_n = errs.len() - limit;
+        errs.drain(0..drop_n);
+    }
+    errs
 }
 
 pub fn build_redacted_diagnostics(include_vault_stats: bool, limit: usize) -> Value {
@@ -430,12 +910,37 @@ pub fn build_redacted_diagnostics_with_context(
     limit: usize,
 ) -> Value {
     let cap = limit.clamp(1, MAX_TAIL_LIMIT);
-    let log_tail_val = tail(Some(cap), None, None, None, None);
-    let recent_err_val = tail(Some(cap.min(100)), Some("error"), None, None, None);
+    let fetch_cap = cap.saturating_mul(2).min(MAX_TAIL_LIMIT);
+    let raw_tail_val = tail(Some(fetch_cap), None, None, None, None);
+    let raw_entries: Vec<Value> = raw_tail_val
+        .get("entries")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let log_tail = filter_and_enrich_log_tail(raw_entries.clone(), cap);
+    let all_entries_val = tail(Some(MAX_TAIL_LIMIT), None, None, None, None);
+    let all_entries = all_entries_val
+        .get("entries")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or(raw_entries);
+    let recent_errors = collect_recent_error_entries(&all_entries, cap.min(100));
     let log_path = global_logger()
         .log_path()
         .map(|p| redact_sensitive_text(&p.to_string_lossy()))
         .unwrap_or_default();
+    let companions = collect_companion_inventory();
+    let companions_ready = companions
+        .as_object()
+        .map(|m| {
+            m.values()
+                .filter(|v| {
+                    v.get("installed").and_then(Value::as_bool) == Some(true)
+                        && v.get("executable").and_then(Value::as_bool) == Some(true)
+                })
+                .count()
+        })
+        .unwrap_or(0);
 
     let mut out = Map::new();
     out.insert("ok".to_string(), json!(true));
@@ -445,24 +950,21 @@ pub fn build_redacted_diagnostics_with_context(
     out.insert("pid".to_string(), json!(std::process::id()));
     out.insert("uptime_ms".to_string(), json!(uptime_ms()));
     out.insert("log_path".to_string(), json!(log_path));
-    out.insert(
-        "log_tail".to_string(),
-        log_tail_val
-            .get("entries")
-            .cloned()
-            .unwrap_or_else(|| json!([])),
-    );
-    out.insert(
-        "recent_errors".to_string(),
-        recent_err_val
-            .get("entries")
-            .cloned()
-            .unwrap_or_else(|| json!([])),
-    );
+    out.insert("log_tail".to_string(), Value::Array(log_tail));
+    out.insert("recent_errors".to_string(), Value::Array(recent_errors));
     out.insert(
         "config_summary".to_string(),
         collect_safe_config_summary(vault),
     );
+    out.insert("companions".to_string(), companions);
+    out.insert("companions_ready".to_string(), json!(companions_ready));
+    out.insert("environment".to_string(), collect_environment_summary(vault));
+    if let Some(vp) = vault {
+        out.insert(
+            "health_audit_summary".to_string(),
+            collect_health_audit_summary(vp),
+        );
+    }
     if include_vault_stats {
         if let Some(vp) = vault {
             out.insert("vault_stats".to_string(), collect_vault_stats(vp));
@@ -499,38 +1001,61 @@ fn is_boundary_before(s: &str, byte_idx: usize) -> bool {
 fn redact_home_paths(input: &str) -> String {
     let mut s = input.to_string();
 
-    // 1. Windows user paths: `<drive>:\Users\<name>\` or `<drive>:/Users/<name>/`
+    // 1. Windows user paths: `<drive>:\Users\<name>\`, `<drive>:\\Users\\<name>\\`, or `<drive>:/Users/<name>/`
     {
         let mut out = String::with_capacity(s.len());
         let bytes = s.as_bytes();
         let mut i = 0;
         while i < bytes.len() {
-            if i + 9 <= bytes.len()
-                && bytes[i].is_ascii_alphabetic()
-                && bytes[i + 1] == b':'
-                && (bytes[i + 2] == b'\\' || bytes[i + 2] == b'/')
-                && s[i + 3..].len() >= 6
-                && s[i + 3..i + 8].eq_ignore_ascii_case("users")
-                && (bytes[i + 8] == b'\\' || bytes[i + 8] == b'/')
-            {
-                let before_ok = i == 0
-                    || !s[..i]
-                        .chars()
-                        .next_back()
-                        .is_some_and(|c| c.is_ascii_alphanumeric());
-                if before_ok {
-                    let sep = bytes[i + 8] as char;
-                    let name_start = i + 9;
-                    let rest = &s[name_start..];
-                    if let Some(rel_sep) = rest.find(|c: char| c == '\\' || c == '/') {
-                        if rel_sep > 0 {
-                            let name_slice = &rest[..rel_sep];
-                            if !name_slice.chars().any(char::is_whitespace) {
-                                let trailing_sep = rest.as_bytes()[rel_sep] as char;
-                                out.push_str("<USER_HOME>");
-                                out.push(if trailing_sep == '\\' { '\\' } else { sep });
-                                i = name_start + rel_sep + 1;
-                                continue;
+            if i + 2 < bytes.len() && bytes[i].is_ascii_alphabetic() && bytes[i + 1] == b':' {
+                let s1_start = i + 2;
+                let s1_len = if bytes[s1_start..].starts_with(b"\\\\") {
+                    2
+                } else if bytes[s1_start] == b'\\' || bytes[s1_start] == b'/' {
+                    1
+                } else {
+                    0
+                };
+                if s1_len > 0 {
+                    let users_start = s1_start + s1_len;
+                    if users_start + 6 <= bytes.len()
+                        && s[users_start..users_start + 5].eq_ignore_ascii_case("users")
+                    {
+                        let s2_start = users_start + 5;
+                        let s2_len = if bytes[s2_start..].starts_with(b"\\\\") {
+                            2
+                        } else if bytes[s2_start] == b'\\' || bytes[s2_start] == b'/' {
+                            1
+                        } else {
+                            0
+                        };
+                        let before_ok = i == 0
+                            || !s[..i]
+                                .chars()
+                                .next_back()
+                                .is_some_and(|c| c.is_ascii_alphanumeric());
+                        if s2_len > 0 && before_ok {
+                            let sep = &s[s2_start..s2_start + s2_len];
+                            let name_start = s2_start + s2_len;
+                            let rest = &s[name_start..];
+                            if let Some(rel_sep) = rest.find(|c: char| c == '\\' || c == '/') {
+                                if rel_sep > 0 {
+                                    let name_slice = &rest[..rel_sep];
+                                    if !name_slice.chars().any(char::is_whitespace) {
+                                        let tail_after = &rest[rel_sep..];
+                                        let (trail_len, trail_sep) = if tail_after.starts_with("\\\\") {
+                                            (2, "\\\\")
+                                        } else if tail_after.starts_with('\\') {
+                                            (1, "\\")
+                                        } else {
+                                            (1, sep)
+                                        };
+                                        out.push_str("<USER_HOME>");
+                                        out.push_str(trail_sep);
+                                        i = name_start + rel_sep + trail_len;
+                                        continue;
+                                    }
+                                }
                             }
                         }
                     }
@@ -831,18 +1356,52 @@ fn redact_emails(input: &str) -> String {
     out
 }
 
+fn redact_url_userinfo(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut pos = 0;
+    while pos < input.len() {
+        let tail = &input[pos..];
+        if let Some(rel) = tail.find("://") {
+            let after_scheme = pos + rel + 3;
+            let rest = &input[after_scheme..];
+            let end_auth = rest
+                .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\'' | ')' | ']'))
+                .unwrap_or(rest.len());
+            let authority = &rest[..end_auth];
+            if let Some(at_rel) = authority.rfind('@') {
+                if at_rel > 0 {
+                    out.push_str(&input[pos..after_scheme]);
+                    out.push_str("[REDACTED]@");
+                    pos = after_scheme + at_rel + 1;
+                    continue;
+                }
+            }
+            out.push_str(&input[pos..after_scheme]);
+            pos = after_scheme;
+        } else {
+            out.push_str(tail);
+            break;
+        }
+    }
+    out
+}
+
 /// Redact sensitive tokens, cookies, credentials, emails, and user home paths.
 pub fn redact_sensitive_text(input: &str) -> String {
     if input.is_empty() {
         return String::new();
     }
     let s = redact_home_paths(input);
+    let s = redact_url_userinfo(&s);
     let s = redact_header_values(&s);
     let s = redact_bearer(&s);
     let s = redact_kv_secrets(&s);
     let s = redact_prefixed_token(&s, "sk-", 8);
     let s = redact_prefixed_token(&s, "AIza", 16);
     let s = redact_prefixed_token(&s, "ghp_", 16);
+    let s = redact_prefixed_token(&s, "gho_", 16);
+    let s = redact_prefixed_token(&s, "ghs_", 16);
+    let s = redact_prefixed_token(&s, "ghu_", 16);
     let s = redact_prefixed_token(&s, "github_pat_", 16);
     redact_emails(&s)
 }
@@ -1120,6 +1679,143 @@ mod tests {
         assert!(bundle["log_tail"].is_array());
         assert!(bundle["recent_errors"].is_array());
         assert!(bundle["config_summary"].is_object());
+        assert!(bundle["companions"].is_object());
+        assert!(bundle["companions_ready"].is_u64());
+        assert!(bundle["environment"].is_object());
+        assert!(bundle["environment"]["zotero_dir_readable"].is_boolean());
+        assert!(bundle["environment"]["proxy_env_configured"].is_boolean());
+        for comp in [
+            "paperforge-ocr",
+            "paperforge-trans",
+            "paperforge-fetch",
+            "paperforge-embed",
+        ] {
+            let entry = &bundle["companions"][comp];
+            assert!(entry["installed"].is_boolean(), "missing installed for {comp}");
+            assert!(entry["executable"].is_boolean(), "missing executable for {comp}");
+            assert!(entry.get("path").is_none(), "must not leak raw path for {comp}");
+        }
         assert!(!bundle.to_string().contains("should_not_leak"));
+    }
+
+    #[test]
+    fn collect_vault_stats_reads_engine_indexes_db_and_paper_count() {
+        let dir = temp_log_dir("vault_stats");
+        let idx_dir = dir.join(".paperforge").join("indexes");
+        fs::create_dir_all(&idx_dir).unwrap();
+        let db_path = idx_dir.join("paperforge.db");
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE papers (key TEXT PRIMARY KEY);
+                 INSERT INTO papers (key) VALUES ('P1'), ('P2'), ('P3');",
+            )
+            .unwrap();
+        }
+        let stats = collect_vault_stats(&dir);
+        assert_eq!(stats["paperforge_db_exists"], true);
+        assert!(stats["paperforge_db_bytes"].as_u64().unwrap_or(0) > 0);
+        assert_eq!(stats["paperforge_db_location"], "engine_indexes");
+        assert_eq!(stats["paper_count"], 3);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_vault_stats_falls_back_to_legacy_system_db() {
+        let dir = temp_log_dir("vault_stats_legacy");
+        let sys_dir = dir.join("System");
+        fs::create_dir_all(&sys_dir).unwrap();
+        let db_path = sys_dir.join("paperforge.db");
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE papers (key TEXT PRIMARY KEY);
+                 INSERT INTO papers (key) VALUES ('L1'), ('L2');",
+            )
+            .unwrap();
+        }
+        let stats = collect_vault_stats(&dir);
+        assert_eq!(stats["paperforge_db_exists"], true);
+        assert_eq!(stats["paperforge_db_location"], "legacy_system");
+        assert_eq!(stats["paper_count"], 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn health_audit_summary_reads_count_last_ts_and_redacts_secrets() {
+        let dir = temp_log_dir("health_audit");
+        let log_dir = dir.join(".paperforge").join("logs");
+        fs::create_dir_all(&log_dir).unwrap();
+        let audit = log_dir.join("health-audit.jsonl");
+        let content = concat!(
+            r#"{"event_id":"e1","timestamp":"2027-01-01T00:00:00Z","action":"scan","check_id":"c1","finding_id":"f1","tier":1,"affected_count":2,"status":"ok","summary":"secret=abc"}"#,
+            "\n",
+            r#"{"event_id":"e2","timestamp":"2027-01-02T12:00:00Z","action":"apply","check_id":"c2","finding_id":"f2","tier":2,"affected_count":5,"status":"ok","summary":"C:\\Users\\Alice\\vault\\paper.pdf"}"#,
+            "\n",
+            "not-json-line\n"
+        );
+        fs::write(&audit, content).unwrap();
+
+        let summary = collect_health_audit_summary(&dir);
+        assert_eq!(summary["present"], true);
+        assert_eq!(summary["readable"], true);
+        assert_eq!(summary["count"], 2);
+        assert_eq!(summary["last_ts"], "2027-01-02T12:00:00Z");
+        assert_eq!(summary["last_ok"], true);
+        assert_eq!(summary["last_finding_count"], 5);
+        assert!(!summary.to_string().contains("Alice"));
+        assert!(!summary.to_string().contains("secret=abc"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn filter_log_tail_drops_rpc_unknown_ok_and_adds_redacted_stderr_snippet() {
+        let entries = vec![
+            json!({
+                "level": "info",
+                "component": "rpc",
+                "event": "request",
+                "message": "rpc unknown ok",
+                "meta": { "op": "unknown", "ok": true }
+            }),
+            json!({
+                "level": "warn",
+                "component": "rpc",
+                "event": "request_failed",
+                "code": "EXIT_1",
+                "message": "rpc ocr.run failed (EXIT_1)",
+                "meta": {
+                    "op": "ocr.run",
+                    "ok": false,
+                    "stderr": "fatal at C:\\Users\\Alice\\p.pdf with sk-1234567890abcdef"
+                }
+            }),
+        ];
+        let filtered = filter_and_enrich_log_tail(entries.clone(), 10);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0]["code"], "EXIT_1");
+        let snippet = filtered[0]["stderr_snippet"].as_str().unwrap();
+        assert!(!snippet.contains("Alice"), "{snippet}");
+        assert!(!snippet.contains("1234567890abcdef"), "{snippet}");
+        assert!(snippet.contains("<USER_HOME>"), "{snippet}");
+
+        let errs = collect_recent_error_entries(&entries, 10);
+        assert_eq!(errs.len(), 1);
+        assert_eq!(errs[0]["event"], "request_failed");
+        assert!(errs[0]["stderr_snippet"].is_string());
+    }
+
+    #[test]
+    fn redacts_proxy_url_userinfo_and_escaped_windows_paths() {
+        let raw = r#"proxy=http://alice:hunter2@proxy.internal:8080 path="C:\\Users\\Alice\\vault\\paper.pdf""#;
+        let red = redact_sensitive_text(raw);
+        assert!(!red.contains("hunter2"), "{red}");
+        assert!(!red.contains("alice:hunter2"), "{red}");
+        assert!(!red.contains("Alice"), "{red}");
+        assert!(red.contains("http://[REDACTED]@proxy.internal:8080"), "{red}");
+        assert!(red.contains(r"<USER_HOME>\\vault\\paper.pdf"), "{red}");
     }
 }

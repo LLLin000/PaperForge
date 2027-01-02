@@ -1140,8 +1140,8 @@ export class PdfLiveTranslationController {
       if (!pending) {
         this._pill(
           this._isZh
-            ? "正在生成 / 加载出版级译文 PDF…"
-            : "Loading translated PDF…",
+            ? "正在加载出版级译文 PDF（1/2 准备排版与字体）…"
+            : "Loading translated PDF (1/2 preparing layout & fonts)…",
           "loading"
         );
         this._onS?.({ state: "loading" });
@@ -1194,31 +1194,48 @@ export class PdfLiveTranslationController {
         this._onS?.({ state: "error", message: msg });
         return false;
       }
-      this._noPill();
       this._onS?.({ state: "ready" });
+      if (
+        this._pillEl &&
+        this._pillEl.getAttribute("data-state") === "loading" &&
+        !this._pillEl.classList.contains("pf-is-hidden")
+      ) {
+        this._pill(
+          this._isZh
+            ? "正在渲染当前译文页（2/2）…"
+            : "Rendering translated page (2/2)…",
+          "loading"
+        );
+      }
     } else {
       this._noPill();
     }
 
-    if (this._mode === "translated") {
-      this._syncV();
-      await this._ovP(entry.doc, visiblePages);
-    } else if (this._mode === "side_by_side") {
-      this._sbH?.classList.remove("pf-is-hidden");
-      this._pruneInvalidSbsSignatures();
-      this._sbB(entry.doc);
-      if (
-        this._srcS &&
-        this._sbS &&
-        this._srcS.scrollTop > 0 &&
-        this._sbS.scrollTop === 0
-      ) {
-        this._sRat(this._srcS, this._sbS);
+    try {
+      if (this._mode === "translated") {
+        this._syncV();
+        await this._ovP(entry.doc, visiblePages);
+      } else if (this._mode === "side_by_side") {
+        this._sbH?.classList.remove("pf-is-hidden");
+        this._pruneInvalidSbsSignatures();
+        this._sbB(entry.doc);
+        if (
+          this._srcS &&
+          this._sbS &&
+          this._srcS.scrollTop > 0 &&
+          this._sbS.scrollTop === 0
+        ) {
+          this._sRat(this._srcS, this._sbS);
+        }
+        await this._sbP(entry.doc, visiblePages);
+        this._sOn();
+        if ((this._sbS?.clientWidth || this._sbH?.clientWidth || 0) === 0) {
+          this._scheduleSbsPostLayout(entry.doc, visiblePages);
+        }
       }
-      await this._sbP(entry.doc, visiblePages);
-      this._sOn();
-      if ((this._sbS?.clientWidth || this._sbH?.clientWidth || 0) === 0) {
-        this._scheduleSbsPostLayout(entry.doc, visiblePages);
+    } finally {
+      if (this._pillEl?.getAttribute("data-state") === "loading") {
+        this._noPill();
       }
     }
     return true;
@@ -1435,10 +1452,13 @@ export class PdfLiveTranslationController {
     const host = this._rootEl;
     if (!host) return;
     const doc = host.ownerDocument;
-    if (!this._pillEl || !host.contains(this._pillEl)) {
+    const mountParent =
+      (host.querySelector?.(".pf-pdf-body") as HTMLElement | null) ?? host;
+    if (!this._pillEl || !mountParent.contains(this._pillEl)) {
+      this._pillEl?.remove();
       const pill = createEl(doc, "div", "pf-trans-status-pill");
       pill.setAttribute("data-pf-testid", "pdf-trans-status-pill");
-      host.appendChild(pill);
+      mountParent.appendChild(pill);
       this._pillEl = pill;
     }
     this._pillEl.textContent = "";

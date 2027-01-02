@@ -1,5 +1,6 @@
 import { App } from "obsidian";
 import {
+  buildCompactDaemonSummary,
   buildDiagnosticsBundle,
   collectRedactedEnvironmentSummary,
   type DiagnosticsBundleResult,
@@ -138,15 +139,29 @@ export class FeedbackModal extends PaperForgeModal {
   ): DiagnosticsBundleResult {
     const pluginVersion = this.opts.pluginVersion ?? "unknown";
     const recentErrs = runtimeLogger.recentErrors(10);
+    const daemonData = extraDaemonSummary ?? this.daemonBundleCache;
+    const daemonSummary =
+      this.includeDiagnostics && daemonData
+        ? buildCompactDaemonSummary(daemonData)
+        : null;
+    const daemonHasErrors =
+      daemonSummary !== null &&
+      typeof daemonSummary.recent_error_count === "number" &&
+      daemonSummary.recent_error_count > 0;
+    const resolvedDaemonVersion =
+      this.opts.daemonVersion ??
+      (daemonSummary && typeof daemonSummary.daemon_version === "string"
+        ? daemonSummary.daemon_version
+        : null);
     const envSummary = collectRedactedEnvironmentSummary({
       pluginVersion,
-      daemonVersion: this.opts.daemonVersion ?? null,
+      daemonVersion: resolvedDaemonVersion,
       obsidianVersion: this.opts.obsidianVersion ?? null,
       ocrConfigured: this.opts.ocrConfigured,
       ocrEngine: this.opts.ocrEngine,
       fetchMode: this.opts.fetchMode,
       vaultNoteCount: this.opts.vaultNoteCount,
-      hasErrors: recentErrs.length > 0,
+      hasErrors: recentErrs.length > 0 || daemonHasErrors,
     });
 
     const summaryJson: Record<string, unknown> = {
@@ -156,9 +171,8 @@ export class FeedbackModal extends PaperForgeModal {
       include_diagnostics: this.includeDiagnostics,
     };
 
-    const daemonData = extraDaemonSummary ?? this.daemonBundleCache;
-    if (this.includeDiagnostics && daemonData) {
-      summaryJson.daemon_diagnostics = redactSensitiveObject(daemonData);
+    if (daemonSummary) {
+      summaryJson.daemon_summary = daemonSummary;
     }
 
     const reportLines = [
