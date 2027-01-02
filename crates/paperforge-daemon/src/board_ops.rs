@@ -6162,6 +6162,9 @@ mod tests {
         fs::remove_file(ocr_dir.join("bundle.manifest.json")).unwrap();
         let p5 = probe_ocr_asset_summary_readonly(&ocr_dir, None, &empty);
         assert!(!p5.meta_derived_stale);
+        // Windows NTFS directory LastWriteTime uses a ~15.6ms coarse clock tick;
+        // sleep past one tick so creating a sibling file advances dir mtime deterministically.
+        std::thread::sleep(std::time::Duration::from_millis(30));
         fs::write(ocr_dir.join("result-hash.pending"), b"1").unwrap();
         let p6 = probe_ocr_asset_summary_readonly(&ocr_dir, None, &empty);
         assert!(p6.meta_derived_stale);

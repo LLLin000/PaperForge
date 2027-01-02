@@ -1235,9 +1235,15 @@ def main() -> int:
             page.wait_for_timeout(150)
             ollama_res = page.evaluate(
                 """async () => {
+                    const providerSelect = document.querySelector('[data-pf-testid="v21-trans-provider-select"]');
                     const customBtn = document.querySelector('[data-pf-testid="v21-trans-provider-custom"]');
-                    if (!customBtn) return { foundCustomBtn: false };
-                    customBtn.click();
+                    if (!providerSelect && !customBtn) return { foundCustomBtn: false };
+                    if (providerSelect && providerSelect.tagName === 'SELECT') {
+                        providerSelect.value = 'custom';
+                        providerSelect.dispatchEvent(new Event('change', { bubbles: true }));
+                    } else if (customBtn) {
+                        customBtn.click();
+                    }
                     await new Promise(r => setTimeout(r, 140));
 
                     // Set Base URL to local Ollama loopback endpoint
