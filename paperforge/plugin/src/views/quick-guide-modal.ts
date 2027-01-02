@@ -17,12 +17,8 @@ export type QuickGuideTabId =
 export interface QuickGuideModalOptions {
   /** Initial active slide. Defaults to `"hub"`. Legacy ids map cleanly. */
   initialTab?: QuickGuideTabId;
-  /** Current plugin version used when persisting `"本次版本不再提示"`. */
+  /** Optional plugin version metadata (no longer used for per-version nagging). */
   version?: string;
-  /** Whether `"本次版本不再提示"` starts checked. */
-  dismissedForVersion?: boolean;
-  /** Optional callback when user toggles `"本次版本不再提示"`. */
-  onDismissVersionChange?: (dismissed: boolean, version: string) => void;
   /** Whether a cloud OCR token is already configured (updates Slide 3 button label). */
   ocrConfigured?: boolean;
   /** Callback invoked when user clicks inline `"现在配置 OCR"`. Receives `onSaved` to live-update the slide without closing the tour. */
@@ -31,11 +27,10 @@ export interface QuickGuideModalOptions {
   onOpenSettingsTab?: (tabId: string) => void;
   /** Callback invoked when user clicks `"反馈问题"`. */
   onOpenFeedback?: () => void;
-  /** Optional callback when user finishes the guide with `"开始使用"`. */
-  onAcknowledge?: (opts: {
-    dismissedForVersion: boolean;
-    version: string;
-  }) => void;
+  /** Fired once when the user finishes or closes the onboarding guide. */
+  onComplete?: () => void;
+  /** Optional legacy callback invoked when user clicks `"开始使用"`. */
+  onAcknowledge?: (opts: { version: string }) => void;
 }
 
 type CanonicalSlideId = GuideImageKey | "faq";
@@ -121,15 +116,20 @@ function normalizeSlide(tab?: QuickGuideTabId): CanonicalSlideId {
 export class QuickGuideModal extends PaperForgeModal {
   private readonly opts: QuickGuideModalOptions;
   private activeSlide: CanonicalSlideId;
-  private dismissedForVersion: boolean;
   private ocrConfigured: boolean;
+  private completedFired = false;
 
   constructor(app: App, opts: QuickGuideModalOptions = {}) {
     super(app);
     this.opts = opts;
     this.activeSlide = normalizeSlide(opts.initialTab);
-    this.dismissedForVersion = Boolean(opts.dismissedForVersion);
     this.ocrConfigured = Boolean(opts.ocrConfigured);
+  }
+
+  private fireComplete(): void {
+    if (this.completedFired) return;
+    this.completedFired = true;
+    this.opts.onComplete?.();
   }
 
   onOpen(): void {
@@ -164,17 +164,11 @@ export class QuickGuideModal extends PaperForgeModal {
     });
 
     const footer = contentEl.createDiv({ cls: "pf-guide-footer" });
-    const dismissLabel = footer.createEl("label", { cls: "pf-help-link" });
-    const dismissCheckbox = dismissLabel.createEl("input", {
-      type: "checkbox",
-      attr: { "data-pf-testid": "quick-guide-dismiss-version" },
-    }) as HTMLInputElement;
-    dismissCheckbox.checked = this.dismissedForVersion;
-    dismissCheckbox.addEventListener("change", () => {
-      this.dismissedForVersion = dismissCheckbox.checked;
-      this.opts.onDismissVersionChange?.(this.dismissedForVersion, version);
+    const stepIndicator = footer.createEl("span", {
+      cls: "pf-guide-step-indicator",
+      text: `1 / ${SLIDES.length}`,
+      attr: { "data-pf-testid": "quick-guide-step-indicator" },
     });
-    dismissLabel.createEl("span", { text: "本次版本不再提示" });
 
     const actions = footer.createDiv({ cls: "pf-feedback-actions" });
     const feedbackBtn = actions.createEl("button", {
@@ -219,6 +213,7 @@ export class QuickGuideModal extends PaperForgeModal {
         this.renderVisualSlide(bodyEl, slide);
       }
 
+      stepIndicator.textContent = `${idx + 1} / ${SLIDES.length}`;
       prevBtn.disabled = idx <= 0;
       prevBtn.classList.toggle("pf-is-hidden", idx <= 0);
       nextBtn.textContent = idx >= SLIDES.length - 1 ? "开始使用" : "下一步";
@@ -235,10 +230,8 @@ export class QuickGuideModal extends PaperForgeModal {
         renderSlide(SLIDES[idx + 1].id);
         return;
       }
-      this.opts.onAcknowledge?.({
-        dismissedForVersion: this.dismissedForVersion,
-        version,
-      });
+      this.opts.onAcknowledge?.({ version });
+      this.fireComplete();
       this.close();
     });
 
@@ -336,6 +329,7 @@ export class QuickGuideModal extends PaperForgeModal {
   }
 
   onClose(): void {
+    this.fireComplete();
     this.cleanupA11y();
     this.contentEl.empty();
   }

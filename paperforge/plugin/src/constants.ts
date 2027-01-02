@@ -40,7 +40,7 @@ export const VIEW_TYPE_UI_GALLERY = "paperforge-ui-gallery";
 // inside Obsidian's wrapper and collapses to a tiny box in the ribbon.
 export const PF_ICON_ID = "book-open";
 export const PAPERFORGE_GITHUB_REPO = "LLLin000/PaperForge";
-export const DEFAULT_MIN_ENGINE_VERSION = "2.0.0";
+export const DEFAULT_MIN_ENGINE_VERSION = "1.0.0";
 
 /** Resolve minimum compatible engine version from manifest override or build-time metadata. */
 export function resolveMinEngineVersion(
@@ -187,6 +187,8 @@ export interface PaperForgeSettings {
     }
   >;
   last_seen_version: string;
+  /** True once the user has seen/completed the one-time onboarding QuickGuideModal. */
+  _onboarding_guide_seen?: boolean;
   capabilityState: Record<string, ProbeEnvelope>;
   autoSyncEnabled?: boolean;
   autoSyncIntervalSeconds?: number;
@@ -254,6 +256,7 @@ export const DEFAULT_SETTINGS: PaperForgeSettings = {
   base_dir: "",
   capabilityState: {},
   last_seen_version: "",
+  _onboarding_guide_seen: false,
   _migrated_keys: [],
   _migration_warnings: [],
   autoSyncEnabled: true,
@@ -287,7 +290,12 @@ export const SCHEMA_VERSION = 2;
 declare function __omp_shell(expr: string): boolean;
 
 export type CapabilityModule =
-  "installation" | "help" | "library" | "ocr" | "memory" | "maintenance";
+  | "installation"
+  | "help"
+  | "library"
+  | "ocr"
+  | "memory"
+  | "maintenance";
 
 export const CAPABILITY_MODULES: readonly CapabilityModule[] = [
   "installation",

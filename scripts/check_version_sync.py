@@ -202,6 +202,128 @@ def check_companion_pins() -> list[str]:
     return errors
 
 
+ALLOWED_RELEASE_TIERS = {"major", "minor", "patch"}
+ALLOWED_GUIDE_IMAGES = {"hub", "reader", "ocr", "ai"}
+DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+SEMVER_BASE_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:[-.]?[0-9A-Za-z.-]+)?$")
+
+
+def _expected_release_tier(version: str) -> str | None:
+    m = SEMVER_BASE_RE.fullmatch(version.strip())
+    if not m:
+        return None
+    minor, patch = int(m.group(2)), int(m.group(3))
+    if minor == 0 and patch == 0:
+        return "major"
+    if patch == 0:
+        return "minor"
+    return "patch"
+
+
+def _base_semver(version: str) -> str | None:
+    m = SEMVER_BASE_RE.fullmatch(version.strip())
+    if not m:
+        return None
+    return f"{int(m.group(1))}.{int(m.group(2))}.{int(m.group(3))}"
+
+
+def check_release_notes_contract(canonical: str) -> list[str]:
+    """Enforce the X.Y.Z release-notes contract on release-notes.json:
+    - `major` (X.0.0) & `minor` (X.Y.0): must provide >= 2 illustrated `highlights`
+      (non-empty title, desc, and valid image key or data URI).
+    - `patch` (X.Y.Z, Z > 0): must provide >= 1 concise text item (no images required).
+    """
+    errors: list[str] = []
+    rn_path = REPO_ROOT / "paperforge" / "plugin" / "src" / "release-notes.json"
+    try:
+        data = json.loads(rn_path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, FileNotFoundError) as exc:
+        return [f"  paperforge/plugin/src/release-notes.json: failed to read — {exc}"]
+
+    versions = data.get("versions") if isinstance(data, dict) else None
+    if not isinstance(versions, list) or not versions:
+        return ["  release-notes.json: 'versions' must be a non-empty list"]
+
+    base_canonical = _base_semver(canonical)
+    if not base_canonical:
+        return [f"  release-notes.json: cannot parse base SemVer from canonical '{canonical}'"]
+
+    matched_entry = None
+    for idx, entry in enumerate(versions):
+        if not isinstance(entry, dict):
+            errors.append(f"  release-notes.json[{idx}]: entry must be an object")
+            continue
+        ver = str(entry.get("version") or "").strip()
+        date_s = str(entry.get("date") or "").strip()
+        tier = str(entry.get("tier") or "").strip()
+        title = str(entry.get("title") or "").strip()
+
+        expected_tier = _expected_release_tier(ver)
+        if not expected_tier:
+            errors.append(f"  release-notes.json[{idx}]: invalid SemVer version '{ver}'")
+            continue
+        if not DATE_RE.fullmatch(date_s):
+            errors.append(f"  release-notes.json[{ver}]: invalid date '{date_s}' (expected YYYY-MM-DD)")
+        if tier not in ALLOWED_RELEASE_TIERS:
+            errors.append(
+                f"  release-notes.json[{ver}]: missing or invalid tier '{tier}' (expected one of {sorted(ALLOWED_RELEASE_TIERS)})"
+            )
+        elif tier != expected_tier:
+            errors.append(
+                f"  release-notes.json[{ver}]: tier '{tier}' disagrees with SemVer expected tier '{expected_tier}'"
+            )
+        if not title:
+            errors.append(f"  release-notes.json[{ver}]: 'title' must be non-empty")
+
+        if expected_tier in ("major", "minor"):
+            highlights = entry.get("highlights")
+            if not isinstance(highlights, list) or len(highlights) < 2:
+                errors.append(
+                    f"  release-notes.json[{ver}]: {expected_tier} release requires >= 2 illustrated 'highlights'"
+                )
+            else:
+                for h_idx, h in enumerate(highlights):
+                    if not isinstance(h, dict):
+                        errors.append(f"  release-notes.json[{ver}].highlights[{h_idx}]: must be an object")
+                        continue
+                    for field in ("title", "desc"):
+                        if not str(h.get(field) or "").strip():
+                            errors.append(
+                                f"  release-notes.json[{ver}].highlights[{h_idx}]: '{field}' must be non-empty"
+                            )
+                    img = str(h.get("image") or "").strip()
+                    if img not in ALLOWED_GUIDE_IMAGES and not img.startswith("data:image/"):
+                        errors.append(
+                            f"  release-notes.json[{ver}].highlights[{h_idx}]: invalid image '{img}' "
+                            f"(expected one of {sorted(ALLOWED_GUIDE_IMAGES)} or data:image/...)"
+                        )
+        else:
+            items = entry.get("items")
+            fallback_items = (
+                (entry.get("new_features") or [])
+                + (entry.get("fixes") or [])
+            )
+            effective = [
+                str(x).strip()
+                for x in (items if isinstance(items, list) and items else fallback_items)
+                if str(x).strip()
+            ]
+            if not effective:
+                errors.append(
+                    f"  release-notes.json[{ver}]: patch release requires >= 1 concise entry in 'items'"
+                )
+
+        if _base_semver(ver) == base_canonical:
+            matched_entry = entry
+
+    if matched_entry is None:
+        errors.append(
+            f"  release-notes.json: missing entry for canonical base version '{base_canonical}'"
+        )
+
+    return errors
+
+
 def main() -> int:
     canonical = get_canonical_version()
     print(f"Canonical version: {canonical}")
@@ -216,6 +338,7 @@ def main() -> int:
         ("package.json", check_json_version("package.json", canonical)),
         ("paperforge/plugin/main.js (fallback strings)", check_main_js(canonical)),
         ("Companion pins (companion-bins.ts / AGENTS.md / ocr_upgrade_eval.rs)", check_companion_pins()),
+        ("Release notes X.Y.Z contract (release-notes.json)", check_release_notes_contract(canonical)),
     ]
 
     total_errors = 0

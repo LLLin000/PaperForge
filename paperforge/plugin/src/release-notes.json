@@ -1,47 +1,43 @@
 {
   "versions": [
     {
-      "version": "2.1.13",
-      "date": "2026-12-26",
-      "title": "悬浮分卡项目树 · 收件箱精准分流 · 单总表统一 · WebVPN 自动刷新 / Floating Project Cards · Inbox Split · Single Hub · WebVPN Sync",
-      "breaking_or_migration": [],
-      "new_features": [
-        "Base 左侧重构为独立悬浮分卡（快捷视图 + 项目文件树 + Zotero 集合），独立滚动零回弹、标题一键收缩、一键全展开/全收起 / Floating Base sidebar cards with independent scroll & collapse",
-        "收件箱 (pf-inbox) 与未归入项目精准分流，统一为 PaperForge Hub.base 单总表，新增独立「项目归属」列保持标题单行 / Split Inbox vs Unassigned, unified PaperForge Hub.base & Projects column",
-        "升级 paperforge-fetch v0.1.7：修复纯 PMID/PMCID JATS XML 校验并支持 6 源联邦检索 / Synced paperforge-fetch v0.1.7"
-      ],
-      "fixes": [
-        "修复点击文件树节点滚动跳顶、WebVPN 登录后状态不自动刷新及 legacy-conflicts 提示不可关闭等问题 / Fixed sidebar scroll jump, WebVPN status auto-refresh & dismissible legacy notice"
+      "version": "1.0.0",
+      "date": "2027-01-02",
+      "tier": "major",
+      "title": "PaperForge 1.0 正式起航：纯 Rust 文献引擎、双语精读、OCR 检索与 AI 助手联动",
+      "highlights": [
+        {
+          "tab": "文献中心",
+          "title": "纯 Rust 守护进程与文献中心",
+          "desc": "零 Python 依赖，只读同步 Zotero 文献和 PDF；统一文献库总表、项目树与全面体检自愈引擎。",
+          "image": "hub",
+          "actionLabel": "前往概览",
+          "actionTab": "overview"
+        },
+        {
+          "tab": "双语阅读器",
+          "title": "2-Tier PDF 瓦片引擎与沉浸双语",
+          "desc": "高倍率缩放依然锐利，支持原文 / 覆盖 / 双语 / 并排切换、自动续读与无损侧边栏批注。",
+          "image": "reader"
+        },
+        {
+          "tab": "OCR 与检索",
+          "title": "版面解析（OCR）与语义检索",
+          "desc": "纯文字 PDF 本地提取；扫描件、公式与表格支持 PaddleOCR 或 MinerU，自动构建 FTS5 + 向量检索。",
+          "image": "ocr",
+          "actionLabel": "前往解析与检索",
+          "actionTab": "ocr_embed"
+        },
+        {
+          "tab": "AI 助手",
+          "title": "AI 助手联动（MCP）与一键反馈",
+          "desc": "一键接入 Claude、Cursor、Codex、Antigravity，内置脱敏诊断包与 12 类常见报错恢复卡片。",
+          "image": "ai"
+        }
       ],
       "recommended_actions": [
-        "重载 Obsidian 自动更新 paperforge-daemon 与伴生组件 / Reload Obsidian to auto-update companion binaries"
+        "初次使用可点击左下角「查看使用指南」，或随时在设置顶栏打开「? 使用指南」。"
       ]
-    },
-    {
-      "version": "2.1.12",
-      "date": "2026-12-26",
-      "title": "统一 pf-inbox 状态机 · Fetch 项目联动 · 伴生组件纯 Rust / Unified pf-inbox · Fetch Linkage · Zero-Python Companions",
-      "breaking_or_migration": [],
-      "new_features": [
-        "统一 pf-inbox 托管收件箱状态机与术语「项目文件树」，同步升级 PaperForge-ocr v0.2.2 与 PaperForge-trans v0.4.4 / Unified pf-inbox state machine & Zero-Python OCR/Trans companions"
-      ],
-      "fixes": [
-        "修复 Zotero 同步集合持久化、同步后自动刷新 Base 快照及跨平台 .base 冲突保护 / Fixed Zotero scope persistence, post-sync refresh & cross-OS base safety"
-      ],
-      "recommended_actions": [
-        "重载 Obsidian 自动更新组件 / Reload Obsidian to auto-update"
-      ]
-    },
-    {
-      "version": "2.1.0",
-      "date": "2026-12-25",
-      "title": "纯 Rust 内核 · 2.1.x 里程碑 / Zero-Python Rust Core & 2.1.x",
-      "breaking_or_migration": [],
-      "new_features": [
-        "纯 Rust 守护进程、SQLite 文献整理、AsterLab UI、2-Tier PDF 瓦片引擎、原位翻译与重构阅读器 / Zero-Python daemon, organizer, 2-tier PDF tiles, live translation & Reconstruct"
-      ],
-      "fixes": ["完整记录见 CHANGELOG.md / See CHANGELOG.md"],
-      "recommended_actions": ["无需迁移 / No migration required"]
     }
   ]
 }

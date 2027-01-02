@@ -30,6 +30,10 @@ stage: ci_green
 owned_paths:
   - "paperforge/plugin/src/views/welcome-modal.ts"
   - "paperforge/plugin/src/views/modals.ts"
+  - "paperforge/plugin/src/views/quick-guide-modal.ts"
+  - "paperforge/plugin/src/views/whats-new-modal.ts"
+  - "paperforge/plugin/src/services/release-notes.ts"
+  - "paperforge/plugin/src/release-notes.json"
 release_gates:
   cuj_e2e: ["CUJ-01"]
   perf_budget: "向导首屏渲染 < 300ms；冷启动不阻塞 UI"
@@ -59,6 +63,10 @@ verified_commit: "e970df98"
 - **✅ 已完成并有自动化验证**：
   - `PaperForgeWelcomeModal` 同意复选框严格门控主按钮（`welcome-modal.ts:122-137`），`_startSetupJourney` 不再提前抹除 `_setup_complete`（`settings.ts:1759-1780`），Express Setup `!rtReady` 禁用密钥保存并在保存后清空 `_expressAiDraftKeys`；
   - `PaperForgeSetupWizardModal` 已接入忙态 `canClose`、`LayerStack` priority `50` 与重绘选区/焦点保留（`modals.ts:1183-1289`），`.pf-express-ai-tabs` 已支持窄窗折行；
+  - **新手使用指南与版本更新说明彻底分离 + `X.Y.Z` 分级契约（Scheme A）**：
+    - `QuickGuideModal`（5 页图文导览）改为**一生仅自动触发一次**（`_onboarding_guide_seen`，新用户完成 Express Setup 时弹出，去掉每版本复选框，底部改为 `1 / 5` 步骤指示）；老用户随时从设置顶栏「? 使用指南」或命令面板重开；
+    - `WhatsNewModal`（`paperforge/plugin/src/views/whats-new-modal.ts` + `services/release-notes.ts`）仅在老用户升级时出现：`X`/`Y` 升级自动弹**精美图文更新说明**（`>= 2` 条带配图亮点 + 可选直达按钮，跨版本顺带折叠所含 `Z` 修订），仅 `Z` 升级保持**零弹窗打扰**（设置顶栏轻提示点开看简洁文字列表），底部统一提供「查看使用指南」轻入口；
+    - `scripts/check_version_sync.py` 新增 `check_release_notes_contract` 机械门禁，在 `L0` CI 与 `preflight.py` 强制校验 `release-notes.json` 的 `X.Y.Z` 分级结构。
   - 自动化验证：Vitest **112 文件 / 1,471**（含 `wave2-settings-upgrade-closed-loop.test.ts`、`wave2-client-services-closed-loop.test.ts`、`tests/loop2-ts-closer.test.ts`）、Rust Daemon **336/336** + Reconstruct **18/18**、Chromium UI 混沌 **4/4**、Preflight **12/12 PASS**。
 - **✅ Loop 2 源码深审发现与修复闭环（2 项已 100% 闭环）**：
   - `✅ 已闭环（Loop 2 修复并单测覆盖）` **P1 · Express Setup 显式 `proxyUrl` 绕过 `fetchBuffer` 走代理通道 + 透出真实下载诊断**（`paperforge/plugin/src/services/native-daemon.ts:1037-1138`、`paperforge/plugin/src/services/companion-bins.ts:1910-2066`、`paperforge/plugin/src/settings.ts:18, 2640`）：`proxyUrl` 非空时强制绕过 `opts.fetchBuffer` 使用尊重 `httpEnv`/`proxyUrl` 的 Node HTTPS 通道，且 `settings.ts:2640` 现已接入 `getLastNativeDaemonError() || "native engine binary unavailable"`。

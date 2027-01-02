@@ -54,6 +54,13 @@ import {
   type QuickGuideTabId,
 } from "./views/quick-guide-modal";
 import { QuickKeyModal } from "./views/quick-key-modal";
+import { WhatsNewModal } from "./views/whats-new-modal";
+import {
+  classifyUpgradeTier,
+  resolveReleaseNotesPlan,
+  shouldAutoPopupReleaseNotes,
+  type ReleaseNoteEntry,
+} from "./services/release-notes";
 import { pfNotify } from "./services/notify";
 import {
   MAX_CHECKSUMS_BYTES,
@@ -3079,7 +3086,12 @@ export default class PaperForgePlugin extends Plugin {
     this.addCommand({
       id: "paperforge:open-quick-guide",
       name: "打开使用指南",
-      callback: () => this.openQuickGuideModal("start"),
+      callback: () => this.openQuickGuideModal("hub"),
+    });
+    this.addCommand({
+      id: "paperforge:open-release-notes",
+      name: "查看版本更新说明",
+      callback: () => this.openReleaseNotesModal(),
     });
     this.addCommand({
       id: "paperforge:send-feedback",
@@ -3398,8 +3410,7 @@ export default class PaperForgePlugin extends Plugin {
 
     this._setupEcosystemHooks();
 
-    this._checkReleaseNotes();
-    this._schedulePostUpdateGuide();
+    this._scheduleStartupGuidance();
 
     const vaultBase = (
       this.app.vault.adapter as unknown as { basePath?: string }
@@ -9620,19 +9631,20 @@ export default class PaperForgePlugin extends Plugin {
     this._pendingReleaseNotesVersion = currentVersion;
   }
 
-  openQuickGuideModal(initialTab: QuickGuideTabId = "start"): void {
+  openQuickGuideModal(initialTab: QuickGuideTabId = "hub"): void {
     const version = this.manifest?.version ?? "";
     const settingsRec = this.settings as unknown as Record<string, unknown>;
     new QuickGuideModal(this.app, {
       initialTab,
       version,
-      dismissedForVersion: settingsRec._last_seen_guide_version === version,
       ocrConfigured: Boolean(
         settingsRec.paddleocr_configured || settingsRec.mineru_configured
       ),
-      onDismissVersionChange: (dismissed, ver) => {
-        settingsRec._last_seen_guide_version = dismissed ? ver : "";
-        void this.saveSettings();
+      onComplete: () => {
+        if (this.settings._onboarding_guide_seen !== true) {
+          this.settings._onboarding_guide_seen = true;
+          void this.saveSettings();
+        }
       },
       onOpenQuickKey: (onSaved) => this.openQuickKeyModal(onSaved),
       onOpenSettingsTab: (tabId: string) => {
@@ -9653,6 +9665,46 @@ export default class PaperForgePlugin extends Plugin {
       },
       onOpenFeedback: () => this.openFeedbackModal("bug", true),
     }).open();
+  }
+
+  /**
+   * Called once when Express Setup transitions `_setup_complete` from false to true.
+   * Stamps `last_seen_version` so brand-new users never get a What's New prompt,
+   * and opens the one-time onboarding `QuickGuideModal`.
+   */
+  maybeShowFirstRunOnboardingGuide(): void {
+    const currentVersion = this.manifest?.version ?? "";
+    let changed = false;
+    if (currentVersion && !this.settings.last_seen_version) {
+      this.settings.last_seen_version = currentVersion;
+      changed = true;
+    }
+    if (this.settings._onboarding_guide_seen === true) {
+      if (changed) void this.saveSettings();
+      return;
+    }
+    const ws = this.app?.workspace as
+      | { onLayoutReady?: (cb: () => void) => void }
+      | undefined;
+    if (typeof ws?.onLayoutReady !== "function") {
+      if (changed) void this.saveSettings();
+      return;
+    }
+    if (changed) void this.saveSettings();
+    ws.onLayoutReady(() => {
+      const timer = setTimeout(() => {
+        if (this._unloaded) return;
+        if (this.settings._onboarding_guide_seen === true) return;
+        this.openQuickGuideModal("hub");
+      }, 300);
+      if (
+        typeof timer === "object" &&
+        timer !== null &&
+        typeof (timer as { unref?: () => void }).unref === "function"
+      ) {
+        (timer as { unref: () => void }).unref();
+      }
+    });
   }
 
   openQuickKeyModal(onSaved?: () => void): void {
@@ -9736,14 +9788,24 @@ export default class PaperForgePlugin extends Plugin {
     }).open();
   }
 
-  private _schedulePostUpdateGuide(): void {
+  private _scheduleStartupGuidance(): void {
     const currentVersion = this.manifest?.version ?? "";
     if (!currentVersion) return;
-    const settingsRec = this.settings as unknown as Record<string, unknown>;
-    if (settingsRec._last_seen_guide_version === currentVersion) return;
-    // Never interrupt fresh first-run setup (welcome modal handles that)
+    // Never interrupt fresh first-run setup (Welcome / Express Setup owns it).
     if (this.settings._setup_complete === false) return;
-    // Never interrupt mock/test environments where workspace layout isn't ready
+
+    const prevVersion = this.settings.last_seen_version || "";
+    const upgradeTier = classifyUpgradeTier(prevVersion, currentVersion);
+    if (upgradeTier === null) return;
+
+    // Record pending release notes for the lightweight Settings topbar pill
+    // across all SemVer upgrade tiers (`major` / `minor` / `patch`).
+    this._pendingReleaseNotesVersion = currentVersion;
+
+    // Scheme A contract: ONLY `X` (major) or `Y` (minor) upgrades auto-pop
+    // the illustrated What's New modal. `Z` (patch) stays silent in the topbar.
+    if (!shouldAutoPopupReleaseNotes(prevVersion, currentVersion)) return;
+
     const ws = this.app?.workspace as
       | { onLayoutReady?: (cb: () => void) => void }
       | undefined;
@@ -9751,8 +9813,8 @@ export default class PaperForgePlugin extends Plugin {
     ws.onLayoutReady(() => {
       const timer = setTimeout(() => {
         if (this._unloaded) return;
-        if (settingsRec._last_seen_guide_version === currentVersion) return;
-        this.openQuickGuideModal("start");
+        if (!this._pendingReleaseNotesVersion) return;
+        this.openReleaseNotesModal();
       }, 2500);
       if (
         typeof timer === "object" &&
@@ -9767,119 +9829,41 @@ export default class PaperForgePlugin extends Plugin {
   openReleaseNotesModal(): void {
     const currentVersion =
       this._pendingReleaseNotesVersion || this.manifest.version;
-    const releaseNotesData = require("./release-notes.json");
-    const versions = releaseNotesData.versions || [];
-    const currentEntry = versions.find(
-      (v: any) => v.version === currentVersion
-    );
+    const prevVersion = this._pendingReleaseNotesVersion
+      ? this.settings.last_seen_version || ""
+      : "";
+    const releaseNotesData = require("./release-notes.json") as {
+      versions?: ReleaseNoteEntry[];
+    };
+    const versions = Array.isArray(releaseNotesData.versions)
+      ? releaseNotesData.versions
+      : [];
+    const plan = resolveReleaseNotesPlan(prevVersion, currentVersion, versions);
 
-    const pluginLayerStack = this.layerStack;
-
-    class ReleaseNotesModal extends PaperForgeModal {
-      private _entry: any;
-      private readonly _layerId = "pf-release-notes-modal";
-      constructor(app: any, entry: any) {
-        super(app);
-        this._entry = entry;
-      }
-      onOpen() {
-        const { contentEl } = this;
-        contentEl.empty();
-        const headingEl = contentEl.createEl("h2", {
-          text: t("main_release_modal_title").replace(
-            "{version}",
-            currentVersion
-          ),
-        });
-        if (this._entry) {
-          contentEl.createEl("p", {
-            text: this._entry.title,
-            cls: "paperforge-modal-subtitle",
-          });
-          if (
-            this._entry.breaking_or_migration &&
-            this._entry.breaking_or_migration.length > 0
-          ) {
-            contentEl.createEl("h4", {
-              text: t("main_release_recommended"),
-            });
-            for (const item of this._entry.breaking_or_migration) {
-              contentEl.createEl("p", {
-                text: `\u2022 ${item}`,
-                cls: "paperforge-modal-item",
-              });
-            }
+    new WhatsNewModal(this.app, {
+      plan,
+      layerStack: this.layerStack,
+      onOpenQuickGuide: () => this.openQuickGuideModal("hub"),
+      onAction: (tabId: string) => {
+        const appAny = this.app as unknown as {
+          setting?: { open?: () => void; openTabById?: (id: string) => void };
+        };
+        appAny.setting?.open?.();
+        appAny.setting?.openTabById?.(this.manifest?.id ?? "paperforge");
+        const tabObj = (
+          this as unknown as {
+            _settingTab?: { activeTab?: string; display?: () => void };
           }
-          if (this._entry.new_features && this._entry.new_features.length > 0) {
-            contentEl.createEl("h4", { text: t("main_release_new_features") });
-            for (const item of this._entry.new_features) {
-              contentEl.createEl("p", {
-                text: `\u2022 ${item}`,
-                cls: "paperforge-modal-item",
-              });
-            }
-          }
-          if (this._entry.fixes && this._entry.fixes.length > 0) {
-            contentEl.createEl("h4", { text: t("main_release_fixes") });
-            for (const item of this._entry.fixes) {
-              contentEl.createEl("p", {
-                text: `\u2022 ${item}`,
-                cls: "paperforge-modal-item",
-              });
-            }
-          }
-          if (
-            this._entry.recommended_actions &&
-            this._entry.recommended_actions.length > 0
-          ) {
-            const section = contentEl.createEl("div", {
-              cls: "paperforge-release-recommended pf-mb-8",
-            });
-            section.createEl("h4", {
-              text: t("main_release_recommended"),
-              cls: "",
-            });
-            for (const item of this._entry.recommended_actions) {
-              section.createEl("p", {
-                text: `\u2022 ${item}`,
-                cls: "paperforge-release-item-bold",
-              });
-            }
-          }
-        } else {
-          contentEl.createEl("p", {
-            text: t("main_release_fallback_body").replace(
-              "{version}",
-              currentVersion
-            ),
-          });
+        )._settingTab;
+        if (tabObj) {
+          tabObj.activeTab = tabId;
+          tabObj.display?.();
         }
-        new Setting(contentEl).addButton((btn) =>
-          btn
-            .setButtonText(t("main_release_got_it"))
-            .setCta()
-            .onClick(() => {
-              this.close();
-            })
-        );
-        if (!headingEl.id) headingEl.id = "pf-release-notes-title";
-        this.installA11y({
-          titleId: headingEl.id,
-          layerStack: pluginLayerStack,
-          layerId: this._layerId,
-          layerPriority: LAYER_PRIORITY.modal,
-          onLayerDismiss: () => this.close(),
-        });
-      }
-      onClose() {
-        this.cleanupA11y();
-        const { contentEl } = this;
-        contentEl.empty();
-      }
-    }
-
-    new ReleaseNotesModal(this.app, currentEntry).open();
-    this.dismissPendingReleaseNotes();
+      },
+      onAcknowledge: () => {
+        this.dismissPendingReleaseNotes();
+      },
+    }).open();
   }
 }
 

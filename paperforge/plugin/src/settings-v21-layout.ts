@@ -2061,7 +2061,7 @@ export function renderKernelStateStrip(
     }
 
     const daemonOk = caps.daemon?.available === true;
-    const daemonVer = caps.daemon?.version || host.version || "2.1.14";
+    const daemonVer = caps.daemon?.version || host.version || "1.0.0";
     const pyReq = caps.python_optional?.required === true;
     const ocrOk = caps.ocr_rs?.available ?? false;
     const embedOk = caps.embed?.available ?? false;

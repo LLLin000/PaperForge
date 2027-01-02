@@ -309,6 +309,9 @@ def _build_browser_harness(
     guide_src = (PLUGIN_DIR / "src" / "views" / "quick-guide-modal.ts").resolve().as_posix()
     key_src = (PLUGIN_DIR / "src" / "views" / "quick-key-modal.ts").resolve().as_posix()
     feedback_src = (PLUGIN_DIR / "src" / "views" / "feedback-modal.ts").resolve().as_posix()
+    whatsnew_src = (PLUGIN_DIR / "src" / "views" / "whats-new-modal.ts").resolve().as_posix()
+    rn_svc_src = (PLUGIN_DIR / "src" / "services" / "release-notes.ts").resolve().as_posix()
+    rn_json_src = (PLUGIN_DIR / "src" / "release-notes.json").resolve().as_posix()
 
     err_cards_payload = json.dumps(
         [item["resolved"] for item in node_results["errIds"]], ensure_ascii=False
@@ -322,6 +325,9 @@ def _build_browser_harness(
 import {{ QuickGuideModal }} from "{guide_src}";
 import {{ QuickKeyModal }} from "{key_src}";
 import {{ FeedbackModal }} from "{feedback_src}";
+import {{ WhatsNewModal }} from "{whatsnew_src}";
+import {{ resolveReleaseNotesPlan }} from "{rn_svc_src}";
+import releaseNotesData from "{rn_json_src}";
 
 // Electron renderer exposes Node's `process` & `Buffer`; shim minimal read-only metadata for bare Chromium
 if (typeof (globalThis as any).process === "undefined") {{
@@ -639,6 +645,40 @@ function evaluateWebVpnProof(state: {{
       card.createDiv({{ cls: "pf-actionable-error-raw", text: err.rawDetail }});
     }}
   }}
+}};
+
+// Scene 7 & 8: WhatsNewModal (compact patch vs illustrated major v1.0.0)
+(window as any).__mountWhatsNew = (mode: "patch" | "minor" = "patch", theme: "light" | "dark" = "light") => {{
+  const host = resetStage(theme);
+  const versions = (releaseNotesData as any).versions || [];
+  const syntheticPatch = [
+    {{
+      version: "1.0.1",
+      date: "2027-01-10",
+      tier: "patch",
+      title: "稳定性与交互细节修订",
+      items: [
+        "修复设置顶栏在窄屏下的轻微折行。",
+        "优化大型文献库全面体检的增量扫描速度。",
+        "补充应用内反馈脱敏日志的边界提示。",
+      ],
+      recommended_actions: ["如需重看导览，点左下角「查看使用指南」。"],
+    }},
+  ];
+  const plan = mode === "patch"
+    ? resolveReleaseNotesPlan("1.0.0", "1.0.1", syntheticPatch as any)
+    : resolveReleaseNotesPlan("0.9.0", "1.0.0", versions);
+  const modal = new WhatsNewModal(fakeApp, {{
+    plan,
+    onOpenQuickGuide: () => {{}},
+    onAction: () => {{}},
+    onAcknowledge: () => {{}},
+  }});
+  const shell = (modal as any).modalEl as HTMLElement;
+  shell.classList.add("pf-e2e-modal-shell");
+  host.appendChild(shell);
+  modal.onOpen();
+  (window as any).__WHATSNEW_MODAL__ = modal;
 }};
 """,
         encoding="utf-8",
@@ -975,6 +1015,45 @@ def run_newbie_e2e(out_dir: Path) -> int:
             page.evaluate("() => window.__mountSettingsZeroSupport('light')")
             page.wait_for_timeout(80)
             page.screenshot(path=str(out_dir / "newbie-06-settings-topbar-and-offline.png"))
+
+            # Scenario 7 & 8: WhatsNewModal (compact patch vs illustrated minor)
+            page.evaluate("() => window.__mountWhatsNew('patch', 'light')")
+            page.wait_for_timeout(80)
+            wn_patch_ok = page.evaluate(
+                """() => {
+                    const el = document.querySelector('[data-pf-testid="whats-new-modal"]');
+                    const hasImg = Boolean(el?.querySelector('img'));
+                    const items = el?.querySelectorAll('[data-pf-testid="whats-new-compact-list"] li').length || 0;
+                    const hasGuideLink = Boolean(el?.querySelector('[data-pf-testid="whats-new-open-guide"]'));
+                    return { mode: el?.getAttribute('data-pf-whatsnew-mode'), hasImg, items, hasGuideLink };
+                }"""
+            )
+            page.screenshot(path=str(out_dir / "newbie-07-whatsnew-patch.png"))
+
+            page.evaluate("() => window.__mountWhatsNew('minor', 'light')")
+            page.wait_for_timeout(120)
+            wn_minor_ok = page.evaluate(
+                """() => {
+                    const el = document.querySelector('[data-pf-testid="whats-new-modal"]');
+                    const img = el?.querySelector('img.pf-guide-img');
+                    const hasWebp = Boolean(img && (img.getAttribute('src') || '').startsWith('data:image/webp;base64,') && img.naturalWidth > 0);
+                    const tabs = el?.querySelectorAll('[data-pf-whatsnew-tab-btn]').length || 0;
+                    return { mode: el?.getAttribute('data-pf-whatsnew-mode'), hasWebp, tabs };
+                }"""
+            )
+            page.screenshot(path=str(out_dir / "newbie-08-whatsnew-illustrated.png"))
+
+            record(
+                "scenario_7_whatsnew_semver_tiers",
+                wn_patch_ok["mode"] == "compact"
+                and not wn_patch_ok["hasImg"]
+                and wn_patch_ok["items"] >= 2
+                and wn_patch_ok["hasGuideLink"]
+                and wn_minor_ok["mode"] == "illustrated"
+                and wn_minor_ok["hasWebp"]
+                and wn_minor_ok["tabs"] >= 2,
+                {"patch": wn_patch_ok, "minor": wn_minor_ok},
+            )
             dom_leaks = (
                 SECRET_TOKEN in preview_dom
                 or FAKE_EMAIL in preview_dom
@@ -1036,6 +1115,8 @@ def run_newbie_e2e(out_dir: Path) -> int:
             "newbie-04-feedback-modal.png",
             "newbie-05-actionable-error.png",
             "newbie-06-settings-topbar-and-offline.png",
+            "newbie-07-whatsnew-patch.png",
+            "newbie-08-whatsnew-illustrated.png",
         ],
         "checks": checks,
     }

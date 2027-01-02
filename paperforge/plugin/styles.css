@@ -30746,6 +30746,166 @@ body.pf-reduce-motion .pf-pdf-selection-bar button.pf-sel-quick-btn:active {
   padding-top: 0;
 }
 
+.pf-guide-step-indicator {
+  font-size: 12px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ── SemVer-tiered What's New Modal ── */
+.pf-whatsnew-modal {
+  width: min(680px, 92vw);
+  max-width: 92vw;
+  box-sizing: border-box;
+  background: var(--background-primary);
+  color: var(--text-normal);
+}
+
+.pf-whatsnew-modal.is-patch {
+  width: min(520px, 92vw);
+}
+
+.pf-whatsnew-modal .pf-whatsnew-modal,
+.modal-content.pf-whatsnew-modal {
+  width: 100%;
+  max-width: 100%;
+}
+
+.pf-whatsnew-header {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--background-modifier-border);
+}
+
+.pf-whatsnew-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.pf-whatsnew-title-row h2 {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 650;
+  color: var(--text-normal);
+}
+
+.pf-whatsnew-tier-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-secondary);
+  color: var(--text-muted);
+}
+
+.pf-whatsnew-tier-badge.is-major,
+.pf-whatsnew-tier-badge.is-minor {
+  background: color-mix(in srgb, var(--interactive-accent) 14%, transparent);
+  border-color: color-mix(in srgb, var(--interactive-accent) 36%, transparent);
+  color: var(--text-normal);
+}
+
+.pf-whatsnew-subtitle {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+
+.pf-whatsnew-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 0;
+  max-height: min(62vh, 520px);
+  overflow-y: auto;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--text-normal);
+}
+
+.pf-whatsnew-tabs {
+  padding-top: 0;
+}
+
+.pf-whatsnew-list {
+  margin: 0;
+  padding-left: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--text-normal);
+}
+
+.pf-whatsnew-note {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 10px;
+  background: var(--background-secondary);
+  font-size: 12.5px;
+}
+
+.pf-whatsnew-note strong {
+  font-size: 12.5px;
+  color: var(--text-normal);
+}
+
+.pf-whatsnew-empty {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+.pf-whatsnew-details {
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 10px;
+  background: var(--background-secondary);
+  padding: 8px 12px;
+  font-size: 12.5px;
+}
+
+.pf-whatsnew-details summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.pf-whatsnew-patch-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--background-modifier-border);
+}
+
+.pf-whatsnew-patch-group strong {
+  font-size: 12.5px;
+  color: var(--text-normal);
+}
+
+.pf-whatsnew-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--background-modifier-border);
+}
+
 /* ── Feedback Modal ── */
 .pf-feedback-modal {
   width: min(620px, 92vw);

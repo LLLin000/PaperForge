@@ -1,7 +1,7 @@
 {
   "name": "paperforge-plugin",
-  "version": "2.1.14",
-  "minEngineVersion": "2.1.14",
+  "version": "1.0.0",
+  "minEngineVersion": "1.0.0",
   "license": "CC-BY-NC-SA-4.0",
   "private": true,
   "type": "commonjs",

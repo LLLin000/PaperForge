@@ -125,16 +125,28 @@ describe("Zero-Support Release Pack: QuickGuide / QuickKey / Feedback / Proof Ca
   });
 
   it("QuickGuideModal renders 5 illustrated slides, inline OCR action, no Fetch push, and zero defensive copy", () => {
-    const onDismissVersionChange = vi.fn();
+    const onComplete = vi.fn();
     const onOpenQuickKey = vi.fn();
     const onOpenSettingsTab = vi.fn();
     const modal = new QuickGuideModal({} as never, {
       version: "2.1.15",
-      onDismissVersionChange,
+      onComplete,
       onOpenQuickKey,
       onOpenSettingsTab,
     });
     modal.open();
+
+    // Onboarding tour runs once per user (no per-version dismiss checkbox)
+    expect(
+      modal.contentEl.querySelector(
+        '[data-pf-testid="quick-guide-dismiss-version"]'
+      )
+    ).toBeNull();
+    expect(
+      modal.contentEl.querySelector(
+        '[data-pf-testid="quick-guide-step-indicator"]'
+      )?.textContent
+    ).toBe("1 / 5");
 
     const tabs = Array.from(
       modal.contentEl.querySelectorAll(".pf-guide-tab")
@@ -215,21 +227,22 @@ describe("Zero-Support Release Pack: QuickGuide / QuickKey / Feedback / Proof Ca
     modal.contentEl
       .querySelector<HTMLButtonElement>('[data-pf-guide-tab-btn="faq"]')!
       .click();
+    expect(
+      modal.contentEl.querySelector(
+        '[data-pf-testid="quick-guide-step-indicator"]'
+      )?.textContent
+    ).toBe("5 / 5");
     expect(modal.contentEl.textContent).toContain("文献库体检");
     expect(modal.contentEl.textContent).toContain("离线引擎包");
     expect(modal.contentEl.textContent).toContain("打开使用指南");
-    expect(
-      modal.contentEl.querySelector('[data-pf-testid="quick-guide-ack"]')
-        ?.textContent
-    ).toBe("开始使用");
+    const ackBtn = modal.contentEl.querySelector<HTMLButtonElement>(
+      '[data-pf-testid="quick-guide-ack"]'
+    );
+    expect(ackBtn?.textContent).toBe("开始使用");
 
-    // Toggle dismiss checkbox
-    const cb = modal.contentEl.querySelector<HTMLInputElement>(
-      '[data-pf-testid="quick-guide-dismiss-version"]'
-    )!;
-    cb.checked = true;
-    cb.dispatchEvent(new Event("change"));
-    expect(onDismissVersionChange).toHaveBeenCalledWith(true, "2.1.15");
+    // Completing the tour fires onComplete exactly once
+    ackBtn!.click();
+    expect(onComplete).toHaveBeenCalledTimes(1);
   });
 
   it("QuickKeyModal sanitizes pasted 'Bearer   sk-abc123\\n' before saving", async () => {

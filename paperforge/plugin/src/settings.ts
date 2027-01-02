@@ -1220,7 +1220,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       brand.createSpan({ cls: "pf-set-brand-name", text: "PaperForge" });
       brand.createSpan({
         cls: "pf-set-brand-ver",
-        text: `v${this.plugin?.manifest?.version ?? "2.1.14"}`,
+        text: `v${this.plugin?.manifest?.version ?? "1.0.0"}`,
       });
       containerEl.createEl("p", {
         cls: "pf-set-note",
@@ -1284,7 +1284,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     );
     const v21Host: V21SettingsHost = {
       isZh,
-      version: this.plugin.manifest?.version ?? "2.1.14",
+      version: this.plugin.manifest?.version ?? "1.0.0",
       settings: this.plugin.settings,
       getClient: () => {
         try {
@@ -1689,7 +1689,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
 
     // --- Persistent Topbar + Banners + Content Shell (avoids full containerEl.empty() on tab switch) ---
     const curLang = isZh ? "zh" : "en";
-    const curVer = this.plugin.manifest?.version ?? "2.1.14";
+    const curVer = this.plugin.manifest?.version ?? "1.0.0";
     const pendingRelVer = pfHost.getPendingReleaseNotesVersion?.() ?? "";
     const shellValid =
       this._shellCache !== null &&
@@ -1713,7 +1713,9 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           const relPill = brandLeft.createEl("button", {
             cls: "pf-cc-topbar-whatsnew",
             type: "button",
-            text: t("topbar_whats_new"),
+            text: isZh
+              ? `v${pendingRelVer} 更新内容`
+              : `v${pendingRelVer} ${t("topbar_whats_new")}`,
             attr: { "data-pf-testid": "release-notes-banner-open" },
           });
           relPill.addEventListener("click", () => {
@@ -2005,7 +2007,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     }
   }
 
-  private _openQuickGuide(initialTab: QuickGuideTabId = "start"): void {
+  private _openQuickGuide(initialTab: QuickGuideTabId = "hub"): void {
     const version = this.plugin.manifest?.version ?? "";
     const settingsRec = this.plugin.settings as unknown as Record<
       string,
@@ -2014,13 +2016,14 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     new QuickGuideModal(this.app, {
       initialTab,
       version,
-      dismissedForVersion: settingsRec._last_seen_guide_version === version,
       ocrConfigured: Boolean(
         settingsRec.paddleocr_configured || settingsRec.mineru_configured
       ),
-      onDismissVersionChange: (dismissed, ver) => {
-        settingsRec._last_seen_guide_version = dismissed ? ver : "";
-        void this.plugin.saveSettings();
+      onComplete: () => {
+        if (this.plugin.settings._onboarding_guide_seen !== true) {
+          this.plugin.settings._onboarding_guide_seen = true;
+          void this.plugin.saveSettings();
+        }
       },
       onOpenQuickKey: (onSaved) => this._openQuickKeyModal(onSaved),
       onOpenSettingsTab: (tabId: string) => {
@@ -3411,8 +3414,17 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           ? `同步完成，文献库已就绪${paperCount === null ? "" : `（${paperCount} 篇）`}。`
           : `Sync complete. Library ready${paperCount === null ? "" : ` (${paperCount} papers)`}.`;
         if (opts?.autoCompleteOnSuccess || opts?.stayInPlace) {
+          const wasSetupComplete =
+            this.plugin.settings._setup_complete === true;
           this.plugin.settings._setup_complete = true;
           await this.plugin.saveSettings();
+          if (!wasSetupComplete) {
+            (
+              this.plugin as unknown as {
+                maybeShowFirstRunOnboardingGuide?: () => void;
+              }
+            ).maybeShowFirstRunOnboardingGuide?.();
+          }
         }
         if (opts?.stayInV21Tab) {
           this.activeTab = "zotero";
@@ -10051,8 +10063,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     const caps = state?.engine_capabilities;
     if (!caps?.daemon?.available) return false;
     const isZh = getActiveLang(this.app) === "zh";
-    const ver =
-      caps.daemon.version || this.plugin.manifest?.version || "2.1.14";
+    const ver = caps.daemon.version || this.plugin.manifest?.version || "1.0.0";
     const now = new Date().toISOString();
     const zoteroDir = (this.plugin.settings.zotero_data_dir || "").trim();
     const snapRows = (
@@ -12711,7 +12722,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     brandRow.createSpan({ cls: "pf-set-brand-name", text: "PaperForge" });
     brandRow.createSpan({
       cls: "pf-set-brand-ver",
-      text: `v${this.plugin?.manifest?.version ?? "2.1.14"}`,
+      text: `v${this.plugin?.manifest?.version ?? "1.0.0"}`,
     });
     headCopy.createDiv({
       cls: "pf-express-title",
