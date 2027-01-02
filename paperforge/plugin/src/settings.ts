@@ -1220,7 +1220,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       brand.createSpan({ cls: "pf-set-brand-name", text: "PaperForge" });
       brand.createSpan({
         cls: "pf-set-brand-ver",
-        text: `v${this.plugin?.manifest?.version ?? "2.1.14"}`,
+        text: `v${this.plugin?.manifest?.version ?? "1.0.0"}`,
       });
       containerEl.createEl("p", {
         cls: "pf-set-note",
@@ -1284,7 +1284,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     );
     const v21Host: V21SettingsHost = {
       isZh,
-      version: this.plugin.manifest?.version ?? "2.1.14",
+      version: this.plugin.manifest?.version ?? "1.0.0",
       settings: this.plugin.settings,
       getClient: () => {
         try {
@@ -1689,7 +1689,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
 
     // --- Persistent Topbar + Banners + Content Shell (avoids full containerEl.empty() on tab switch) ---
     const curLang = isZh ? "zh" : "en";
-    const curVer = this.plugin.manifest?.version ?? "2.1.14";
+    const curVer = this.plugin.manifest?.version ?? "1.0.0";
     const pendingRelVer = pfHost.getPendingReleaseNotesVersion?.() ?? "";
     const shellValid =
       this._shellCache !== null &&
@@ -10063,8 +10063,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     const caps = state?.engine_capabilities;
     if (!caps?.daemon?.available) return false;
     const isZh = getActiveLang(this.app) === "zh";
-    const ver =
-      caps.daemon.version || this.plugin.manifest?.version || "2.1.14";
+    const ver = caps.daemon.version || this.plugin.manifest?.version || "1.0.0";
     const now = new Date().toISOString();
     const zoteroDir = (this.plugin.settings.zotero_data_dir || "").trim();
     const snapRows = (
@@ -12723,7 +12722,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     brandRow.createSpan({ cls: "pf-set-brand-name", text: "PaperForge" });
     brandRow.createSpan({
       cls: "pf-set-brand-ver",
-      text: `v${this.plugin?.manifest?.version ?? "2.1.14"}`,
+      text: `v${this.plugin?.manifest?.version ?? "1.0.0"}`,
     });
     headCopy.createDiv({
       cls: "pf-express-title",

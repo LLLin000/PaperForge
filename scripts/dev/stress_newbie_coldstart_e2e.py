@@ -647,13 +647,27 @@ function evaluateWebVpnProof(state: {{
   }}
 }};
 
-// Scene 7 & 8: WhatsNewModal (compact patch vs illustrated minor/major)
+// Scene 7 & 8: WhatsNewModal (compact patch vs illustrated major v1.0.0)
 (window as any).__mountWhatsNew = (mode: "patch" | "minor" = "patch", theme: "light" | "dark" = "light") => {{
   const host = resetStage(theme);
   const versions = (releaseNotesData as any).versions || [];
+  const syntheticPatch = [
+    {{
+      version: "1.0.1",
+      date: "2027-01-10",
+      tier: "patch",
+      title: "稳定性与交互细节修订",
+      items: [
+        "修复设置顶栏在窄屏下的轻微折行。",
+        "优化大型文献库全面体检的增量扫描速度。",
+        "补充应用内反馈脱敏日志的边界提示。",
+      ],
+      recommended_actions: ["如需重看导览，点左下角「查看使用指南」。"],
+    }},
+  ];
   const plan = mode === "patch"
-    ? resolveReleaseNotesPlan("2.1.13", "2.1.14", versions)
-    : resolveReleaseNotesPlan("2.0.44", "2.1.0", versions);
+    ? resolveReleaseNotesPlan("1.0.0", "1.0.1", syntheticPatch as any)
+    : resolveReleaseNotesPlan("0.9.0", "1.0.0", versions);
   const modal = new WhatsNewModal(fakeApp, {{
     plan,
     onOpenQuickGuide: () => {{}},
