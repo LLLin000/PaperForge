@@ -376,8 +376,12 @@ export interface V21SettingsHost {
   ) => void;
   /** Optional directory associated with host.getCachedCollections(). */
   getCachedCollectionsDir?: () => string;
-  /** Optional Fetch Tab intro notice slot (honest limits + help/feedback links). */
+  /** Optional Fetch Tab intro notice slot (quiet 1-line intro). */
   mountFetchIntro?: (el: HTMLElement) => void;
+  /** Optional Quick Guide modal opener for quiet inline row links. */
+  openQuickGuide?: (tab: "ocr" | "fetch" | "troubleshoot" | "start") => void;
+  /** Optional Quick Key modal opener for quiet inline row links. */
+  openQuickKey?: () => void;
   /** Optional Fetch Tab unified identity cards + inline smart-paste detector slot. */
   mountFetchIdentityAndDetect?: (
     el: HTMLElement,
@@ -1213,8 +1217,9 @@ function renderKeyringSecretRow(
     savedProvider.length > 0 &&
     savedProvider !== opts.providerId;
 
-  const input = el(ctrl, "input", {
-    cls: "pf-set-input is-key",
+  const secretWrap = el(ctrl, "div", { cls: "pf-secret-field" });
+  const input = el(secretWrap, "input", {
+    cls: "pf-set-input is-key pf-secret-value",
     attr: {
       type: "password",
       autocomplete: "off",
@@ -1229,7 +1234,8 @@ function renderKeyringSecretRow(
   }) as HTMLInputElement;
   opts.onInputMounted?.(() => input.value);
 
-  const eyeBtn = el(ctrl, "button", {
+  const secretActions = el(secretWrap, "div", { cls: "pf-secret-actions" });
+  const eyeBtn = el(secretActions, "button", {
     cls: "pf-set-btn is-ghost",
     text: host.isZh ? "显示" : "Show",
     attr: {
@@ -1251,7 +1257,7 @@ function renderKeyringSecretRow(
     eyeBtn.setAttribute("aria-pressed", String(show));
   });
 
-  const saveBtn = el(ctrl, "button", {
+  const saveBtn = el(secretActions, "button", {
     cls: "pf-set-btn",
     text:
       configured && !providerMismatch
@@ -1269,19 +1275,22 @@ function renderKeyringSecretRow(
 
   let testBtn: HTMLButtonElement | null = null;
   if (opts.onTest) {
-    testBtn = el(ctrl, "button", {
-      cls: "pf-set-btn",
-      text: host.isZh ? "测试" : "Test",
+    testBtn = el(secretActions, "button", {
+      cls: "pf-set-btn pf-loading-btn",
       attr: {
         type: "button",
         "data-pf-testid": `${opts.testIdPrefix}-test`,
       },
     }) as HTMLButtonElement;
+    el(testBtn, "span", {
+      cls: "pf-btn-label",
+      text: host.isZh ? "测试" : "Test",
+    });
   }
 
   let clearConfirmTimer: ReturnType<typeof setTimeout> | null = null;
   let clearConfirming = false;
-  const clearBtn = el(ctrl, "button", {
+  const clearBtn = el(secretActions, "button", {
     cls: `pf-set-btn is-ghost pf-v21-key-clear-btn${configured ? "" : " pf-is-hidden"}`,
     text: host.isZh ? "清除" : "Clear",
     attr: {
@@ -1537,8 +1546,10 @@ function renderKeyringSecretRow(
     testBtn.addEventListener("click", () => {
       resetClearConfirm();
       testBtn!.disabled = true;
+      testBtn!.classList.add("is-loading");
       setInlineStatus(statusSlot, "idle", host.isZh ? "测试中…" : "Testing…");
       void runTest(statusSlot, input.value.trim()).finally(() => {
+        testBtn!.classList.remove("is-loading");
         testBtn!.disabled = false;
       });
     });
@@ -2152,8 +2163,7 @@ export function renderV21OverviewTab(
   host.renderOverviewBody(panel);
 
   const helpSec = el(panel, "section", { cls: "pf-set-section" });
-  const helpGroup = el(helpSec, "div", { cls: "pf-set-group" });
-  const helpDisc = el(helpGroup, "details", {
+  const helpDisc = el(helpSec, "details", {
     cls: "pf-set-disclosure",
     attr: { "data-pf-testid": "v21-overview-help-disclosure" },
   });
@@ -2778,6 +2788,28 @@ export function renderV21OcrEmbedTab(
       : undefined,
     field: "ocr_provider",
   });
+  if (host.openQuickGuide || host.openQuickKey) {
+    const descEl =
+      provRow.copy.querySelector<HTMLElement>(".pf-set-row-desc") ??
+      el(provRow.copy, "div", { cls: "pf-set-row-desc" });
+    const inlineHelp = el(descEl, "button", {
+      cls: "pf-help-link pf-set-inline-guide-link",
+      text: isZh
+        ? " 如何选择 / 免费获取令牌 ↗"
+        : " How to choose / free token ↗",
+      attr: {
+        type: "button",
+        "data-pf-testid": "ocr-open-quick-guide",
+      },
+    }) as HTMLButtonElement;
+    inlineHelp.addEventListener("click", () => {
+      if (host.openQuickGuide) {
+        host.openQuickGuide("ocr");
+      } else {
+        host.openQuickKey?.();
+      }
+    });
+  }
   const provStatus = el(provRow.ctrl, "span", { cls: "pf-set-inline-status" });
   const provSegSlot = el(provRow.ctrl, "div", {
     cls: "pf-v21-ocr-seg-slot",
@@ -2963,7 +2995,7 @@ export function renderV21OcrEmbedTab(
         testId: "v21-paddleocr-model-row",
       });
       const mInput = el(modelRow.ctrl, "input", {
-        cls: "pf-set-input is-mono",
+        cls: "pf-set-input is-mono pf-input-compact",
         attr: {
           type: "text",
           placeholder: "PaddleOCR-VL-1.6",
@@ -3087,7 +3119,6 @@ export function renderV21OcrEmbedTab(
 
   const vecRow = createRow(embSec, {
     label: isZh ? "服务商" : "Provider",
-    stacked: true,
     field: "vector_db_provider_type",
   });
   const vecStatus = el(vecRow.ctrl, "span", { cls: "pf-set-inline-status" });
@@ -3103,95 +3134,106 @@ export function renderV21OcrEmbedTab(
       testId: `v21-embed-preset-${p.id}`,
     })),
   ];
-  const vecSeg = createSegmentedControl<string>(
-    vecRow.ctrl,
-    vecChoices,
-    activeEmbedChoice,
-    (next) => {
-      const prevEmbedChoice = activeEmbedChoice;
-      const draftKeyInput = embSec.querySelector<HTMLInputElement>(
-        '[data-pf-testid="v21-embed-key-input"]'
-      );
-      const hasUnsavedDraft = Boolean(draftKeyInput?.value.trim());
-      vecSeg.setActive(next);
-      if (next === "onnx_local") {
-        explicitRemoteEmbedSettings.delete(s);
-        void (async () => {
-          const ok1 = await persistConfigField(
-            host,
-            "vector_db_provider_type",
-            "onnx_local",
-            vecStatus,
-            () => {
-              vecSeg.setActive(prevEmbedChoice);
-            }
-          );
-          if (!ok1) return;
-          const ok2 = await persistConfigField(
-            host,
-            "local_embedding_enabled",
-            true,
-            vecStatus
-          );
-          if (!ok2) return;
-          host.refresh();
-        })();
-        return;
-      }
-      explicitRemoteEmbedSettings.add(s);
-      const preset =
-        EMBED_PROVIDER_PRESETS.find((p) => p.id === next) ??
-        EMBED_PROVIDER_PRESETS[EMBED_PROVIDER_PRESETS.length - 1];
+  const vecSelect = el(vecRow.ctrl, "select", {
+    cls: "pf-set-select pf-input-compact",
+    attr: {
+      "aria-label": isZh ? "向量服务商" : "Embedding provider",
+      "data-pf-testid": "v21-vec-provider-select",
+    },
+  }) as HTMLSelectElement;
+  for (const choice of vecChoices) {
+    const opt = el(vecSelect, "option", {
+      text: choice.label,
+      attr: { "data-pf-testid": choice.testId },
+    });
+    opt.value = choice.value;
+  }
+  vecSelect.value = activeEmbedChoice;
+  const setVecActive = (val: string) => {
+    vecSelect.value = val;
+  };
+  vecSelect.addEventListener("change", () => {
+    const next = vecSelect.value;
+    const prevEmbedChoice = activeEmbedChoice;
+    const draftKeyInput = embSec.querySelector<HTMLInputElement>(
+      '[data-pf-testid="v21-embed-key-input"]'
+    );
+    const hasUnsavedDraft = Boolean(draftKeyInput?.value.trim());
+    if (next === "onnx_local") {
+      explicitRemoteEmbedSettings.delete(s);
       void (async () => {
         const ok1 = await persistConfigField(
           host,
           "vector_db_provider_type",
-          "openai_sdk",
+          "onnx_local",
           vecStatus,
           () => {
-            vecSeg.setActive(prevEmbedChoice);
+            setVecActive(prevEmbedChoice);
           }
         );
         if (!ok1) return;
         const ok2 = await persistConfigField(
           host,
           "local_embedding_enabled",
-          false,
+          true,
           vecStatus
         );
         if (!ok2) return;
-        if (preset.baseUrl) {
-          const ok3 = await persistConfigField(
-            host,
-            "vector_db_api_base",
-            preset.baseUrl,
-            vecStatus
-          );
-          if (!ok3) return;
-          const ok4 = await persistConfigField(
-            host,
-            "vector_db_api_model",
-            preset.model,
-            vecStatus
-          );
-          if (!ok4) return;
-        }
-        if (hasUnsavedDraft) {
-          setInlineStatus(
-            vecStatus,
-            "warn",
-            isZh
-              ? "已切换服务商，请先保存或重新输入未保存的密钥"
-              : "Provider switched — re-enter unsaved key draft if needed"
-          );
-          return;
-        }
         host.refresh();
       })();
-    },
-    isZh ? "向量服务商" : "Embedding provider",
-    "v21-vec-provider-seg"
-  );
+      return;
+    }
+    explicitRemoteEmbedSettings.add(s);
+    const preset =
+      EMBED_PROVIDER_PRESETS.find((p) => p.id === next) ??
+      EMBED_PROVIDER_PRESETS[EMBED_PROVIDER_PRESETS.length - 1];
+    void (async () => {
+      const ok1 = await persistConfigField(
+        host,
+        "vector_db_provider_type",
+        "openai_sdk",
+        vecStatus,
+        () => {
+          setVecActive(prevEmbedChoice);
+        }
+      );
+      if (!ok1) return;
+      const ok2 = await persistConfigField(
+        host,
+        "local_embedding_enabled",
+        false,
+        vecStatus
+      );
+      if (!ok2) return;
+      if (preset.baseUrl) {
+        const ok3 = await persistConfigField(
+          host,
+          "vector_db_api_base",
+          preset.baseUrl,
+          vecStatus
+        );
+        if (!ok3) return;
+        const ok4 = await persistConfigField(
+          host,
+          "vector_db_api_model",
+          preset.model,
+          vecStatus
+        );
+        if (!ok4) return;
+      }
+      if (hasUnsavedDraft) {
+        setInlineStatus(
+          vecStatus,
+          "warn",
+          isZh
+            ? "已切换服务商，请先保存或重新输入未保存的密钥"
+            : "Provider switched — re-enter unsaved key draft if needed"
+        );
+        return;
+      }
+      host.refresh();
+    })();
+  });
 
   // Local ONNX model status + one-click install (ONLY shown when Local Offline is active!)
   let localStatus: HTMLElement | null = null;
@@ -3618,7 +3660,7 @@ export function renderV21ReadingTransTab(
     ).then((st) => {
       if (!trStatusSlot.isConnected) return;
       if (st?.available) {
-        setInlineStatus(trStatusSlot, "ok", isZh ? "已就绪" : "Available");
+        setInlineStatus(trStatusSlot, "idle", isZh ? "已就绪" : "Available");
         setTrInstallVisible(false);
       } else {
         setInlineStatus(
@@ -3731,7 +3773,7 @@ export function renderV21ReadingTransTab(
   });
   const curLang = readStringSetting(s, "trans_target_lang", "zh");
   const langSelect = el(langRow.ctrl, "select", {
-    cls: "pf-set-select",
+    cls: "pf-set-select pf-input-compact",
     attr: {
       "aria-label": isZh ? "目标翻译语言" : "Target language",
       "data-pf-testid": "v21-trans-target-lang-select",
@@ -3749,7 +3791,7 @@ export function renderV21ReadingTransTab(
   const isPreset = curLang === "zh" || curLang === "en" || curLang === "ja";
   langSelect.value = isPreset ? curLang : "custom";
   const customLang = el(langRow.ctrl, "input", {
-    cls: "pf-set-input is-mono",
+    cls: "pf-set-input is-mono pf-input-compact",
     attr: {
       type: "text",
       placeholder: "e.g. de / fr",
@@ -3794,71 +3836,74 @@ export function renderV21ReadingTransTab(
     TRANS_PROVIDER_PRESETS[0];
   const tpRow = createRow(trSec, {
     label: isZh ? "翻译服务商" : "Provider",
-    stacked: true,
     field: "trans_provider",
   });
   const tpStatus = el(tpRow.ctrl, "span", { cls: "pf-set-inline-status" });
-  const tpSeg = createSegmentedControl<string>(
-    tpRow.ctrl,
-    TRANS_PROVIDER_PRESETS.map((p) => ({
-      value: p.id,
-      label: isZh ? p.labelZh : p.labelEn,
-      testId: `v21-trans-provider-${p.id}`,
-    })),
-    curTransPreset.id,
-    (next) => {
-      const prevProv = curTransPreset.id;
-      const draftKeyInput = trSec.querySelector<HTMLInputElement>(
-        '[data-pf-testid="v21-trans-key-input"]'
-      );
-      const hasUnsavedDraft = Boolean(draftKeyInput?.value.trim());
-      tpSeg.setActive(next);
-      const preset =
-        TRANS_PROVIDER_PRESETS.find((p) => p.id === next) ??
-        TRANS_PROVIDER_PRESETS[0];
-      void (async () => {
-        const ok1 = await persistConfigField(
-          host,
-          "trans_provider",
-          next,
-          tpStatus,
-          () => {
-            tpSeg.setActive(prevProv);
-          }
-        );
-        if (!ok1) return;
-        if (preset.baseUrl) {
-          const ok2 = await persistConfigField(
-            host,
-            "trans_base_url",
-            preset.baseUrl,
-            tpStatus
-          );
-          if (!ok2) return;
-          const ok3 = await persistConfigField(
-            host,
-            "trans_model",
-            preset.model,
-            tpStatus
-          );
-          if (!ok3) return;
-        }
-        if (hasUnsavedDraft) {
-          setInlineStatus(
-            tpStatus,
-            "warn",
-            isZh
-              ? "已切换服务商，请先保存或重新输入未保存的密钥"
-              : "Provider switched — re-enter unsaved key draft if needed"
-          );
-          return;
-        }
-        host.refresh();
-      })();
+  const tpSelect = el(tpRow.ctrl, "select", {
+    cls: "pf-set-select pf-input-compact",
+    attr: {
+      "aria-label": isZh ? "翻译服务商" : "Translation provider",
+      "data-pf-testid": "v21-trans-provider-select",
     },
-    isZh ? "翻译服务商" : "Translation provider",
-    "v21-trans-provider-seg"
-  );
+  }) as HTMLSelectElement;
+  for (const p of TRANS_PROVIDER_PRESETS) {
+    const opt = el(tpSelect, "option", {
+      text: isZh ? p.labelZh : p.labelEn,
+      attr: { "data-pf-testid": `v21-trans-provider-${p.id}` },
+    });
+    opt.value = p.id;
+  }
+  tpSelect.value = curTransPreset.id;
+  tpSelect.addEventListener("change", () => {
+    const next = tpSelect.value;
+    const prevProv = curTransPreset.id;
+    const draftKeyInput = trSec.querySelector<HTMLInputElement>(
+      '[data-pf-testid="v21-trans-key-input"]'
+    );
+    const hasUnsavedDraft = Boolean(draftKeyInput?.value.trim());
+    const preset =
+      TRANS_PROVIDER_PRESETS.find((p) => p.id === next) ??
+      TRANS_PROVIDER_PRESETS[0];
+    void (async () => {
+      const ok1 = await persistConfigField(
+        host,
+        "trans_provider",
+        next,
+        tpStatus,
+        () => {
+          tpSelect.value = prevProv;
+        }
+      );
+      if (!ok1) return;
+      if (preset.baseUrl) {
+        const ok2 = await persistConfigField(
+          host,
+          "trans_base_url",
+          preset.baseUrl,
+          tpStatus
+        );
+        if (!ok2) return;
+        const ok3 = await persistConfigField(
+          host,
+          "trans_model",
+          preset.model,
+          tpStatus
+        );
+        if (!ok3) return;
+      }
+      if (hasUnsavedDraft) {
+        setInlineStatus(
+          tpStatus,
+          "warn",
+          isZh
+            ? "已切换服务商，请先保存或重新输入未保存的密钥"
+            : "Provider switched — re-enter unsaved key draft if needed"
+        );
+        return;
+      }
+      host.refresh();
+    })();
+  });
 
   renderUnifiedProviderCard(trSec, host, {
     service: "trans",
@@ -3934,31 +3979,31 @@ export function renderV21FetchTab(
     },
   });
 
-  // Top concise honest-limits notice (populated by host if available)
-  const introEl = el(panel, "div", {
-    cls: "pf-fetch-honest-note",
-    attr: { "data-pf-testid": "fetch-honest-note" },
+  // Quiet 1-line intro (no duplicate Download Help card or duplicate topbar buttons)
+  const introEl = el(panel, "p", {
+    cls: "pf-set-row-desc pf-fetch-quiet-intro",
+    attr: { "data-pf-testid": "fetch-quiet-intro" },
   });
   if (host.mountFetchIntro) {
     host.mountFetchIntro(introEl);
   } else {
-    el(introEl, "strong", { text: isZh ? "文献抓取" : "Paper Fetching" });
-    el(introEl, "p", {
-      text: isZh
-        ? "开放获取自动下载；订阅文献需校园网或 WebVPN；无权限或遇网站验证时可稍后重试或手动拖入 PDF。"
-        : "OA papers download automatically; subscribed papers need campus network or WebVPN; retry or drop a PDF when restricted.",
-    });
+    introEl.textContent = isZh
+      ? "文献抓取：开放获取自动下载；订阅文献需校园网或 WebVPN；无权限或遇网站验证时可稍后重试或手动拖入 PDF。"
+      : "Paper fetching: OA papers download automatically; subscribed papers need campus network or WebVPN; retry or drop a PDF when restricted.";
   }
 
-  // ── Card 1: Unified identity selection + inline smart-paste + collapsible manual school picker ──
-  const modeSec = createSection(
-    panel,
-    isZh ? "选择下载方式" : "Download Mode",
-    "v21-fetch-section"
-  );
-  let manualHost: HTMLElement = modeSec;
+  // ── Section 1: Flat selection cards directly on settings canvas + collapsible manual school picker ──
+  const modeWrap = el(panel, "section", {
+    cls: "pf-set-section pf-fetch-flat-section",
+    attr: { "data-pf-testid": "v21-fetch-section" },
+  });
+  el(modeWrap, "h3", {
+    cls: "pf-set-section-head",
+    text: isZh ? "选择下载方式" : "Download Mode",
+  });
+  let manualHost: HTMLElement = modeWrap;
   if (host.mountFetchIdentityAndDetect) {
-    const identWrap = el(modeSec, "div", { cls: "pf-fetch-card-section" });
+    const identWrap = el(modeWrap, "div", { cls: "pf-fetch-flat-modes" });
     host.mountFetchIdentityAndDetect(identWrap, {
       applyConfigState: (patch) => {
         if (typeof patch.school_id === "string") {
@@ -3990,7 +4035,7 @@ export function renderV21FetchTab(
         if (netPill.isConnected) runDiag(force);
       },
     });
-    const manualDisc = el(modeSec, "details", {
+    const manualDisc = el(modeWrap, "details", {
       cls: "pf-set-disclosure pf-fetch-manual-disclosure",
       attr: { "data-pf-testid": "v21-fetch-manual-disclosure" },
     });
@@ -5162,13 +5207,12 @@ export function renderV21KernelStorageTab(
     host.renderVaultHealthBody(vhWrap);
   }
 
-  // ── Section 2: Storage Space, Trash & Startup Boost (no nested disclosure box!) ──
-  const stSec = createSection(
-    panel,
-    isZh ? "存储空间与回收站" : "Storage & Trash",
-    "v21-storage-section"
-  );
-  const optRow = createRow(stSec, {
+  // ── Section 2: Startup boost row (StorageExplorer immediately below owns the "存储空间与回收站" heading!) ──
+  const optSec = el(panel, "section", {
+    cls: "pf-set-section",
+    attr: { "data-pf-testid": "v21-storage-section" },
+  });
+  const optRow = createRow(optSec, {
     label: isZh ? "Obsidian 开库加速" : "Obsidian startup boost",
     desc: isZh
       ? "安全忽略机器生成的解析文件，减少开库索引耗时"

@@ -551,6 +551,24 @@ export class PaperForgeQuickSwitcherModal extends BaseSuggestModal<QuickSwitcher
     this._syncInstructionsForMode(mode === "command");
   }
 
+  private _decorateInstructionKeycaps(): void {
+    const instWrap = this.modalEl?.querySelector?.(".prompt-instructions");
+    if (!instWrap) return;
+    const cmds = instWrap.querySelectorAll<HTMLElement>(
+      ".prompt-instruction-command"
+    );
+    for (const cmd of Array.from(cmds)) {
+      if (cmd.querySelector("kbd.pf-kbd")) continue;
+      const text = (cmd.textContent || "").trim();
+      if (!text) continue;
+      cmd.textContent = "";
+      const kbd = cmd.ownerDocument.createElement("kbd");
+      kbd.className = "pf-kbd";
+      kbd.textContent = text;
+      cmd.appendChild(kbd);
+    }
+  }
+
   private _syncInstructionsForMode(isCmd: boolean): void {
     if (this._instructionsIsCmd === isCmd) return;
     this._instructionsIsCmd = isCmd;
@@ -561,6 +579,7 @@ export class PaperForgeQuickSwitcherModal extends BaseSuggestModal<QuickSwitcher
         { command: "↑↓", purpose: isZh ? "选择命令" : "Navigate" },
         { command: "Esc", purpose: isZh ? "关闭" : "Close" },
       ]);
+      this._decorateInstructionKeycaps();
       return;
     }
     this.setInstructions([
@@ -580,6 +599,7 @@ export class PaperForgeQuickSwitcherModal extends BaseSuggestModal<QuickSwitcher
       },
       { command: "Esc", purpose: isZh ? "关闭" : "Close" },
     ]);
+    this._decorateInstructionKeycaps();
   }
 
   private _startSnapshotRefresh(): void {
@@ -817,6 +837,7 @@ export class PaperForgeQuickSwitcherModal extends BaseSuggestModal<QuickSwitcher
     if (row.year) metaParts.push(row.year);
     if (row.journal) metaParts.push(row.journal);
     if (row.impact_factor) metaParts.push(`IF ${row.impact_factor}`);
+    if (row.domain) metaParts.push(row.domain);
 
     const metaEl = document.createElement("div");
     metaEl.className = "pf-qs-meta pf-tnum";
@@ -832,12 +853,6 @@ export class PaperForgeQuickSwitcherModal extends BaseSuggestModal<QuickSwitcher
     el.appendChild(badges);
 
     const isZh = getActiveLang(this.app) === "zh";
-    if (row.domain) {
-      const domBadge = document.createElement("span");
-      domBadge.className = "pf-qs-badge pf-qs-badge-domain";
-      domBadge.textContent = row.domain;
-      badges.appendChild(domBadge);
-    }
     const isRunning = Boolean(this.plugin.isOcrRunningForKey?.(row.zotero_key));
     const statusBadge = formatQuickSwitcherStatusBadge(row, isZh, isRunning);
     if (statusBadge) {

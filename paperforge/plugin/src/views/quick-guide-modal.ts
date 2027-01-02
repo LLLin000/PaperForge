@@ -179,7 +179,14 @@ export class QuickGuideModal extends PaperForgeModal {
     });
 
     const footer = contentEl.createDiv({ cls: "pf-guide-footer" });
-    const stepIndicator = footer.createEl("span", {
+    const stepRail = footer.createDiv({ cls: "pf-step-rail" });
+    const stepDots = SLIDES.map((_, i) =>
+      stepRail.createEl("span", {
+        cls: `pf-step-dot${i === 0 ? " is-current" : ""}`,
+        attr: { "aria-hidden": "true" },
+      })
+    );
+    const stepIndicator = stepRail.createEl("span", {
       cls: "pf-guide-step-indicator",
       text: `1 / ${SLIDES.length}`,
       attr: { "data-pf-testid": "quick-guide-step-indicator" },
@@ -221,6 +228,7 @@ export class QuickGuideModal extends PaperForgeModal {
 
       bodyEl.empty();
       bodyEl.setAttribute("data-pf-guide-tab", slide);
+      bodyEl.classList.toggle("pf-guide-scroll-fade", slide === "faq");
 
       if (slide === "faq") {
         this.renderFaqSlide(bodyEl);
@@ -228,6 +236,10 @@ export class QuickGuideModal extends PaperForgeModal {
         this.renderVisualSlide(bodyEl, slide);
       }
 
+      stepDots.forEach((dot, i) => {
+        dot.classList.toggle("is-done", i < idx);
+        dot.classList.toggle("is-current", i === idx);
+      });
       stepIndicator.textContent = `${idx + 1} / ${SLIDES.length}`;
       prevBtn.disabled = idx <= 0;
       prevBtn.classList.toggle("pf-is-hidden", idx <= 0);

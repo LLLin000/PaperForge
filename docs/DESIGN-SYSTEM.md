@@ -69,6 +69,52 @@
   - **零静息动画**：悬浮球、状态点、进度条在空闲态严禁无限呼吸动画，仅在 `.is-busy` 运行态律动。
   - **全局无障碍降级**：`@media (prefers-reduced-motion: reduce)` 与 `body.pf-reduce-motion` **必须覆盖全部 PaperForge 根容器**（包括 Settings Tabs 1–6、Setup Wizard、Storage Explorer、Asset Upgrade、UIKit Toast/SidePeek/Popover、Orb、PDF、Base）。
 
+### 2.4 TopInspo 105-Point Visual Craft & Anti-Regression Constitutions
+
+以下 **8 条永久视觉工艺宪法** 源自 TopInspo 105 点全量审计，适用于 PaperForge 全部表面（Base 工作台、伴读侧栏、Quick Switcher、PDF 阅读器、Floating Orb、设置中心 Tabs 1–6、引导与反馈弹窗）。任何新功能与重构不得回退：
+
+1. **色彩预算与正常态静默（Color Budget & Quiet Normal State）**
+   - `>= 90%` 表面保持单色中性纸面/石墨画布，杜绝「红红绿绿」圣诞树效应。
+   - **健康/正常状态必须静默**：`已索引`、`已就绪`、`已配置`、`实时同步`、`已精读` 等常规态必须使用中性单色墨迹/图标或极淡中性描边，**严禁**饱和绿色填充、绿色发光圆点、绿色边框或高亮紫色徽章。
+   - 分类、研究领域（如 `骨科`、`运动医学`）与 Zotero 顶层文件夹**严禁**添加彩色圆点。
+   - **`IF / 分区`** 统一使用单色等宽排版（`.pf-tnum`，IF 数值用正文墨色，分隔符与分区用次要灰字），**严禁**橙/红/蓝高饱和底色或边框胶囊。
+   - 进度条与存储空间占用条（`.pf-storage-seg`）统一使用单色石墨 4 阶明度渐变（`is-library` / `is-cache` / `is-backups` / `is-trash`），**严禁**紫/棕/青/红彩虹分段。
+   - **仅可行动异常使用唯一克制暖琥珀**：`无 PDF`、`待修复`、`未配置` 使用单一低饱和暖琥珀信号色（Light `#b45309` / Dark `#e5a93c`）；错误与破坏性动作独占克制绯红（`#b91c1c` / `#f87171`）。
+
+2. **扁平原生设置与断点铁律（Flat Native Settings & Breakpoint Law）**
+   - 设置中心 Tabs 1–6 直接排布于 Obsidian 原生背景上：**严禁**用 `.pf-set-group` 外框卡片包裹设置分组（`background: transparent; border: none; border-radius: 0`），**严禁**卡片套卡片、重复区块标题或与顶栏功能重复的说明卡。
+   - **`@container pf-settings` 纵向堆叠断点必须 `<= 480px`**（推荐 `460px`），**严禁**使用 `>= 600px`（Obsidian 默认设置面板约 `660px` 宽，过宽断点会导致所有开关与控件错误堆叠成竖列）。
+
+3. **控件克制（Control Restraint）**
+   - `<= 3` 个互斥选项用分段控件（Segmented Control）；`>= 4` 个选项**必须**使用 `<select>` 下拉框或 Combobox。
+   - API Key / 令牌统一收口为紧凑等宽掩码栏 `.pf-secret-field`（含 `.pf-secret-value` 与行内 `.pf-secret-actions`）。
+   - 短文本/模型名/下拉选择统一使用 `.pf-input-compact` 并保持水平行布局。
+   - 异步操作按钮使用宽度锁定的 `.pf-loading-btn`（`.is-loading` 隐藏文案居中转圈，零布局抖动）。
+   - 每个视口表面最多 **1 个**实底主 CTA。
+
+4. **发丝线与阴影纪律（Hairline & Shadow Discipline）**
+   - 清理冗余与浑浊的单层大阴影，浮层/弹框/菜单统一收敛为克制的 4 层微弱投影 + `1px` 发丝线描边。
+   - 避免在已有分隔线或容器边界上叠加多余边框；`box-shadow:` 总数受静态门禁棘轮只降不升。
+
+5. **零噪列表（Zero-Noise Lists）**
+   - 计数为 `0` 时隐藏徽章（如空的 `收件箱` 或空项目文件夹不渲染 `0`）。
+   - 卡片次要操作默认静默，通过 `.pf-card-hover-cta` 在悬停或键盘聚焦时平滑显现。
+   - 单行右侧最多保留 2 个静默元信息标签，杜绝标签堆积。
+   - 所有快捷键提示必须渲染为真实 `<kbd class="pf-kbd">` 键帽，严禁裸拼接纯文本快捷键。
+
+6. **结构化输出与中间截断（Structured Output & Middle Truncation）**
+   - 元数据预览、支持诊断与系统状态统一使用 `.pf-kv-grid`（`.pf-kv-row` / `.pf-kv-key` / `.pf-kv-val`）双列对齐，**严禁**原始 `- key: value` 纯文本堆砌。
+   - 长文件路径与长文件名统一采用 `.pf-mid-trunc` 中间省略截断，保留首部上下文与尾部文件名/扩展名。
+
+7. **引导式空状态与骨架屏（Guided Empty States & Skeletons）**
+   - 每个空状态使用 `.pf-empty-guided`（图标 + 1 行简洁说明 + 单一行动按钮或提示词芯片），严禁裸字空占位。
+   - 加载等待优先使用 `.pf-skeleton-bar` 轻量骨架条占位（遵守 `prefers-reduced-motion`），替代裸 `正在检查状态...` 文本闪烁。
+
+8. **静态美学门禁（Aesthetic Static Gates）**
+   - 全部核心美学不变量由 `scripts/check_closed_loop_hygiene.py`（Check 4 规范词表含 `部分解析` 拦截 + Check 6 永久美学与反回归门禁）以及 `paperforge/plugin/tests/aesthetic-craft-gate.test.ts` 双重固化，违规即阻断合并。
+
+**共享 CSS 类契约（TopInspo Overhaul Shared Class Contract）**：`.pf-kbd`、`.pf-kv-grid`/`.pf-kv-row`/`.pf-kv-key`/`.pf-kv-val`、`.pf-input-compact`、`.pf-secret-field`/`.pf-secret-value`/`.pf-secret-actions`、`.pf-loading-btn`/`.pf-loading-btn.is-loading`、`.pf-skeleton-bar`、`.pf-dropzone`、`.pf-card-hover-cta`、`.pf-col-sticky`、`.pf-split-divider`、`.pf-step-rail`/`.pf-step-dot`（`.is-done`/`.is-current`）、`.pf-mid-trunc`、`.pf-empty-guided`、`.pf-inline-err`、`.pf-guide-scroll-fade`、`.pf-sel-card-grid`/`.pf-sel-card`（`.is-selected`）/`.pf-sel-card-radio`。
+
 ---
 
 ## 3. 核心表面信息架构与边界

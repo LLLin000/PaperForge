@@ -2517,22 +2517,35 @@ export class PaperForgeFloatingOrb {
           }
         });
       } else {
-        const [tone, lz, le] =
-          this._fetchAvailable === false
-            ? ["warning", "抓取组件未安装", "Fetch not installed"]
-            : this._webvpnValid
-              ? ["ready", "WebVPN 有效", "WebVPN active"]
-              : this._chromeSessionReady
-                ? ["ready", "Chrome 会话就绪", "Chrome ready"]
-                : this._chromeSessionReady === false
-                  ? ["warning", "Chrome 需登录", "Chrome sign-in"]
-                  : ["idle", "检测 Chrome…", "Checking Chrome…"];
-        this._el(
-          this._fetchChromeMetaEl,
-          "span",
-          "pf-orb-chrome-dot"
-        ).setAttribute("data-tone", tone);
-        this._el(this._fetchChromeMetaEl, "span", "", zh ? lz : le);
+        if (
+          this._fetchAvailable !== false &&
+          !this._webvpnValid &&
+          this._chromeSessionReady === null
+        ) {
+          this._el(
+            this._fetchChromeMetaEl,
+            "span",
+            "pf-skeleton-bar pf-skeleton-bar--inline"
+          ).setAttribute(
+            "aria-label",
+            zh ? "检测 Chrome…" : "Checking Chrome…"
+          );
+        } else {
+          const [tone, lz, le] =
+            this._fetchAvailable === false
+              ? ["warning", "抓取组件未安装", "Fetch not installed"]
+              : this._webvpnValid
+                ? ["ready", "WebVPN 有效", "WebVPN active"]
+                : this._chromeSessionReady
+                  ? ["ready", "Chrome 会话就绪", "Chrome ready"]
+                  : ["warning", "Chrome 需登录", "Chrome sign-in"];
+          this._el(
+            this._fetchChromeMetaEl,
+            "span",
+            "pf-orb-chrome-dot"
+          ).setAttribute("data-tone", tone);
+          this._el(this._fetchChromeMetaEl, "span", "", zh ? lz : le);
+        }
       }
     }
 
@@ -3913,11 +3926,25 @@ export class PaperForgeFloatingOrb {
     queueEl.textContent = "";
 
     if (!this._fetchQueue.length) {
-      this._el(
+      const empty = this._el(
         queueEl,
         "div",
-        "pf-orb-empty",
+        "pf-empty-guided pf-empty-guided--compact"
+      );
+      setPfIcon(this._el(empty, "span", "pf-empty-guided-ico"), "inbox", 16);
+      this._el(
+        empty,
+        "div",
+        "pf-empty-guided-title",
         zh ? "暂无抓取任务" : "No fetch tasks yet"
+      );
+      this._el(
+        empty,
+        "div",
+        "pf-empty-guided-desc",
+        zh
+          ? "粘贴 DOI / PMID / 标题，或拖入 PDF 补全全文"
+          : "Paste DOI / PMID / title, or drop a PDF to fill fulltext"
       );
       return;
     }
@@ -4546,13 +4573,37 @@ export class PaperForgeFloatingOrb {
   }
 
   private _morphFooterHint(customText?: string): void {
-    if (!this._morphFooterEl) return;
+    const footer = this._morphFooterEl;
+    if (!footer) return;
+    if (customText) {
+      footer.textContent = customText;
+      return;
+    }
     const zh = this._isZh();
-    this._morphFooterEl.textContent =
-      customText ??
-      (zh
-        ? "↵ 笔记 · Ctrl↵ PDF · Alt↵ 分栏 · Shift↵ 引文 · @ 深度检索 · Esc"
-        : "↵ Note · Ctrl↵ PDF · Alt↵ Split · Shift↵ Cite · @ Deep · Esc");
+    footer.textContent = "";
+    const hints: Array<[string, string]> = zh
+      ? [
+          ["↵", "笔记"],
+          ["Ctrl↵", "PDF"],
+          ["Alt↵", "分栏"],
+          ["Shift↵", "引文"],
+          ["@", "深度检索"],
+          ["Esc", "关闭"],
+        ]
+      : [
+          ["↵", "Note"],
+          ["Ctrl↵", "PDF"],
+          ["Alt↵", "Split"],
+          ["Shift↵", "Cite"],
+          ["@", "Deep"],
+          ["Esc", "Close"],
+        ];
+    for (const [key, label] of hints) {
+      const item = this._el(footer, "span", "pf-orb-hint-item");
+      this._el(item, "kbd", "pf-kbd", key);
+      item.appendChild(footer.ownerDocument.createTextNode(" "));
+      this._el(item, "span", "", label);
+    }
   }
 
   private _ensureMorphDom(): void {

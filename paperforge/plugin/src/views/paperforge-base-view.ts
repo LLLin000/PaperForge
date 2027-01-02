@@ -4800,10 +4800,12 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       });
       setPfIcon(ico, iconName, 13);
       mkEl(btn, "span", { cls: "pf-org-tree-label", text: label });
-      mkEl(btn, "span", {
-        cls: `pf-org-tree-count pf-tnum${amber ? " is-amber" : ""}`,
-        text: String(count),
-      });
+      if (count > 0) {
+        mkEl(btn, "span", {
+          cls: `pf-org-tree-count pf-tnum${amber ? " is-amber" : ""}`,
+          text: String(count),
+        });
+      }
       btn.addEventListener("click", () => {
         if (active) return;
         this._updateFilters({
@@ -5109,10 +5111,12 @@ export class PaperForgeBasesView extends RuntimeBasesView {
             text: f.name,
             attr: { title: f.path || f.name },
           });
-          mkEl(rowEl, "span", {
-            cls: "pf-org-tree-count pf-tnum",
-            text: String(cnt),
-          });
+          if (cnt > 0) {
+            mkEl(rowEl, "span", {
+              cls: "pf-org-tree-count pf-tnum",
+              text: String(cnt),
+            });
+          }
 
           const moreBtn = createPfIconBtn(rowEl, {
             icon: "more-horizontal",
@@ -5479,10 +5483,12 @@ export class PaperForgeBasesView extends RuntimeBasesView {
               text: name,
               attr: { title: fullPath },
             });
-            mkEl(rowEl, "span", {
-              cls: "pf-org-tree-count pf-tnum",
-              text: String(cnt),
-            });
+            if (cnt > 0) {
+              mkEl(rowEl, "span", {
+                cls: "pf-org-tree-count pf-tnum",
+                text: String(cnt),
+              });
+            }
             const selectCollection = (preserveFocus: boolean) => {
               this._focusedTreeItem = { tree: "zotero", id: fullPath };
               if (preserveFocus) this._pendingTreeFocusRestore = true;
@@ -7181,6 +7187,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     const td = mkEl(tr, "td", {
       cls: [
         `pf-base-cell-${col.key.replace(/[^a-z0-9_-]/gi, "-")}`,
+        col.key === "title" || col.key === "file.name" ? "pf-col-sticky" : "",
         col.numeric ? "pf-tnum is-num" : "",
       ]
         .filter(Boolean)
@@ -7389,9 +7396,6 @@ export class PaperForgeBasesView extends RuntimeBasesView {
           const wrap = mkEl(td, "span", {
             cls: `pf-base-if-cell pf-if-pill${parsedPart.isTop ? " is-top" : ""}`,
           });
-          if (parsedPart.isTop) {
-            mkEl(wrap, "span", { cls: "pf-if-dot" });
-          }
           if (val) {
             const numSpan = mkEl(wrap, "span", {
               cls: "pf-base-if-num pf-tnum",
@@ -7491,8 +7495,6 @@ export class PaperForgeBasesView extends RuntimeBasesView {
             cls: "pf-base-domain-chip",
             attr: { title: row.domain },
           });
-          const dot = mkEl(domWrap, "span", { cls: "pf-base-dot" });
-          dot.style.background = categoricalColor(row.domain);
           mkEl(domWrap, "span", {
             cls: "pf-base-domain-label",
             text: row.domain,
@@ -7748,7 +7750,9 @@ export class PaperForgeBasesView extends RuntimeBasesView {
 
     let rowCbRef: HTMLInputElement | null = null;
     if (showCheckboxes) {
-      const checkTd = mkEl(tr, "td", { cls: "pf-base-cell-check" });
+      const checkTd = mkEl(tr, "td", {
+        cls: "pf-base-cell-check pf-col-sticky",
+      });
       const rowCb = mkEl(checkTd, "input", {
         attr: {
           type: "checkbox",
@@ -7873,7 +7877,9 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     this._bindPaperDragSource(tr, () => meta.row);
 
     if (showCheckboxes) {
-      const checkTd = mkEl(tr, "td", { cls: "pf-base-cell-check" });
+      const checkTd = mkEl(tr, "td", {
+        cls: "pf-base-cell-check pf-col-sticky",
+      });
       const rowCb = mkEl(checkTd, "input", {
         attr: {
           type: "checkbox",
@@ -8496,7 +8502,6 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       const pill = mkEl(top, "span", {
         cls: `pf-if-pill pf-tnum${parsedPart.isTop ? " is-top" : ""}`,
       });
-      if (parsedPart.isTop) mkEl(pill, "span", { cls: "pf-if-dot" });
       if (row.impact_factor) {
         mkEl(pill, "span", { text: row.impact_factor });
       }
@@ -8668,7 +8673,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     const endSlot = mkEl(footer, "div", { cls: "pf-card-end-slot" });
     const totalAnns = (row.user_ann_count || 0) + (row.agent_ann_count || 0);
     const endRestBtn = mkEl(endSlot, "button", {
-      cls: "pf-card-end-rest pf-tnum is-clickable",
+      cls: "pf-card-end-rest pf-card-hover-cta pf-tnum is-clickable",
       attr: {
         type: "button",
         "data-pf-testid": "card-quick-preview",
@@ -9893,8 +9898,6 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       });
       if (row.domain) {
         const dom = mkEl(metaRow, "span", { cls: "pf-base-domain-chip" });
-        const dot = mkEl(dom, "span", { cls: "pf-base-dot" });
-        dot.style.background = categoricalColor(row.domain);
         mkEl(dom, "span", { text: row.domain });
       }
       this._renderStatusBadge(metaRow, row);
@@ -10925,7 +10928,9 @@ export class PaperForgeBasesView extends RuntimeBasesView {
         const headRow = mkEl(this._theadEl, "tr");
         this._selectAllCbEl = null;
         if (showCheckboxes) {
-          const checkTh = mkEl(headRow, "th", { cls: "pf-base-col-check" });
+          const checkTh = mkEl(headRow, "th", {
+            cls: "pf-base-col-check pf-col-sticky",
+          });
           allThEls.push(checkTh);
           const selectAllCb = mkEl(checkTh, "input", {
             attr: {
@@ -10959,6 +10964,9 @@ export class PaperForgeBasesView extends RuntimeBasesView {
           const th = mkEl(headRow, "th", {
             cls: [
               `pf-base-th-${col.key.replace(/[^a-z0-9_-]/gi, "-")}`,
+              col.key === "title" || col.key === "file.name"
+                ? "pf-col-sticky"
+                : "",
               col.numeric ? "is-num" : "",
               "is-sortable",
               isSorted ? "is-sorted" : "",

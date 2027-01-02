@@ -92,6 +92,36 @@ export class QuickKeyModal extends PaperForgeModal {
       },
     }) as HTMLInputElement;
 
+    const inlineErrEl = contentEl.createDiv({
+      cls: "pf-inline-err pf-is-hidden",
+      attr: {
+        id: "pf-quick-key-inline-err",
+        role: "alert",
+        "data-pf-testid": "quick-key-inline-err",
+      },
+    });
+    inlineErrEl.hidden = true;
+
+    const setInlineErr = (msg: string) => {
+      const hasErr = Boolean(msg);
+      inlineErrEl.textContent = msg;
+      inlineErrEl.hidden = !hasErr;
+      inlineErrEl.classList.toggle("pf-is-hidden", !hasErr);
+      if (hasErr) {
+        input.setAttribute("aria-invalid", "true");
+        input.setAttribute("aria-describedby", "pf-quick-key-inline-err");
+      } else {
+        input.removeAttribute("aria-invalid");
+        input.removeAttribute("aria-describedby");
+      }
+    };
+
+    input.addEventListener("input", () => {
+      if (!inlineErrEl.hidden) {
+        setInlineErr("");
+      }
+    });
+
     const statusEl = contentEl.createDiv({
       cls: "pf-quick-key-status",
       attr: {
@@ -104,6 +134,8 @@ export class QuickKeyModal extends PaperForgeModal {
     const setStatus = (msg: string, tone: "idle" | "ok" | "err" = "idle") => {
       statusEl.textContent = msg;
       statusEl.setAttribute("data-tone", tone);
+      statusEl.classList.toggle("is-ok", tone === "ok");
+      statusEl.classList.toggle("is-error", tone === "err");
     };
 
     const actions = contentEl.createDiv({ cls: "pf-quick-key-actions" });
@@ -117,20 +149,33 @@ export class QuickKeyModal extends PaperForgeModal {
     });
 
     const saveBtn = actions.createEl("button", {
-      cls: "pf-set-btn mod-cta",
-      text: "保存密钥",
+      cls: "pf-set-btn mod-cta pf-loading-btn",
       attr: { type: "button", "data-pf-testid": "quick-key-save" },
     }) as HTMLButtonElement;
+    saveBtn.createEl("span", { text: "保存密钥" });
 
     const submit = async () => {
       if (this._saving) return;
       const sanitized = sanitizeApiKeyInput(input.value);
       if (!sanitized) {
-        setStatus("请先粘贴有效的免费 OCR 密钥（Access Token）。", "err");
+        setInlineErr("请先粘贴有效的免费 OCR 密钥（Access Token）。");
+        setStatus("", "idle");
+        input.focus();
         return;
       }
+      if (/\s/.test(sanitized)) {
+        setInlineErr(
+          "密钥格式有误，请只粘贴 Access Token 本身（不含空格或说明文字）。"
+        );
+        setStatus("", "idle");
+        input.focus();
+        return;
+      }
+      setInlineErr("");
       this._saving = true;
       saveBtn.disabled = true;
+      saveBtn.classList.add("is-loading");
+      saveBtn.setAttribute("aria-busy", "true");
       cancelBtn.disabled = true;
       setStatus("正在安全保存到本机钥匙串…", "idle");
       try {
@@ -147,6 +192,8 @@ export class QuickKeyModal extends PaperForgeModal {
       } finally {
         this._saving = false;
         saveBtn.disabled = false;
+        saveBtn.classList.remove("is-loading");
+        saveBtn.removeAttribute("aria-busy");
         cancelBtn.disabled = false;
       }
     };

@@ -147,6 +147,18 @@ describe("Zero-Support Release Pack: QuickGuide / QuickKey / Feedback / Proof Ca
         '[data-pf-testid="quick-guide-step-indicator"]'
       )?.textContent
     ).toBe("1 / 5");
+    expect(
+      modal.contentEl.querySelectorAll(".pf-step-rail .pf-step-dot").length
+    ).toBe(5);
+    expect(
+      modal.contentEl.querySelectorAll(".pf-step-rail .pf-step-dot.is-current")
+        .length
+    ).toBe(1);
+    expect(
+      modal.contentEl.querySelectorAll(".pf-step-rail .pf-step-dot.is-done")
+        .length
+    ).toBe(0);
+    expect(modal.contentEl.querySelector(".pf-guide-scroll-fade")).toBeNull();
 
     const tabs = Array.from(
       modal.contentEl.querySelectorAll(".pf-guide-tab")
@@ -232,6 +244,13 @@ describe("Zero-Support Release Pack: QuickGuide / QuickKey / Feedback / Proof Ca
         '[data-pf-testid="quick-guide-step-indicator"]'
       )?.textContent
     ).toBe("5 / 5");
+    expect(
+      modal.contentEl.querySelectorAll(".pf-step-rail .pf-step-dot.is-done")
+        .length
+    ).toBe(4);
+    expect(
+      modal.contentEl.querySelector(".pf-guide-body.pf-guide-scroll-fade")
+    ).toBeTruthy();
     expect(modal.contentEl.textContent).toContain("文献库体检");
     expect(modal.contentEl.textContent).toContain("离线引擎包");
     expect(modal.contentEl.textContent).toContain("打开使用指南");
@@ -243,6 +262,64 @@ describe("Zero-Support Release Pack: QuickGuide / QuickKey / Feedback / Proof Ca
     // Completing the tour fires onComplete exactly once
     ackBtn!.click();
     expect(onComplete).toHaveBeenCalledTimes(1);
+  });
+
+  it("QuickKeyModal shows inline error on empty/invalid token and toggles loading state", async () => {
+    let resolveSave!: () => void;
+    const onSaveToken = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveSave = resolve;
+        })
+    );
+    const modal = new QuickKeyModal({} as never, { onSaveToken });
+    modal.open();
+
+    const input = modal.contentEl.querySelector<HTMLInputElement>(
+      '[data-pf-testid="quick-key-input"]'
+    )!;
+    const inlineErr = modal.contentEl.querySelector<HTMLElement>(
+      '[data-pf-testid="quick-key-inline-err"]'
+    )!;
+    const saveBtn = modal.contentEl.querySelector<HTMLButtonElement>(
+      '[data-pf-testid="quick-key-save"]'
+    )!;
+
+    expect(inlineErr.classList.contains("pf-inline-err")).toBe(true);
+    expect(inlineErr.hidden).toBe(true);
+    expect(saveBtn.classList.contains("pf-loading-btn")).toBe(true);
+
+    // Empty input triggers inline error
+    input.value = "   ";
+    saveBtn.click();
+    expect(inlineErr.hidden).toBe(false);
+    expect(input.getAttribute("aria-invalid")).toBe("true");
+    expect(onSaveToken).not.toHaveBeenCalled();
+
+    // Typing clears inline error
+    input.value = "sk-bad token";
+    input.dispatchEvent(new Event("input"));
+    expect(inlineErr.hidden).toBe(true);
+    expect(input.getAttribute("aria-invalid")).toBeNull();
+
+    // Whitespace inside token triggers inline format error
+    saveBtn.click();
+    expect(inlineErr.hidden).toBe(false);
+    expect(inlineErr.textContent).toContain("不含空格");
+    expect(onSaveToken).not.toHaveBeenCalled();
+
+    // Valid token activates loading state while awaiting save
+    input.value = "Bearer   sk-abc123\n";
+    input.dispatchEvent(new Event("input"));
+    saveBtn.click();
+    expect(saveBtn.classList.contains("is-loading")).toBe(true);
+    expect(saveBtn.getAttribute("aria-busy")).toBe("true");
+    expect(onSaveToken).toHaveBeenCalledWith("sk-abc123");
+    resolveSave();
+
+    await vi.waitFor(() => {
+      expect(saveBtn.classList.contains("is-loading")).toBe(false);
+    });
   });
 
   it("QuickKeyModal sanitizes pasted 'Bearer   sk-abc123\\n' before saving", async () => {
@@ -288,9 +365,21 @@ describe("Zero-Support Release Pack: QuickGuide / QuickKey / Feedback / Proof Ca
     });
     modal.open();
 
-    const preview =
-      modal.contentEl.querySelector('[data-pf-testid="feedback-preview"]')
-        ?.textContent ?? "";
+    const catSelect = modal.contentEl.querySelector<HTMLSelectElement>(
+      '[data-pf-testid="feedback-category-select"]'
+    )!;
+    expect(catSelect.classList.contains("pf-input-compact")).toBe(true);
+
+    const previewEl = modal.contentEl.querySelector<HTMLElement>(
+      '[data-pf-testid="feedback-preview"]'
+    )!;
+    expect(previewEl.classList.contains("pf-kv-grid")).toBe(true);
+    expect(
+      previewEl.querySelectorAll(".pf-kv-row").length
+    ).toBeGreaterThanOrEqual(6);
+    expect(previewEl.querySelector(".pf-kv-key")).toBeTruthy();
+    expect(previewEl.querySelector(".pf-kv-val .pf-mid-trunc")).toBeTruthy();
+    const preview = previewEl.textContent ?? "";
     expect(preview).not.toContain("sk-secretkey999999999999");
     expect(preview).not.toContain("user@university.edu");
     expect(preview).toContain("<REDACTED");
@@ -480,13 +569,11 @@ describe("Zero-Support Release Pack: QuickGuide / QuickKey / Feedback / Proof Ca
     expect(src).toContain("? 使用指南");
     expect(src).toContain("反馈问题");
     expect(src).toContain("pf-settings-topbar-help");
-    expect(src).toContain("pf-fetch-honest-note");
     expect(src).toContain("在校校园网直连");
     expect(src).toContain("校外走学校 WebVPN");
     expect(src).toContain("海外 / 无校内权限（仅开放获取）");
     expect(src).toContain("暂不自动下载，手动拖 PDF");
     expect(src).toContain("实测通道是否真生效");
-    expect(src).toContain("60 秒配免费 OCR 令牌");
     expect(src).toContain("导入离线引擎包");
     expect(src).toContain("导出脱敏诊断包 / 发送反馈");
     expect(src).not.toContain("高清 OCR 重解析");

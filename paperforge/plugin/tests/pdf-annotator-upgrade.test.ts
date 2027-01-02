@@ -1777,4 +1777,76 @@ describe("PDF Reader UX polish regressions", () => {
     expect(extraCanvas.height).toBe(0);
     expect(secondDestroy).toHaveBeenCalledTimes(1);
   });
+
+  it("renders accessible .pf-split-divider in side_by_side mode, >=32px hit targets with aria-label, and <kbd class='pf-kbd'> hints", async () => {
+    const { view } = makeView();
+    await view.setState({ paperKey: "P_UPG", page: 1 }, { history: false });
+
+    const divider = view.contentEl.querySelector(
+      '[data-pf-testid="pdf-sbs-split-divider"]'
+    ) as HTMLElement;
+    expect(divider).not.toBeNull();
+    expect(divider.classList.contains("pf-split-divider")).toBe(true);
+    expect(divider.classList.contains("pf-is-hidden")).toBe(true);
+    expect(divider.getAttribute("role")).toBe("separator");
+    expect(divider.getAttribute("aria-orientation")).toBe("vertical");
+
+    // Show in side_by_side mode and verify keyboard resize clamping & dblclick reset
+    view._liveTrans.setMode("side_by_side");
+    expect(divider.classList.contains("pf-is-hidden")).toBe(false);
+    divider.dispatchEvent(
+      new dom.window.KeyboardEvent("keydown", { key: "ArrowLeft" })
+    );
+    expect(divider.getAttribute("aria-valuenow")).toBe("47");
+    for (let i = 0; i < 12; i++) {
+      divider.dispatchEvent(
+        new dom.window.KeyboardEvent("keydown", { key: "ArrowLeft" })
+      );
+    }
+    expect(divider.getAttribute("aria-valuenow")).toBe("30");
+    divider.dispatchEvent(new dom.window.MouseEvent("dblclick"));
+    expect(divider.getAttribute("aria-valuenow")).toBe("50");
+
+    view._liveTrans.setMode("original");
+    expect(divider.classList.contains("pf-is-hidden")).toBe(true);
+
+    // Every PDF top toolbar icon button must carry aria-label and pf-pdf-hit-target
+    const toolbarIconBtns = Array.from(
+      view.contentEl.querySelectorAll<HTMLButtonElement>(
+        ".pf-pdf-toolbar button.pf-pdf-icon-btn, .pf-pdf-toolbar button.pf-pdf-theme-toggle-btn, .pf-pdf-toolbar button.pf-pdf-split-main, .pf-pdf-toolbar button.pf-pdf-split-caret"
+      )
+    );
+    expect(toolbarIconBtns.length).toBeGreaterThan(8);
+    for (const btn of toolbarIconBtns) {
+      expect(btn.classList.contains("pf-pdf-hit-target")).toBe(true);
+      expect(
+        (btn.getAttribute("aria-label") || "").trim().length
+      ).toBeGreaterThan(0);
+    }
+
+    // Overflow menu & note popover render real <kbd class="pf-kbd"> keycaps
+    const moreBtn = view.contentEl.querySelector(
+      '[data-pf-testid="pdf-toolbar-more-btn"]'
+    ) as HTMLButtonElement;
+    moreBtn.click();
+    expect(
+      view.contentEl.querySelectorAll(
+        '[data-pf-testid="pdf-overflow-menu"] kbd.pf-kbd'
+      ).length
+    ).toBeGreaterThan(0);
+
+    const page1 = view.contentEl.querySelector(".pf-pdf-page") as HTMLElement;
+    view._openCreatePopover({
+      anchorEl: page1,
+      page: 1,
+      rects: [[0.1, 0.2, 0.4, 0.25]],
+      kind: "note",
+      exactText: "sample",
+    });
+    expect(
+      view.contentEl.querySelectorAll(".pf-pdf-popover-hint kbd.pf-kbd").length
+    ).toBeGreaterThanOrEqual(2);
+
+    await view.onClose();
+  });
 });

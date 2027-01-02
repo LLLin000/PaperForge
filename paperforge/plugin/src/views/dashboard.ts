@@ -167,8 +167,8 @@ function formatTechnicalHealthLabel(raw: unknown, isZh: boolean): string {
     unreadable: ["无法读取", "Unreadable"],
     outdated: ["可本地升级", "Upgrade available"],
     stale: ["可本地升级", "Needs refresh"],
-    incomplete: ["部分解析", "Incomplete"],
-    degraded: ["部分解析", "Degraded"],
+    incomplete: ["待修复", "Needs Repair"],
+    degraded: ["待修复", "Needs Repair"],
     conflict: ["源文件冲突", "Source conflict"],
     source_conflict: ["源文件冲突", "Source conflict"],
     quarantined: ["已隔离", "Quarantined"],
@@ -2131,7 +2131,7 @@ export class PaperForgeStatusView extends ItemView {
       text: t("dash_system_status"),
     });
     const statusGrid = statusSection.createEl("div", {
-      cls: "paperforge-status-grid",
+      cls: "paperforge-status-grid pf-kv-grid",
     });
     const plugin = ((this.app as any).plugins.plugins as any)[
       "paperforge"
@@ -2439,7 +2439,7 @@ export class PaperForgeStatusView extends ItemView {
     });
     const isZhGlobal = this._zh();
     const inboxBtn = btnsRow.createEl("button", {
-      cls: "paperforge-contextual-btn",
+      cls: "paperforge-contextual-btn is-quiet",
       attr: { "data-pf-testid": "open-inbox-base" },
     });
     const inboxIcon = inboxBtn.createEl("span", {
@@ -2454,7 +2454,7 @@ export class PaperForgeStatusView extends ItemView {
       this._clearRecoveryError();
     });
     const globalSyncBtn = btnsRow.createEl("button", {
-      cls: "paperforge-contextual-btn",
+      cls: "paperforge-contextual-btn is-quiet",
       attr: { "data-pf-testid": "sync-library" },
     });
     const syncIcon = globalSyncBtn.createEl("span", {
@@ -2548,18 +2548,23 @@ export class PaperForgeStatusView extends ItemView {
     status: string,
     detail: string
   ) {
-    const row = container.createEl("div", { cls: "paperforge-status-row" });
-    const dot = row.createEl("span", { cls: "paperforge-status-dot" });
-    dot.addClass(
-      status === "healthy" || status === "configured"
-        ? "ok"
-        : status === "optional"
-          ? "optional"
-          : "fail"
-    );
-    row.createEl("span", { cls: "paperforge-status-label", text: label });
+    const isOk = status === "healthy" || status === "configured";
+    const isOpt = status === "optional";
+    const row = container.createEl("div", {
+      cls: `paperforge-status-row pf-kv-row${isOk ? " is-quiet" : isOpt ? " is-optional" : " is-warn"}`,
+    });
+    const keyWrap = row.createEl("span", { cls: "pf-kv-key" });
+    const dot = keyWrap.createEl("span", { cls: "paperforge-status-dot" });
+    if (isOk) {
+      dot.classList.add("ok", "is-quiet");
+    } else if (isOpt) {
+      dot.classList.add("optional");
+    } else {
+      dot.classList.add("fail");
+    }
+    keyWrap.createEl("span", { cls: "paperforge-status-label", text: label });
     row.createEl("span", {
-      cls: "paperforge-status-detail",
+      cls: "paperforge-status-detail pf-kv-val",
       text: detail || "",
     });
     return row;
@@ -3671,9 +3676,29 @@ export class PaperForgeStatusView extends ItemView {
       this._updateCompanionLensCount("annotations", displayCount);
 
       if (anns.length === 0) {
-        panel.createEl("div", {
-          cls: "paperforge-content-placeholder",
+        const empty = panel.createEl("div", {
+          cls: "pf-empty-guided",
+          attr: { "data-pf-testid": "companion-ann-empty" },
+        });
+        const ico = empty.createEl("span", { cls: "pf-empty-guided-ico" });
+        setPfIcon(ico, "highlighter", 16);
+        empty.createEl("div", {
+          cls: "pf-empty-guided-title",
           text: isZh ? "暂无批注" : "No annotations yet",
+        });
+        empty.createEl("div", {
+          cls: "pf-empty-guided-desc",
+          text: isZh
+            ? "在 PDF 中选中文字高亮或添加笔记，将自动同步到这里。"
+            : "Highlight text or add notes in the PDF to see them here.",
+        });
+        const openPdfBtn = empty.createEl("button", {
+          cls: "paperforge-contextual-btn is-quiet",
+          attr: { type: "button" },
+          text: isZh ? "打开 PDF 阅读" : "Open PDF",
+        });
+        openPdfBtn.addEventListener("click", () => {
+          void this._pf()?.openPaperPdf?.(key);
         });
         return;
       }
@@ -4984,6 +5009,76 @@ export class PaperForgeStatusView extends ItemView {
         (d) => d.facet !== "overview" && !populatedKeys.has(d.facet)
       );
       if (missingDefs.length > 0) {
+        if (facets.length === 0) {
+          const isZhMem = this._zh();
+          const memEmpty = body.createEl("div", {
+            cls: "pf-empty-guided pf-empty-guided--compact",
+            attr: { "data-pf-testid": "companion-memory-empty" },
+          });
+          memEmpty.createEl("div", {
+            cls: "pf-empty-guided-title",
+            text: isZhMem ? "暂无研究记忆" : "No reading memory yet",
+          });
+          memEmpty.createEl("div", {
+            cls: "pf-empty-guided-desc",
+            text: isZhMem
+              ? "点下方提示词一键复制，发给 AI 助手即可沉淀精读结论："
+              : "Copy a starter prompt below to begin AI-guided reading:",
+          });
+          const starterRow = memEmpty.createEl("div", {
+            cls: "pf-memory-starter-chips",
+          });
+          const paperLabel = this._currentPaperEntry?.title || activeKey || "";
+          const starters = isZhMem
+            ? [
+                {
+                  label: "提炼核心方法",
+                  prompt: `请结合原文提炼《${paperLabel}》的核心方法、实验设计与关键参数。`,
+                },
+                {
+                  label: "梳理局限与边界",
+                  prompt: `请梳理《${paperLabel}》的主要局限、假设前提与适用边界。`,
+                },
+                {
+                  label: "对比同类研究",
+                  prompt: `请将《${paperLabel}》与同领域代表性研究进行对比，总结差异与创新点。`,
+                },
+              ]
+            : [
+                {
+                  label: "Core methods",
+                  prompt: `Summarize the core methods, experimental design, and key parameters of "${paperLabel}".`,
+                },
+                {
+                  label: "Limits & gaps",
+                  prompt: `List the main limitations, assumptions, and boundary conditions of "${paperLabel}".`,
+                },
+                {
+                  label: "Compare related",
+                  prompt: `Compare "${paperLabel}" with closely related work, highlighting key differences and novelty.`,
+                },
+              ];
+          for (const st of starters) {
+            const sBtn = starterRow.createEl("button", {
+              cls: "pf-living-memory-chip pf-memory-starter-chip",
+              attr: { type: "button" },
+              text: st.label,
+            });
+            sBtn.addEventListener("click", () => {
+              void navigator.clipboard
+                ?.writeText(st.prompt)
+                .then(() => {
+                  pfNotify(
+                    this._pf() ?? this.app,
+                    isZhMem
+                      ? `已复制「${st.label}」提示词`
+                      : `Copied "${st.label}" prompt`
+                  );
+                })
+                .catch(() => undefined);
+            });
+          }
+        }
         const addRow = body.createEl("div", {
           cls: "pf-living-memory-add-row pf-living-memory-facet-grid",
         });
@@ -5364,9 +5459,21 @@ export class PaperForgeStatusView extends ItemView {
       if (objs.length === 0) {
         this._updateCompanionLensCount("figures", 0);
         section.classList.remove("pf-is-hidden");
-        section.createEl("div", {
-          cls: "paperforge-content-placeholder",
+        const empty = section.createEl("div", {
+          cls: "pf-empty-guided",
+          attr: { "data-pf-testid": "companion-figures-empty" },
+        });
+        const ico = empty.createEl("span", { cls: "pf-empty-guided-ico" });
+        setPfIcon(ico, "layers", 16);
+        empty.createEl("div", {
+          cls: "pf-empty-guided-title",
           text: isZh ? "暂无已提取图表" : "No extracted figures yet",
+        });
+        empty.createEl("div", {
+          cls: "pf-empty-guided-desc",
+          text: isZh
+            ? "完成全文解析（OCR）后，论文图表与表格会自动出现在这里。"
+            : "Run fulltext parsing (OCR) to extract figures and tables here.",
         });
         return;
       }

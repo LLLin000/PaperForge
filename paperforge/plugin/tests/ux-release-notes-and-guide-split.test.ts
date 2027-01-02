@@ -266,6 +266,31 @@ describe("SemVer release-notes contract & Scheme A gating", () => {
     expect(img).toBeTruthy();
     expect(img!.getAttribute("src")).toMatch(/^data:image\/webp;base64,/);
 
+    // Step rail tracks illustrated highlights
+    expect(
+      modal.contentEl.querySelector(
+        '[data-pf-testid="whats-new-step-indicator"]'
+      )?.textContent
+    ).toBe("1 / 2");
+    expect(
+      modal.contentEl.querySelectorAll(".pf-step-rail .pf-step-dot").length
+    ).toBe(2);
+    modal.contentEl
+      .querySelector<HTMLButtonElement>('[data-pf-whatsnew-tab-btn="1"]')!
+      .click();
+    expect(
+      modal.contentEl.querySelector(
+        '[data-pf-testid="whats-new-step-indicator"]'
+      )?.textContent
+    ).toBe("2 / 2");
+    expect(
+      modal.contentEl.querySelectorAll(".pf-step-rail .pf-step-dot.is-done")
+        .length
+    ).toBe(1);
+    modal.contentEl
+      .querySelector<HTMLButtonElement>('[data-pf-whatsnew-tab-btn="0"]')!
+      .click();
+
     // Bundled patch entries rendered inside collapsible <details>
     const details = modal.contentEl.querySelector(
       '[data-pf-testid="whats-new-bundled-patches"]'

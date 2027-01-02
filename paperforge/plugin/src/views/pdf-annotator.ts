@@ -758,6 +758,8 @@ export class PaperForgePdfView extends ItemView {
   private _marginMdComponents = new Map<number, obsidian.Component[]>();
 
   private _scrollEl: HTMLElement | null = null;
+  private _sbsDividerEl: HTMLElement | null = null;
+  private _sbsSplitPct = 50;
   private _fallbackEscHandler: ((ev: KeyboardEvent) => void) | null = null;
   private _toolbarEl: HTMLElement | null = null;
   private _toolbarMoreBtn: HTMLButtonElement | null = null;
@@ -2913,6 +2915,8 @@ export class PaperForgePdfView extends ItemView {
     this._liveTrans.setZoomSyncLocked(false);
     this._liveTrans.previewSbsScale(1);
     this._liveTrans.attachContainers(null, new Map(), null, null);
+    this._sbsDividerEl = null;
+    this._sbsSplitPct = 50;
     this._sideBySidePaneEl = null;
     if (this._txBarEscHandler && this.contentEl) {
       this.contentEl.removeEventListener("keydown", this._txBarEscHandler);
@@ -3390,7 +3394,7 @@ export class PaperForgePdfView extends ItemView {
     this._sideToggleBtn = createPfIconBtn(leftGroup, {
       icon: "panel-left",
       label: lbl("显示/隐藏侧栏", "Toggle Sidebar"),
-      cls: "pf-pdf-icon-btn",
+      cls: "pf-pdf-icon-btn pf-pdf-hit-target",
       testid: "pdf-toggle-sidebar",
       active: this._sidebarOpen,
     });
@@ -3609,7 +3613,7 @@ export class PaperForgePdfView extends ItemView {
         "prev_page",
         lbl("上一页", "Previous page")
       ),
-      cls: "pf-pdf-icon-btn",
+      cls: "pf-pdf-icon-btn pf-pdf-hit-target",
     });
     const pageInput = navCluster.createEl("input", {
       cls: "pf-pdf-page-input pf-tnum",
@@ -3631,7 +3635,7 @@ export class PaperForgePdfView extends ItemView {
     const nextBtn = createPfIconBtn(navCluster, {
       icon: "chevron-right",
       label: formatPdfShortcutLabel("next_page", lbl("下一页", "Next page")),
-      cls: "pf-pdf-icon-btn",
+      cls: "pf-pdf-icon-btn pf-pdf-hit-target",
     });
 
     const historyCluster = centerGroup.createDiv({
@@ -3639,7 +3643,7 @@ export class PaperForgePdfView extends ItemView {
     });
     this._pdfHistoryClusterEl = historyCluster;
     this._jumpBackBtn = historyCluster.createEl("button", {
-      cls: "pf-pdf-icon-btn pf-pdf-history-btn",
+      cls: "pf-pdf-icon-btn pf-pdf-history-btn pf-pdf-hit-target",
       type: "button",
       attr: {
         "data-pf-testid": "pdf-jump-back",
@@ -3655,7 +3659,7 @@ export class PaperForgePdfView extends ItemView {
     });
     setArrowIconSvg(this._jumpBackBtn, "left", 14);
     this._jumpForwardBtn = historyCluster.createEl("button", {
-      cls: "pf-pdf-icon-btn pf-pdf-history-btn",
+      cls: "pf-pdf-icon-btn pf-pdf-history-btn pf-pdf-hit-target",
       type: "button",
       attr: {
         "data-pf-testid": "pdf-jump-forward",
@@ -3696,7 +3700,7 @@ export class PaperForgePdfView extends ItemView {
     const zoomOut = createPfIconBtn(zoomCluster, {
       icon: "minus",
       label: formatPdfShortcutLabel("zoom_out", lbl("缩小", "Zoom out")),
-      cls: "pf-pdf-icon-btn",
+      cls: "pf-pdf-icon-btn pf-pdf-hit-target",
     });
     const zoomResetTitle = formatPdfShortcutLabel(
       "zoom_reset",
@@ -3719,12 +3723,12 @@ export class PaperForgePdfView extends ItemView {
     const zoomIn = createPfIconBtn(zoomCluster, {
       icon: "plus",
       label: formatPdfShortcutLabel("zoom_in", lbl("放大", "Zoom in")),
-      cls: "pf-pdf-icon-btn",
+      cls: "pf-pdf-icon-btn pf-pdf-hit-target",
     });
     this._fitWidthBtn = createPfIconBtn(zoomCluster, {
       icon: "maximize-2",
       label: t("pdf_fit_width") || "Zoom to Fit",
-      cls: "pf-pdf-icon-btn",
+      cls: "pf-pdf-icon-btn pf-pdf-hit-target",
       testid: "pdf-fit-width-btn",
       active: this._fitWidth,
     });
@@ -3755,7 +3759,7 @@ export class PaperForgePdfView extends ItemView {
 
     // PDF Reading Theme Toggle (Paper / Sepia / Dark)
     this._themeToggleBtn = rightGroup.createEl("button", {
-      cls: "pf-pdf-theme-toggle-btn pf-pdf-tb-p2",
+      cls: "pf-pdf-theme-toggle-btn pf-pdf-tb-p2 pf-pdf-hit-target",
       type: "button",
       attr: { "data-pf-testid": "pdf-theme-toggle" },
     });
@@ -3768,7 +3772,7 @@ export class PaperForgePdfView extends ItemView {
     const splitWrap = rightGroup.createDiv({ cls: "pf-pdf-split-highlight" });
     this._pdfRightPdfOnlyEls.push(splitWrap);
     this._splitMainBtn = splitWrap.createEl("button", {
-      cls: "pf-pdf-split-main",
+      cls: "pf-pdf-split-main pf-pdf-hit-target",
       type: "button",
       attr: {
         "data-pf-testid": "pdf-highlight-tool",
@@ -3781,7 +3785,7 @@ export class PaperForgePdfView extends ItemView {
     });
 
     const splitCaret = splitWrap.createEl("button", {
-      cls: "pf-pdf-split-caret",
+      cls: "pf-pdf-split-caret pf-pdf-hit-target",
       type: "button",
       attr: {
         "data-pf-testid": "pdf-highlight-menu-btn",
@@ -3798,7 +3802,7 @@ export class PaperForgePdfView extends ItemView {
     this._markupToggleBtn = createPfIconBtn(rightGroup, {
       icon: "pen-tool",
       label: t("pdf_markup_toggle") || "Show Markup Toolbar",
-      cls: "pf-pdf-icon-btn pf-pdf-tb-p2",
+      cls: "pf-pdf-icon-btn pf-pdf-tb-p2 pf-pdf-hit-target",
       testid: "pdf-markup-toggle",
       active: this._markupOpen,
     });
@@ -3814,7 +3818,7 @@ export class PaperForgePdfView extends ItemView {
     this._retransBtn = createPfIconBtn(rightGroup, {
       icon: "refresh-cw",
       label: lbl("强制重译本篇译文", "Force re-translate paper"),
-      cls: "pf-pdf-icon-btn pf-pdf-retrans-btn pf-pdf-tb-secondary pf-is-hidden",
+      cls: "pf-pdf-icon-btn pf-pdf-retrans-btn pf-pdf-tb-secondary pf-pdf-hit-target pf-is-hidden",
       testid: "pdf-retranslate-btn",
     });
     this._pdfRightPdfOnlyEls.push(this._retransBtn);
@@ -3825,7 +3829,7 @@ export class PaperForgePdfView extends ItemView {
     this._aiToggleBtn = createPfIconBtn(rightGroup, {
       icon: "sparkles",
       label: t("pdf_ai_layer_toggle") || "AI Guide",
-      cls: "pf-pdf-icon-btn pf-pdf-ai-toggle-btn pf-pdf-tb-secondary",
+      cls: "pf-pdf-icon-btn pf-pdf-ai-toggle-btn pf-pdf-tb-secondary pf-pdf-hit-target",
       testid: "pdf-toggle-ai-layer",
       active: this._showAgentLayer,
     });
@@ -3855,7 +3859,7 @@ export class PaperForgePdfView extends ItemView {
     this._marginToggleBtn = createPfIconBtn(rightGroup, {
       icon: "panel-right",
       label: t("pdf_margin_rail_toggle") || "Margin Notes",
-      cls: "pf-pdf-icon-btn pf-pdf-tb-secondary",
+      cls: "pf-pdf-icon-btn pf-pdf-tb-secondary pf-pdf-hit-target",
       testid: "pdf-toggle-margin-rail",
       active: this._showMarginRail,
     });
@@ -3886,7 +3890,7 @@ export class PaperForgePdfView extends ItemView {
       label: this._focusMode
         ? lbl("退出专注阅读模式", "Exit focus reading mode")
         : lbl("专注阅读模式", "Focus reading mode"),
-      cls: "pf-pdf-icon-btn pf-pdf-focus-toggle-btn pf-pdf-tb-secondary",
+      cls: "pf-pdf-icon-btn pf-pdf-focus-toggle-btn pf-pdf-tb-secondary pf-pdf-hit-target",
       testid: "pdf-focus-mode-toggle",
       active: this._focusMode,
     });
@@ -3899,7 +3903,7 @@ export class PaperForgePdfView extends ItemView {
     const splitNoteBtn = createPfIconBtn(rightGroup, {
       icon: "columns-2",
       label: t("pdf_open_note_split") || "Open Note Beside PDF",
-      cls: "pf-pdf-icon-btn pf-pdf-tb-secondary",
+      cls: "pf-pdf-icon-btn pf-pdf-tb-secondary pf-pdf-hit-target",
       testid: "pdf-open-note-btn",
     });
     splitNoteBtn.addEventListener("click", () => {
@@ -4014,7 +4018,7 @@ export class PaperForgePdfView extends ItemView {
     this._toolbarMoreBtn = createPfIconBtn(toolbar, {
       icon: "more-horizontal",
       label: lbl("更多工具", "More tools"),
-      cls: "pf-pdf-icon-btn pf-pdf-toolbar-more-btn pf-pdf-toolbar-more pf-is-hidden",
+      cls: "pf-pdf-icon-btn pf-pdf-toolbar-more-btn pf-pdf-toolbar-more pf-pdf-hit-target pf-is-hidden",
       testid: "pdf-toolbar-more-btn",
     });
     this._toolbarMoreBtn.setAttribute("aria-haspopup", "menu");
@@ -4123,6 +4127,23 @@ export class PaperForgePdfView extends ItemView {
     });
 
     this._scrollEl = body.createDiv({ cls: "pf-pdf-scroll" });
+    this._sbsDividerEl = body.createDiv({
+      cls: "pf-split-divider pf-is-hidden",
+      attr: {
+        role: "separator",
+        "aria-orientation": "vertical",
+        "aria-valuemin": "30",
+        "aria-valuemax": "70",
+        "aria-valuenow": String(this._sbsSplitPct),
+        "aria-label": lbl(
+          "调整原文与译文分栏宽度",
+          "Resize original and translated panes"
+        ),
+        tabindex: "0",
+        "data-pf-testid": "pdf-sbs-split-divider",
+      },
+    });
+    this._bindSbsDivider(this._sbsDividerEl, body);
     this._sideBySidePaneEl = body.createDiv({
       cls: "pf-trans-side-by-side-pane pf-is-hidden",
       attr: { "data-pf-testid": "pdf-trans-sbs-pane" },
@@ -5325,11 +5346,113 @@ export class PaperForgePdfView extends ItemView {
     }
   }
 
+  private _appendKbdHint(
+    parent: HTMLElement,
+    keys: ReadonlyArray<string>,
+    suffix?: string,
+    cls = "pf-pdf-popover-hint"
+  ): HTMLElement {
+    const wrap = parent.createDiv({ cls });
+    for (const k of keys) {
+      wrap.createEl("kbd", { cls: "pf-kbd", text: k });
+    }
+    if (suffix) {
+      wrap.createEl("span", { text: suffix });
+    }
+    return wrap;
+  }
+
+  private _applySbsSplitRatio(pct: number): void {
+    const clamped = Math.max(30, Math.min(70, Math.round(pct * 10) / 10));
+    this._sbsSplitPct = clamped;
+    this._sbsDividerEl?.setAttribute(
+      "aria-valuenow",
+      String(Math.round(clamped))
+    );
+    if (this._scrollEl && this._sideBySidePaneEl) {
+      const restPct = Math.round((100 - clamped) * 10) / 10;
+      this._scrollEl.style.setProperty("flex", `0 0 ${clamped}%`);
+      this._sideBySidePaneEl.style.setProperty("flex", `0 0 ${restPct}%`);
+    }
+  }
+
+  private _syncSbsDividerVisibility(): void {
+    const show =
+      this._surfaceMode === "pdf" &&
+      this._liveTrans.getMode() === "side_by_side";
+    this._sbsDividerEl?.classList.toggle("pf-is-hidden", !show);
+    if (!show) {
+      this._scrollEl?.style.removeProperty("flex");
+      this._sideBySidePaneEl?.style.removeProperty("flex");
+    } else if (Math.abs(this._sbsSplitPct - 50) > 0.1) {
+      this._applySbsSplitRatio(this._sbsSplitPct);
+    }
+  }
+
+  private _bindSbsDivider(divider: HTMLElement, body: HTMLElement): void {
+    const win = this._domWin();
+    divider.addEventListener("dblclick", () => {
+      this._sbsSplitPct = 50;
+      divider.setAttribute("aria-valuenow", "50");
+      this._scrollEl?.style.removeProperty("flex");
+      this._sideBySidePaneEl?.style.removeProperty("flex");
+      this._liveTrans.refreshSbsFit();
+    });
+    divider.addEventListener("keydown", (ev: KeyboardEvent) => {
+      if (ev.key === "ArrowLeft" || ev.key === "ArrowRight") {
+        ev.preventDefault();
+        const delta = ev.key === "ArrowLeft" ? -3 : 3;
+        this._applySbsSplitRatio(this._sbsSplitPct + delta);
+        this._liveTrans.refreshSbsFit();
+      } else if (ev.key === "Home") {
+        ev.preventDefault();
+        this._sbsSplitPct = 50;
+        divider.setAttribute("aria-valuenow", "50");
+        this._scrollEl?.style.removeProperty("flex");
+        this._sideBySidePaneEl?.style.removeProperty("flex");
+        this._liveTrans.refreshSbsFit();
+      }
+    });
+    divider.addEventListener("pointerdown", (ev: PointerEvent) => {
+      if (ev.button !== 0) return;
+      ev.preventDefault();
+      const bodyRect = body.getBoundingClientRect();
+      const leftOffset =
+        this._sidebarOpen && this._sidebarEl
+          ? this._sidebarEl.getBoundingClientRect().width
+          : 0;
+      const availW = Math.max(1, bodyRect.width - leftOffset);
+      const startX = ev.clientX;
+      const startPct = this._sbsSplitPct;
+      divider.classList.add("is-dragging");
+      const onMove = (mv: PointerEvent) => {
+        const dx = mv.clientX - startX;
+        this._applySbsSplitRatio(startPct + (dx / availW) * 100);
+      };
+      const cleanup = () => {
+        divider.classList.remove("is-dragging");
+        win.removeEventListener("pointermove", onMove);
+        win.removeEventListener("pointerup", onUp);
+        win.removeEventListener("pointercancel", onUp);
+        this._activeDragCleanups.delete(cleanup);
+      };
+      const onUp = () => {
+        cleanup();
+        this._liveTrans.refreshSbsFit();
+      };
+      this._activeDragCleanups.add(cleanup);
+      win.addEventListener("pointermove", onMove);
+      win.addEventListener("pointerup", onUp);
+      win.addEventListener("pointercancel", onUp);
+    });
+  }
+
   private _handleLiveTransModeChanged(
     mode: LiveTransMode,
     prevMode: LiveTransMode
   ): void {
     this._clearHiResTile();
+    this._syncSbsDividerVisibility();
     const tx = this._tx;
     if (!this._suppressSurfaceEmit) {
       this._syncChromeState();
@@ -5590,6 +5713,7 @@ export class PaperForgePdfView extends ItemView {
     }
     this._pdfNavClusterEl?.classList.toggle("pf-is-hidden", isReconstruct);
     this._pdfZoomClusterEl?.classList.toggle("pf-is-hidden", isReconstruct);
+    this._syncSbsDividerVisibility();
     this._syncPageInputValue(this._currentPage);
     this._syncJumpHistoryButtons();
     for (const el of this._pdfRightPdfOnlyEls) {
@@ -7024,7 +7148,8 @@ export class PaperForgePdfView extends ItemView {
       testid: string,
       onClick: () => void,
       active = false,
-      restoreFocus = true
+      restoreFocus = true,
+      shortcut?: ReadonlyArray<string>
     ) => {
       const row = menu.createEl("button", {
         cls: `pf-pdf-menu-item${active ? " is-selected" : ""}`,
@@ -7034,6 +7159,12 @@ export class PaperForgePdfView extends ItemView {
       const ic = row.createEl("span", { cls: "pf-pdf-menu-ic" });
       setPfIcon(ic, icon, 14);
       row.createEl("span", { text: label });
+      if (shortcut && shortcut.length > 0) {
+        const kbdWrap = row.createEl("span", { cls: "pf-pdf-menu-kbd" });
+        for (const key of shortcut) {
+          kbdWrap.createEl("kbd", { cls: "pf-kbd", text: key });
+        }
+      }
       row.addEventListener("click", () => {
         this._closeOverflowMenu(restoreFocus);
         onClick();
@@ -7050,7 +7181,9 @@ export class PaperForgePdfView extends ItemView {
       lbl("切换阅读主题", "Cycle reading theme"),
       "pdf-overflow-theme",
       () => this._cycleReadingTheme(),
-      this._readingTheme !== "paper"
+      this._readingTheme !== "paper",
+      true,
+      ["T"]
     );
     if (!isReconstruct) {
       addRow(
@@ -7065,7 +7198,9 @@ export class PaperForgePdfView extends ItemView {
           this._columnZoomActive = false;
           this._setScaleAnchored(1.0, undefined, undefined, false);
         },
-        Math.abs(this._scale - 1.0) < 0.01
+        Math.abs(this._scale - 1.0) < 0.01,
+        true,
+        ["0"]
       );
       addRow(
         "pen-tool",
@@ -7117,7 +7252,8 @@ export class PaperForgePdfView extends ItemView {
           this._openAndFocusSearch();
         },
         false,
-        false
+        false,
+        ["Ctrl", "F"]
       );
     }
     addRow(
@@ -9034,15 +9170,21 @@ export class PaperForgePdfView extends ItemView {
     const commentBox = pop.createEl("textarea", {
       cls: "pf-pdf-popover-comment",
       placeholder:
-        t("pdf_comment_placeholder") ||
-        lbl(
-          "写下你的批注… (⌘/Ctrl+Enter 保存)",
-          "Write a note… (⌘/Ctrl+Enter to save)"
-        ),
+        t("pdf_comment_placeholder") || lbl("写下你的批注…", "Write a note…"),
       attr: { "data-pf-testid": "pdf-popover-comment" },
     });
     commentBox.value = params.existingAnn?.comment ?? "";
     commentBox.rows = 3;
+
+    const isMac = Boolean(
+      (obsidian as unknown as { Platform?: { isMacOS?: boolean } }).Platform
+        ?.isMacOS
+    );
+    this._appendKbdHint(
+      pop,
+      [isMac ? "⌘" : "Ctrl", "Enter"],
+      lbl("保存", "to save")
+    );
 
     const actions = pop.createDiv({ cls: "pf-pdf-popover-actions" });
     let cancelBtnRef: HTMLButtonElement | null = null;

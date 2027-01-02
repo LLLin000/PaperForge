@@ -199,10 +199,13 @@ describe("Settings UX fixes — Fetch deduplication, cold-open timeout, rollback
     tab.activeTab = "fetch";
     tab.display();
 
-    // Single honest note, single identity grid, single manual disclosure
+    // Quiet 1-line intro (no duplicate Download Help card), single flat selection grid, single manual disclosure
     expect(
-      root.querySelectorAll('[data-pf-testid="fetch-honest-note"]')
+      root.querySelectorAll('[data-pf-testid="fetch-quiet-intro"]')
     ).toHaveLength(1);
+    expect(
+      root.querySelector('[data-pf-testid="fetch-honest-note"]')
+    ).toBeNull();
     expect(
       root.querySelectorAll('[data-pf-testid="fetch-identity-grid"]')
     ).toHaveLength(1);

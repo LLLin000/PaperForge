@@ -845,7 +845,7 @@ export class ReconstructReaderController {
     ) => {
       const b = doc.createElement("button");
       b.type = "button";
-      b.className = "pf-reconstruct-lightbox-btn";
+      b.className = "pf-reconstruct-lightbox-btn pf-pdf-hit-target";
       b.setAttribute("aria-label", label);
       b.title = label;
       b.setAttribute("data-pf-testid", testid);
@@ -882,6 +882,13 @@ export class ReconstructReaderController {
         () => this.closeLightbox()
       )
     );
+    const escHint = doc.createElement("span");
+    escHint.className = "pf-reconstruct-lightbox-hint";
+    const escKbd = doc.createElement("kbd");
+    escKbd.className = "pf-kbd";
+    escKbd.textContent = "Esc";
+    escHint.appendChild(escKbd);
+    ctrls.appendChild(escHint);
     bar.appendChild(ctrls);
 
     img.addEventListener("click", (e) => {

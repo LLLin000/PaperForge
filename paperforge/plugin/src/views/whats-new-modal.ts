@@ -41,6 +41,8 @@ export class WhatsNewModal extends PaperForgeModal {
   private readonly opts: WhatsNewModalOptions;
   private activeIdx = 0;
   private acknowledged = false;
+  private stepDots: HTMLElement[] = [];
+  private stepIndicatorEl: HTMLElement | null = null;
 
   constructor(app: App, opts: WhatsNewModalOptions) {
     super(app);
@@ -100,9 +102,30 @@ export class WhatsNewModal extends PaperForgeModal {
       this.renderCompactBody(bodyEl);
     }
 
+    const highlights = plan.primaryEntry?.highlights;
     const footer = contentEl.createDiv({ cls: "pf-whatsnew-footer" });
+    if (isIllustrated && highlights && highlights.length > 1) {
+      const stepRail = footer.createDiv({ cls: "pf-step-rail" });
+      this.stepDots = highlights.map((_, i) =>
+        stepRail.createEl("span", {
+          cls: `pf-step-dot${i < this.activeIdx ? " is-done" : i === this.activeIdx ? " is-current" : ""}`,
+          attr: { "aria-hidden": "true" },
+        })
+      );
+      this.stepIndicatorEl = stepRail.createEl("span", {
+        cls: "pf-guide-step-indicator",
+        text: `${this.activeIdx + 1} / ${highlights.length}`,
+        attr: { "data-pf-testid": "whats-new-step-indicator" },
+      });
+    } else {
+      this.stepDots = [];
+      this.stepIndicatorEl = null;
+      footer.createDiv();
+    }
+
+    const footerActions = footer.createDiv({ cls: "pf-feedback-actions" });
     if (this.opts.onOpenQuickGuide) {
-      const guideBtn = footer.createEl("button", {
+      const guideBtn = footerActions.createEl("button", {
         cls: "pf-help-link",
         text: "查看使用指南",
         attr: {
@@ -115,11 +138,9 @@ export class WhatsNewModal extends PaperForgeModal {
         this.close();
         this.opts.onOpenQuickGuide?.();
       });
-    } else {
-      footer.createDiv();
     }
 
-    const ackBtn = footer.createEl("button", {
+    const ackBtn = footerActions.createEl("button", {
       cls: "pf-set-btn mod-cta",
       text: "知道了",
       attr: {
@@ -207,6 +228,13 @@ export class WhatsNewModal extends PaperForgeModal {
         });
       }
       caption.createEl("p", { text: h.desc });
+      this.stepDots.forEach((dot, i) => {
+        dot.classList.toggle("is-done", i < clamped);
+        dot.classList.toggle("is-current", i === clamped);
+      });
+      if (this.stepIndicatorEl) {
+        this.stepIndicatorEl.textContent = `${clamped + 1} / ${highlights.length}`;
+      }
     };
 
     highlights.forEach((h, i) => {

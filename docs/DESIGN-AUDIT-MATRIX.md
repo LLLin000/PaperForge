@@ -21,7 +21,7 @@
 | **E. 设置中心 V2.1、引导与存储维护** | 4 | **4** | 0 | 0 | 0 | 0 |
 | **合计** | **42** | **42 (100%)** | **0 (0%)** | **0 (0%)** | **0** | **0** |
 
-> 变更历程：基线（`d02c19d2`）为 `8 ✅ / 25 🟡 / 9 🔴`（`14 P0 / 47 P1`）→ 经 Wave 1–3 全量治理与 Wave A 实机细节收口（Undo Toast 持久化、`ConfirmMigrationModal`/`ReleaseNotesModal` A11y、`VersionRestoreModal` `restored_pinned`、`.pf-upgrade-metrics` 窄屏折行、`i18n` 清零 `sqlite-vec`），全部 **42 / 42** 组件达成 `✅ 达标`。
+> 变更历程：基线（`d02c19d2`）为 `8 ✅ / 25 🟡 / 9 🔴`（`14 P0 / 47 P1`）→ Wave 1–3 与 Wave A 完成了功能闭环、A11y、焦点与 L3 黑话治理（42/42 功能项达标）；**但 2027-01-03 的 TopInspo 105 点全量视觉工艺审查发现多项视觉审美与密度缺陷**（如设置页 `720px` 错误断点堆叠、卡片套卡片、高饱和绿/紫/彩虹分段色、IF 橙色底框、`部分解析` 词表漂移、裸快捷键文本、`417` 处 `box-shadow` 噪音），详见下方 **Section G**（进行中，不宣称视觉工艺在早期波次已 100% 达标）。
 
 ---
 
@@ -147,3 +147,21 @@
 - [ ] **SOTA-06 · PDF 阅读续读、专注模式与一步收入记忆**：`.pf-read-progress-pill` 等宽进度微标与断点续读；`.pf-pdf-focus-mode` 平滑收起二级栏与侧栏并保留顶缘悬停控制条（`>=90%` 视口归论文）；浮选栏 `.pf-sel-quick-btn`（`收入记忆` / `复制引文`）一步直达
 - [ ] **SOTA-07 · 统一通知出口 `pfNotify`**：收口全仓业务代码至 `src/services/notify.ts`，清零外部裸 `new Notice(`
 - [ ] **SOTA-08 · 规范词表与几何分镜门禁**：`check_closed_loop_hygiene.py` 新增 Check 4（拦截 `缺 PDF`/`缺少 PDF` 统一为 `无 PDF`）与 Check 5（零裸 `new Notice(`）；`scripts/dev/stress_sota_ux_storyboard.py` 挂载 1,000 篇脏数据夹具执行 Chromium 几何与 5 帧截图断言
+
+---
+
+## G. TopInspo 105-Point Visual Craft Overhaul & Aesthetic Guardrails（2027-01-03 · 进行中）
+
+> **诚实审计说明**：Wave 1–3 与 Wave A 解决了功能闭环、焦点管理、A11y 与 L3 黑话问题（Section A–F），但**早期波次尚未达到 TopInspo 105 点视觉工艺标准**。2027-01-03 实机视觉复审确认设置页、表格/卡片、伴读侧栏与弹窗存在色彩噪音、断点错误堆叠、卡片套卡片、阴影冗余与词表漂移。以下按责任表面跟踪本轮视觉重构与永久门禁落地状态（待 Round 5 实机截图 + CDP 验真全绿后方标记 `✅`）：
+
+| 编号 | 视觉工艺项 / 缺陷 | 责任范围 | 状态 | 验收标准与静态门禁 |
+| :---: | :--- | :--- | :---: | :--- |
+| **G-01** | 设置页 `@container pf-settings` 错误断点 `720px` 导致 ~660px 面板全量竖排堆叠 | `styles.css` | 🟡 待实机验真 | 已降至 `460px`（`<= 480px`）；Check 6 + `aesthetic-craft-gate.test.ts` 通过，待 Round 5 CDP `flexDirection === "row"` 复核 |
+| **G-02** | `.pf-set-group` 外框卡片包裹与多处卡片套卡片（Overview Hero / Fetch 嵌套 / Storage 嵌套 / QuickGuide 说明框） | `styles.css`, `settings*.ts`, `storage-explorer.ts`, `quick-guide-modal.ts` | 🟡 待实机验真 | `.pf-set-group` 已扁平化（`background: transparent; border: none; border-radius: 0`）；Check 6 + `aesthetic-craft-gate.test.ts` 通过 |
+| **G-03** | 正常态「红红绿绿」色彩噪音（绿色 `已索引`/`已就绪`/`实时同步` 胶囊、领域/Zotero 彩色圆点、紫色 `已精读`/`PDF` 徽章） | `styles.css`, `paperforge-base-view.ts`, `dashboard.ts`, `quick-switcher.ts`, `settings*.ts` | 🟡 待实机验真 | 已收敛为单色中性墨迹/描边；Check 6 锁定 `.pf-card-status.is-done` 与 `.pf-qs-badge-done` 通过 |
+| **G-04** | `IF / 分区` 橙/红/蓝高饱和底框与 `.pf-if-dot` 彩色圆点 | `styles.css`, `paperforge-base-view.ts` | 🟡 待实机验真 | 已移除 `.pf-if-dot` 并改为单色等宽排版；Check 6 锁定 `.pf-if-pill.is-top` 通过 |
+| **G-05** | 存储占用条 `.pf-storage-seg` 四色彩虹（紫/棕/青/红） | `styles.css` | 🟡 待实机验真 | 已改为单色石墨 4 阶明度分段；Check 6 拦截彩虹色值通过 |
+| **G-06** | 冗余/浑浊 `box-shadow:`（基线 `417` 处） | `styles.css` | ✅ 门禁已锁 | 已清理至 **`331`** 处（`-86`）并升级 4 层微弱投影 + `1px` 发丝线；Check 6 与 Vitest 棘轮已锁定 `<= 331` |
+| **G-07** | 词表漂移：`部分解析` 残留在 `views/storage-explorer.ts`、`views/dashboard.ts`、`i18n.ts` | `storage-explorer.ts`, `dashboard.ts`, `i18n.ts`, `check_closed_loop_hygiene.py` | ✅ 已清零 | 已统一为规范 `待修复`（`Needs Repair`）；Check 4 + `aesthetic-craft-gate.test.ts` 通过 |
+| **G-08** | 控件克制、零噪列表与共享原语（`.pf-kbd` 键帽、`.pf-kv-grid`、`.pf-secret-field`、`.pf-input-compact`、`.pf-loading-btn`、`.pf-skeleton-bar`、`.pf-dropzone`、`.pf-card-hover-cta`、`.pf-col-sticky`、`.pf-split-divider`、`.pf-step-rail`、`.pf-mid-trunc`、`.pf-empty-guided`、`.pf-inline-err`、`.pf-guide-scroll-fade`、`.pf-sel-card-grid`） | `styles.css`, `modals`, `settings`, `hub-sidebar`, `pdf-reader` | 🟡 待实机验真 | 24 个共享契约类已在 `styles.css` 落地并通过 `aesthetic-craft-gate.test.ts`；待 Round 5 实机截图验收 |
+| **G-09** | 永久静态美学门禁与设计宪法文档 | `docs/DESIGN-SYSTEM.md` §2.4, `scripts/check_closed_loop_hygiene.py` Check 6, `tests/aesthetic-craft-gate.test.ts` | ✅ 达标 | §2.4 八条宪法已写入，Check 4/6 与 `aesthetic-craft-gate.test.ts` 双重锁定 `box-shadow <= 331` 并实测全绿 |

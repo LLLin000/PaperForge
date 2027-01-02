@@ -328,7 +328,7 @@ export function renderActivityPopover(
   headLeft.className = "pf-act-head-left";
   const dot = doc.createElement("span");
   dot.className = `pf-sb-dot${
-    tasks.length > 0 ? " is-busy" : hasAlerts ? " is-warn" : ""
+    tasks.length > 0 ? " is-busy" : hasAlerts ? " is-warn" : " is-quiet"
   }`;
   headLeft.appendChild(dot);
   const titleWrap = doc.createElement("div");
