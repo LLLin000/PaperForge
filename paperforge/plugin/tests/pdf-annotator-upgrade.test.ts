@@ -792,8 +792,8 @@ describe("PaperForgePdfView upgrade: Option B selection, CRUD closed-loop, and p
           bubbles: true,
         })
       );
-      expect(view._pagesStageEl.style.transform).not.toBe("");
-      // Stale-scale in-flight render is cancelled immediately on burst start so wheel ticks stay smooth on the GPU compositor
+      expect(view._pagesStageEl.style.transform).toBe("");
+      // Stale-scale in-flight render is cancelled immediately on burst start, and page boxes resize synchronously (PDF.js-style anchoring)
       expect(cancelSpy).toHaveBeenCalled();
       expect(
         parseInt(
@@ -804,7 +804,7 @@ describe("PaperForgePdfView upgrade: Option B selection, CRUD closed-loop, and p
           ).style.width,
           10
         )
-      ).toBe(page1BeforeW);
+      ).toBeGreaterThan(page1BeforeW);
 
       // After 240ms debounce, crisp re-render commits, clears transform, and resizes layout
       await vi.advanceTimersByTimeAsync(260);

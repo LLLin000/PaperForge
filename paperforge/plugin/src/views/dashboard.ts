@@ -22,6 +22,7 @@ import {
   ActionDef,
   PaperForgeSettings,
   PF_ICON_ID,
+  isPaperMissingPdf,
   patchEntryWorkflowState,
 } from "../constants";
 import { getActiveLang, t } from "../i18n";
@@ -1585,11 +1586,12 @@ export class PaperForgeStatusView extends ItemView {
       const hasVec = (it?.valid_vector_count ?? 0) > 0;
       return it?.index_status === "indexed" || hasVec;
     }).length;
-    const missingPdf = items.filter(
-      (it: Record<string, any>) => !it?.has_pdf
+    const missingPdf = items.filter((it: Record<string, any>) =>
+      isPaperMissingPdf(it)
     ).length;
     const pendingOcr = items.filter(
-      (it: Record<string, any>) => it?.has_pdf && it?.ocr_status !== "done"
+      (it: Record<string, any>) =>
+        !isPaperMissingPdf(it) && it?.ocr_status !== "done"
     ).length;
     const sourceConflict = items.filter((it: Record<string, any>) => {
       const st = String(it?.ocr_status ?? "");
@@ -1969,9 +1971,16 @@ export class PaperForgeStatusView extends ItemView {
       }
       const pdfSeg = bar.createEl("span", { cls: "is-pdf" });
       pdfSeg.style.width = `${(pdfOnlyCount / pdfReady) * 100}%`;
+      const isZhSnap = this._zh();
       const parts = [
         `${t("index_status_indexed") || "已索引"} ${indexedCount}`,
-        `${t("index_status_ocr_only") || "已 OCR"} ${ocrOnlyCount}`,
+        ...(ocrOnlyCount > 0
+          ? [
+              isZhSnap
+                ? `待建向量 ${ocrOnlyCount}`
+                : `Pending embed ${ocrOnlyCount}`,
+            ]
+          : []),
         ...(indexingCount > 0
           ? [`${t("index_status_indexing") || "索引中"} ${indexingCount}`]
           : []),

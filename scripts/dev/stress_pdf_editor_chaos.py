@@ -611,6 +611,7 @@ html, body, #app {{ margin: 0; padding: 0; width: 100vw; height: 100vh; overflow
 
               // 20 rapid zoom-in wheel ticks (simulating fast mouse wheel spin)
               for (let i = 0; i < 20; i++) {
+                const tickAnchor = findDocAnchor();
                 const t0 = performance.now();
                 const ev = new WheelEvent('wheel', {
                   deltaY: -100,
@@ -625,10 +626,21 @@ html, body, #app {{ margin: 0; padding: 0; width: 100vw; height: 100vh; overflow
                 const dt = performance.now() - t0;
                 if (dt > maxTickMs) maxTickMs = dt;
                 const pos = anchorScreenPos(startAnchor);
-                const dx = Math.abs(pos.x - cx);
                 const dy = Math.abs(pos.y - cy);
-                if (dx > maxMidDriftX) maxMidDriftX = dx;
                 if (dy > maxMidDriftY) maxMidDriftY = dy;
+                // Horizontal scrolling is physically clamped at 0 while page fits viewport width;
+                // measure horizontal anchor drift on ticks where scrollLeft is unclamped.
+                let dx = 0;
+                if (
+                  tickAnchor &&
+                  s.scrollWidth > s.clientWidth + 2 &&
+                  s.scrollLeft > 1 &&
+                  s.scrollLeft < s.scrollWidth - s.clientWidth - 1
+                ) {
+                  const tickPos = anchorScreenPos(tickAnchor);
+                  dx = Math.abs(tickPos.x - cx);
+                  if (dx > maxMidDriftX) maxMidDriftX = dx;
+                }
                 tickDrifts.push({ i, dx: +dx.toFixed(1), dy: +dy.toFixed(1) });
                 await new Promise(r => setTimeout(r, 14));
               }

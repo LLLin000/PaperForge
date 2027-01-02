@@ -268,6 +268,10 @@ export interface OrbFetchQueueItem {
     | "failed";
   progress?: number;
   statusText?: string;
+  /** Live human-readable step indicator (e.g. `"1/3 检索定位"`, `"2/3 下载全文"`). */
+  stepLabel?: string;
+  /** Actionable plain-language next step when blocked or waiting on user. */
+  nextActionHint?: string;
   zoteroCollection?: string;
   targetZoteroKey?: string;
   error?: string;
@@ -2814,8 +2818,8 @@ export class PaperForgeFloatingOrb {
       "div",
       "pf-orb-fetch-hint",
       zh
-        ? `写回 Zotero「${inboxName}」· 与项目树解耦`
-        : `Zotero "${inboxName}" · decoupled from projects`,
+        ? `新抓文献默认保存到 Zotero「${inboxName}」；补抓缺失 PDF 会直接关联到原文献。`
+        : `New fetches save to Zotero "${inboxName}"; missing-PDF refills link to the existing paper.`,
       "floating-orb-fetch-hint"
     );
 
@@ -3263,6 +3267,74 @@ export class PaperForgeFloatingOrb {
     if (!bar) return;
     const zh = this._isZh();
     bar.textContent = "";
+
+    if (this._fetchRunningCount === 0 && this._externalFetchSummary) {
+      const s = this._externalFetchSummary;
+      bar.hidden = false;
+      const summaryParts = zh
+        ? [
+            `完成 ${s.ok}/${s.total}`,
+            ...(s.needsLogin > 0 ? [`需 Chrome 登录 ${s.needsLogin}`] : []),
+            ...(s.failed > 0 ? [`失败 ${s.failed}`] : []),
+          ]
+        : [
+            `Done ${s.ok}/${s.total}`,
+            ...(s.needsLogin > 0 ? [`Needs Chrome ${s.needsLogin}`] : []),
+            ...(s.failed > 0 ? [`Failed ${s.failed}`] : []),
+          ];
+      this._el(
+        bar,
+        "span",
+        "pf-orb-fetch-batch-count pf-tnum",
+        summaryParts.join(" · ")
+      );
+      const actions = this._el(bar, "div", "pf-orb-fetch-batch-actions");
+      if (s.needsLogin > 0 && s.onUnlockChrome) {
+        const unlockCb = s.onUnlockChrome;
+        const uBtn = this._el(
+          actions,
+          "button",
+          "pf-orb-inline-link",
+          zh ? "打开 Chrome 解锁" : "Unlock in Chrome",
+          "floating-orb-fetch-summary-unlock"
+        );
+        uBtn.type = "button";
+        uBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          unlockCb();
+        });
+      }
+      if (s.failed > 0 && s.onRetryFailed) {
+        const retryCb = s.onRetryFailed;
+        const rBtn = this._el(
+          actions,
+          "button",
+          "pf-orb-inline-link",
+          zh ? "重试失败项" : "Retry failed",
+          "floating-orb-fetch-summary-retry"
+        );
+        rBtn.type = "button";
+        rBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          retryCb();
+        });
+      }
+      const clearBtn = this._el(
+        actions,
+        "button",
+        "pf-orb-inline-link",
+        zh ? "清空" : "Clear",
+        "floating-orb-fetch-summary-clear"
+      );
+      clearBtn.type = "button";
+      clearBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        this._externalFetchSummary = null;
+        this._fetchQueue = [];
+        this._renderFetchQueueRows();
+      });
+      return;
+    }
 
     if (this._fetchRunningCount > 0) {
       bar.hidden = false;
@@ -3738,6 +3810,99 @@ export class PaperForgeFloatingOrb {
     }
   }
 
+  private _externalFetchSummary: {
+    total: number;
+    ok: number;
+    needsLogin: number;
+    failed: number;
+    onUnlockChrome?: () => void;
+    onRetryFailed?: () => void;
+  } | null = null;
+
+  /**
+   * Starts streaming an external batch (such as Base "补抓缺失 PDF") into the
+   * Fetch Details drawer so the user sees every paper's step, outcome, and next action live.
+   */
+  beginExternalFetchBatch(
+    items: Array<{
+      id: string;
+      query: string;
+      title: string;
+      doi?: string;
+      targetZoteroKey?: string;
+    }>,
+    opts?: { openDetails?: boolean; label?: string }
+  ): void {
+    if (this._destroyed || !items.length) return;
+    const zh = this._isZh();
+    this._externalFetchSummary = null;
+    this._fetchCancelled = false;
+    const seeded: OrbFetchQueueItem[] = items.map((it) => ({
+      id: it.id,
+      query: it.query,
+      title: it.title || it.doi || it.query,
+      source: "",
+      stage: "searching",
+      stepLabel: zh ? "排队中" : "Queued",
+      statusText: zh ? "排队中，等待检索定位…" : "Queued for lookup…",
+      doi: it.doi,
+      targetZoteroKey: it.targetZoteroKey,
+    }));
+    const seededIds = new Set(seeded.map((s) => s.id));
+    this._fetchQueue = [
+      ...seeded,
+      ...this._fetchQueue.filter((q) => !seededIds.has(q.id)),
+    ].slice(0, 60);
+    this._fetchRunningCount = seeded.length;
+    this._fetchBatchTotal = seeded.length;
+    this._fetchBatchDone = 0;
+
+    if (opts?.openDetails !== false) {
+      this.openTool("fetch", { autoSubmit: false });
+      this._setFetchDetailsOpen(true);
+    }
+    this._renderFetchQueueRows();
+  }
+
+  /** Updates a single paper's live step/outcome inside the Fetch Details drawer. */
+  updateExternalFetchItem(id: string, patch: Partial<OrbFetchQueueItem>): void {
+    if (this._destroyed) return;
+    const item = this._fetchQueue.find((q) => q.id === id);
+    if (!item) return;
+    const wasActive =
+      item.stage === "searching" ||
+      item.stage === "downloading" ||
+      item.stage === "unlocking";
+    Object.assign(item, patch);
+    const isNowActive =
+      item.stage === "searching" ||
+      item.stage === "downloading" ||
+      item.stage === "unlocking";
+    if (wasActive && !isNowActive) {
+      this._fetchRunningCount = Math.max(0, this._fetchRunningCount - 1);
+      this._fetchBatchDone = Math.min(
+        this._fetchBatchTotal,
+        this._fetchBatchDone + 1
+      );
+    }
+    this._renderFetchQueueRows();
+  }
+
+  /** Marks an external fetch batch complete while keeping all per-paper rows visible. */
+  finishExternalFetchBatch(summary: {
+    total: number;
+    ok: number;
+    needsLogin: number;
+    failed: number;
+    onUnlockChrome?: () => void;
+    onRetryFailed?: () => void;
+  }): void {
+    if (this._destroyed) return;
+    this._fetchRunningCount = 0;
+    this._externalFetchSummary = summary;
+    this._renderFetchQueueRows();
+  }
+
   private _renderFetchQueueRows(): void {
     this._syncFetchDetailsButton();
     this._renderFetchPriorityBanner();
@@ -3785,13 +3950,25 @@ export class PaperForgeFloatingOrb {
 
       const line2 = this._el(row, "div", "pf-orb-fetch-row-meta");
       this._el(line2, "span", "pf-orb-row-dot").setAttribute("data-tone", tone);
+      const displayStage = item.stepLabel
+        ? `${item.stepLabel} · ${item.statusText || (zh ? lz : le)}`
+        : item.statusText || (zh ? lz : le);
       const stageEl = this._el(
         line2,
         "span",
         "pf-orb-fetch-row-stage pf-tnum",
-        item.statusText || (zh ? lz : le)
+        displayStage
       );
       if (item.localPdfPath) stageEl.title = item.localPdfPath;
+      if (item.nextActionHint) {
+        this._el(
+          row,
+          "div",
+          "pf-orb-fetch-next-hint",
+          item.nextActionHint,
+          "floating-orb-fetch-row-hint"
+        );
+      }
 
       const rowActions = this._el(line2, "span", "pf-orb-fetch-row-actions");
 

@@ -10,6 +10,7 @@ import {
 import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
+import { isPaperMissingPdf } from "./constants";
 import { migrateLegacySecret } from "./services/secret-storage";
 import { pfNotify } from "./services/notify";
 import {
@@ -3756,7 +3757,10 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       typeof details?.paper_count === "number" ? details.paper_count : null;
     const host = this.plugin as unknown as {
       getBaseSnapshotCache?: () => {
-        rows?: Record<string, { has_pdf?: boolean }>;
+        rows?: Record<
+          string,
+          { has_pdf?: boolean; index_status?: string; ocr_status?: string }
+        >;
       } | null;
     };
     const rows = host.getBaseSnapshotCache?.()?.rows;
@@ -3772,7 +3776,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     let pdfReadable = 0;
     let firstPdfKey: string | null = null;
     for (const [key, row] of entries) {
-      if (row?.has_pdf) {
+      if (!isPaperMissingPdf(row)) {
         pdfReadable += 1;
         if (!firstPdfKey) firstPdfKey = key;
       }
@@ -11216,6 +11220,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     const snapRowsArr = this.plugin?.getBaseSnapshotCache?.()?.rows
       ? (Object.values(this.plugin.getBaseSnapshotCache()!.rows) as Array<{
           has_pdf?: boolean;
+          index_status?: string;
           ocr_status?: string;
         }>)
       : null;
@@ -11224,20 +11229,19 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     let snapOcrDone = 0;
     if (snapRowsArr && snapRowsArr.length > 0) {
       for (const r of snapRowsArr) {
-        const hasPdf = Boolean(r.has_pdf);
-        const ocrDone = r.ocr_status === "done";
-        if (hasPdf || ocrDone) snapWithPdf += 1;
-        else snapNoPdf += 1;
-        if (ocrDone) snapOcrDone += 1;
+        const missingPdf = isPaperMissingPdf(r);
+        if (missingPdf) snapNoPdf += 1;
+        else snapWithPdf += 1;
+        if (r.ocr_status === "done") snapOcrDone += 1;
       }
     }
     const ocrOnCur = Number(ocrEnv.pipeline_version_summary?.on_current ?? 0);
     const counts = ocrEnv.ocr_counts;
     const ocrTot =
-      counts?.with_pdf ??
-      (snapRowsArr && snapRowsArr.length > 0
+      snapRowsArr && snapRowsArr.length > 0
         ? snapWithPdf
-        : Math.max(
+        : (counts?.with_pdf ??
+          Math.max(
             Number(
               ocrEnv.asset_refresh?.total_papers ??
                 ocrEnv.pipeline_version_summary?.total ??
@@ -11341,7 +11345,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         }
       : ocrEnv;
     const effNoPdfCount =
-      counts?.no_pdf ?? (snapRowsArr && snapRowsArr.length > 0 ? snapNoPdf : 0);
+      snapRowsArr && snapRowsArr.length > 0 ? snapNoPdf : (counts?.no_pdf ?? 0);
     this._renderOverviewNavRow(
       optList,
       "ocr",

@@ -303,7 +303,7 @@ describe("ADR-016: AsterLab UX Contract Alignment", () => {
       publish({ assetsChanged: false, changedKeys: ["A"], snapshot });
       expect(summary()).toBe(initial);
       publish({ assetsChanged: true, changedKeys: ["B"], snapshot });
-      expect(summary()?.textContent).toContain("已 OCR 1");
+      expect(summary()?.textContent).toContain("待建向量 1");
       expect(summary()?.textContent).toContain("仅 PDF 1");
       expect(summary()?.textContent).not.toContain("待修复");
       expect(dashboardStats).not.toHaveBeenCalled();

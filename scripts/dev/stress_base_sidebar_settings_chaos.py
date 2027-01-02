@@ -947,6 +947,18 @@ def main() -> int:
                 f"Column resize persists wider width, clamps safely on extreme shrink, zero stuck drag ({drag_res})",
             )
 
+            # 1b-2. Verify IF / partition column never collapses below readable minimum
+            if_col_w = page.evaluate(
+                """() => {
+                    const th = document.querySelector('.pf-base-th-impact_factor');
+                    return th ? Math.round(th.getBoundingClientRect().width) : 0;
+                }"""
+            )
+            check(
+                if_col_w >= 108,
+                f"IF / partition column width stays >= 108px (got {if_col_w}px)",
+            )
+
             # 1c. Rapid column header sort clicks + search filter + checkbox toggle
             interact_res = page.evaluate(
                 """async () => {

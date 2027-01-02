@@ -5570,6 +5570,53 @@ export default class PaperForgePlugin extends Plugin {
     this._emitStateChanged([], false, true);
   }
 
+  beginFetchBatch(
+    items: Array<{
+      id: string;
+      query: string;
+      title: string;
+      doi?: string;
+      targetZoteroKey?: string;
+    }>,
+    opts?: { openDetails?: boolean; label?: string }
+  ): void {
+    this._floatingOrb?.beginExternalFetchBatch(items, opts);
+  }
+
+  updateFetchBatchItem(
+    id: string,
+    patch: {
+      stage?:
+        | "searching"
+        | "downloading"
+        | "unlocking"
+        | "done"
+        | "needs_login"
+        | "failed";
+      source?: string;
+      statusText?: string;
+      stepLabel?: string;
+      nextActionHint?: string;
+      error?: string;
+      manualUrl?: string;
+      localPdfPath?: string;
+      resolvedKey?: string;
+    }
+  ): void {
+    this._floatingOrb?.updateExternalFetchItem(id, patch);
+  }
+
+  finishFetchBatch(summary: {
+    total: number;
+    ok: number;
+    needsLogin: number;
+    failed: number;
+    onUnlockChrome?: () => void;
+    onRetryFailed?: () => void;
+  }): void {
+    this._floatingOrb?.finishExternalFetchBatch(summary);
+  }
+
   isOcrRunningForKey(key: string): boolean {
     const clean = String(key ?? "").trim();
     if (!clean) return false;

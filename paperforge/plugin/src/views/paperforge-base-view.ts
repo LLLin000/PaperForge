@@ -1,5 +1,5 @@
 import * as obsidian from "obsidian";
-import { VIEW_TYPE_PF_BASE_TABLE } from "../constants";
+import { VIEW_TYPE_PF_BASE_TABLE, isPaperMissingPdf } from "../constants";
 import { getActiveLang, t } from "../i18n";
 import type { ActionScope } from "../client/action-contract";
 import type {
@@ -163,6 +163,44 @@ export interface PaperForgeBasesHost {
       key?: string;
     } | null
   ) => void;
+  beginFetchBatch?: (
+    items: Array<{
+      id: string;
+      query: string;
+      title: string;
+      doi?: string;
+      targetZoteroKey?: string;
+    }>,
+    opts?: { openDetails?: boolean; label?: string }
+  ) => void;
+  updateFetchBatchItem?: (
+    id: string,
+    patch: {
+      stage?:
+        | "searching"
+        | "downloading"
+        | "unlocking"
+        | "done"
+        | "needs_login"
+        | "failed";
+      source?: string;
+      statusText?: string;
+      stepLabel?: string;
+      nextActionHint?: string;
+      error?: string;
+      manualUrl?: string;
+      localPdfPath?: string;
+      resolvedKey?: string;
+    }
+  ) => void;
+  finishFetchBatch?: (summary: {
+    total: number;
+    ok: number;
+    needsLogin: number;
+    failed: number;
+    onUnlockChrome?: () => void;
+    onRetryFailed?: () => void;
+  }) => void;
   _ocrProgress?: { current: number; total: number; key: string };
 }
 
@@ -919,7 +957,7 @@ function computeTableMinWidthPx(
   for (const col of columns) {
     const savedW = savedSizes[String(col.id)] ?? savedSizes[col.key];
     if (savedW && Number.isFinite(savedW) && savedW >= 40) {
-      totalPx += Math.round(savedW);
+      totalPx += Math.max(Math.round(savedW), MIN_COL_WIDTHS[col.key] ?? 40);
       continue;
     }
     const fixedStr = FIXED_COL_WIDTHS[col.key];
@@ -1722,11 +1760,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
   }
 
   private _isRowMissingPdf(row: BasePaperRowDto): boolean {
-    const fileMissing =
-      (row as { pdf_file_missing?: boolean }).pdf_file_missing === true;
-    return (
-      row.has_pdf === false || fileMissing || row.index_status === "no_pdf"
-    );
+    return isPaperMissingPdf(row);
   }
 
   private _matchesFilters(
@@ -5888,10 +5922,30 @@ export class PaperForgeBasesView extends RuntimeBasesView {
         (row.title || "").trim()
       );
     };
+    const batchItemId = (row: BasePaperRowDto, idx: number) =>
+      `refill:${row.zotero_key || idx}`;
+    this.plugin.beginFetchBatch?.(
+      targets.map((row, idx) => ({
+        id: batchItemId(row, idx),
+        query: buildQueryForRow(row) || row.zotero_key,
+        title: row.title || row.doi || row.zotero_key,
+        doi: row.doi || undefined,
+        targetZoteroKey: row.zotero_key,
+      })),
+      { openDetails: true }
+    );
     try {
       for (let i = 0; i < targets.length; i += 1) {
-        if (this._fillPdfCancelled) break;
+        if (this._fillPdfCancelled) {
+          this.plugin.updateFetchBatchItem?.(batchItemId(targets[i], i), {
+            stage: "failed",
+            stepLabel: isZh ? "已取消" : "Cancelled",
+            statusText: isZh ? "批次已停止" : "Batch stopped",
+          });
+          continue;
+        }
         const row = targets[i];
+        const bId = batchItemId(row, i);
         const step = i + 1;
         const shortTitle = (row.title || row.doi || row.zotero_key || "").slice(
           0,
@@ -5918,14 +5972,27 @@ export class PaperForgeBasesView extends RuntimeBasesView {
         if (!query) {
           emptyQueryCount += 1;
           failedRows.push(row);
-          failedReasons.set(
-            row.zotero_key,
-            isZh
-              ? "缺少 DOI、PMID 和标题，无法自动检索"
-              : "Missing DOI, PMID, and title"
-          );
+          const msg = isZh
+            ? "缺少 DOI、PMID 和标题，无法自动定位"
+            : "Missing DOI, PMID, and title";
+          failedReasons.set(row.zotero_key, msg);
+          this.plugin.updateFetchBatchItem?.(bId, {
+            stage: "failed",
+            stepLabel: isZh ? "无法定位" : "No metadata",
+            statusText: msg,
+            nextActionHint: isZh
+              ? "请补充文献元数据，或直接将 PDF 拖入文献库。"
+              : "Add DOI/PMID metadata or drag the PDF into the library.",
+          });
           continue;
         }
+        this.plugin.updateFetchBatchItem?.(bId, {
+          stage: "downloading",
+          stepLabel: isZh ? "2/3 下载中" : "2/3 Downloading",
+          statusText: isZh
+            ? "已定位检索词，正在尝试开放获取与校园网通道…"
+            : "Attempting open-access and campus channels…",
+        });
         attemptedKeys.push(row.zotero_key);
         try {
           const res = await client.nativeFetchRun(query, {
@@ -5934,32 +6001,98 @@ export class PaperForgeBasesView extends RuntimeBasesView {
           });
           if (!res) {
             failedRows.push(row);
+            this.plugin.updateFetchBatchItem?.(bId, {
+              stage: "failed",
+              stepLabel: isZh ? "抓取失败" : "Failed",
+              statusText: isZh ? "未收到抓取引擎返回" : "Empty response",
+              nextActionHint: isZh
+                ? "可重试或手动下载 PDF 后拖入。"
+                : "Retry or drag the PDF manually.",
+            });
             continue;
           }
           const fetchObj = (res.fetch || {}) as Record<string, unknown>;
+          const srcLabel = String(fetchObj.source || fetchObj.provider || "");
+          const candidateUrl = String(
+            fetchObj.manual_url || fetchObj.url || ""
+          ).trim();
+          const isOfflineStaged =
+            res.zotero_offline === true ||
+            String(fetchObj.zotero_status || "").toLowerCase() ===
+              "staged_locally";
           if (checkCanonicalFetchSuccess(res)) {
             okCount += 1;
+            if (isOfflineStaged) localFallbackCount += 1;
+            this.plugin.updateFetchBatchItem?.(bId, {
+              stage: "done",
+              source: srcLabel || undefined,
+              stepLabel: isZh ? "已完成" : "Done",
+              statusText: isOfflineStaged
+                ? isZh
+                  ? "已下载并暂存本地（Zotero 启动后自动写回）"
+                  : "Saved locally (will sync when Zotero starts)"
+                : isZh
+                  ? "已下载 PDF 并写回 Zotero"
+                  : "Downloaded and saved to Zotero",
+              resolvedKey: row.zotero_key,
+              localPdfPath:
+                typeof fetchObj.pdf_path === "string"
+                  ? fetchObj.pdf_path
+                  : undefined,
+            });
           } else {
             failedRows.push(row);
             if (checkCanonicalFetchLoginWall(res)) {
               loginWallRows.push(row);
-              if (!firstLoginWallUrl) {
-                const candidateUrl = String(
-                  fetchObj.manual_url || fetchObj.url || ""
-                ).trim();
-                if (candidateUrl) firstLoginWallUrl = candidateUrl;
+              if (!firstLoginWallUrl && candidateUrl) {
+                firstLoginWallUrl = candidateUrl;
               }
+              this.plugin.updateFetchBatchItem?.(bId, {
+                stage: "needs_login",
+                source: srcLabel || undefined,
+                manualUrl: candidateUrl || undefined,
+                stepLabel: isZh ? "需登录/验证" : "Needs login",
+                statusText: isZh
+                  ? "命中网站验证或需要学校 WebVPN 登录"
+                  : "Hit anti-bot check or requires WebVPN login",
+                nextActionHint: isZh
+                  ? "请点「在 Chrome 打开」完成登录或验证后自动重试。"
+                  : "Click 'Open in Chrome' to sign in, then retry.",
+              });
+            } else {
+              const rawErr = String(
+                fetchObj.error ||
+                  fetchObj.message ||
+                  (res as { error?: unknown }).error ||
+                  ""
+              ).trim();
+              const plainErr = rawErr
+                ? formatHumanError(rawErr)
+                : isZh
+                  ? "未找到可下载的免费全文"
+                  : "No downloadable PDF found";
+              this.plugin.updateFetchBatchItem?.(bId, {
+                stage: "failed",
+                source: srcLabel || undefined,
+                manualUrl: candidateUrl || undefined,
+                stepLabel: isZh ? "未能获取" : "Not found",
+                statusText: plainErr,
+                nextActionHint: isZh
+                  ? "如校内有权限，请先登录 WebVPN 或手动下载后拖入。"
+                  : "Try signing into WebVPN or drag the PDF manually.",
+              });
             }
           }
-          if (
-            res.zotero_offline === true ||
-            String(fetchObj.zotero_status || "").toLowerCase() ===
-              "staged_locally"
-          ) {
-            localFallbackCount += 1;
-          }
-        } catch {
+        } catch (err) {
           failedRows.push(row);
+          this.plugin.updateFetchBatchItem?.(bId, {
+            stage: "failed",
+            stepLabel: isZh ? "异常" : "Error",
+            statusText: formatHumanError(err),
+            nextActionHint: isZh
+              ? "可点击重试，或检查网络 / 代理设置。"
+              : "Retry or check network/proxy settings.",
+          });
         }
       }
       if (okCount > 0 && typeof client.sync === "function") {
@@ -6101,6 +6234,21 @@ export class PaperForgeBasesView extends RuntimeBasesView {
         );
       }
       void failedReasons;
+      this.plugin.finishFetchBatch?.({
+        total: targets.length,
+        ok: okCount,
+        needsLogin: loginWallRows.length,
+        failed: Math.max(0, failedRows.length - loginWallRows.length),
+        onUnlockChrome:
+          loginWallRows.length > 0 ? triggerLoginWallUnlock : undefined,
+        onRetryFailed:
+          failedRows.length > 0
+            ? () => {
+                const retryList = [...failedRows];
+                void this._fillMissingPdfs(retryList);
+              }
+            : undefined,
+      });
       summaryShown = true;
       if (attemptedKeys.length > 0) {
         try {
@@ -10516,7 +10664,10 @@ export class PaperForgeBasesView extends RuntimeBasesView {
             cls: `pf-base-colgroup-${col.key.replace(/[^a-z0-9_-]/gi, "-")}`,
           });
           const savedW = savedSizes[String(col.id)] ?? savedSizes[col.key];
-          const wStr = savedW ? `${savedW}px` : colWidths[i];
+          const minW = MIN_COL_WIDTHS[col.key] ?? 0;
+          const clampedSavedW =
+            savedW && Number.isFinite(savedW) ? Math.max(savedW, minW) : 0;
+          const wStr = clampedSavedW > 0 ? `${clampedSavedW}px` : colWidths[i];
           colEl.style.width = wStr;
           if (wStr.endsWith("px")) {
             explicitPxSum += Math.round(parseFloat(wStr) || 0);
@@ -10811,14 +10962,24 @@ export class PaperForgeBasesView extends RuntimeBasesView {
         !this._missingPdfHintDismissed &&
         rawFlatItems.length >= 3
       ) {
-        const missingPdfRows = rawFlatItems
-          .filter((it) => this._isRowMissingPdf(it.row))
-          .map((it) => it.row);
+        // Deduplicate by zotero_key so banner count matches left sidebar & Dashboard radar 100%.
+        const seenKeys = new Set<string>();
+        const uniqueAllRows: BasePaperRowDto[] = [];
+        for (const it of rawFlatItems) {
+          const k = it.row.zotero_key || it.row.main_note_path || "";
+          if (k && seenKeys.has(k)) continue;
+          if (k) seenKeys.add(k);
+          uniqueAllRows.push(it.row);
+        }
+        const missingPdfRows = uniqueAllRows.filter((r) =>
+          this._isRowMissingPdf(r)
+        );
         const missingPdfCount = missingPdfRows.length;
+        const uniqueTotalCount = uniqueAllRows.length;
         if (
           missingPdfCount > 0 &&
           (filters.smartView === "missing_pdf" ||
-            missingPdfCount / rawFlatItems.length >= 0.5)
+            missingPdfCount / Math.max(1, uniqueTotalCount) >= 0.5)
         ) {
           const isZh = getActiveLang(this.app ?? this.plugin.app) === "zh";
           const hintBar = mkEl(this._missingPdfSlotEl, "div", {
@@ -10828,7 +10989,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
           mkEl(hintBar, "span", {
             text: t("base_missing_pdf_banner")
               .replace("{missing}", String(missingPdfCount))
-              .replace("{total}", String(rawFlatItems.length)),
+              .replace("{total}", String(uniqueTotalCount)),
           });
           const fillAllBtn = mkEl(hintBar, "button", {
             cls: "pf-btn pf-btn-sm",

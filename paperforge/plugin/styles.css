@@ -6706,6 +6706,7 @@ label.pf-kit-switch
   position: relative;
   flex: 1 1 auto;
   overflow: auto;
+  overflow-anchor: none;
   background: var(--pf-canvas, var(--background-primary-alt));
   overscroll-behavior: contain;
 }
@@ -6725,6 +6726,7 @@ label.pf-kit-switch
   flex-direction: column;
   align-items: center;
   gap: 18px;
+  overflow-anchor: none;
 }
 .pf-pdf-pages-stage.is-zoom-burst {
   will-change: transform;
@@ -11557,6 +11559,14 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
   min-width: 108px;
 }
 
+.pf-base-table th.pf-base-th-impact-factor,
+.pf-base-table td.pf-base-cell-impact-factor,
+.pf-base-table th.pf-base-th-impact_factor,
+.pf-base-table td.pf-base-cell-impact_factor {
+  min-width: 120px;
+  white-space: nowrap;
+}
+
 .pf-base-table thead th {
   position: sticky;
   top: 0;
@@ -16144,7 +16154,7 @@ body.pf-reduce-motion .pf-upgrade-modal *,
 
 .pf-pdf-toc-obj-kind.is-table {
   background: color-mix(in srgb, var(--text-success) 14%, transparent);
-  color: var(--text-success);
+  color: color-mix(in srgb, var(--text-success) 68%, var(--text-normal) 32%);
 }
 
 .pf-pdf-toc-index-hint {
@@ -21885,13 +21895,14 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
 
 .pf-orb-fetch-candidates,
 .pf-orb-fetch-details {
-  border-radius: 12px;
-  border: 1px solid var(--pf-border-subtle, rgba(0, 0, 0, 0.12));
-  background: var(--pf-surface-elevated, var(--pf-canvas, #ffffff));
+  border-radius: 10px;
+  border: 1px solid var(--pf-border-subtle, rgba(0, 0, 0, 0.14));
+  background: var(--background-primary, var(--pf-surface-elevated, #ffffff));
   box-shadow:
-    0 10px 28px rgba(0, 0, 0, 0.16),
-    0 2px 6px rgba(0, 0, 0, 0.08);
+    0 12px 32px rgba(0, 0, 0, 0.2),
+    0 2px 8px rgba(0, 0, 0, 0.1);
   overflow: hidden;
+  max-height: min(440px, 64vh);
 }
 
 .pf-orb-fetch-candidates[hidden],
@@ -22023,8 +22034,16 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
 .pf-orb-fetch-queue {
   display: flex;
   flex-direction: column;
-  max-height: 250px;
+  max-height: 268px;
   overflow-y: auto;
+  padding-right: 2px;
+}
+
+.pf-orb-fetch-next-hint {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-warning, #b45309);
+  margin-top: 2px;
 }
 
 .pf-orb-fetch-row {
@@ -28627,12 +28646,11 @@ button.pf-zcol-pill.is-out-of-scope:hover,
 
 .pf-orb-fetch-batch-bar {
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px 8px;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 5px;
   min-width: 0;
-  padding: 5px 8px;
+  padding: 6px 8px;
   margin-bottom: 6px;
   border-radius: 6px;
   background: var(--pf-surface-subtle, rgba(128, 128, 128, 0.08));
@@ -28654,12 +28672,12 @@ button.pf-zcol-pill.is-out-of-scope:hover,
 }
 
 .pf-orb-fetch-batch-actions {
-  display: inline-flex;
+  display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px 8px;
-  margin-left: auto;
-  flex-shrink: 0;
+  justify-content: flex-end;
+  gap: 6px 10px;
+  min-width: 0;
   max-width: 100%;
 }
 
@@ -30643,8 +30661,8 @@ body.pf-reduce-motion .pf-pdf-selection-bar button.pf-sel-quick-btn:active {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  padding: 14px 0;
-  max-height: min(60vh, 520px);
+  padding: 10px 0;
+  max-height: min(56vh, 430px);
   overflow-y: auto;
   font-size: 13px;
   line-height: 1.55;
@@ -30689,6 +30707,8 @@ body.pf-reduce-motion .pf-pdf-selection-bar button.pf-sel-quick-btn:active {
 .pf-guide-visual {
   width: 100%;
   aspect-ratio: 16 / 9;
+  max-height: min(35vh, 260px);
+  flex-shrink: 0;
   border: 1px solid var(--background-modifier-border);
   border-radius: 10px;
   background: var(--background-secondary);
@@ -30737,7 +30757,9 @@ body.pf-reduce-motion .pf-pdf-selection-bar button.pf-sel-quick-btn:active {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding-top: 12px;
+  padding: 10px 0 2px;
+  flex-shrink: 0;
+  background: var(--background-primary);
   border-top: 1px solid var(--background-modifier-border);
 }
 
@@ -30924,8 +30946,8 @@ body.pf-reduce-motion .pf-pdf-selection-bar button.pf-sel-quick-btn:active {
 .pf-feedback-field {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  margin-bottom: 12px;
+  gap: 4px;
+  margin-bottom: 8px;
 }
 
 .pf-feedback-field label {
@@ -30958,7 +30980,7 @@ body.pf-reduce-motion .pf-pdf-selection-bar button.pf-sel-quick-btn:active {
 
 .pf-feedback-textarea {
   width: 100%;
-  min-height: 88px;
+  min-height: 70px;
   padding: 10px 12px;
   border: 1px solid var(--background-modifier-border);
   border-radius: 6px;
@@ -30985,7 +31007,7 @@ body.pf-reduce-motion .pf-pdf-selection-bar button.pf-sel-quick-btn:active {
   font-family: var(--font-monospace, monospace);
   font-size: 12px;
   line-height: 1.45;
-  max-height: 180px;
+  max-height: min(17vh, 118px);
   overflow: auto;
   white-space: pre-wrap;
   word-break: break-word;
@@ -31033,13 +31055,23 @@ body.pf-reduce-motion .pf-pdf-selection-bar button.pf-sel-quick-btn:active {
 }
 
 .pf-feedback-actions {
+  position: sticky;
+  bottom: 0;
+  background: var(--background-primary);
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: flex-end;
   gap: 8px;
-  padding-top: 10px;
+  padding: 10px 0 2px;
   border-top: 1px solid var(--background-modifier-border);
+}
+
+.pf-settings-scope .pf-feedback-actions {
+  position: static;
+  background: transparent;
+  border-top: none;
+  padding-top: 4px;
 }
 
 /* ── Quick API Key Modal ── */
@@ -31238,12 +31270,20 @@ body.pf-reduce-motion .pf-pdf-selection-bar button.pf-sel-quick-btn:active {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
+  margin: 10px 0 12px;
 }
 
 .pf-fetch-identity-card {
   display: flex;
   flex-direction: column;
+  align-items: flex-start;
+  justify-content: flex-start;
   gap: 4px;
+  width: 100%;
+  height: auto;
+  min-height: 60px;
+  box-sizing: border-box;
+  white-space: normal;
   padding: 10px 12px;
   border: 1px solid var(--background-modifier-border);
   border-radius: 6px;
