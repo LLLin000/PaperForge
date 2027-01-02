@@ -28,10 +28,18 @@ Enforces the machine-verifiable floor of docs/DEVELOPMENT-WORKFLOW.md:
 4. Canonical Status Copy Gate (paperforge/plugin/src/**/*.ts):
    - Scans user-facing string/template literals (excluding comments and
      `release-notes.json`) and fails if drifted `"缺 PDF"` or `"缺少 PDF"`
-     appears anywhere.
+     appears anywhere, or drifted `"部分解析"` appears in `views/`, `i18n.ts`,
+     or `settings*.ts`.
 5. Raw `new Notice(` Gate (paperforge/plugin/src/**/*.ts):
    - Scans code outside comments and strings (excluding `services/notify.ts`)
      and fails if any raw `new Notice(` call remains.
+6. Permanent Aesthetic & Anti-Regression Gate (styles.css & plugin UI):
+   - Enforces `@container pf-settings (max-width: Npx)` has `N <= 480`.
+   - Enforces flat `.pf-settings-scope .pf-set-group` (no boxed border/bg/radius).
+   - Enforces quiet monochrome `.pf-if-pill.is-top` (no saturated orange/red/blue fills).
+   - Enforces monochrome `.pf-storage-seg.*` tonal ramps (no rainbow multi-hue colors).
+   - Enforces quiet healthy status pills (`.pf-card-status.is-done`, `.pf-qs-badge-done`).
+   - Enforces `box-shadow:` count ratchet (cap aligned with `aesthetic-craft-gate.test.ts`).
 """
 
 from __future__ import annotations
@@ -47,9 +55,16 @@ STYLES_CSS = REPO_ROOT / "paperforge" / "plugin" / "styles.css"
 PLUGIN_SRC = REPO_ROOT / "paperforge" / "plugin" / "src"
 I18N_TS = PLUGIN_SRC / "i18n.ts"
 DRIFTED_STATUS_COPY_TERMS = ("缺 PDF", "缺少 PDF")
+DRIFTED_PARTIAL_PARSE_TERM = "部分解析"
 EXCLUDED_STATUS_COPY_FILES = {"release-notes.json"}
 NOTIFY_SERVICE_REL = "services/notify.ts"
 RAW_NOTICE_RE = re.compile(r"\bnew\s+Notice\s*\(")
+
+# Shared box-shadow ratchet ceiling for comment-stripped styles.css.
+# Keep in sync with paperforge/plugin/tests/aesthetic-craft-gate.test.ts.
+# Locked from css-polish final count (reduced from 417 -> 331).
+MAX_BOX_SHADOW_COUNT = 331
+MAX_SETTINGS_STACK_BREAKPOINT_PX = 480
 REGEX_PREFIX_KEYWORDS = {
     "return",
     "throw",
@@ -673,7 +688,7 @@ def check_i18n_jargon(errors: list[str]) -> None:
 
 
 def check_canonical_status_copy(errors: list[str]) -> int:
-    """Check 4: Fail if drifted '缺 PDF' or '缺少 PDF' appears in string literals."""
+    """Check 4: Fail if drifted '缺 PDF', '缺少 PDF', or UI '部分解析' appears."""
     if not PLUGIN_SRC.is_dir():
         errors.append("Missing paperforge/plugin/src/ directory.")
         return 0
@@ -683,6 +698,12 @@ def check_canonical_status_copy(errors: list[str]) -> int:
         if ts_path.name in EXCLUDED_STATUS_COPY_FILES:
             continue
         rel = ts_path.relative_to(REPO_ROOT).as_posix()
+        src_rel = ts_path.relative_to(PLUGIN_SRC).as_posix()
+        in_partial_scope = (
+            src_rel.startswith("views/")
+            or src_rel == "i18n.ts"
+            or re.match(r"^settings.*\.ts$", src_rel) is not None
+        )
         text = ts_path.read_text(encoding="utf-8")
         _, strings = _scan_ts_source(text)
         for start_line, lit in strings:
@@ -698,7 +719,165 @@ def check_canonical_status_copy(errors: list[str]) -> int:
                     )
                     violations += 1
                     pos = idx + len(term)
+            if in_partial_scope:
+                pos = 0
+                while True:
+                    idx = lit.find(DRIFTED_PARTIAL_PARSE_TERM, pos)
+                    if idx == -1:
+                        break
+                    lineno = start_line + lit[:idx].count("\n")
+                    errors.append(
+                        f"{rel}:{lineno} contains drifted status copy `{DRIFTED_PARTIAL_PARSE_TERM}` (use canonical `待修复`)."
+                    )
+                    violations += 1
+                    pos = idx + len(DRIFTED_PARTIAL_PARSE_TERM)
     return violations
+
+
+def _iter_css_rule_blocks(clean_css: str) -> list[tuple[list[str], str]]:
+    """Return (selectors_list, declaration_body) for non-empty flat CSS rules."""
+    blocks: list[tuple[list[str], str]] = []
+    for m in re.finditer(r"([^{};]+)\{([^{}]*)\}", clean_css):
+        raw_sel = m.group(1).strip()
+        body = m.group(2)
+        sels = [re.sub(r"\s+", " ", s).strip() for s in raw_sel.split(",") if s.strip()]
+        if sels:
+            blocks.append((sels, body))
+    return blocks
+
+
+def _css_decls(body: str, prop_re: str) -> list[str]:
+    vals: list[str] = []
+    for part in body.split(";"):
+        if ":" not in part:
+            continue
+        prop, val = part.split(":", 1)
+        prop = prop.strip().lower()
+        val = val.strip()
+        if re.fullmatch(prop_re, prop) and val:
+            vals.append(val)
+    return vals
+
+
+def check_aesthetic_anti_regression(errors: list[str]) -> int:
+    """Check 6: Permanent Aesthetic & Anti-Regression Gate for styles.css."""
+    if not STYLES_CSS.is_file():
+        errors.append("Missing paperforge/plugin/styles.css.")
+        return 0
+
+    raw = STYLES_CSS.read_text(encoding="utf-8")
+    clean = _strip_css_comments(raw)
+    blocks = _iter_css_rule_blocks(clean)
+
+    # 6a. @container pf-settings (max-width: Npx) must have N <= 480
+    bp_matches = re.findall(r"@container\s+pf-settings\s*\(\s*max-width\s*:\s*(\d+)px\s*\)", clean)
+    if not bp_matches:
+        errors.append(
+            "Check 6: Missing `@container pf-settings (max-width: ...px)` breakpoint rule in styles.css."
+        )
+    else:
+        for bp_str in bp_matches:
+            bp = int(bp_str)
+            if bp > MAX_SETTINGS_STACK_BREAKPOINT_PX:
+                errors.append(
+                    f"Check 6: `@container pf-settings (max-width: {bp}px)` exceeds {MAX_SETTINGS_STACK_BREAKPOINT_PX}px "
+                    "(breaks Obsidian's ~660px settings pane)."
+                )
+
+    # 6b. Flat .pf-settings-scope .pf-set-group (no boxed card chrome)
+    set_group_found = False
+    for sels, body in blocks:
+        if any(s == ".pf-settings-scope .pf-set-group" for s in sels):
+            set_group_found = True
+            for val in _css_decls(body, r"border"):
+                if not re.fullmatch(r"(?:none|0|0px)", val, flags=re.IGNORECASE):
+                    errors.append(
+                        f"Check 6: `.pf-settings-scope .pf-set-group` must stay flat without boxed border (got `{val}`)."
+                    )
+            for val in _css_decls(body, r"background(?:-color)?"):
+                if not re.fullmatch(r"(?:transparent|none)", val, flags=re.IGNORECASE):
+                    errors.append(
+                        f"Check 6: `.pf-settings-scope .pf-set-group` must stay flat without boxed background (got `{val}`)."
+                    )
+            for val in _css_decls(body, r"border-radius"):
+                if not re.fullmatch(r"(?:0|0px)", val, flags=re.IGNORECASE):
+                    errors.append(
+                        f"Check 6: `.pf-settings-scope .pf-set-group` must stay flat without boxed border-radius (got `{val}`)."
+                    )
+    if not set_group_found:
+        errors.append("Check 6: Missing `.pf-settings-scope .pf-set-group` rule in styles.css.")
+
+    # 6c. Quiet monochrome .pf-if-pill.is-top
+    if_top_found = False
+    forbidden_if_re = re.compile(
+        r"(?:rgba\(\s*(?:234|245|249|220|239|217)\b|#"
+        r"(?:ea580c|dc2626|f97316|ef4444|d97706|c87010|f5b951|3b82f6|2563eb)\b|"
+        r"--pf-warning|--pf-danger|--pf-accent)",
+        flags=re.IGNORECASE,
+    )
+    for sels, body in blocks:
+        if any(re.search(r"\.pf-if-pill\.is-top$", s) for s in sels):
+            if_top_found = True
+            for val in _css_decls(body, r"background|background-color|border|border-color"):
+                if forbidden_if_re.search(val):
+                    errors.append(
+                        f"Check 6: `{', '.join(sels)}` uses saturated fill/border (`{val}`); keep IF monochrome."
+                    )
+    if not if_top_found:
+        errors.append("Check 6: Missing `.pf-if-pill.is-top` rule in styles.css.")
+
+    # 6d. Monochrome .pf-storage-seg.* tonal ramp
+    seg_hits: set[str] = set()
+    forbidden_seg_re = re.compile(
+        r"(?:#(?:7c3aed|92400e|0d9488|e11d48|3b6fd8|c47f17|2b9d8f|c94a5a)\b|"
+        r"--pf-(?:accent|warning|danger|cat-))",
+        flags=re.IGNORECASE,
+    )
+    for sels, body in blocks:
+        for s in sels:
+            sm = re.search(r"\.pf-storage-seg\.(is-library|is-cache|is-backups|is-trash)$", s)
+            if sm:
+                seg_hits.add(sm.group(1))
+                for val in _css_decls(body, r"background(?:-color)?"):
+                    if forbidden_seg_re.search(val):
+                        errors.append(
+                            f"Check 6: `{s}` uses rainbow hue (`{val}`); use monochrome tonal ramp."
+                        )
+    missing_segs = {"is-library", "is-cache", "is-backups", "is-trash"} - seg_hits
+    if missing_segs:
+        errors.append(
+            f"Check 6: Missing `.pf-storage-seg` rule(s) in styles.css: {sorted(missing_segs)}."
+        )
+
+    # 6e. Quiet healthy status pills (.pf-card-status.is-done, .pf-qs-badge-done)
+    status_found = False
+    forbidden_green_re = re.compile(
+        r"(?:--pf-success|--color-green|rgba\(\s*(?:47|22|34)\b|#"
+        r"(?:2f7a4f|16a34a|22c55e|15803d)\b)",
+        flags=re.IGNORECASE,
+    )
+    for sels, body in blocks:
+        matched = [s for s in sels if re.search(r"\.(?:pf-card-status\.is-done|pf-qs-badge-done)$", s)]
+        if matched:
+            status_found = True
+            for val in _css_decls(body, r"background|background-color|border|border-color"):
+                if forbidden_green_re.search(val):
+                    errors.append(
+                        f"Check 6: `{', '.join(matched)}` uses saturated green chrome (`{val}`); keep healthy state quiet."
+                    )
+    if not status_found:
+        errors.append(
+            "Check 6: Missing healthy status pill rules (`.pf-card-status.is-done` / `.pf-qs-badge-done`)."
+        )
+
+    # 6f. box-shadow count ratchet
+    box_shadow_count = len(re.findall(r"\bbox-shadow\s*:", clean))
+    if box_shadow_count > MAX_BOX_SHADOW_COUNT:
+        errors.append(
+            f"Check 6: styles.css has {box_shadow_count} `box-shadow:` declarations "
+            f"(ratchet cap: {MAX_BOX_SHADOW_COUNT})."
+        )
+    return box_shadow_count
 
 
 def check_raw_notice_calls(errors: list[str]) -> int:
@@ -731,6 +910,7 @@ def main() -> int:
     check_i18n_jargon(errors)
     drifted_copy = check_canonical_status_copy(errors)
     raw_notices = check_raw_notice_calls(errors)
+    box_shadow_count = check_aesthetic_anti_regression(errors)
 
     if errors:
         print("Closed-loop hygiene gate FAILED:", file=sys.stderr)
@@ -742,7 +922,8 @@ def main() -> int:
         f"Closed-loop hygiene gate passed "
         f"(templates={template_count}/{len(REQUIRED_TEMPLATES)}, rfcs={rfc_count}, "
         f"bidirectional_links={link_pairs}, css=0-important/tail-hidden/0-self-container, "
-        f"i18n=0-jargon, status_copy={drifted_copy}-drifted, raw_notice={raw_notices})."
+        f"i18n=0-jargon, status_copy={drifted_copy}-drifted, raw_notice={raw_notices}, "
+        f"aesthetic=ok/box-shadow={box_shadow_count}<={MAX_BOX_SHADOW_COUNT})."
     )
     return 0
 

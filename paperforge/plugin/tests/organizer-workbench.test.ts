@@ -439,12 +439,12 @@ describe("Literature Organizer Workbench (Tree, Card View, Export, LayerStack, S
       ).not.toBeNull();
     });
 
-    // Empty folder shows 0 count; Missing PDF smart view has Instrument Amber count
+    // Empty folder hides 0 count badge (TopInspo #38); Missing PDF smart view has Instrument Amber count
     const emptyFolder = container.querySelector(
       '[data-pf-testid="org-folder-f_empty"]'
     )!;
     expect(emptyFolder.textContent).toContain("动物实验参考");
-    expect(emptyFolder.textContent).toContain("0");
+    expect(emptyFolder.querySelector(".pf-org-tree-count")).toBeNull();
     const missingSmart = container.querySelector<HTMLButtonElement>(
       '[data-pf-testid="org-smart-missing_pdf"]'
     )!;

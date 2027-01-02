@@ -83,20 +83,26 @@ export function redactSensitiveText(input: string): string {
   // Bearer authorization headers / values
   out = out.replace(/\b(Bearer)\s+[A-Za-z0-9._\-+=/~]{4,}/gi, "$1 <REDACTED>");
 
+  // URL embedded credentials (e.g. proxy URLs `http://user:pass@host:port`)
+  out = out.replace(
+    /\b((?:https?|socks5h?|ftp):\/\/)[^\s/@"'`]+@/gi,
+    "$1<REDACTED>@"
+  );
+
   // Known token prefixes (OpenAI / Anthropic / Google / GitHub)
   out = out.replace(
-    /\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{12,}\b/g,
+    /\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{8,}\b/g,
     "<REDACTED_KEY>"
   );
   out = out.replace(/\bAIza[0-9A-Za-z_-]{16,}\b/g, "<REDACTED_KEY>");
   out = out.replace(
-    /\b(?:ghp_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|gho_[A-Za-z0-9]{16,}|ghs_[A-Za-z0-9]{16,})\b/g,
+    /\b(?:ghp_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|gho_[A-Za-z0-9]{16,}|ghs_[A-Za-z0-9]{16,}|ghu_[A-Za-z0-9]{16,})\b/g,
     "<REDACTED_TOKEN>"
   );
 
   // WebVPN / session cookies
   out = out.replace(
-    /\b(wengine_vpn_ticket[A-Za-z0-9_.-]*|JSESSIONID|SESSION)\s*=\s*[^\s;"'&,]+/gi,
+    /\b(wengine_vpn_ticket[A-Za-z0-9_.-]*|JSESSIONID|PHPSESSID|SESSION)\s*=\s*[^\s;"'&,]+/gi,
     "$1=<REDACTED>"
   );
 
@@ -124,7 +130,15 @@ export function redactSensitiveText(input: string): string {
     "<REDACTED_EMAIL>"
   );
 
-  // Home user paths (Windows backslash, Windows forward slash, macOS, Linux)
+  // Home user paths (JSON-escaped Windows, Windows backslash, Windows forward slash, macOS, Linux)
+  out = out.replace(
+    /[A-Za-z]:\\\\Users\\\\[^\\/\r\n"'`]+\\\\/gi,
+    "<USER_HOME>\\\\"
+  );
+  out = out.replace(
+    /[A-Za-z]:\\\\Users\\\\[^\\/\r\n"'`]+(?=$|[\s"'`,;)\]])/gi,
+    "<USER_HOME>"
+  );
   out = out.replace(/[A-Za-z]:\\Users\\[^\\/\r\n"'`]+\\/gi, "<USER_HOME>\\");
   out = out.replace(
     /[A-Za-z]:\\Users\\[^\\/\r\n"'`]+(?=$|[\s"'`,;)\]])/gi,
@@ -234,6 +248,21 @@ export interface RuntimeLoggerConfig {
   vaultPath?: string | null;
   maxBytes?: number;
   maxEntries?: number;
+  /** Install bounded global `error` / `unhandledrejection` breadcrumb listeners when `window` is present (default true when `vaultPath` is configured). */
+  captureGlobalErrors?: boolean;
+}
+
+export interface GlobalErrorTargetLike {
+  addEventListener: (type: string, listener: (ev: Event) => void) => void;
+  removeEventListener: (type: string, listener: (ev: Event) => void) => void;
+}
+
+export interface GlobalErrorCaptureOptions {
+  target?: GlobalErrorTargetLike | null;
+  /** Maximum global error breadcrumbs accepted per 60-second window (default 30). */
+  maxPerMinute?: number;
+  /** Maximum global error breadcrumbs accepted per logger lifecycle (default 100). */
+  maxTotal?: number;
 }
 
 export interface RuntimeLogExtra {
@@ -257,6 +286,9 @@ export class RuntimeLogger {
   private _ring: RuntimeLogEntry[] = [];
   private _pendingLines: string[] = [];
   private _flushTimer: ReturnType<typeof setTimeout> | null = null;
+  private _flushPromise: Promise<void> | null = null;
+  private _globalErrorCleanup: (() => void) | null = null;
+  private _globalErrorTarget: GlobalErrorTargetLike | null = null;
 
   configure(opts: RuntimeLoggerConfig): void {
     if (opts.vaultPath !== undefined) {
@@ -281,6 +313,163 @@ export class RuntimeLogger {
         this._ring = this._ring.slice(this._ring.length - this._maxEntries);
       }
     }
+    if (opts.captureGlobalErrors === false) {
+      this.uninstallGlobalErrorCapture();
+    } else if (
+      (opts.captureGlobalErrors === true || this._vaultPath !== null) &&
+      !this._globalErrorCleanup &&
+      typeof window !== "undefined"
+    ) {
+      this.installGlobalErrorCapture();
+    }
+  }
+
+  /**
+   * Install bounded, redacted `window` `error` and `unhandledrejection`
+   * breadcrumb listeners. Idempotent for the same target; returns a disposer.
+   */
+  installGlobalErrorCapture(opts?: GlobalErrorCaptureOptions): () => void {
+    const target: GlobalErrorTargetLike | null =
+      opts?.target !== undefined
+        ? opts.target
+        : typeof window !== "undefined" &&
+            typeof window.addEventListener === "function" &&
+            typeof window.removeEventListener === "function"
+          ? window
+          : null;
+    if (!target) return () => {};
+    if (this._globalErrorCleanup && this._globalErrorTarget === target) {
+      return this._globalErrorCleanup;
+    }
+    this.uninstallGlobalErrorCapture();
+
+    const maxPerMinute =
+      typeof opts?.maxPerMinute === "number" && opts.maxPerMinute > 0
+        ? Math.floor(opts.maxPerMinute)
+        : 30;
+    const maxTotal =
+      typeof opts?.maxTotal === "number" && opts.maxTotal > 0
+        ? Math.floor(opts.maxTotal)
+        : 100;
+    let totalCaptured = 0;
+    const recentTimestamps: number[] = [];
+
+    const allowCapture = (): boolean => {
+      if (totalCaptured >= maxTotal) return false;
+      const now = Date.now();
+      const cutoff = now - 60_000;
+      while (recentTimestamps.length > 0 && recentTimestamps[0] < cutoff) {
+        recentTimestamps.shift();
+      }
+      if (recentTimestamps.length >= maxPerMinute) return false;
+      recentTimestamps.push(now);
+      totalCaptured += 1;
+      return true;
+    };
+
+    const compactStack = (rawStack: unknown): string | undefined => {
+      if (typeof rawStack !== "string" || !rawStack.trim()) return undefined;
+      const topLines = rawStack
+        .split(/\r?\n/)
+        .slice(0, 4)
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .join(" | ");
+      return topLines ? redactSensitiveText(topLines).slice(0, 320) : undefined;
+    };
+
+    const onWindowError = (ev: Event): void => {
+      if (!allowCapture()) return;
+      const errEv = ev as ErrorEvent;
+      const errObj = errEv?.error;
+      const rawMsg =
+        typeof errEv?.message === "string" && errEv.message.trim()
+          ? errEv.message
+          : errObj instanceof Error
+            ? errObj.message
+            : "Unhandled window error";
+      const safeMsg = redactSensitiveText(rawMsg).slice(0, 240);
+      const meta: Record<string, unknown> = {};
+      if (typeof errEv?.filename === "string" && errEv.filename.trim()) {
+        meta.source = redactSensitiveText(errEv.filename).slice(0, 160);
+      }
+      if (typeof errEv?.lineno === "number" && Number.isFinite(errEv.lineno)) {
+        meta.lineno = errEv.lineno;
+      }
+      if (typeof errEv?.colno === "number" && Number.isFinite(errEv.colno)) {
+        meta.colno = errEv.colno;
+      }
+      const stack =
+        errObj instanceof Error ? compactStack(errObj.stack) : undefined;
+      if (stack) meta.stack = stack;
+      this.error("window", "unhandled_error", safeMsg, {
+        code: "WINDOW_ERROR",
+        meta: Object.keys(meta).length > 0 ? meta : undefined,
+      });
+    };
+
+    const onUnhandledRejection = (ev: Event): void => {
+      if (!allowCapture()) return;
+      const rejEv = ev as PromiseRejectionEvent;
+      const reason = rejEv?.reason;
+      let rawMsg = "Unhandled promise rejection";
+      let stack: string | undefined;
+      let code = "UNHANDLED_REJECTION";
+      if (reason instanceof Error) {
+        rawMsg = reason.message || reason.name || rawMsg;
+        stack = compactStack(reason.stack);
+        if (reason.name && reason.name !== "Error") {
+          code = reason.name.toUpperCase().slice(0, 64);
+        }
+      } else if (typeof reason === "string") {
+        rawMsg = reason;
+      } else if (reason && typeof reason === "object") {
+        const rec = reason as Record<string, unknown>;
+        if (typeof rec.code === "string" && rec.code.trim()) {
+          code = redactSensitiveText(rec.code).slice(0, 64);
+        }
+        if (typeof rec.message === "string" && rec.message.trim()) {
+          rawMsg = rec.message;
+        }
+      }
+      const safeMsg = redactSensitiveText(rawMsg).slice(0, 240);
+      this.error("window", "unhandled_rejection", safeMsg, {
+        code,
+        meta: stack ? { stack } : undefined,
+      });
+    };
+
+    target.addEventListener("error", onWindowError);
+    target.addEventListener("unhandledrejection", onUnhandledRejection);
+
+    const cleanup = () => {
+      try {
+        target.removeEventListener("error", onWindowError);
+      } catch {
+        // ignore teardown failures
+      }
+      try {
+        target.removeEventListener("unhandledrejection", onUnhandledRejection);
+      } catch {
+        // ignore teardown failures
+      }
+      if (this._globalErrorCleanup === cleanup) {
+        this._globalErrorCleanup = null;
+        this._globalErrorTarget = null;
+      }
+    };
+
+    this._globalErrorCleanup = cleanup;
+    this._globalErrorTarget = target;
+    return cleanup;
+  }
+
+  /** Remove any installed global error / unhandledrejection listeners. */
+  uninstallGlobalErrorCapture(): void {
+    const cleanup = this._globalErrorCleanup;
+    this._globalErrorCleanup = null;
+    this._globalErrorTarget = null;
+    if (cleanup) cleanup();
   }
 
   getLogPath(): string | null {
@@ -447,7 +636,7 @@ export class RuntimeLogger {
       clearTimeout(this._flushTimer);
       this._flushTimer = null;
     }
-    this._flushSync();
+    await this._flushAsync();
   }
 
   clear(): void {
@@ -463,7 +652,7 @@ export class RuntimeLogger {
     if (this._flushTimer !== null) return;
     this._flushTimer = setTimeout(() => {
       this._flushTimer = null;
-      this._flushSync();
+      void this._flushAsync();
     }, 10);
     if (
       typeof this._flushTimer === "object" &&
@@ -474,17 +663,107 @@ export class RuntimeLogger {
     }
   }
 
-  private _flushSync(): void {
-    const logPath = this.getLogPath();
-    if (!logPath || this._pendingLines.length === 0) {
-      if (!logPath) this._pendingLines = [];
-      return;
+  private _flushAsync(): Promise<void> {
+    if (this._flushPromise) {
+      return this._flushPromise.then(() => {
+        if (this._pendingLines.length > 0) {
+          return this._flushAsync();
+        }
+      });
     }
+    const task = this._drainAsync().finally(() => {
+      if (this._flushPromise === task) {
+        this._flushPromise = null;
+      }
+    });
+    this._flushPromise = task;
+    return task;
+  }
 
+  private async _drainAsync(): Promise<void> {
     const fs = getNodeFs();
     const nodePath = getNodePath();
     if (!fs || !nodePath) {
       this._pendingLines = [];
+      return;
+    }
+
+    const fsp = fs.promises;
+    if (!fsp) {
+      this._flushSyncFallback(fs, nodePath);
+      return;
+    }
+
+    while (this._pendingLines.length > 0) {
+      const logPath = this.getLogPath();
+      if (!logPath) {
+        this._pendingLines = [];
+        return;
+      }
+      const lines = this._pendingLines.splice(0, this._pendingLines.length);
+      try {
+        const dir = nodePath.dirname(logPath);
+        await fsp.mkdir(dir, { recursive: true });
+        const backupPath = `${logPath}.1`;
+
+        let currentSize = 0;
+        try {
+          currentSize = (await fsp.stat(logPath)).size;
+        } catch {
+          currentSize = 0;
+        }
+
+        let batch = "";
+        let batchBytes = 0;
+
+        const writeBatch = async () => {
+          if (!batch) return;
+          await fsp.appendFile(logPath, batch, "utf-8");
+          currentSize += batchBytes;
+          batch = "";
+          batchBytes = 0;
+        };
+
+        const rotate = async () => {
+          try {
+            await fsp.unlink(backupPath);
+          } catch {
+            // Best-effort cleanup of old rotated file
+          }
+          try {
+            await fsp.rename(logPath, backupPath);
+          } catch {
+            // Best-effort rotation
+          }
+          currentSize = 0;
+        };
+
+        for (const line of lines) {
+          const lineBytes = Buffer.byteLength(line, "utf-8");
+          if (
+            currentSize + batchBytes > 0 &&
+            currentSize + batchBytes + lineBytes > this._maxBytes
+          ) {
+            await writeBatch();
+            await rotate();
+          }
+          batch += line;
+          batchBytes += lineBytes;
+        }
+        await writeBatch();
+      } catch {
+        // Safely ignore filesystem errors in browser/mocked environments
+      }
+    }
+  }
+
+  private _flushSyncFallback(
+    fs: typeof FsType,
+    nodePath: typeof PathType
+  ): void {
+    const logPath = this.getLogPath();
+    if (!logPath || this._pendingLines.length === 0) {
+      if (!logPath) this._pendingLines = [];
       return;
     }
 
@@ -514,16 +793,12 @@ export class RuntimeLogger {
 
       const rotate = () => {
         try {
-          if (fs.existsSync(backupPath)) {
-            fs.unlinkSync(backupPath);
-          }
+          if (fs.existsSync(backupPath)) fs.unlinkSync(backupPath);
         } catch {
-          // Best-effort cleanup of old rotated file
+          // Best-effort cleanup
         }
         try {
-          if (fs.existsSync(logPath)) {
-            fs.renameSync(logPath, backupPath);
-          }
+          if (fs.existsSync(logPath)) fs.renameSync(logPath, backupPath);
         } catch {
           // Best-effort rotation
         }

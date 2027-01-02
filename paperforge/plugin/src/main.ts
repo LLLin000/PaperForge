@@ -23,6 +23,7 @@ import {
   ACTIONS,
   DEFAULT_SETTINGS,
   PaperForgeSettings,
+  isPaperMissingPdf,
 } from "./constants";
 
 const LEGACY_PLAINTEXT_SECRET_KEYS: ReadonlySet<string> = new Set([
@@ -634,6 +635,8 @@ export default class PaperForgePlugin extends Plugin {
   private _unsubscribeDaemon: (() => void) | null = null;
   private _upgradePlanCache: VaultUpgradePlanDto | null = null;
   private _upgradePlanLoaded = false;
+  private _upgradePlanInFlight: Promise<VaultUpgradePlanDto | null> | null =
+    null;
   private _syncAfterHealVault: string | null = null;
   private _healResumeAttempted = false;
   private _healResumeAttempts = 0;
@@ -1254,12 +1257,11 @@ export default class PaperForgePlugin extends Plugin {
       ) {
         const pending = this._pendingStateSeq;
         this._pendingStateSeq = pending === null ? seq : Math.max(pending, seq);
-        this._client?.invalidateCache();
         const hint = this._readStateSeqHint();
         const keys = hint && hint.seq === seq ? hint.changedKeys : [];
         void refreshBaseSnapshotLogged(this, keys, "daemon.state.changed");
       }
-      void this.refreshAgentPresence();
+      void this.refreshAgentPresence({ minIntervalMs: 3000 });
     }
   }
 
@@ -1387,96 +1389,117 @@ export default class PaperForgePlugin extends Plugin {
     if (this.isRuntimeUpdating() || this.isDaemonUpdating()) {
       return this._upgradePlanCache;
     }
-    try {
-      const plan = await this.getClient().vaultUpgradePlan(
-        opts?.full ? undefined : { fast: true }
-      );
-      this._upgradePlanCache = plan;
-      this._upgradePlanLoaded = true;
-      this._emitStateChanged();
-      const vaultBase = (
-        this.app?.vault?.adapter as unknown as { basePath?: string } | undefined
-      )?.basePath;
-      if (
-        plan?.provenance?.needs_upgrade === false &&
-        !plan.manifest_state?.heavy_cutover_pending &&
-        vaultBase &&
-        !this._unloaded
-      ) {
+    if (!opts?.full && this._upgradePlanInFlight) {
+      return this._upgradePlanInFlight;
+    }
+    let run!: Promise<VaultUpgradePlanDto | null>;
+    run = (async (): Promise<VaultUpgradePlanDto | null> => {
+      try {
+        const plan = await this.getClient().vaultUpgradePlan(
+          opts?.full ? undefined : { fast: true }
+        );
+        this._upgradePlanCache = plan;
+        this._upgradePlanLoaded = true;
+        this._emitStateChanged();
+        const vaultBase = (
+          this.app?.vault?.adapter as unknown as
+            | { basePath?: string }
+            | undefined
+        )?.basePath;
         if (
-          plan.manifest_state?.heal_pending === true &&
-          !this.isHealing() &&
-          !this._healResumeAttempted &&
-          (this._healResumeAttempts ?? 0) < 3
+          plan?.provenance?.needs_upgrade === false &&
+          !plan.manifest_state?.heavy_cutover_pending &&
+          vaultBase &&
+          !this._unloaded
         ) {
-          this._healResumeAttempted = true;
-          this._healResumeAttempts = (this._healResumeAttempts ?? 0) + 1;
-          this._syncAfterHealVault = vaultBase;
-          void this.getClient()
-            .daemonSubmitJob("upgrade.heal", { backfillOcr: true })
-            .then(async (sub) => {
-              if (!sub?.accepted) {
+          if (
+            plan.manifest_state?.heal_pending === true &&
+            !this.isHealing() &&
+            !this._healResumeAttempted &&
+            (this._healResumeAttempts ?? 0) < 3
+          ) {
+            this._healResumeAttempted = true;
+            this._healResumeAttempts = (this._healResumeAttempts ?? 0) + 1;
+            this._syncAfterHealVault = vaultBase;
+            void this.getClient()
+              .daemonSubmitJob("upgrade.heal", { backfillOcr: true })
+              .then(async (sub) => {
+                if (!sub?.accepted) {
+                  this._syncAfterHealVault = null;
+                  await this.getClient().vaultUpgradeHeal({
+                    backfillOcr: true,
+                  });
+                  await this.refreshUpgradePlan({ full: true });
+                }
+              })
+              .catch(() => {
                 this._syncAfterHealVault = null;
-                await this.getClient().vaultUpgradeHeal({
-                  backfillOcr: true,
-                });
-                await this.refreshUpgradePlan();
-              }
-            })
-            .catch(() => {
-              this._syncAfterHealVault = null;
-              this._healResumeAttempted = false;
-            });
-        } else if (
-          plan.manifest_state?.heal_pending !== true &&
-          plan.manifest_state?.post_upgrade_sync_pending === true &&
-          !this.isHealing() &&
-          !this._autoSyncRunning &&
-          !this._postUpgradeSyncAttempted &&
-          this.settings?.autoSyncEnabled !== false
-        ) {
-          this._postUpgradeSyncAttempted = true;
-          this._maybeAutoSync(vaultBase);
-        } else if (
-          plan.manifest_state?.heal_pending !== true &&
-          plan.manifest_state?.ocr_page_cache_audit_pending === true &&
-          !this.isHealing() &&
-          !this._pageCacheAuditAttempted
-        ) {
-          this._pageCacheAuditAttempted = true;
-          const client = this.getClient();
-          void client
-            .daemonSubmitJob("upgrade.heal", {
-              argv: ["upgrade", "--heal", "--page-cache-audit-only", "--json"],
-            })
-            .then(async (sub) => {
-              if (sub?.reason === "rpc_unavailable") {
-                await client.vaultUpgradeHeal({ pageCacheAuditOnly: true });
-                await this.refreshUpgradePlan();
-              }
-            })
-            .catch((err) => logBackgroundError(this, "vaultUpgradeHeal", err));
-        } else if (
-          plan.manifest_state?.heal_pending !== true &&
-          !this.isHealing() &&
-          !this._autoSyncRunning
-        ) {
-          const staleLocalCount = this._countStaleLocalOcrAssets(plan);
-          if (staleLocalCount > 0) {
-            this._scheduleBgAssetRefresh(
-              staleLocalCount,
-              this._bgAssetRefreshHasRun ? 15000 : 0
-            );
-          } else {
-            this._bgAssetRefreshStopped = true;
-            this._clearBgAssetRefreshTimer();
+                this._healResumeAttempted = false;
+              });
+          } else if (
+            plan.manifest_state?.heal_pending !== true &&
+            plan.manifest_state?.post_upgrade_sync_pending === true &&
+            !this.isHealing() &&
+            !this._autoSyncRunning &&
+            !this._postUpgradeSyncAttempted &&
+            this.settings?.autoSyncEnabled !== false
+          ) {
+            this._postUpgradeSyncAttempted = true;
+            this._maybeAutoSync(vaultBase);
+          } else if (
+            plan.manifest_state?.heal_pending !== true &&
+            plan.manifest_state?.ocr_page_cache_audit_pending === true &&
+            !this.isHealing() &&
+            !this._pageCacheAuditAttempted
+          ) {
+            this._pageCacheAuditAttempted = true;
+            const client = this.getClient();
+            void client
+              .daemonSubmitJob("upgrade.heal", {
+                argv: [
+                  "upgrade",
+                  "--heal",
+                  "--page-cache-audit-only",
+                  "--json",
+                ],
+              })
+              .then(async (sub) => {
+                if (sub?.reason === "rpc_unavailable") {
+                  await client.vaultUpgradeHeal({ pageCacheAuditOnly: true });
+                  await this.refreshUpgradePlan({ full: true });
+                }
+              })
+              .catch((err) =>
+                logBackgroundError(this, "vaultUpgradeHeal", err)
+              );
+          } else if (
+            plan.manifest_state?.heal_pending !== true &&
+            !this.isHealing() &&
+            !this._autoSyncRunning
+          ) {
+            const staleLocalCount = this._countStaleLocalOcrAssets(plan);
+            if (staleLocalCount > 0) {
+              this._scheduleBgAssetRefresh(
+                staleLocalCount,
+                this._bgAssetRefreshHasRun ? 15000 : 0
+              );
+            } else {
+              this._bgAssetRefreshStopped = true;
+              this._clearBgAssetRefreshTimer();
+            }
           }
         }
+        return plan;
+      } catch {
+        return this._upgradePlanCache;
+      } finally {
+        if (this._upgradePlanInFlight === run) {
+          this._upgradePlanInFlight = null;
+        }
       }
-      return plan;
-    } catch {
-      return this._upgradePlanCache;
-    }
+    })();
+    this._upgradePlanInFlight = run;
+    return run;
   }
 
   private _clearBgAssetRefreshTimer(): void {
@@ -5570,6 +5593,53 @@ export default class PaperForgePlugin extends Plugin {
     this._emitStateChanged([], false, true);
   }
 
+  beginFetchBatch(
+    items: Array<{
+      id: string;
+      query: string;
+      title: string;
+      doi?: string;
+      targetZoteroKey?: string;
+    }>,
+    opts?: { openDetails?: boolean; label?: string }
+  ): void {
+    this._floatingOrb?.beginExternalFetchBatch(items, opts);
+  }
+
+  updateFetchBatchItem(
+    id: string,
+    patch: {
+      stage?:
+        | "searching"
+        | "downloading"
+        | "unlocking"
+        | "done"
+        | "needs_login"
+        | "failed";
+      source?: string;
+      statusText?: string;
+      stepLabel?: string;
+      nextActionHint?: string;
+      error?: string;
+      manualUrl?: string;
+      localPdfPath?: string;
+      resolvedKey?: string;
+    }
+  ): void {
+    this._floatingOrb?.updateExternalFetchItem(id, patch);
+  }
+
+  finishFetchBatch(summary: {
+    total: number;
+    ok: number;
+    needsLogin: number;
+    failed: number;
+    onUnlockChrome?: () => void;
+    onRetryFailed?: () => void;
+  }): void {
+    this._floatingOrb?.finishExternalFetchBatch(summary);
+  }
+
   isOcrRunningForKey(key: string): boolean {
     const clean = String(key ?? "").trim();
     if (!clean) return false;
@@ -6053,19 +6123,31 @@ export default class PaperForgePlugin extends Plugin {
     let snapOcrDone = 0;
     let snapIndexed = 0;
     let snapPendingVec = 0;
+    let snapNeedsRepair = 0;
     if (snapRowsArr && snapRowsArr.length > 0) {
       for (const r of snapRowsArr) {
-        const hasPdf = Boolean(r.has_pdf);
-        const ocrDone = r.ocr_status === "done";
-        const hasVec =
-          (r.valid_vector_count ?? 0) > 0 || r.index_status === "indexed";
-        if (hasPdf || ocrDone) snapWithPdf += 1;
-        else snapNoPdf += 1;
-        if (ocrDone) {
-          snapOcrDone += 1;
-          if (hasVec) snapIndexed += 1;
-          else snapPendingVec += 1;
-        }
+        const missingPdf = isPaperMissingPdf(r);
+        const ocrDone = !missingPdf && r.ocr_status === "done";
+        const hasValidVec = (r.valid_vector_count ?? 0) > 0;
+        const derivedStatus =
+          r.index_status &&
+          !(r.index_status === "indexed_text_only" && hasValidVec)
+            ? r.index_status
+            : missingPdf
+              ? "no_pdf"
+              : r.ocr_status === "done" || hasValidVec
+                ? hasValidVec
+                  ? "indexed"
+                  : "indexed_text_only"
+                : "pdf_only";
+        if (missingPdf) snapNoPdf += 1;
+        else snapWithPdf += 1;
+        if (ocrDone) snapOcrDone += 1;
+        if (!missingPdf && derivedStatus === "indexed") snapIndexed += 1;
+        else if (!missingPdf && derivedStatus === "needs_repair")
+          snapNeedsRepair += 1;
+        else if (!missingPdf && derivedStatus === "indexed_text_only")
+          snapPendingVec += 1;
       }
     }
     const ocrOnCur = Number(ocrEnv?.pipeline_version_summary?.on_current ?? 0);
@@ -6191,9 +6273,33 @@ export default class PaperForgePlugin extends Plugin {
       Number(local.ocr_done) > 0 &&
       local.pending_papers === 0
     ) {
-      embedStatusText = isZh
-        ? `已索引 ${local.embedded_papers ?? local.ocr_done} 篇`
-        : `${local.embedded_papers ?? local.ocr_done} indexed`;
+      if (
+        snapRowsArr &&
+        snapRowsArr.length > 0 &&
+        (snapNeedsRepair > 0 || snapPendingVec > 0)
+      ) {
+        const parts = [
+          isZh ? `已索引 ${snapIndexed} 篇` : `${snapIndexed} indexed`,
+        ];
+        if (snapPendingVec > 0) {
+          parts.push(
+            isZh ? `${snapPendingVec} 篇待补` : `${snapPendingVec} pending`
+          );
+        }
+        if (snapNeedsRepair > 0) {
+          parts.push(
+            isZh
+              ? `待修复 ${snapNeedsRepair}`
+              : `${snapNeedsRepair} need repair`
+          );
+          embedStatusTone = "warn";
+        }
+        embedStatusText = parts.join(" · ");
+      } else {
+        embedStatusText = isZh
+          ? `已索引 ${local.embedded_papers ?? local.ocr_done} 篇`
+          : `${local.embedded_papers ?? local.ocr_done} indexed`;
+      }
     } else if (memStatus === "interrupted" && !local) {
       embedStatusText = t("activity_interrupted");
       embedStatusTone = "warn";
@@ -6214,15 +6320,32 @@ export default class PaperForgePlugin extends Plugin {
         ? "模型已变更 · 待重建"
         : "Model changed · Rebuild needed";
       embedStatusTone = "warn";
-    } else if (snapRowsArr && snapOcrDone > 0) {
-      embedStatusText =
-        snapPendingVec > 0
-          ? isZh
-            ? `已索引 ${snapIndexed}/${snapOcrDone} 篇 · ${snapPendingVec} 篇待补`
-            : `${snapIndexed}/${snapOcrDone} indexed · ${snapPendingVec} pending`
-          : isZh
-            ? `已索引 ${snapIndexed} 篇`
-            : `${snapIndexed} indexed`;
+    } else if (
+      snapRowsArr &&
+      (snapOcrDone > 0 || snapIndexed > 0 || snapNeedsRepair > 0)
+    ) {
+      const parts: string[] = [];
+      if (snapPendingVec > 0 && snapOcrDone > 0) {
+        parts.push(
+          isZh
+            ? `已索引 ${snapIndexed}/${snapOcrDone} 篇`
+            : `${snapIndexed}/${snapOcrDone} indexed`
+        );
+        parts.push(
+          isZh ? `${snapPendingVec} 篇待补` : `${snapPendingVec} pending`
+        );
+      } else {
+        parts.push(
+          isZh ? `已索引 ${snapIndexed} 篇` : `${snapIndexed} indexed`
+        );
+      }
+      if (snapNeedsRepair > 0) {
+        parts.push(
+          isZh ? `待修复 ${snapNeedsRepair}` : `${snapNeedsRepair} need repair`
+        );
+        embedStatusTone = "warn";
+      }
+      embedStatusText = parts.join(" · ");
     } else if (
       memStatus === "completed" &&
       typeof memBuild?.total === "number" &&
@@ -6716,7 +6839,8 @@ export default class PaperForgePlugin extends Plugin {
     return {
       syncZotero: () => this.triggerManualSync(),
       backfillEmbeddings: () => this.resumeEmbedBuild(),
-      openLiteratureBase: () => this.openLiteratureBase(),
+      openLiteratureBase: (opts?: { filter?: string }) =>
+        this.openLiteratureBase(opts),
       openHealthCheck: () => this.openOcrDiagnostic(),
       openSettings: () => this.openSettingsControlCenter(),
       getReaderAppearance: () => {
@@ -9175,6 +9299,7 @@ export default class PaperForgePlugin extends Plugin {
   onunload() {
     this._unloaded = true;
     runtimeLogger.info("plugin", "plugin.unload", "PaperForge plugin unloaded");
+    runtimeLogger.uninstallGlobalErrorCapture?.();
     void runtimeLogger.flush().catch(() => undefined);
     this.vaultStore?.reset();
     if (this._cssChangeRef) {
@@ -9638,7 +9763,7 @@ export default class PaperForgePlugin extends Plugin {
       initialTab,
       version,
       ocrConfigured: Boolean(
-        settingsRec.paddleocr_configured || settingsRec.mineru_configured
+        settingsRec._paddleocr_configured || settingsRec.mineru_configured
       ),
       onComplete: () => {
         if (this.settings._onboarding_guide_seen !== true) {
@@ -9710,16 +9835,22 @@ export default class PaperForgePlugin extends Plugin {
   openQuickKeyModal(onSaved?: () => void): void {
     const settingsRec = this.settings as unknown as Record<string, unknown>;
     new QuickKeyModal(this.app, {
-      hasExistingToken: Boolean(settingsRec.paddleocr_configured),
+      hasExistingToken: Boolean(settingsRec._paddleocr_configured),
       notifyHost: this,
       onSaved,
       onSaveToken: async (sanitizedToken: string) => {
         const cli = this.getClient?.();
-        if (cli && typeof cli.configSet === "function") {
-          await cli.configSet("paddleocr_token", sanitizedToken);
+        if (!cli || typeof cli.configSet !== "function") {
+          const isZh = getActiveLang() === "zh";
+          throw new Error(
+            isZh
+              ? "本地服务尚未启动，请先在「概览」点击开启后再保存密钥"
+              : "Local service is not running. Start it in Overview before saving the key."
+          );
         }
+        await cli.configSet("paddleocr_token", sanitizedToken);
         this.settings.ocr_provider = "paddleocr";
-        settingsRec.paddleocr_configured = true;
+        settingsRec._paddleocr_configured = true;
         await this.saveSettings();
       },
     }).open();
@@ -9753,7 +9884,7 @@ export default class PaperForgePlugin extends Plugin {
     new FeedbackModal(this.app, {
       pluginVersion: this.manifest?.version ?? "unknown",
       ocrConfigured: Boolean(
-        settingsRec.paddleocr_configured || settingsRec.mineru_configured
+        settingsRec._paddleocr_configured || settingsRec.mineru_configured
       ),
       ocrEngine: String(this.settings.ocr_provider ?? "native_pdf"),
       fetchMode: String(settingsRec.fetch_identity ?? "auto"),

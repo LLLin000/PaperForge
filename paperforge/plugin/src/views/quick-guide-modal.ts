@@ -67,7 +67,7 @@ const SLIDE_CONTENT: Record<GuideImageKey, SlideContent> = {
   },
   reader: {
     title: "PDF 精读与沉浸双语",
-    desc: "顶部工具栏切换「原文 / 覆盖 / 双语 / 并排」，按 Alt 临时看原文，按 f 进入专注模式。自动记住上次页码，划词批注无损保存。",
+    desc: "顶部工具栏切换「原文 / 译文 / 并排」，按 Alt 临时看原文，按 f 进入专注模式。自动记住上次页码，划词批注无损保存。",
     alt: "双语 PDF 阅读器示意图",
   },
   ocr: {
@@ -82,23 +82,38 @@ const SLIDE_CONTENT: Record<GuideImageKey, SlideContent> = {
   },
 };
 
-const FAQ_ITEMS: ReadonlyArray<[string, string]> = [
-  [
-    "无 PDF 怎么补？",
-    "在设置 →「抓取」通过开放获取或学校 WebVPN 获取，也可以直接手动拖入 PDF。",
-  ],
-  [
-    "文献数偏高或有重复笔记？",
-    "在设置 →「存储与维护」运行「文献库体检」，对比差异后可将旧重复项移入可恢复回收站。",
-  ],
-  [
-    "引擎下载失败或被杀毒拦截？",
-    "在设置 →「存储与维护」手动导入官方离线引擎包；在线更新只走 github.com。",
-  ],
-  [
-    "之后从哪重开本导览？",
-    "随时可从设置顶栏「? 使用指南」或命令面板「打开使用指南」重新打开。",
-  ],
+const FAQ_ITEMS: ReadonlyArray<{
+  q: string;
+  a: string;
+  actionLabel?: string;
+  actionTab?: string;
+}> = [
+  {
+    q: "需要花钱吗？",
+    a: "插件本体免费，纯文字 PDF 解析与本地检索零费用；云端 PaddleOCR 每天自带免费额度，按需配置即可。",
+  },
+  {
+    q: "会弄坏我的 Zotero 吗？",
+    a: "不会。PaperForge 只读同步 Zotero 数据库与 PDF，绝不会修改或删除你的原库文件。",
+  },
+  {
+    q: "无 PDF 怎么补？",
+    a: "在设置 →「抓取」通过开放获取或学校 WebVPN 获取，也可以直接手动拖入 PDF。",
+  },
+  {
+    q: "文献数偏高或有重复笔记？",
+    a: "在设置 →「存储与维护」运行「文献库体检」，对比差异后可将旧重复项移入可恢复回收站。",
+  },
+  {
+    q: "下载被拦截怎么办？",
+    a: "下载受阻或被杀毒误报时，可在设置 →「存储与维护」手动导入官方离线引擎包。",
+    actionLabel: "前往存储与维护",
+    actionTab: "kernel_storage",
+  },
+  {
+    q: "之后从哪重开本导览？",
+    a: "随时可从设置顶栏「? 使用指南」或命令面板「打开使用指南」重新打开。",
+  },
 ];
 
 function normalizeSlide(tab?: QuickGuideTabId): CanonicalSlideId {
@@ -164,7 +179,14 @@ export class QuickGuideModal extends PaperForgeModal {
     });
 
     const footer = contentEl.createDiv({ cls: "pf-guide-footer" });
-    const stepIndicator = footer.createEl("span", {
+    const stepRail = footer.createDiv({ cls: "pf-step-rail" });
+    const stepDots = SLIDES.map((_, i) =>
+      stepRail.createEl("span", {
+        cls: `pf-step-dot${i === 0 ? " is-current" : ""}`,
+        attr: { "aria-hidden": "true" },
+      })
+    );
+    const stepIndicator = stepRail.createEl("span", {
       cls: "pf-guide-step-indicator",
       text: `1 / ${SLIDES.length}`,
       attr: { "data-pf-testid": "quick-guide-step-indicator" },
@@ -206,6 +228,7 @@ export class QuickGuideModal extends PaperForgeModal {
 
       bodyEl.empty();
       bodyEl.setAttribute("data-pf-guide-tab", slide);
+      bodyEl.classList.toggle("pf-guide-scroll-fade", slide === "faq");
 
       if (slide === "faq") {
         this.renderFaqSlide(bodyEl);
@@ -213,6 +236,10 @@ export class QuickGuideModal extends PaperForgeModal {
         this.renderVisualSlide(bodyEl, slide);
       }
 
+      stepDots.forEach((dot, i) => {
+        dot.classList.toggle("is-done", i < idx);
+        dot.classList.toggle("is-current", i === idx);
+      });
       stepIndicator.textContent = `${idx + 1} / ${SLIDES.length}`;
       prevBtn.disabled = idx <= 0;
       prevBtn.classList.toggle("pf-is-hidden", idx <= 0);
@@ -289,6 +316,13 @@ export class QuickGuideModal extends PaperForgeModal {
     const caption = stage.createDiv({ cls: "pf-guide-caption" });
     const head = caption.createDiv({ cls: "pf-guide-step-head" });
     head.createEl("strong", { text: content.title });
+    if (slide === "hub") {
+      head.createEl("span", {
+        cls: "pf-welcome-trust-pill",
+        text: "不会修改原 Zotero",
+        attr: { "data-pf-testid": "quick-guide-readonly-badge" },
+      });
+    }
     if (slide === "ocr") {
       const btn = head.createEl("button", {
         cls: "pf-set-btn is-ghost pf-guide-inline-btn",
@@ -321,10 +355,25 @@ export class QuickGuideModal extends PaperForgeModal {
   }
 
   private renderFaqSlide(parent: HTMLElement): void {
-    for (const [q, a] of FAQ_ITEMS) {
+    for (const item of FAQ_ITEMS) {
       const card = parent.createDiv({ cls: "pf-guide-step" });
-      card.createEl("strong", { text: q });
-      card.createEl("p", { text: a });
+      card.createEl("strong", { text: item.q });
+      card.createEl("p", { text: item.a });
+      if (item.actionLabel && item.actionTab && this.opts.onOpenSettingsTab) {
+        const btn = card.createEl("button", {
+          cls: "pf-set-btn is-ghost pf-guide-inline-btn",
+          text: item.actionLabel,
+          attr: {
+            type: "button",
+            "data-pf-testid": `quick-guide-faq-goto-${item.actionTab}`,
+          },
+        });
+        const targetTab = item.actionTab;
+        btn.addEventListener("click", () => {
+          this.close();
+          this.opts.onOpenSettingsTab?.(targetTab);
+        });
+      }
     }
   }
 

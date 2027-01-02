@@ -280,20 +280,14 @@ fn extract_pdf_fingerprint(obj: &serde_json::Map<String, Value>) -> Option<Strin
     non_empty_str_field(obj, &["pdf_fingerprint"])
 }
 
-/// Read and unify OCR bundle manifest metadata from `meta.json` and/or
-/// `bundle.manifest.json`.
-///
-/// - Returns `None` if neither file exists.
-/// - Returns `Some(OcrManifestMeta { corrupt: true, .. })` if at least one file
-///   exists and none parsed as a valid JSON object.
-/// - When `bundle.manifest.json` is valid and omits explicit `status`/`ocr_status`,
-///   infers `"done"` when `result_hash` or `schema_version` is present.
-pub fn read_ocr_manifest(ocr_dir: &Path) -> Option<OcrManifestMeta> {
-    let nested = ocr_dir.join(".pfocr-bundle");
-    let meta_res = read_json_object(&ocr_dir.join("meta.json"))
-        .or_else(|| read_json_object(&nested.join("meta.json")));
-    let manifest_res = read_json_object(&ocr_dir.join("bundle.manifest.json"))
-        .or_else(|| read_json_object(&nested.join("bundle.manifest.json")));
+/// Read and unify OCR bundle manifest metadata from explicit `meta.json` and/or
+/// `bundle.manifest.json` paths without re-probing absent siblings.
+pub(crate) fn read_ocr_manifest_from_paths(
+    meta_path: Option<&Path>,
+    manifest_path: Option<&Path>,
+) -> Option<OcrManifestMeta> {
+    let meta_res = meta_path.and_then(read_json_object);
+    let manifest_res = manifest_path.and_then(read_json_object);
 
     let (meta_obj, meta_corrupt) = match meta_res {
         Some(Ok(m)) => (Some(m), false),
@@ -439,6 +433,37 @@ pub fn read_ocr_manifest(ocr_dir: &Path) -> Option<OcrManifestMeta> {
         corrupt: false,
         source,
     })
+}
+
+/// Read and unify OCR bundle manifest metadata from `meta.json` and/or
+/// `bundle.manifest.json`.
+///
+/// - Returns `None` if neither file exists.
+/// - Returns `Some(OcrManifestMeta { corrupt: true, .. })` if at least one file
+///   exists and none parsed as a valid JSON object.
+/// - When `bundle.manifest.json` is valid and omits explicit `status`/`ocr_status`,
+///   infers `"done"` when `result_hash` or `schema_version` is present.
+pub fn read_ocr_manifest(ocr_dir: &Path) -> Option<OcrManifestMeta> {
+    let nested = ocr_dir.join(".pfocr-bundle");
+    let root_meta = ocr_dir.join("meta.json");
+    let nested_meta = nested.join("meta.json");
+    let meta_path = if root_meta.is_file() {
+        Some(root_meta.as_path())
+    } else if nested_meta.is_file() {
+        Some(nested_meta.as_path())
+    } else {
+        None
+    };
+    let root_manifest = ocr_dir.join("bundle.manifest.json");
+    let nested_manifest = nested.join("bundle.manifest.json");
+    let manifest_path = if root_manifest.is_file() {
+        Some(root_manifest.as_path())
+    } else if nested_manifest.is_file() {
+        Some(nested_manifest.as_path())
+    } else {
+        None
+    };
+    read_ocr_manifest_from_paths(meta_path, manifest_path)
 }
 
 #[cfg(test)]

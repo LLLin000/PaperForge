@@ -186,9 +186,14 @@ describe("NodeProcessTransport", () => {
         }) + "\n"
       );
 
-      await expect(execPromise).rejects.toThrow(
-        /PaperForge command failed \(exit code 1\)/
-      );
+      await expect(execPromise).rejects.toMatchObject({
+        message: "Error: command failed",
+        exitCode: 1,
+        stderr: "Error: command failed",
+        technicalDetail: expect.stringMatching(
+          /PaperForge command failed \(exit code 1\)/
+        ),
+      });
       transport.shutdownDaemon();
     });
   });

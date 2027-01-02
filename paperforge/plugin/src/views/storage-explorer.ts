@@ -1850,8 +1850,8 @@ export function mountStorageExplorer(
     if (rep.watcher_active || rep.watching) {
       livePill.classList.remove("pf-is-hidden");
       livePill.textContent = rep.scanning
-        ? `● ${t("storage_scanning")}`
-        : `● ${t("storage_live_watching")}`;
+        ? t("storage_scanning")
+        : t("storage_live_watching");
       livePill.classList.toggle("is-watching", !rep.scanning);
     } else {
       livePill.classList.add("pf-is-hidden");
@@ -2010,7 +2010,7 @@ export function mountStorageExplorer(
       for (const sm of [
         { key: "searchable", label: L("已就绪", "Ready") },
         { key: "never_ocr", label: L("待解析", "Not parsed") },
-        { key: "ocr_incomplete", label: L("部分解析", "Partially parsed") },
+        { key: "ocr_incomplete", label: L("待修复", "Needs repair") },
         { key: "pdf_missing", label: L("无 PDF", "Missing PDF") },
         {
           key: "ocr_done_no_text_units",

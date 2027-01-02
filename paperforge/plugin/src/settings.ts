@@ -10,6 +10,7 @@ import {
 import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
+import { isPaperMissingPdf } from "./constants";
 import { migrateLegacySecret } from "./services/secret-storage";
 import { pfNotify } from "./services/notify";
 import {
@@ -474,7 +475,7 @@ export function renderWebVpnProofCard(
         : "unknown";
   const levelTextMap: Record<string, string> = {
     verified: "通道已实测生效",
-    partial: "部分验证（需留意未完成层）",
+    partial: "结论：还差一步（点击上方按钮实测）",
     not_working: "当前通道未生效",
     untested: "尚未完成实测",
   };
@@ -1480,7 +1481,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           void panel.refresh("fast");
         }
       },
-      renderHelpBody: (el) => this._renderHelpTab(el),
+      renderHelpBody: (el) => this._renderHelpTab(el, { embedded: true }),
       copyDiagnostic: () => {
         this._buildAndCopyDiagnostic(this.containerEl);
       },
@@ -1655,6 +1656,13 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         detail: this._setupFailureDetail,
       }),
       getCachedCollectionsDir: () => this._zoteroDetectData?.zotero_dir || "",
+      mountFetchIntro: (el) => this._mountFetchIntro(el),
+      openQuickGuide: (tab) => this._openQuickGuide(tab),
+      openQuickKey: () => this._openQuickKeyModal(),
+      mountFetchIdentityAndDetect: (el, sync) =>
+        this._mountFetchIdentityAndDetect(el, sync),
+      mountFetchVerifyButton: (actionsEl, proofHost) =>
+        this._mountFetchVerifyButton(actionsEl, proofHost),
       recordDetectedCollections: (zoteroDir, cols) => {
         const prevTotal = this._zoteroDetectData?.total_papers ?? 0;
         const sumCols = cols.reduce(
@@ -1948,7 +1956,6 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           renderV21ReadingTransTab(contentEl, v21Host);
         } else if (this.activeTab === "fetch") {
           renderV21FetchTab(contentEl, v21Host);
-          this._augmentFetchTab(contentEl);
         } else if (this.activeTab === "kernel_storage") {
           renderV21KernelStorageTab(contentEl, v21Host);
           this._augmentKernelStorageTab(contentEl);
@@ -2017,7 +2024,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       initialTab,
       version,
       ocrConfigured: Boolean(
-        settingsRec.paddleocr_configured || settingsRec.mineru_configured
+        this.plugin.settings._paddleocr_configured ||
+        settingsRec.mineru_configured
       ),
       onComplete: () => {
         if (this.plugin.settings._onboarding_guide_seen !== true) {
@@ -2044,7 +2052,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       unknown
     >;
     new QuickKeyModal(this.app, {
-      hasExistingToken: Boolean(settingsRec.paddleocr_configured),
+      hasExistingToken: Boolean(this.plugin.settings._paddleocr_configured),
       notifyHost: this.plugin,
       onSaved,
       onSaveToken: async (sanitizedToken: string) => {
@@ -2055,7 +2063,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           await pluginAny._saveSecret("paddleocr_token", sanitizedToken);
         }
         this.plugin.settings.ocr_provider = "paddleocr";
-        settingsRec.paddleocr_configured = true;
+        this.plugin.settings._paddleocr_configured = true;
         await this.plugin.saveSettings();
         this.display();
       },
@@ -2105,7 +2113,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       daemonVersion:
         this._kernelStateCache?.engine_capabilities?.daemon?.version ?? null,
       ocrConfigured: Boolean(
-        settingsRec.paddleocr_configured || settingsRec.mineru_configured
+        this.plugin.settings._paddleocr_configured ||
+        settingsRec.mineru_configured
       ),
       ocrEngine: String(this.plugin.settings.ocr_provider ?? "native_pdf"),
       fetchMode: String(settingsRec.fetch_identity ?? "auto"),
@@ -2133,14 +2142,24 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   }
 
   private _handleActionableErrorAction(kind: string, targetTab?: string): void {
+    const normalizeTargetTab = (raw?: string): string => {
+      if (!raw) return "overview";
+      if (raw === "ocr") return "ocr_embed";
+      if (raw === "general") return "overview";
+      return CC_NAV_DESTINATIONS.includes(raw) ? raw : "overview";
+    };
     if (kind === "open_quick_key") {
       this._openQuickKeyModal();
     } else if (kind === "open_quick_guide") {
       this._openQuickGuide("troubleshoot");
-    } else if (kind === "open_feedback_modal" || kind === "copy_diagnostics") {
+    } else if (kind === "open_feedback_modal") {
       this._openFeedbackModal("bug", true);
-    } else if (kind === "open_settings_tab" && targetTab) {
-      this.activeTab = targetTab;
+    } else if (kind === "copy_diagnostics") {
+      const hostEl = document.createElement("div");
+      this._buildAndCopyDiagnostic(hostEl);
+      pfNotify(this.plugin, "已复制诊断信息", 3500);
+    } else if (kind === "open_settings_tab") {
+      this.activeTab = normalizeTargetTab(targetTab);
       this.display();
     } else if (kind === "run_webvpn_verify") {
       this.activeTab = "fetch";
@@ -2154,31 +2173,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   }
 
   private _augmentOcrEmbedTab(contentEl: HTMLElement): void {
-    if (contentEl.querySelector("[data-pf-testid='ocr-zero-support-bar']")) {
-      return;
-    }
-    const bar = document.createElement("div");
-    bar.className = "pf-settings-topbar-help";
-    bar.setAttribute("data-pf-testid", "ocr-zero-support-bar");
-
-    const guideLink = bar.createEl("button", {
-      cls: "pf-help-link",
-      text: "? OCR 怎么选（本地免费 vs 云端）",
-      attr: { type: "button", "data-pf-testid": "ocr-open-quick-guide" },
-    });
-    guideLink.addEventListener("click", () => this._openQuickGuide("ocr"));
-
-    const quickKeyBtn = bar.createEl("button", {
-      cls: "pf-set-btn is-ghost",
-      text: "60 秒配免费 OCR 令牌",
-      attr: { type: "button", "data-pf-testid": "ocr-open-quick-key" },
-    });
-    quickKeyBtn.addEventListener("click", () => this._openQuickKeyModal());
-
-    const anchor = contentEl.querySelector(".pf-set-panel") ?? contentEl;
-    anchor.insertBefore(bar, anchor.firstChild);
-
-    // Sanitize pasted OCR / API tokens automatically
+    // Sanitize pasted OCR / API tokens automatically (guide/key links live inline on the OCR Engine row)
     contentEl
       .querySelectorAll<HTMLInputElement>('input[type="password"]')
       .forEach((input) => {
@@ -2196,12 +2191,22 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       });
   }
 
-  private _augmentFetchTab(contentEl: HTMLElement): void {
-    if (contentEl.querySelector("[data-pf-testid='fetch-honest-note']")) {
-      return;
+  private _mountFetchIntro(introEl: HTMLElement): void {
+    introEl.textContent =
+      "文献抓取：开放获取自动下载；订阅文献需校园网或 WebVPN；无权限或遇网站验证时可稍后重试或手动拖入 PDF。";
+  }
+
+  private _mountFetchIdentityAndDetect(
+    wrap: HTMLElement,
+    sync: {
+      applyConfigState: (patch: {
+        school_id?: string;
+        institution_mode?: "auto" | "direct" | "webvpn";
+        webvpn_base?: string;
+      }) => void;
+      refreshDiagnostics: (force?: boolean) => void;
     }
-    const panel =
-      contentEl.querySelector<HTMLElement>(".pf-set-panel") ?? contentEl;
+  ): void {
     const settingsRec = this.plugin.settings as unknown as Record<
       string,
       unknown
@@ -2210,38 +2215,9 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       getClient?: () => PaperForgeClient | null;
     };
 
-    const wrap = document.createElement("div");
-
-    // 1. Honest external-limits notice
-    const honest = wrap.createDiv({
-      cls: "pf-fetch-honest-note",
-      attr: { "data-pf-testid": "fetch-honest-note" },
-    });
-    honest.createEl("strong", { text: "下载说明" });
-    honest.createEl("p", {
-      text: "开放获取自动下载；订阅文献需校园网或 WebVPN；无权限或遇网站验证时可稍后重试或手动拖入 PDF。",
-    });
-    const fetchHelpRow = honest.createDiv({ cls: "pf-settings-topbar-help" });
-    const fetchGuideLink = fetchHelpRow.createEl("button", {
-      cls: "pf-help-link",
-      text: "? 查看校园网与下载说明",
-      attr: { type: "button", "data-pf-testid": "fetch-open-guide" },
-    });
-    fetchGuideLink.addEventListener("click", () =>
-      this._openQuickGuide("fetch")
-    );
-    const fetchFeedbackLink = fetchHelpRow.createEl("button", {
-      cls: "pf-help-link",
-      text: "反馈下载问题",
-      attr: { type: "button", "data-pf-testid": "fetch-open-feedback" },
-    });
-    fetchFeedbackLink.addEventListener("click", () =>
-      this._openFeedbackModal("fetch_ocr")
-    );
-
-    // 2. 4-identity selector
+    // 4-identity flat selection cards directly on settings canvas
     const grid = wrap.createDiv({
-      cls: "pf-fetch-identity-grid",
+      cls: "pf-sel-card-grid",
       attr: {
         role: "radiogroup",
         "aria-label": "选择你的文献下载网络身份",
@@ -2253,39 +2229,49 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     const syncIdentityActive = () => {
       for (const item of identityButtons) {
         const active = item.id === currentIdentity;
+        item.btn.classList.toggle("is-selected", active);
         item.btn.classList.toggle("is-active", active);
         item.btn.setAttribute("aria-checked", String(active));
       }
     };
     for (const ident of FETCH_IDENTITIES) {
+      const isSelected = ident.id === currentIdentity;
       const btn = grid.createEl("button", {
-        cls: `pf-fetch-identity-card${ident.id === currentIdentity ? " is-active" : ""}`,
+        cls: `pf-sel-card${isSelected ? " is-selected is-active" : ""}`,
         attr: {
           type: "button",
           role: "radio",
-          "aria-checked": String(ident.id === currentIdentity),
+          "aria-checked": String(isSelected),
           "data-pf-fetch-identity": ident.id,
         },
       }) as HTMLButtonElement;
-      btn.createEl("strong", { text: ident.label });
-      btn.createEl("span", { text: ident.desc });
+      btn.createEl("span", {
+        cls: "pf-sel-card-radio",
+        attr: { "aria-hidden": "true" },
+      });
+      const textWrap = btn.createDiv({ cls: "pf-sel-card-copy" });
+      textWrap.createEl("strong", { text: ident.label });
+      textWrap.createEl("span", { text: ident.desc });
       btn.addEventListener("click", () => {
         currentIdentity = ident.id;
         settingsRec.fetch_identity = ident.id;
         syncIdentityActive();
         void this.plugin.saveSettings();
+        const cfgPatch: {
+          institution_mode: "auto" | "direct" | "webvpn";
+          institution_enabled: boolean;
+        } =
+          ident.id === "campus_direct"
+            ? { institution_mode: "direct", institution_enabled: true }
+            : ident.id === "webvpn"
+              ? { institution_mode: "webvpn", institution_enabled: true }
+              : { institution_mode: "auto", institution_enabled: false };
+        sync.applyConfigState({ institution_mode: cfgPatch.institution_mode });
         const cli = pluginAny.getClient?.();
         if (cli && typeof cli.nativeFetchConfigure === "function") {
-          const modeMap: Record<string, string> = {
-            campus_direct: "campus_direct",
-            webvpn: "auto",
-            oa_only: "disabled",
-            manual: "disabled",
-          };
           void cli
-            .nativeFetchConfigure({
-              institution_mode: modeMap[ident.id] ?? "auto",
-            })
+            .nativeFetchConfigure(cfgPatch)
+            .then(() => sync.refreshDiagnostics(true))
             .catch(() => undefined);
         }
         pfNotify(this.plugin, `已切换下载身份：${ident.label}`, 3500);
@@ -2293,13 +2279,15 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       identityButtons.push({ id: ident.id, btn });
     }
 
-    // 3. WebVPN URL smart detector
-    const detectCard = wrap.createDiv({ cls: "pf-feedback-field" });
+    // Inline WebVPN URL smart detector inside the same card
+    const detectCard = wrap.createDiv({ cls: "pf-fetch-detect-row" });
     detectCard.createEl("label", {
+      cls: "pf-set-row-label",
       text: "粘贴学校 WebVPN / 图书馆链接，一键智能识别",
     });
-    const detectRow = detectCard.createDiv({ cls: "pf-feedback-actions" });
+    const detectRow = detectCard.createDiv({ cls: "pf-fetch-detect-inline" });
     const detectInput = detectRow.createEl("input", {
+      cls: "pf-set-input is-mono pf-fetch-detect-input",
       type: "url",
       placeholder: "https://webvpn.example.edu.cn/...",
       attr: { "data-pf-testid": "webvpn-detect-input" },
@@ -2310,7 +2298,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       attr: { type: "button", "data-pf-testid": "webvpn-detect-btn" },
     }) as HTMLButtonElement;
     const detectOut = detectCard.createDiv({
-      cls: "pf-feedback-status",
+      cls: "pf-feedback-status pf-fetch-detect-result",
       attr: { "data-pf-testid": "webvpn-detect-result" },
     });
     detectBtn.addEventListener("click", () => {
@@ -2361,20 +2349,36 @@ export class PaperForgeSettingTab extends PluginSettingTab {
               },
             });
             applyBtn.addEventListener("click", () => {
+              const rawMode = String(suggested.institution_mode ?? "auto");
+              const instMode: "auto" | "direct" | "webvpn" =
+                rawMode === "direct" || rawMode === "webvpn" ? rawMode : "auto";
+              const webvpnBase = suggested.webvpn_base
+                ? String(suggested.webvpn_base)
+                : undefined;
+              const schoolId = suggested.school_id
+                ? String(suggested.school_id)
+                : undefined;
               if (typeof cli.nativeFetchConfigure === "function") {
                 void cli
                   .nativeFetchConfigure({
-                    institution_mode: String(
-                      suggested.institution_mode ?? "auto"
-                    ),
-                    webvpn_base: suggested.webvpn_base
-                      ? String(suggested.webvpn_base)
-                      : undefined,
-                    school_id: suggested.school_id
-                      ? String(suggested.school_id)
-                      : undefined,
+                    institution_mode: instMode,
+                    institution_enabled: true,
+                    webvpn_base: webvpnBase,
+                    school_id: schoolId,
                   })
                   .then(() => {
+                    const nextIdent =
+                      instMode === "direct" ? "campus_direct" : "webvpn";
+                    currentIdentity = nextIdent;
+                    settingsRec.fetch_identity = nextIdent;
+                    syncIdentityActive();
+                    void this.plugin.saveSettings();
+                    sync.applyConfigState({
+                      institution_mode: instMode,
+                      school_id: schoolId ?? "",
+                      webvpn_base: webvpnBase ?? "",
+                    });
+                    sync.refreshDiagnostics(true);
                     pfNotify(this.plugin, "已应用识别出的校园网配置", 4000);
                   })
                   .catch((err: unknown) => {
@@ -2391,17 +2395,25 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           detectBtn.disabled = false;
         });
     });
+  }
 
-    // 4. Live 3-layer WebVPN proof verification
-    const verifyRow = wrap.createDiv({ cls: "pf-feedback-actions" });
-    const verifyBtn = verifyRow.createEl("button", {
-      cls: "pf-set-btn mod-cta",
-      text: "实测通道是否真生效",
-      attr: { type: "button", "data-pf-testid": "webvpn-live-verify-btn" },
+  private _mountFetchVerifyButton(
+    actionsEl: HTMLElement,
+    proofHost: HTMLElement
+  ): void {
+    const pluginAny = this.plugin as unknown as {
+      getClient?: () => PaperForgeClient | null;
+    };
+    const verifyBtn = actionsEl.createEl("button", {
+      cls: "pf-set-btn",
+      text: "实测通道",
+      attr: {
+        type: "button",
+        "data-pf-testid": "webvpn-live-verify-btn",
+        title: "实测通道是否真生效（票据 / 网关 / 出版商风控 3 层验证）",
+        "aria-label": "实测通道是否真生效",
+      },
     }) as HTMLButtonElement;
-    const proofHost = wrap.createDiv({
-      attr: { "data-pf-testid": "webvpn-proof-host" },
-    });
     verifyBtn.addEventListener("click", () => {
       const cli = pluginAny.getClient?.();
       if (!cli || typeof cli.fetchDiagnostics !== "function") {
@@ -2436,8 +2448,6 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           verifyBtn.disabled = false;
         });
     });
-
-    panel.insertBefore(wrap, panel.firstChild);
   }
 
   private _augmentKernelStorageTab(contentEl: HTMLElement): void {
@@ -2451,37 +2461,18 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     const panel =
       contentEl.querySelector<HTMLElement>(".pf-set-panel") ?? contentEl;
     const card = panel.createDiv({
-      cls: "pf-fetch-honest-note",
+      cls: "pf-set-section pf-offline-diag-section",
       attr: { "data-pf-testid": "maintenance-zero-support-card" },
     });
-    card.createEl("strong", { text: "离线引擎与诊断" });
-    card.createEl("p", {
-      text: "下载受阻或被杀毒拦截时，可手动导入官方离线引擎包。",
-    });
-
-    const actions = card.createDiv({ cls: "pf-feedback-actions" });
+    new Setting(card)
+      .setName("离线引擎与诊断")
+      .setHeading()
+      .setClass("pf-set-section-head");
     const statusEl = card.createDiv({
       cls: "pf-feedback-status",
       attr: { "data-pf-testid": "offline-daemon-import-status" },
     });
-
-    const importBtn = actions.createEl("button", {
-      cls: "pf-set-btn is-ghost",
-      text: "导入离线引擎包",
-      attr: { type: "button", "data-pf-testid": "import-offline-daemon-btn" },
-    });
-    const fileInput = card.createEl("input", {
-      type: "file",
-      attr: {
-        style: "display:none",
-        "data-pf-testid": "import-offline-daemon-input",
-      },
-    }) as HTMLInputElement;
-    importBtn.addEventListener("click", () => {
-      fileInput.click();
-    });
-    fileInput.addEventListener("change", () => {
-      const f = fileInput.files?.[0] as (File & { path?: string }) | undefined;
+    const handleOfflineFile = (f?: File & { path?: string }) => {
       if (!f) return;
       const filePath = String(f.path ?? "").trim();
       if (!filePath) {
@@ -2495,10 +2486,53 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       if (res.ok) {
         this.display();
       }
+    };
+
+    const dropzone = card.createDiv({
+      cls: "pf-dropzone",
+      attr: { "data-pf-testid": "offline-daemon-dropzone" },
+    });
+    dropzone.createEl("p", {
+      text: "下载受阻或被杀毒拦截时，拖入官方离线引擎包或点击选择文件。",
+    });
+    const importBtn = dropzone.createEl("button", {
+      cls: "pf-set-btn is-ghost",
+      text: "导入离线引擎包",
+      attr: { type: "button", "data-pf-testid": "import-offline-daemon-btn" },
+    });
+    const fileInput = dropzone.createEl("input", {
+      type: "file",
+      attr: {
+        style: "display:none",
+        "data-pf-testid": "import-offline-daemon-input",
+      },
+    }) as HTMLInputElement;
+    importBtn.addEventListener("click", () => {
+      fileInput.click();
+    });
+    fileInput.addEventListener("change", () => {
+      handleOfflineFile(
+        fileInput.files?.[0] as (File & { path?: string }) | undefined
+      );
+    });
+    dropzone.addEventListener("dragover", (ev) => {
+      ev.preventDefault();
+      dropzone.classList.add("is-dragover");
+    });
+    dropzone.addEventListener("dragleave", () => {
+      dropzone.classList.remove("is-dragover");
+    });
+    dropzone.addEventListener("drop", (ev) => {
+      ev.preventDefault();
+      dropzone.classList.remove("is-dragover");
+      handleOfflineFile(
+        ev.dataTransfer?.files?.[0] as (File & { path?: string }) | undefined
+      );
     });
 
+    const actions = card.createDiv({ cls: "pf-feedback-actions" });
     const diagBtn = actions.createEl("button", {
-      cls: "pf-set-btn mod-cta",
+      cls: "pf-set-btn is-ghost",
       text: "导出脱敏诊断包 / 发送反馈",
       attr: {
         type: "button",
@@ -3756,7 +3790,10 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       typeof details?.paper_count === "number" ? details.paper_count : null;
     const host = this.plugin as unknown as {
       getBaseSnapshotCache?: () => {
-        rows?: Record<string, { has_pdf?: boolean }>;
+        rows?: Record<
+          string,
+          { has_pdf?: boolean; index_status?: string; ocr_status?: string }
+        >;
       } | null;
     };
     const rows = host.getBaseSnapshotCache?.()?.rows;
@@ -3772,7 +3809,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     let pdfReadable = 0;
     let firstPdfKey: string | null = null;
     for (const [key, row] of entries) {
-      if (row?.has_pdf) {
+      if (!isPaperMissingPdf(row)) {
         pdfReadable += 1;
         if (!firstPdfKey) firstPdfKey = key;
       }
@@ -6984,7 +7021,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   private _renderAgentPresenceBadge(
     parent: HTMLElement,
     presence: AgentPresenceSnapshotDto,
-    includeTool = false
+    includeTool = false,
+    opts?: { compactOverview?: boolean }
   ): HTMLElement {
     const clsMap: Record<AgentPresenceSnapshotDto["state"], string> = {
       unconnected: "pf-agent-badge pf-agent-badge--unconnected",
@@ -7006,9 +7044,18 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         attr: { "aria-hidden": "true" },
       });
     }
+    const isZhBadge = getActiveLang(this.app) === "zh";
+    const text =
+      opts?.compactOverview &&
+      presence.state === "configured_idle" &&
+      !presence.has_connected_before
+        ? isZhBadge
+          ? "已配置"
+          : "Configured"
+        : this._formatAgentPresenceBadgeText(presence, includeTool);
     badge.createEl("span", {
       cls: "pf-agent-badge-text",
-      text: this._formatAgentPresenceBadgeText(presence, includeTool),
+      text,
     });
     return badge;
   }
@@ -8530,7 +8577,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           const reason =
             typeof result.payload?.availability_reason === "string"
               ? result.payload.availability_reason
-              : `exit code ${result.exitCode}`;
+              : "操作未完成，请重试或复制诊断信息";
           pfNotify(
             this,
             (t("repair_failed") || "Repair failed") + ": " + reason
@@ -8832,11 +8879,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           const detail =
             skippedCount > 0
               ? `${base ? base + " " : ""}(${skippedCount} skipped)`
-              : base ||
-                formatHumanError(
-                  `exit code ${result.exitCode}`,
-                  "ocr_error_notice"
-                );
+              : base || "操作未完成，请重试或复制诊断信息";
           pfNotify(this, t("ocr_failed_notice") + ": " + detail, 8000);
         }
         this._refreshAllReadModels();
@@ -8990,7 +9033,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
               ? payload.availability_reason
               : typeof payloadError?.message === "string"
                 ? payloadError.message
-                : `exit code ${result.exitCode}`;
+                : "操作未完成，请重试或复制诊断信息";
           pfNotify(
             this,
             (t("sr_build_failed_notice") || "Build failed: {detail}").replace(
@@ -9180,24 +9223,30 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   }
 
   /** Render the Help tab — fetches Markdown from GitHub for live-editable docs. */
-  _renderHelpTab(containerEl: HTMLElement): void {
+  _renderHelpTab(
+    containerEl: HTMLElement,
+    opts?: { embedded?: boolean }
+  ): void {
+    const embedded = opts?.embedded === true;
     if (this.plugin?.settings?.language) {
       setLanguage(this.app, this.plugin.settings.language);
     }
-    containerEl.createEl("div", {
-      cls: "pf-cc-eyebrow",
-      text: t("help_section_label"),
-    });
-    new Setting(containerEl)
-      .setName(t("help_title") || "Help")
-      .setHeading()
-      .setClass("pf-cc-title");
-    containerEl.createEl("p", {
-      cls: "pf-cc-lede",
-      text:
-        t("help_lede") ||
-        "Open the relevant module, or copy a diagnostic for support.",
-    });
+    if (!embedded) {
+      containerEl.createEl("div", {
+        cls: "pf-cc-eyebrow",
+        text: t("help_section_label"),
+      });
+      new Setting(containerEl)
+        .setName(t("help_title") || "Help")
+        .setHeading()
+        .setClass("pf-cc-title");
+      containerEl.createEl("p", {
+        cls: "pf-cc-lede",
+        text:
+          t("help_lede") ||
+          "Open the relevant module, or copy a diagnostic for support.",
+      });
+    }
 
     const helpEnvelope = this._capabilityState?.help;
     const helpAction = helpEnvelope?.action?.primary;
@@ -9221,11 +9270,16 @@ export class PaperForgeSettingTab extends PluginSettingTab {
 
     // Support & Diagnostics section is rendered FIRST locally BEFORE remote doc fetch
     // so users offline or behind firewalls immediately see Support & Guide (PF-UI-004).
-    const supportCard = containerEl.createEl("details", {
-      cls: "pf-help-section pf-help-support-card",
-      attr: { open: "true", "data-pf-testid": "help-support-section" },
-    });
-    supportCard.createEl("summary", {
+    const supportCard = embedded
+      ? containerEl.createDiv({
+          cls: "pf-help-section pf-help-support-card is-embedded",
+          attr: { "data-pf-testid": "help-support-section" },
+        })
+      : containerEl.createEl("details", {
+          cls: "pf-help-section pf-help-support-card",
+          attr: { open: "true", "data-pf-testid": "help-support-section" },
+        });
+    supportCard.createEl(embedded ? "div" : "summary", {
       cls: "pf-help-section-title",
       text: t("help_support") || "Support & Diagnostics",
     });
@@ -9241,7 +9295,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     });
     supportActions
       .createEl("button", {
-        cls: "pf-btn pf-btn-primary pf-help-diagnostic-btn",
+        cls: "pf-btn pf-btn-secondary pf-help-diagnostic-btn",
         text: t("help_copy") || "Copy Support Diagnostic",
         attr: { type: "button", "data-pf-testid": "help-copy-diagnostic" },
       })
@@ -11059,23 +11113,36 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     const isHeroBusy = Boolean(
       syncActive || runtimeActive || vaultHealing || this._silentRevalidating
     );
-    summaryMeta.createEl("span", {
-      text: syncActive
-        ? isZh
-          ? "同步完成后将自动更新状态"
-          : "Status updates automatically when sync finishes"
-        : this._silentRevalidating
+    if (this._silentRevalidating && !syncActive) {
+      summaryMeta.createEl("span", {
+        cls: "pf-skeleton-bar",
+        attr: {
+          "aria-label": isZh ? "正在检查状态" : "Checking status",
+          "data-pf-testid": "cc-summary-skeleton",
+        },
+      });
+    } else {
+      summaryMeta.createEl("span", {
+        text: syncActive
           ? isZh
-            ? "正在后台轻检…"
-            : "Revalidating…"
+            ? "同步完成后将自动更新状态"
+            : "Status updates automatically when sync finishes"
           : latest
             ? (t("cc_last_checked") || "Checked: ") +
               new Date(latest).toLocaleString()
             : t("cc_checked_pending") || "Not checked yet",
-    });
+      });
+    }
 
     const refreshBtn = summaryMeta.createEl("button", {
-      cls: "pf-cc-summary-refresh",
+      cls: `pf-cc-summary-refresh pf-loading-btn${isHeroBusy ? " is-loading" : ""}`,
+      attr: {
+        type: "button",
+        ...(isHeroBusy ? { disabled: "true", "aria-busy": "true" } : {}),
+      },
+    });
+    refreshBtn.createEl("span", {
+      cls: "pf-btn-label",
       text: isHeroBusy
         ? syncActive
           ? isZh
@@ -11085,10 +11152,6 @@ export class PaperForgeSettingTab extends PluginSettingTab {
             ? "刷新中…"
             : "Refreshing…"
         : t("cc_refresh_btn") || "Refresh status",
-      attr: {
-        type: "button",
-        ...(isHeroBusy ? { disabled: "true", "aria-busy": "true" } : {}),
-      },
     });
     if (!isHeroBusy) {
       refreshBtn.addEventListener("click", () => this._refreshAllModules());
@@ -11216,6 +11279,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     const snapRowsArr = this.plugin?.getBaseSnapshotCache?.()?.rows
       ? (Object.values(this.plugin.getBaseSnapshotCache()!.rows) as Array<{
           has_pdf?: boolean;
+          index_status?: string;
           ocr_status?: string;
         }>)
       : null;
@@ -11224,20 +11288,19 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     let snapOcrDone = 0;
     if (snapRowsArr && snapRowsArr.length > 0) {
       for (const r of snapRowsArr) {
-        const hasPdf = Boolean(r.has_pdf);
-        const ocrDone = r.ocr_status === "done";
-        if (hasPdf || ocrDone) snapWithPdf += 1;
-        else snapNoPdf += 1;
-        if (ocrDone) snapOcrDone += 1;
+        const missingPdf = isPaperMissingPdf(r);
+        if (missingPdf) snapNoPdf += 1;
+        else snapWithPdf += 1;
+        if (r.ocr_status === "done") snapOcrDone += 1;
       }
     }
     const ocrOnCur = Number(ocrEnv.pipeline_version_summary?.on_current ?? 0);
     const counts = ocrEnv.ocr_counts;
     const ocrTot =
-      counts?.with_pdf ??
-      (snapRowsArr && snapRowsArr.length > 0
+      snapRowsArr && snapRowsArr.length > 0
         ? snapWithPdf
-        : Math.max(
+        : (counts?.with_pdf ??
+          Math.max(
             Number(
               ocrEnv.asset_refresh?.total_papers ??
                 ocrEnv.pipeline_version_summary?.total ??
@@ -11341,7 +11404,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         }
       : ocrEnv;
     const effNoPdfCount =
-      counts?.no_pdf ?? (snapRowsArr && snapRowsArr.length > 0 ? snapNoPdf : 0);
+      snapRowsArr && snapRowsArr.length > 0 ? snapNoPdf : (counts?.no_pdf ?? 0);
     this._renderOverviewNavRow(
       optList,
       "ocr",
@@ -11471,7 +11534,9 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     });
     row.createEl("span", { cls: "pf-cc-card-name", text: label });
     if (agentPresence) {
-      this._renderAgentPresenceBadge(row, agentPresence, false);
+      this._renderAgentPresenceBadge(row, agentPresence, false, {
+        compactOverview: true,
+      });
     } else {
       const badgeEl = renderStatusBadge(
         row,
@@ -11487,9 +11552,20 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         );
       }
     }
+    const agentCompactSentence =
+      agentPresence &&
+      agentPresence.state === "configured_idle" &&
+      !agentPresence.has_connected_before
+        ? isZhRow
+          ? "打开 AI 对话即生效"
+          : "Active when AI chat opens"
+        : undefined;
     row.createEl("span", {
       cls: "pf-cc-card-sentence",
-      text: sentenceOverride ?? this._getModuleConsequence(mod, env),
+      text:
+        sentenceOverride ??
+        agentCompactSentence ??
+        this._getModuleConsequence(mod, env),
     });
     const metricText =
       env.user_state === "ready" &&

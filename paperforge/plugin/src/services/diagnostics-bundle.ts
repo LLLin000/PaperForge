@@ -210,6 +210,67 @@ export function collectRedactedEnvironmentSummary(opts: {
   return redactSensitiveObject(raw);
 }
 
+/**
+ * Extract a compact, redacted summary of daemon diagnostics for `summary.json`
+ * so the full `daemon-diagnostics.json` payload is never duplicated inside it.
+ */
+export function buildCompactDaemonSummary(
+  daemonData: Record<string, unknown>
+): Record<string, unknown> {
+  const recentErrors = daemonData.recent_errors;
+  const recentErrorCount = Array.isArray(recentErrors)
+    ? recentErrors.length
+    : typeof daemonData.recent_error_count === "number" &&
+        Number.isFinite(daemonData.recent_error_count)
+      ? Math.max(0, Math.floor(daemonData.recent_error_count))
+      : 0;
+
+  const vaultStats =
+    daemonData.vault_stats && typeof daemonData.vault_stats === "object"
+      ? (daemonData.vault_stats as Record<string, unknown>)
+      : null;
+  const paperCount =
+    vaultStats &&
+    typeof vaultStats.paper_count === "number" &&
+    Number.isFinite(vaultStats.paper_count)
+      ? vaultStats.paper_count
+      : null;
+
+  let companionsReady = 0;
+  if (
+    typeof daemonData.companions_ready === "number" &&
+    Number.isFinite(daemonData.companions_ready)
+  ) {
+    companionsReady = Math.max(0, Math.floor(daemonData.companions_ready));
+  } else if (
+    daemonData.companions &&
+    typeof daemonData.companions === "object"
+  ) {
+    for (const val of Object.values(
+      daemonData.companions as Record<string, unknown>
+    )) {
+      if (val && typeof val === "object") {
+        const rec = val as Record<string, unknown>;
+        if (rec.installed === true && rec.executable === true) {
+          companionsReady += 1;
+        }
+      }
+    }
+  }
+
+  return redactSensitiveObject({
+    daemon_version:
+      typeof daemonData.daemon_version === "string"
+        ? daemonData.daemon_version
+        : null,
+    os: typeof daemonData.os === "string" ? daemonData.os : null,
+    arch: typeof daemonData.arch === "string" ? daemonData.arch : null,
+    recent_error_count: recentErrorCount,
+    paper_count: paperCount,
+    companions_ready: companionsReady,
+  });
+}
+
 function truncateTailUtf8(text: string, maxBytes: number): string {
   const buf = Buffer.from(text, "utf-8");
   if (buf.length <= maxBytes) return text;

@@ -947,6 +947,18 @@ def main() -> int:
                 f"Column resize persists wider width, clamps safely on extreme shrink, zero stuck drag ({drag_res})",
             )
 
+            # 1b-2. Verify IF / partition column never collapses below readable minimum
+            if_col_w = page.evaluate(
+                """() => {
+                    const th = document.querySelector('.pf-base-th-impact_factor');
+                    return th ? Math.round(th.getBoundingClientRect().width) : 0;
+                }"""
+            )
+            check(
+                if_col_w >= 108,
+                f"IF / partition column width stays >= 108px (got {if_col_w}px)",
+            )
+
             # 1c. Rapid column header sort clicks + search filter + checkbox toggle
             interact_res = page.evaluate(
                 """async () => {
@@ -1223,9 +1235,15 @@ def main() -> int:
             page.wait_for_timeout(150)
             ollama_res = page.evaluate(
                 """async () => {
+                    const providerSelect = document.querySelector('[data-pf-testid="v21-trans-provider-select"]');
                     const customBtn = document.querySelector('[data-pf-testid="v21-trans-provider-custom"]');
-                    if (!customBtn) return { foundCustomBtn: false };
-                    customBtn.click();
+                    if (!providerSelect && !customBtn) return { foundCustomBtn: false };
+                    if (providerSelect && providerSelect.tagName === 'SELECT') {
+                        providerSelect.value = 'custom';
+                        providerSelect.dispatchEvent(new Event('change', { bubbles: true }));
+                    } else if (customBtn) {
+                        customBtn.click();
+                    }
                     await new Promise(r => setTimeout(r, 140));
 
                     // Set Base URL to local Ollama loopback endpoint

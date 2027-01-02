@@ -22,6 +22,7 @@ import {
   ActionDef,
   PaperForgeSettings,
   PF_ICON_ID,
+  isPaperMissingPdf,
   patchEntryWorkflowState,
 } from "../constants";
 import { getActiveLang, t } from "../i18n";
@@ -166,8 +167,8 @@ function formatTechnicalHealthLabel(raw: unknown, isZh: boolean): string {
     unreadable: ["无法读取", "Unreadable"],
     outdated: ["可本地升级", "Upgrade available"],
     stale: ["可本地升级", "Needs refresh"],
-    incomplete: ["部分解析", "Incomplete"],
-    degraded: ["部分解析", "Degraded"],
+    incomplete: ["待修复", "Needs Repair"],
+    degraded: ["待修复", "Needs Repair"],
     conflict: ["源文件冲突", "Source conflict"],
     source_conflict: ["源文件冲突", "Source conflict"],
     quarantined: ["已隔离", "Quarantined"],
@@ -696,7 +697,9 @@ export class PaperForgeStatusView extends ItemView {
     });
     const refreshBtn = createPfIconBtn(navActions, {
       icon: "refresh-cw",
-      label: "Refresh",
+      label:
+        t("dash_refresh_status") ||
+        (this._zh() ? "刷新状态" : "Refresh status"),
       size: 14,
       cls: "clickable-icon nav-action-button paperforge-header-refresh",
       testid: "companion-refresh",
@@ -710,7 +713,9 @@ export class PaperForgeStatusView extends ItemView {
     // 2.1.0: Background activity consolidated into the singleton Floating Action Orb.
     const settingsBtn = createPfIconBtn(navActions, {
       icon: "sliders",
-      label: "PaperForge Settings",
+      label:
+        t("dash_open_settings") ||
+        (this._zh() ? "PaperForge 设置" : "PaperForge Settings"),
       size: 14,
       cls: "clickable-icon nav-action-button paperforge-nav-action",
       testid: "companion-open-settings",
@@ -1579,18 +1584,45 @@ export class PaperForgeStatusView extends ItemView {
 
     const totalPapers = items.length;
     const ocrDone = items.filter(
-      (it: Record<string, any>) => it?.ocr_status === "done"
+      (it: Record<string, any>) =>
+        !isPaperMissingPdf(it) && it?.ocr_status === "done"
     ).length;
     const indexedCount = items.filter((it: Record<string, any>) => {
-      const hasVec = (it?.valid_vector_count ?? 0) > 0;
-      return it?.index_status === "indexed" || hasVec;
+      const missingPdf = isPaperMissingPdf(it);
+      if (missingPdf) return false;
+      const hasValidVec = (it?.valid_vector_count ?? 0) > 0;
+      const st =
+        it?.index_status &&
+        !(it?.index_status === "indexed_text_only" && hasValidVec)
+          ? it.index_status
+          : it?.ocr_status === "done" || hasValidVec
+            ? hasValidVec
+              ? "indexed"
+              : "indexed_text_only"
+            : "pdf_only";
+      return st === "indexed";
     }).length;
-    const missingPdf = items.filter(
-      (it: Record<string, any>) => !it?.has_pdf
+    const missingPdf = items.filter((it: Record<string, any>) =>
+      isPaperMissingPdf(it)
     ).length;
     const pendingOcr = items.filter(
-      (it: Record<string, any>) => it?.has_pdf && it?.ocr_status !== "done"
+      (it: Record<string, any>) =>
+        !isPaperMissingPdf(it) && it?.ocr_status !== "done"
     ).length;
+    const needsRepairCount = items.filter((it: Record<string, any>) => {
+      if (isPaperMissingPdf(it)) return false;
+      const hasValidVec = (it?.valid_vector_count ?? 0) > 0;
+      const st =
+        it?.index_status &&
+        !(it?.index_status === "indexed_text_only" && hasValidVec)
+          ? it.index_status
+          : it?.ocr_status === "done" || hasValidVec
+            ? hasValidVec
+              ? "indexed"
+              : "indexed_text_only"
+            : "pdf_only";
+      return st === "needs_repair";
+    }).length;
     const sourceConflict = items.filter((it: Record<string, any>) => {
       const st = String(it?.ocr_status ?? "");
       return st === "conflict" || st === "blocked" || st === "done_incomplete";
@@ -1640,7 +1672,7 @@ export class PaperForgeStatusView extends ItemView {
       tone: string;
       label: string;
       count: number;
-      action: string;
+      tooltip: string;
       onClick: () => void;
     }> = [];
     if (missingPdf > 0) {
@@ -1649,7 +1681,9 @@ export class PaperForgeStatusView extends ItemView {
         tone: "is-warning",
         label: isZh ? "无 PDF" : "No PDF",
         count: missingPdf,
-        action: isZh ? "抓取 →" : "Fetch →",
+        tooltip: isZh
+          ? `无 PDF · ${missingPdf}（点击筛选并补抓）`
+          : `No PDF · ${missingPdf} (click to fetch)`,
         onClick: () => {
           const ws = this.app?.workspace as unknown as {
             trigger?: (name: string, payload?: unknown) => void;
@@ -1667,12 +1701,45 @@ export class PaperForgeStatusView extends ItemView {
         tone: "is-accent",
         label: isZh ? "待 OCR" : "Pending OCR",
         count: pendingOcr,
-        action: isZh ? "运行 →" : "Run →",
+        tooltip: isZh
+          ? `待 OCR · ${pendingOcr}（点击运行全文解析）`
+          : `Pending OCR · ${pendingOcr} (click to run)`,
         onClick: () => {
           const pf = this._pf() as
             | { requestOcrRun?: (scope?: unknown) => void }
             | undefined;
           pf?.requestOcrRun?.({ kind: "pending" });
+        },
+      });
+    }
+    if (needsRepairCount > 0) {
+      radarRows.push({
+        id: "needs-repair",
+        tone: "is-warning",
+        label:
+          t("index_status_needs_repair") || (isZh ? "待修复" : "Needs repair"),
+        count: needsRepairCount,
+        tooltip: isZh
+          ? "点开查看详情，原始 PDF 与笔记未受损"
+          : "Click to review — original PDFs and notes are safe",
+        onClick: () => {
+          const pf = this._pf() as
+            | {
+                openLiteratureBase?: (opts?: {
+                  filter?: string;
+                }) => Promise<void> | void;
+              }
+            | undefined;
+          if (typeof pf?.openLiteratureBase === "function") {
+            void pf.openLiteratureBase({ filter: "needs_repair" });
+          } else {
+            const ws = this.app?.workspace as unknown as {
+              trigger?: (name: string, payload?: unknown) => void;
+            };
+            ws?.trigger?.("paperforge:base-focus-filter", {
+              filter: "needs_repair",
+            });
+          }
         },
       });
     }
@@ -1682,7 +1749,9 @@ export class PaperForgeStatusView extends ItemView {
         tone: "is-danger",
         label: isZh ? "冲突" : "Conflicts",
         count: sourceConflict,
-        action: isZh ? "处理 →" : "Fix →",
+        tooltip: isZh
+          ? `冲突 · ${sourceConflict}（点击打开处理队列）`
+          : `Conflicts · ${sourceConflict} (click to fix)`,
         onClick: () => {
           const ws = this.app?.workspace as unknown as {
             trigger?: (name: string, payload?: unknown) => void;
@@ -1726,21 +1795,17 @@ export class PaperForgeStatusView extends ItemView {
     } else {
       for (const r of radarRows) {
         const chip = radarStrip.createEl("button", {
-          cls: "pf-lib-todo-chip",
+          cls: "pf-lib-todo-chip is-compact",
           attr: {
             type: "button",
             "data-pf-testid": `library-radar-${r.id}`,
-            title: `${r.label} · ${r.count} (${r.action})`,
+            title: r.tooltip,
           },
         });
         chip.createEl("span", { cls: `pf-lib-radar-dot ${r.tone}` });
         chip.createEl("span", {
           cls: "pf-lib-todo-chip-label pf-tnum",
           text: `${r.label} ${r.count}`,
-        });
-        chip.createEl("span", {
-          cls: "pf-lib-todo-chip-act",
-          text: r.action,
         });
         chip.addEventListener("click", r.onClick);
       }
@@ -1875,26 +1940,27 @@ export class PaperForgeStatusView extends ItemView {
       needsRepairCount = 0,
       pdfOnlyCount = 0;
     for (const item of items) {
-      if (item.has_pdf) pdfReady++;
-      if (item.ocr_status === "done") ocrDone++;
+      const missingPdf = isPaperMissingPdf(item);
+      if (!missingPdf) pdfReady++;
+      if (!missingPdf && item.ocr_status === "done") ocrDone++;
       if (item.deep_reading_status === "done") deepReadDone++;
       const hasValidVectors = (item.valid_vector_count ?? 0) > 0;
       const st =
         item.index_status &&
         !(item.index_status === "indexed_text_only" && hasValidVectors)
           ? item.index_status
-          : item.ocr_status === "done" || hasValidVectors
-            ? hasValidVectors
-              ? "indexed"
-              : "indexed_text_only"
-            : item.has_pdf
-              ? "pdf_only"
-              : "no_pdf";
-      if (st === "indexed") indexedCount++;
-      else if (st === "indexed_text_only") ocrOnlyCount++;
-      else if (st === "indexing" && item.has_pdf) indexingCount++;
-      else if (st === "needs_repair" && item.has_pdf) needsRepairCount++;
-      else if (st === "pdf_only") pdfOnlyCount++;
+          : missingPdf
+            ? "no_pdf"
+            : item.ocr_status === "done" || hasValidVectors
+              ? hasValidVectors
+                ? "indexed"
+                : "indexed_text_only"
+              : "pdf_only";
+      if (st === "indexed" && !missingPdf) indexedCount++;
+      else if (st === "indexed_text_only" && !missingPdf) ocrOnlyCount++;
+      else if (st === "indexing" && !missingPdf) indexingCount++;
+      else if (st === "needs_repair" && !missingPdf) needsRepairCount++;
+      else if (st === "pdf_only" && !missingPdf) pdfOnlyCount++;
     }
     // Recovery guidance is rendered by the mode shell (#244), so it is
     // visible in every mode — not only here.
@@ -1969,21 +2035,89 @@ export class PaperForgeStatusView extends ItemView {
       }
       const pdfSeg = bar.createEl("span", { cls: "is-pdf" });
       pdfSeg.style.width = `${(pdfOnlyCount / pdfReady) * 100}%`;
-      const parts = [
-        `${t("index_status_indexed") || "已索引"} ${indexedCount}`,
-        `${t("index_status_ocr_only") || "已 OCR"} ${ocrOnlyCount}`,
+      const isZhSnap = this._zh();
+      const legendParts: Array<{
+        text: string;
+        onClick?: () => void;
+        cls?: string;
+        testid?: string;
+        title?: string;
+      }> = [
+        {
+          text: `${t("index_status_indexed") || "已索引"} ${indexedCount}`,
+        },
+        ...(ocrOnlyCount > 0
+          ? [
+              {
+                text: isZhSnap
+                  ? `待建向量 ${ocrOnlyCount}`
+                  : `Pending embed ${ocrOnlyCount}`,
+              },
+            ]
+          : []),
         ...(indexingCount > 0
-          ? [`${t("index_status_indexing") || "索引中"} ${indexingCount}`]
+          ? [
+              {
+                text: `${t("index_status_indexing") || "索引中"} ${indexingCount}`,
+              },
+            ]
           : []),
         ...(needsRepairCount > 0
           ? [
-              `${t("index_status_needs_repair") || "待修复"} ${needsRepairCount}`,
+              {
+                text: `${t("index_status_needs_repair") || "待修复"} ${needsRepairCount}`,
+                cls: "pf-sb-index-link is-repair",
+                testid: "sidebar-filter-needs-repair",
+                title: isZhSnap
+                  ? "点开查看详情，原始 PDF 与笔记未受损"
+                  : "Click to review — original PDFs and notes are safe",
+                onClick: () => {
+                  const pf = this._pf() as
+                    | {
+                        openLiteratureBase?: (opts?: {
+                          filter?: string;
+                        }) => Promise<void> | void;
+                      }
+                    | undefined;
+                  if (typeof pf?.openLiteratureBase === "function") {
+                    void pf.openLiteratureBase({ filter: "needs_repair" });
+                  } else {
+                    const ws = this.app?.workspace as unknown as {
+                      trigger?: (name: string, payload?: unknown) => void;
+                    };
+                    ws?.trigger?.("paperforge:base-focus-filter", {
+                      filter: "needs_repair",
+                    });
+                  }
+                },
+              },
             ]
           : []),
-        `${t("index_status_pdf_only") || "仅 PDF"} ${pdfOnlyCount}`,
+        {
+          text: `${t("index_status_pdf_only") || "仅 PDF"} ${pdfOnlyCount}`,
+        },
       ];
-      idxSummary.createEl("div", {
-        text: parts.join(" · "),
+      const legendEl = idxSummary.createEl("div", {
+        cls: "pf-sb-index-legend",
+      });
+      legendParts.forEach((part, idx) => {
+        if (idx > 0) {
+          legendEl.createEl("span", { text: " · " });
+        }
+        if (part.onClick) {
+          const btn = legendEl.createEl("button", {
+            cls: part.cls || "pf-sb-index-link",
+            text: part.text,
+            attr: {
+              type: "button",
+              ...(part.testid ? { "data-pf-testid": part.testid } : {}),
+              ...(part.title ? { title: part.title } : {}),
+            },
+          });
+          btn.addEventListener("click", part.onClick);
+        } else {
+          legendEl.createEl("span", { text: part.text });
+        }
       });
     }
   }
@@ -1997,7 +2131,7 @@ export class PaperForgeStatusView extends ItemView {
       text: t("dash_system_status"),
     });
     const statusGrid = statusSection.createEl("div", {
-      cls: "paperforge-status-grid",
+      cls: "paperforge-status-grid pf-kv-grid",
     });
     const plugin = ((this.app as any).plugins.plugins as any)[
       "paperforge"
@@ -2305,7 +2439,7 @@ export class PaperForgeStatusView extends ItemView {
     });
     const isZhGlobal = this._zh();
     const inboxBtn = btnsRow.createEl("button", {
-      cls: "paperforge-contextual-btn",
+      cls: "paperforge-contextual-btn is-quiet",
       attr: { "data-pf-testid": "open-inbox-base" },
     });
     const inboxIcon = inboxBtn.createEl("span", {
@@ -2320,7 +2454,7 @@ export class PaperForgeStatusView extends ItemView {
       this._clearRecoveryError();
     });
     const globalSyncBtn = btnsRow.createEl("button", {
-      cls: "paperforge-contextual-btn",
+      cls: "paperforge-contextual-btn is-quiet",
       attr: { "data-pf-testid": "sync-library" },
     });
     const syncIcon = globalSyncBtn.createEl("span", {
@@ -2414,18 +2548,23 @@ export class PaperForgeStatusView extends ItemView {
     status: string,
     detail: string
   ) {
-    const row = container.createEl("div", { cls: "paperforge-status-row" });
-    const dot = row.createEl("span", { cls: "paperforge-status-dot" });
-    dot.addClass(
-      status === "healthy" || status === "configured"
-        ? "ok"
-        : status === "optional"
-          ? "optional"
-          : "fail"
-    );
-    row.createEl("span", { cls: "paperforge-status-label", text: label });
+    const isOk = status === "healthy" || status === "configured";
+    const isOpt = status === "optional";
+    const row = container.createEl("div", {
+      cls: `paperforge-status-row pf-kv-row${isOk ? " is-quiet" : isOpt ? " is-optional" : " is-warn"}`,
+    });
+    const keyWrap = row.createEl("span", { cls: "pf-kv-key" });
+    const dot = keyWrap.createEl("span", { cls: "paperforge-status-dot" });
+    if (isOk) {
+      dot.classList.add("ok", "is-quiet");
+    } else if (isOpt) {
+      dot.classList.add("optional");
+    } else {
+      dot.classList.add("fail");
+    }
+    keyWrap.createEl("span", { cls: "paperforge-status-label", text: label });
     row.createEl("span", {
-      cls: "paperforge-status-detail",
+      cls: "paperforge-status-detail pf-kv-val",
       text: detail || "",
     });
     return row;
@@ -2437,7 +2576,10 @@ export class PaperForgeStatusView extends ItemView {
     const key = this._currentPaperKey;
     if (!this._contentEl) return;
     if (!key) {
-      this._renderEmptyState(this._contentEl, "No paper data available.");
+      this._renderEmptyState(
+        this._contentEl,
+        t("pdf_select_paper_hint") || "Select a paper to view details."
+      );
       return;
     }
     if (!entry) {
@@ -3534,9 +3676,29 @@ export class PaperForgeStatusView extends ItemView {
       this._updateCompanionLensCount("annotations", displayCount);
 
       if (anns.length === 0) {
-        panel.createEl("div", {
-          cls: "paperforge-content-placeholder",
+        const empty = panel.createEl("div", {
+          cls: "pf-empty-guided",
+          attr: { "data-pf-testid": "companion-ann-empty" },
+        });
+        const ico = empty.createEl("span", { cls: "pf-empty-guided-ico" });
+        setPfIcon(ico, "highlighter", 16);
+        empty.createEl("div", {
+          cls: "pf-empty-guided-title",
           text: isZh ? "暂无批注" : "No annotations yet",
+        });
+        empty.createEl("div", {
+          cls: "pf-empty-guided-desc",
+          text: isZh
+            ? "在 PDF 中选中文字高亮或添加笔记，将自动同步到这里。"
+            : "Highlight text or add notes in the PDF to see them here.",
+        });
+        const openPdfBtn = empty.createEl("button", {
+          cls: "paperforge-contextual-btn is-quiet",
+          attr: { type: "button" },
+          text: isZh ? "打开 PDF 阅读" : "Open PDF",
+        });
+        openPdfBtn.addEventListener("click", () => {
+          void this._pf()?.openPaperPdf?.(key);
         });
         return;
       }
@@ -4847,8 +5009,78 @@ export class PaperForgeStatusView extends ItemView {
         (d) => d.facet !== "overview" && !populatedKeys.has(d.facet)
       );
       if (missingDefs.length > 0) {
+        if (facets.length === 0) {
+          const isZhMem = this._zh();
+          const memEmpty = body.createEl("div", {
+            cls: "pf-empty-guided pf-empty-guided--compact",
+            attr: { "data-pf-testid": "companion-memory-empty" },
+          });
+          memEmpty.createEl("div", {
+            cls: "pf-empty-guided-title",
+            text: isZhMem ? "暂无研究记忆" : "No reading memory yet",
+          });
+          memEmpty.createEl("div", {
+            cls: "pf-empty-guided-desc",
+            text: isZhMem
+              ? "点下方提示词一键复制，发给 AI 助手即可沉淀精读结论："
+              : "Copy a starter prompt below to begin AI-guided reading:",
+          });
+          const starterRow = memEmpty.createEl("div", {
+            cls: "pf-memory-starter-chips",
+          });
+          const paperLabel = this._currentPaperEntry?.title || activeKey || "";
+          const starters = isZhMem
+            ? [
+                {
+                  label: "提炼核心方法",
+                  prompt: `请结合原文提炼《${paperLabel}》的核心方法、实验设计与关键参数。`,
+                },
+                {
+                  label: "梳理局限与边界",
+                  prompt: `请梳理《${paperLabel}》的主要局限、假设前提与适用边界。`,
+                },
+                {
+                  label: "对比同类研究",
+                  prompt: `请将《${paperLabel}》与同领域代表性研究进行对比，总结差异与创新点。`,
+                },
+              ]
+            : [
+                {
+                  label: "Core methods",
+                  prompt: `Summarize the core methods, experimental design, and key parameters of "${paperLabel}".`,
+                },
+                {
+                  label: "Limits & gaps",
+                  prompt: `List the main limitations, assumptions, and boundary conditions of "${paperLabel}".`,
+                },
+                {
+                  label: "Compare related",
+                  prompt: `Compare "${paperLabel}" with closely related work, highlighting key differences and novelty.`,
+                },
+              ];
+          for (const st of starters) {
+            const sBtn = starterRow.createEl("button", {
+              cls: "pf-living-memory-chip pf-memory-starter-chip",
+              attr: { type: "button" },
+              text: st.label,
+            });
+            sBtn.addEventListener("click", () => {
+              void navigator.clipboard
+                ?.writeText(st.prompt)
+                .then(() => {
+                  pfNotify(
+                    this._pf() ?? this.app,
+                    isZhMem
+                      ? `已复制「${st.label}」提示词`
+                      : `Copied "${st.label}" prompt`
+                  );
+                })
+                .catch(() => undefined);
+            });
+          }
+        }
         const addRow = body.createEl("div", {
-          cls: "pf-living-memory-add-row",
+          cls: "pf-living-memory-add-row pf-living-memory-facet-grid",
         });
         const draftSlot = body.createEl("div", {
           cls: "pf-living-memory-draft-slot",
@@ -5227,9 +5459,21 @@ export class PaperForgeStatusView extends ItemView {
       if (objs.length === 0) {
         this._updateCompanionLensCount("figures", 0);
         section.classList.remove("pf-is-hidden");
-        section.createEl("div", {
-          cls: "paperforge-content-placeholder",
+        const empty = section.createEl("div", {
+          cls: "pf-empty-guided",
+          attr: { "data-pf-testid": "companion-figures-empty" },
+        });
+        const ico = empty.createEl("span", { cls: "pf-empty-guided-ico" });
+        setPfIcon(ico, "layers", 16);
+        empty.createEl("div", {
+          cls: "pf-empty-guided-title",
           text: isZh ? "暂无已提取图表" : "No extracted figures yet",
+        });
+        empty.createEl("div", {
+          cls: "pf-empty-guided-desc",
+          text: isZh
+            ? "完成全文解析（OCR）后，论文图表与表格会自动出现在这里。"
+            : "Run fulltext parsing (OCR) to extract figures and tables here.",
         });
         return;
       }
@@ -6592,11 +6836,11 @@ export class PaperForgeStatusView extends ItemView {
             );
           });
       });
-      const platformKey =
+      const platformKey = String(
         (((this.app as any).plugins.plugins as any)["paperforge"] as any)
-          ?.settings?.agent_platform || "opencode";
+          ?.settings?.agent_platform || ""
+      ).trim();
       const AGENTS: Record<string, string> = {
-        opencode: "OpenCode",
         claude: "Claude Code",
         cursor: "Cursor",
         github_copilot: "GitHub Copilot",
@@ -6605,11 +6849,19 @@ export class PaperForgeStatusView extends ItemView {
         gemini: "Gemini CLI",
         cline: "Cline",
       };
-      const platformName = AGENTS[platformKey] || platformKey;
+      const defaultAssistant = isZh ? "AI 助手" : "AI assistant";
+      const platformName =
+        platformKey && platformKey !== "opencode"
+          ? AGENTS[platformKey] || platformKey
+          : defaultAssistant;
       const labelEl = card.createEl("div", {
         cls: "paperforge-agent-platform-label",
       });
-      labelEl.setText(t("run_in_agent").replace("{0}", platformName));
+      labelEl.setText(
+        isZh && platformName === defaultAssistant
+          ? "粘贴到 Claude / Cursor / Codex 等 AI 助手即可开始"
+          : t("run_in_agent").replace("{0}", platformName)
+      );
     } else if (nextStep === "ready") {
       const completeRow = card.createEl("div", {
         cls: "paperforge-complete-row",
@@ -7551,12 +7803,10 @@ export class PaperForgeStatusView extends ItemView {
         // reads them for presentation and diffs the two texts (pure).
         const pathsA = await client.versionsPaths(paper.key, vA);
         const pathsB = await client.versionsPaths(paper.key, vB);
-        const textA = fs.existsSync(pathsA.source_path)
-          ? fs.readFileSync(pathsA.source_path, "utf-8")
-          : "";
-        const textB = fs.existsSync(pathsB.source_path)
-          ? fs.readFileSync(pathsB.source_path, "utf-8")
-          : "";
+        const [textA, textB] = await Promise.all([
+          fs.promises.readFile(pathsA.source_path, "utf-8").catch(() => ""),
+          fs.promises.readFile(pathsB.source_path, "utf-8").catch(() => ""),
+        ]);
         diffs = diffFulltext(textA, textB);
       } catch (err: any) {
         this._setRecoveryError(

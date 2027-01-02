@@ -42,6 +42,28 @@ export const PF_ICON_ID = "book-open";
 export const PAPERFORGE_GITHUB_REPO = "LLLin000/PaperForge";
 export const DEFAULT_MIN_ENGINE_VERSION = "1.0.0";
 
+/**
+ * Single source of truth for whether a paper row is missing a usable local PDF.
+ * Used identically by Base smart-view sidebar, Base missing-PDF banner, and Dashboard todo radar.
+ */
+export function isPaperMissingPdf(
+  row:
+    | {
+        has_pdf?: boolean;
+        pdf_file_missing?: boolean;
+        index_status?: string;
+      }
+    | null
+    | undefined
+): boolean {
+  if (!row) return false;
+  return (
+    row.has_pdf === false ||
+    row.pdf_file_missing === true ||
+    row.index_status === "no_pdf"
+  );
+}
+
 /** Resolve minimum compatible engine version from manifest override or build-time metadata. */
 export function resolveMinEngineVersion(
   manifest?: unknown

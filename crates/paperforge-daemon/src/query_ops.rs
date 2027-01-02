@@ -277,6 +277,39 @@ fn resolve_selected_collection_names_from_live(
     resolved
 }
 
+fn load_formal_library_json_cached(index_path: &Path) -> std::sync::Arc<Value> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<PathBuf, (u64, u64, std::sync::Arc<Value>)>>,
+    > = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let (mtime, len) = file_mtime_len(index_path);
+    if len == 0 && mtime == 0 {
+        if let Ok(mut g) = cache.lock() {
+            g.remove(index_path);
+        }
+        return std::sync::Arc::new(Value::Null);
+    }
+    if let Ok(g) = cache.lock() {
+        if let Some((cm, cl, val)) = g.get(index_path) {
+            if *cm == mtime && *cl == len {
+                return std::sync::Arc::clone(val);
+            }
+        }
+    }
+    let parsed = fs::read_to_string(index_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .unwrap_or(Value::Null);
+    let arc = std::sync::Arc::new(parsed);
+    if let Ok(mut g) = cache.lock() {
+        if g.len() >= 16 && !g.contains_key(index_path) {
+            g.clear();
+        }
+        g.insert(index_path.to_path_buf(), (mtime, len, std::sync::Arc::clone(&arc)));
+    }
+    arc
+}
+
 pub fn handle_base_snapshot_with_bg(
     vault: &Path,
     allow_defer: bool,
@@ -309,12 +342,8 @@ pub fn handle_base_snapshot_with_bg(
         .unwrap_or_else(|| engine.join("ocr"));
     let (seq, updated_at) = read_state_seq(vault);
     let index_path = engine.join("indexes").join("formal-library.json");
-    let json_root: Value = if let Ok(raw) = fs::read_to_string(&index_path) {
-        serde_json::from_str::<Value>(&raw).unwrap_or(Value::Null)
-    } else {
-        Value::Null
-    };
-    let json_items: &[Value] = match &json_root {
+    let json_root = load_formal_library_json_cached(&index_path);
+    let json_items: &[Value] = match json_root.as_ref() {
         Value::Object(m) => m
             .get("items")
             .and_then(|v| v.as_array())
@@ -359,6 +388,14 @@ pub fn handle_base_snapshot_with_bg(
     let mut lineage_derived: HashMap<String, String> = HashMap::new();
     let mut org_projects_by_paper: HashMap<String, (Vec<String>, Vec<String>)> = HashMap::new();
     let mut substrate_compatible = true;
+
+    // Prefer standalone `embed.db` (`EmbedDbSnapshot`) as SSOT before opening
+    // `paperforge.db`, so we skip legacy `vec_*_meta` / `vec_*_rowids` JOINs
+    // whenever `embed.db` is present and non-empty.
+    let embed_snap = crate::embed_bridge::read_embed_db_coverage_arc_from_path(
+        &engine.join("indexes").join("embed.db"),
+    );
+    let embed_has_vectors = embed_snap.has_vectors();
 
     let db_path = engine.join("indexes").join("paperforge.db");
     crate::db_pool::with_readonly_db(&db_path, |conn| {
@@ -605,56 +642,58 @@ pub fn handle_base_snapshot_with_bg(
                 }
             }
         }
-        for vec_tbl in ["vec_body_meta", "vec_objects_meta"] {
-            if crate::db_pool::table_exists(&db_path, conn, vec_tbl) {
-                let sql = format!(
-                    "SELECT paper_id, COUNT(*) FROM {vec_tbl} WHERE unit_id <> '' GROUP BY paper_id"
-                );
-                if let Ok(mut st) = conn.prepare_cached(&sql) {
-                    if let Ok(rows) = st.query_map([], |r| {
-                        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1).unwrap_or(0)))
-                    }) {
-                        for (pid, cnt) in rows.flatten() {
-                            *vec_meta_counts.entry(pid).or_insert(0) += cnt;
+        if !embed_has_vectors {
+            for vec_tbl in ["vec_body_meta", "vec_objects_meta"] {
+                if crate::db_pool::table_exists(&db_path, conn, vec_tbl) {
+                    let sql = format!(
+                        "SELECT paper_id, COUNT(*) FROM {vec_tbl} WHERE unit_id <> '' GROUP BY paper_id"
+                    );
+                    if let Ok(mut st) = conn.prepare_cached(&sql) {
+                        if let Ok(rows) = st.query_map([], |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1).unwrap_or(0)))
+                        }) {
+                            for (pid, cnt) in rows.flatten() {
+                                *vec_meta_counts.entry(pid).or_insert(0) += cnt;
+                            }
                         }
                     }
                 }
             }
-        }
-        if crate::db_pool::table_exists(&db_path, conn, "vec_body_meta")
-            && crate::db_pool::table_exists(&db_path, conn, "vec_body_rowids")
-            && crate::db_pool::table_exists(&db_path, conn, "body_units")
-        {
-            let sql = "SELECT m.paper_id, COUNT(DISTINCT m.unit_id) \
-                       FROM vec_body_meta m \
-                       JOIN vec_body_rowids vr ON vr.rowid = m.rowid \
-                       JOIN body_units b ON b.unit_id = m.unit_id AND b.paper_id = m.paper_id AND b.indexable = 1 \
-                       WHERE m.unit_id <> '' GROUP BY m.paper_id";
-            if let Ok(mut st) = conn.prepare_cached(sql) {
-                if let Ok(rows) = st.query_map([], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1).unwrap_or(0)))
-                }) {
-                    for (pid, cnt) in rows.flatten() {
-                        valid_body_units.insert(pid, cnt);
+            if crate::db_pool::table_exists(&db_path, conn, "vec_body_meta")
+                && crate::db_pool::table_exists(&db_path, conn, "vec_body_rowids")
+                && crate::db_pool::table_exists(&db_path, conn, "body_units")
+            {
+                let sql = "SELECT m.paper_id, COUNT(DISTINCT m.unit_id) \
+                           FROM vec_body_meta m \
+                           JOIN vec_body_rowids vr ON vr.rowid = m.rowid \
+                           JOIN body_units b ON b.unit_id = m.unit_id AND b.paper_id = m.paper_id AND b.indexable = 1 \
+                           WHERE m.unit_id <> '' GROUP BY m.paper_id";
+                if let Ok(mut st) = conn.prepare_cached(sql) {
+                    if let Ok(rows) = st.query_map([], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1).unwrap_or(0)))
+                    }) {
+                        for (pid, cnt) in rows.flatten() {
+                            valid_body_units.insert(pid, cnt);
+                        }
                     }
                 }
             }
-        }
-        if crate::db_pool::table_exists(&db_path, conn, "vec_objects_meta")
-            && crate::db_pool::table_exists(&db_path, conn, "vec_objects_rowids")
-            && crate::db_pool::table_exists(&db_path, conn, "object_units")
-        {
-            let sql = "SELECT m.paper_id, COUNT(DISTINCT m.unit_id) \
-                       FROM vec_objects_meta m \
-                       JOIN vec_objects_rowids vr ON vr.rowid = m.rowid \
-                       JOIN object_units o ON o.unit_id = m.unit_id AND o.paper_id = m.paper_id AND o.indexable = 1 \
-                       WHERE m.unit_id <> '' GROUP BY m.paper_id";
-            if let Ok(mut st) = conn.prepare_cached(sql) {
-                if let Ok(rows) = st.query_map([], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1).unwrap_or(0)))
-                }) {
-                    for (pid, cnt) in rows.flatten() {
-                        valid_obj_units.insert(pid, cnt);
+            if crate::db_pool::table_exists(&db_path, conn, "vec_objects_meta")
+                && crate::db_pool::table_exists(&db_path, conn, "vec_objects_rowids")
+                && crate::db_pool::table_exists(&db_path, conn, "object_units")
+            {
+                let sql = "SELECT m.paper_id, COUNT(DISTINCT m.unit_id) \
+                           FROM vec_objects_meta m \
+                           JOIN vec_objects_rowids vr ON vr.rowid = m.rowid \
+                           JOIN object_units o ON o.unit_id = m.unit_id AND o.paper_id = m.paper_id AND o.indexable = 1 \
+                           WHERE m.unit_id <> '' GROUP BY m.paper_id";
+                if let Ok(mut st) = conn.prepare_cached(sql) {
+                    if let Ok(rows) = st.query_map([], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1).unwrap_or(0)))
+                    }) {
+                        for (pid, cnt) in rows.flatten() {
+                            valid_obj_units.insert(pid, cnt);
+                        }
                     }
                 }
             }
@@ -687,27 +726,19 @@ pub fn handle_base_snapshot_with_bg(
         org_projects_by_paper = crate::org_ops::read_all_org_project_paths(conn);
     });
 
-    // Prefer standalone `embed.db` (`EmbedDbSnapshot`) as SSOT; fall back to legacy
-    // `paperforge.db::vec_*_meta` only when `embed.db` is absent or empty.
-    let embed_snap = crate::embed_bridge::read_embed_db_coverage_from_path(
-        &engine.join("indexes").join("embed.db"),
-    );
     let mut embed_db_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
-    if embed_snap.has_vectors() {
-        embed_db_keys = embed_snap.doc_ids;
-        vec_meta_counts.clear();
-        valid_body_units.clear();
-        valid_obj_units.clear();
-        for (pid, cnt) in embed_snap.body_counts_by_doc {
-            if cnt > 0 {
-                *valid_body_units.entry(pid.clone()).or_insert(0) += cnt;
-                *vec_meta_counts.entry(pid).or_insert(0) += cnt;
+    if embed_has_vectors {
+        embed_db_keys = embed_snap.doc_ids.clone();
+        for (pid, cnt) in &embed_snap.body_counts_by_doc {
+            if *cnt > 0 {
+                *valid_body_units.entry(pid.clone()).or_insert(0) += *cnt;
+                *vec_meta_counts.entry(pid.clone()).or_insert(0) += *cnt;
             }
         }
-        for (pid, cnt) in embed_snap.object_counts_by_doc {
-            if cnt > 0 {
-                *valid_obj_units.entry(pid.clone()).or_insert(0) += cnt;
-                *vec_meta_counts.entry(pid).or_insert(0) += cnt;
+        for (pid, cnt) in &embed_snap.object_counts_by_doc {
+            if *cnt > 0 {
+                *valid_obj_units.entry(pid.clone()).or_insert(0) += *cnt;
+                *vec_meta_counts.entry(pid.clone()).or_insert(0) += *cnt;
             }
         }
     }
@@ -5615,6 +5646,30 @@ mod table_columns_tests {
         let rows = &parsed["data"]["rows"];
         assert_eq!(rows["PMIDDB01"]["pmid"], "39001122");
         assert_eq!(rows["PMIDJS02"]["pmid"], "38912345");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn formal_library_json_cache_invalidates_on_change_and_removal() {
+        let dir = uniq_dir("formal-json-cache");
+        let idx_file = dir.join("formal-library.json");
+        fs::write(&idx_file, r#"{"items":[{"zotero_key":"A1"}]}"#).unwrap();
+
+        let v1 = load_formal_library_json_cached(&idx_file);
+        let v1_hit = load_formal_library_json_cached(&idx_file);
+        assert!(std::sync::Arc::ptr_eq(&v1, &v1_hit));
+        assert_eq!(v1["items"][0]["zotero_key"], "A1");
+
+        // Ensure size changes so invalidation is deterministic even on coarse FS clocks.
+        fs::write(&idx_file, r#"{"items":[{"zotero_key":"A1"},{"zotero_key":"B2"}]}"#).unwrap();
+        let v2 = load_formal_library_json_cached(&idx_file);
+        assert!(!std::sync::Arc::ptr_eq(&v1, &v2));
+        assert_eq!(v2["items"][1]["zotero_key"], "B2");
+
+        fs::remove_file(&idx_file).unwrap();
+        let v3 = load_formal_library_json_cached(&idx_file);
+        assert!(v3.is_null());
 
         let _ = fs::remove_dir_all(&dir);
     }

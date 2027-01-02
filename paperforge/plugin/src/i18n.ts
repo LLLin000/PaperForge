@@ -55,7 +55,7 @@ const LANG: Record<string, Record<string, string>> = {
     orphan_none_found: "No orphan papers found. Your workspace matches Zotero.",
     orphan_select_all: "Select all",
     orphan_title: "Found {count} orphan paper(s)",
-    run_in_agent: "Run in {0}",
+    run_in_agent: "Deep-read in {0}",
     cc_group_core: "Core Setup",
     cc_group_ai: "Research Compute & Extensions",
     cc_appearance_heading: "Appearance & Experience",
@@ -286,6 +286,8 @@ const LANG: Record<string, Record<string, string>> = {
     dash_run_doctor: "Run doctor",
     dash_repair_issues: "Repair issues",
     dash_open_hub: "Open literature hub",
+    dash_refresh_status: "Refresh status",
+    dash_open_settings: "PaperForge Settings",
     dash_sync_library: "Sync library",
     dash_run_ocr: "Run OCR",
     index_status_indexed: "Indexed",
@@ -1413,7 +1415,7 @@ const LANG: Record<string, Record<string, string>> = {
     embed_confirm_body:
       "Generate or update vector embeddings for all OCR-completed papers in the library.",
     agent_state_unconnected: "Not Connected",
-    agent_state_configured_idle: "Configured · Waiting",
+    agent_state_configured_idle: "Configured · Active when AI chat opens",
     agent_state_standby: "Connected ({client}) · Standby",
     agent_state_connected: "Connected",
     agent_state_ready: "Connected · Ready",
@@ -1523,7 +1525,7 @@ const LANG: Record<string, Record<string, string>> = {
     orphan_none_found: "未发现残留文献，工作区与 Zotero 保持一致。",
     orphan_select_all: "全选",
     orphan_title: "发现 {count} 篇残留文献",
-    run_in_agent: "在 {0} 中运行",
+    run_in_agent: "在 {0} 中精读",
     cc_group_core: "核心基础",
     cc_group_ai: "科研计算服务与扩展",
     cc_appearance_heading: "外观与体验",
@@ -1584,7 +1586,7 @@ const LANG: Record<string, Record<string, string>> = {
     dash_row_index: "索引",
     dash_row_zotero: "Zotero 导出",
     dash_row_ocr_token: "OCR 令牌",
-    dash_row_memory: "记忆层",
+    dash_row_memory: "阅读记忆",
     dash_library_snapshot: "文献概览",
     dash_system_status: "系统状态",
     dash_start_working: "开始工作",
@@ -1600,6 +1602,8 @@ const LANG: Record<string, Record<string, string>> = {
     dash_run_doctor: "运行诊断",
     dash_repair_issues: "修复问题",
     dash_open_hub: "打开文献中心",
+    dash_refresh_status: "刷新状态",
+    dash_open_settings: "PaperForge 设置",
     dash_sync_library: "同步文献库",
     dash_run_ocr: "运行 OCR",
     index_status_indexed: "已索引",
@@ -1979,9 +1983,9 @@ const LANG: Record<string, Record<string, string>> = {
     cc_reason_maintenance_no_items: "没有需要处理的事项。",
     cc_reason_memory_backend_upgrade_available: "可以升级到新的向量后端。",
     cc_reason_memory_db_busy: "记忆数据库正被占用，请稍后重试。",
-    cc_reason_memory_dependencies_missing: "缺少记忆层依赖。",
+    cc_reason_memory_dependencies_missing: "缺少阅读记忆依赖。",
     cc_reason_memory_migration_needed: "记忆数据需要迁移。",
-    cc_reason_memory_probe_failed: "记忆层检测失败。",
+    cc_reason_memory_probe_failed: "阅读记忆检测失败。",
     cc_reason_memory_vector_build_failed: "向量构建失败。",
     cc_reason_memory_vector_build_interrupted: "向量构建被中断，可以继续。",
     cc_reason_memory_vector_identity_changed:
@@ -2004,10 +2008,12 @@ const LANG: Record<string, Record<string, string>> = {
     cc_reason_ocr_redo_needed: "建议重做 OCR。",
     cc_reason_ocr_unexpected_action: "OCR 返回了非预期操作。",
     cc_reason_paper_not_found: "找不到这篇论文。",
-    cc_reason_substrate_memory_incompatible: "记忆数据库结构不兼容，请升级。",
+    cc_reason_substrate_memory_incompatible:
+      "索引文件版本过旧，点「重建索引」即可自动更新（不会丢失笔记）。",
     cc_reason_substrate_vector_incompatible: "向量索引结构不兼容，请重建。",
     cc_reason_vector_build_in_progress: "向量构建进行中。",
-    cc_reason_vector_substrate_incompatible: "向量存储结构不兼容。",
+    cc_reason_vector_substrate_incompatible:
+      "索引文件版本过旧，点「重建索引」即可自动更新（不会丢失笔记）。",
     cc_reason_config_missing: "配置文件缺失，请运行安装向导。",
     cc_reason_config_corrupt: "配置文件损坏，请运行安装向导修复。",
     cc_reason_python_version_unsupported:
@@ -2099,8 +2105,8 @@ const LANG: Record<string, Record<string, string>> = {
     ocr_ws_status_processing: "解析中",
     ocr_ws_status_blocked: "已阻塞",
     ocr_ws_status_error: "解析出错",
-    ocr_ws_status_incomplete: "部分解析",
-    ocr_ws_status_degraded: "部分解析",
+    ocr_ws_status_incomplete: "待修复",
+    ocr_ws_status_degraded: "待修复",
     ocr_ws_status_nopdf: "无附件",
     ocr_ws_status_pdf_missing: "本地 PDF 缺失",
     ocr_ws_status_source_conflict: "来源冲突",
@@ -2218,7 +2224,7 @@ const LANG: Record<string, Record<string, string>> = {
     cmd_command_palette: "PaperForge：统一命令与文献面板 (Cmd+K)",
     cmd_open_current_pdf: "在侧车阅读器打开当前论文 PDF",
     cmd_ocr_current_paper: "解析当前论文全文 (OCR)",
-    cmd_build_embeddings: "重建 / 更新向量检索索引",
+    cmd_build_embeddings: "更新语义搜索索引（按含义搜论文）",
     cmd_open_settings: "打开 PaperForge 设置控制中心",
     cmd_cycle_theme:
       "循环切换配色方案（跟随主题 / 纯净极简 / 中性灰阶 / 暖纸）",
@@ -2277,8 +2283,7 @@ const LANG: Record<string, Record<string, string>> = {
     err_human_file_locked:
       "目标文件正被其他程序占用或缺少写入权限，关闭占用后重试。",
     err_human_file_missing: "未找到所需文件或目录，请检查路径设置。",
-    err_human_daemon_restarting:
-      "计算引擎正在热更新重启，状态将在几秒内自动恢复。",
+    err_human_daemon_restarting: "本地服务正在更新重启，几秒后自动恢复。",
     err_human_local_timeout:
       "本地计算引擎响应超时（后台任务可能较忙），请稍后重试。",
     err_human_generic: "操作未完成，请重试。",
@@ -2763,14 +2768,14 @@ const LANG: Record<string, Record<string, string>> = {
     embed_confirm_title: "构建向量检索索引",
     embed_confirm_body: "为文献库中已完成 OCR 的论文生成或更新向量检索索引。",
     agent_state_unconnected: "未接入 AI 助手",
-    agent_state_configured_idle: "已配置 · 等待首次握手",
+    agent_state_configured_idle: "已配置 · 打开 AI 对话即生效",
     agent_state_standby: "已接入（{client}）· 待机中",
     agent_state_connected: "已连接",
     agent_state_ready: "已连接 · 全能力就绪",
     agent_overview_unconnected_sentence:
       "复制接入指令发给 Claude Code / Cursor / OpenCode / Codex，发完自动检测接入",
     agent_overview_configured_idle_sentence:
-      "已检测到配置（{platforms}）— 打开 Agent 对话后自动完成首次握手",
+      "已检测到配置（{platforms}）— 打开 AI 对话后自动完成连接",
     agent_overview_standby_sentence:
       "已接入 {client}（当前未活跃，打开 AI 助手即自动重连）",
     agent_overview_connected_sentence:
@@ -3307,7 +3312,7 @@ if (typeof process !== "undefined" && process.env.PF_INCLUDE_GALLERY !== "0") {
     agent_fact_sessions_value: "{count} 个在线",
     agent_fact_vault_label: "当前文献库",
     agent_onboarding_copied:
-      "已复制接入指令。粘贴到你的 AI 助手后，只有首次握手成功才会显示已连接。",
+      "已复制接入指令。粘贴到你的 AI 助手后，只有首次连接成功才会显示已连接。",
     skills_system: "系统 Skills",
     skills_user: "用户 Skills",
     skills_empty: "所选平台尚未部署 Skills。",
@@ -3466,10 +3471,10 @@ if (typeof process !== "undefined" && process.env.PF_INCLUDE_GALLERY !== "0") {
     agent_copy_onboarding_primary: "复制接入指令",
     agent_connect_another: "接入其他 AI 助手",
     agent_configured_waiting_hint:
-      "已检测到 {platforms} 配置。请打开或重启你的 AI 助手会话，完成首次连接握手后此处会自动变绿。",
+      "已检测到 {platforms} 配置。请打开或重启你的 AI 助手会话，完成首次连接后此处会自动变绿。",
     agent_checklist_title: "实时自动接入进度",
-    agent_check_1_handshake: "AI 助手实时握手",
-    agent_check_1_waiting: "等待首次连接握手",
+    agent_check_1_handshake: "AI 助手实时连接",
+    agent_check_1_waiting: "等待首次连接",
     agent_check_2_instructions: "操作规程已在连接时自动注入",
     agent_check_3_reconciled: "Vault 索引与目录已就地自愈就绪",
     agent_check_4_tools:

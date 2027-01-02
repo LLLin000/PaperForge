@@ -5892,9 +5892,16 @@ export class PaperForgeClient {
   }): Promise<VaultUpgradePlanDto> {
     const argv = ["upgrade", "--plan", "--json"];
     if (opts?.fast) argv.push("--fast-summary");
-    return this._executePfResult<VaultUpgradePlanDto>(argv, {
-      timeoutMs: opts?.fast ? 30000 : 120000,
-    });
+    const cacheKey = `vault-upgrade-plan:${opts?.fast ? "fast" : "full"}`;
+    return this._cachedRead(
+      cacheKey,
+      15_000,
+      () =>
+        this._executePfResult<VaultUpgradePlanDto>(argv, {
+          timeoutMs: opts?.fast ? 30000 : 120000,
+        }),
+      ["upgrade", "library"]
+    );
   }
 
   async vaultUpgradeApply(opts?: {
@@ -7654,7 +7661,7 @@ export class PaperForgeClient {
         : /timed?\s*out|timeout/i.test(msg)
           ? "TIMEOUT"
           : "RPC_ERROR";
-      runtimeLogger.warn("rpc", "error", `RPC ${op} failed: ${msg}`, {
+      runtimeLogger.error("rpc", "error", `RPC ${op} failed: ${msg}`, {
         req_id: reqId,
         duration_ms: Date.now() - startedAt,
         code,
@@ -7684,7 +7691,7 @@ export class PaperForgeClient {
       const raw = await this._transport.rpc(payload, timeoutMs);
       const res = unwrapNativeRpcWithError(raw);
       if (res && !res.ok) {
-        runtimeLogger.warn(
+        runtimeLogger.error(
           "rpc",
           "error",
           `RPC ${op} returned error: ${res.error_message || res.error_code || "error"}`,
@@ -7712,7 +7719,7 @@ export class PaperForgeClient {
         : /timed?\s*out|timeout/i.test(msg)
           ? "TIMEOUT"
           : "RPC_ERROR";
-      runtimeLogger.warn("rpc", "error", `RPC ${op} failed: ${msg}`, {
+      runtimeLogger.error("rpc", "error", `RPC ${op} failed: ${msg}`, {
         req_id: reqId,
         duration_ms: Date.now() - startedAt,
         code,
@@ -8383,29 +8390,37 @@ export class PaperForgeClient {
   async getAgentSessions(
     vaultPath?: string
   ): Promise<AgentPresenceSnapshotDto> {
-    const transportAny = this._transport as unknown as {
-      hasNativeDaemonRpc?: () => boolean;
-    };
-    const isNodeTransportWithoutNativeDaemon =
-      typeof transportAny.hasNativeDaemonRpc === "function" &&
-      !transportAny.hasNativeDaemonRpc();
+    const trimmedVault = vaultPath?.trim() || "";
+    return this._cachedRead(
+      `agent-sessions:${trimmedVault}`,
+      5_000,
+      async () => {
+        const transportAny = this._transport as unknown as {
+          hasNativeDaemonRpc?: () => boolean;
+        };
+        const isNodeTransportWithoutNativeDaemon =
+          typeof transportAny.hasNativeDaemonRpc === "function" &&
+          !transportAny.hasNativeDaemonRpc();
 
-    if (!isNodeTransportWithoutNativeDaemon) {
-      const argv = ["agent-sessions"];
-      if (vaultPath && vaultPath.trim()) {
-        argv.push("--vault", vaultPath.trim());
-      }
-      argv.push("--json");
-      try {
-        const data = await this._executePfResult<unknown>(argv, {
-          timeoutMs: 5000,
-        });
-        return normalizeAgentPresenceSnapshot(data, vaultPath);
-      } catch {
-        // Fall through to fast non-blocking state-file fallback
-      }
-    }
-    return readAgentSessionsFallback(vaultPath);
+        if (!isNodeTransportWithoutNativeDaemon) {
+          const argv = ["agent-sessions"];
+          if (trimmedVault) {
+            argv.push("--vault", trimmedVault);
+          }
+          argv.push("--json");
+          try {
+            const data = await this._executePfResult<unknown>(argv, {
+              timeoutMs: 5000,
+            });
+            return normalizeAgentPresenceSnapshot(data, vaultPath);
+          } catch {
+            // Fall through to fast non-blocking state-file fallback
+          }
+        }
+        return readAgentSessionsFallback(vaultPath);
+      },
+      ["agent"]
+    );
   }
 
   /** Inspect OCR source conflicts with structured per-paper diagnostics. */

@@ -414,11 +414,12 @@ describe("PaperForge permanent cross-layer release invariants", () => {
       });
       rerender();
 
-      const customBtn = root.querySelector<HTMLButtonElement>(
-        '[data-pf-testid="v21-trans-provider-custom"]'
+      const transSelect = root.querySelector<HTMLSelectElement>(
+        '[data-pf-testid="v21-trans-provider-select"]'
       )!;
-      expect(customBtn).not.toBeNull();
-      customBtn.click();
+      expect(transSelect).not.toBeNull();
+      transSelect.value = "custom";
+      transSelect.dispatchEvent(new Event("change"));
 
       await vi.waitFor(() => {
         expect(harness.settings.trans_provider).toBe("custom");
@@ -470,11 +471,12 @@ describe("PaperForge permanent cross-layer release invariants", () => {
       });
       rerender();
 
-      const customBtn = root.querySelector<HTMLButtonElement>(
-        '[data-pf-testid="v21-embed-preset-custom"]'
+      const vecSelect = root.querySelector<HTMLSelectElement>(
+        '[data-pf-testid="v21-vec-provider-select"]'
       )!;
-      expect(customBtn).not.toBeNull();
-      customBtn.click();
+      expect(vecSelect).not.toBeNull();
+      vecSelect.value = "custom";
+      vecSelect.dispatchEvent(new Event("change"));
 
       await vi.waitFor(() => {
         expect(harness.settings.vector_db_provider_type).toBe("openai_sdk");

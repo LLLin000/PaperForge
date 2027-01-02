@@ -1,5 +1,6 @@
 import { App } from "obsidian";
 import {
+  buildCompactDaemonSummary,
   buildDiagnosticsBundle,
   collectRedactedEnvironmentSummary,
   type DiagnosticsBundleResult,
@@ -62,6 +63,23 @@ const CATEGORY_LABELS: Record<FeedbackCategory, string> = {
   feature: "功能建议",
   fetch_ocr: "下载/OCR 异常",
 };
+
+function formatHumanBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 KB";
+  if (bytes >= 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+  return `${Math.max(0.1, bytes / 1024).toFixed(1)} KB`;
+}
+
+function humanizeBundleFileName(name: string): string {
+  if (name === "report.md") return "问题说明";
+  if (name === "summary.json") return "环境信息（已隐藏密钥与笔记内容）";
+  if (name === "logs.txt") return "运行日志";
+  if (name === "daemon-diagnostics.json") return "本地服务状态";
+  if (name.startsWith("screenshot.")) return "截图附件";
+  return name;
+}
 
 function mimeToScreenshotExt(mime: string): "png" | "jpg" | "webp" {
   const lower = mime.toLowerCase();
@@ -138,15 +156,29 @@ export class FeedbackModal extends PaperForgeModal {
   ): DiagnosticsBundleResult {
     const pluginVersion = this.opts.pluginVersion ?? "unknown";
     const recentErrs = runtimeLogger.recentErrors(10);
+    const daemonData = extraDaemonSummary ?? this.daemonBundleCache;
+    const daemonSummary =
+      this.includeDiagnostics && daemonData
+        ? buildCompactDaemonSummary(daemonData)
+        : null;
+    const daemonHasErrors =
+      daemonSummary !== null &&
+      typeof daemonSummary.recent_error_count === "number" &&
+      daemonSummary.recent_error_count > 0;
+    const resolvedDaemonVersion =
+      this.opts.daemonVersion ??
+      (daemonSummary && typeof daemonSummary.daemon_version === "string"
+        ? daemonSummary.daemon_version
+        : null);
     const envSummary = collectRedactedEnvironmentSummary({
       pluginVersion,
-      daemonVersion: this.opts.daemonVersion ?? null,
+      daemonVersion: resolvedDaemonVersion,
       obsidianVersion: this.opts.obsidianVersion ?? null,
       ocrConfigured: this.opts.ocrConfigured,
       ocrEngine: this.opts.ocrEngine,
       fetchMode: this.opts.fetchMode,
       vaultNoteCount: this.opts.vaultNoteCount,
-      hasErrors: recentErrs.length > 0,
+      hasErrors: recentErrs.length > 0 || daemonHasErrors,
     });
 
     const summaryJson: Record<string, unknown> = {
@@ -156,9 +188,8 @@ export class FeedbackModal extends PaperForgeModal {
       include_diagnostics: this.includeDiagnostics,
     };
 
-    const daemonData = extraDaemonSummary ?? this.daemonBundleCache;
-    if (this.includeDiagnostics && daemonData) {
-      summaryJson.daemon_diagnostics = redactSensitiveObject(daemonData);
+    if (daemonSummary) {
+      summaryJson.daemon_summary = daemonSummary;
     }
 
     const reportLines = [
@@ -224,19 +255,47 @@ export class FeedbackModal extends PaperForgeModal {
 
   private refreshPreview(): void {
     if (!this.previewEl) return;
+    this.previewEl.empty();
+
+    const addRow = (
+      key: string,
+      val: string,
+      opts?: { midTrunc?: boolean }
+    ) => {
+      const row = this.previewEl!.createDiv({ cls: "pf-kv-row" });
+      row.createDiv({ cls: "pf-kv-key", text: key });
+      const valEl = row.createDiv({ cls: "pf-kv-val" });
+      const safeVal = redactSensitiveText(val);
+      if (opts?.midTrunc) {
+        valEl.createEl("span", {
+          cls: "pf-mid-trunc",
+          text: safeVal,
+          attr: { title: safeVal },
+        });
+      } else {
+        valEl.textContent = safeVal;
+      }
+    };
+
     if (!this.includeDiagnostics) {
-      this.previewEl.textContent = redactSensitiveText(
-        [
-          "# 仅发送反馈正文（未附带诊断日志）",
-          `类型：${CATEGORY_LABELS[this.category]}`,
-          `标题：${this.titleValue.trim() || "（未填写）"}`,
-          `描述：${this.descValue.trim() || "（未填写）"}`,
-        ].join("\n")
-      );
+      addRow("导出模式", "仅反馈说明（未附带诊断日志）");
+      addRow("类型", CATEGORY_LABELS[this.category]);
+      addRow("标题", this.titleValue.trim() || "（未填写）");
+      addRow("描述", this.descValue.trim() || "（未填写）");
       return;
     }
+
     const bundle = this.buildBundle();
-    this.previewEl.textContent = bundle.previewMarkdown;
+    const contents = bundle.fileNames.map(humanizeBundleFileName).join(" / ");
+    const trimmedTitle = this.titleValue.trim();
+    const trimmedDesc = this.descValue.trim();
+    addRow("文件名", bundle.filename, { midTrunc: true });
+    addRow("包含内容", contents);
+    addRow("大小", `约 ${formatHumanBytes(bundle.totalBytes)}`);
+    addRow("类型", CATEGORY_LABELS[this.category]);
+    if (trimmedTitle) addRow("标题", trimmedTitle);
+    if (trimmedDesc) addRow("描述", trimmedDesc);
+    addRow("隐私保护", "已自动隐藏密钥、密码、邮箱、本地用户名与笔记正文");
   }
 
   private setStatus(
@@ -246,6 +305,8 @@ export class FeedbackModal extends PaperForgeModal {
     if (!this.statusEl) return;
     this.statusEl.textContent = msg;
     this.statusEl.setAttribute("data-tone", tone);
+    this.statusEl.classList.toggle("is-ok", tone === "ok");
+    this.statusEl.classList.toggle("is-error", tone === "err");
   }
 
   private revokeScreenshotUrl(): void {
@@ -302,9 +363,16 @@ export class FeedbackModal extends PaperForgeModal {
 
     // Category selector
     const catField = contentEl.createDiv({ cls: "pf-feedback-field" });
-    catField.createEl("label", { text: "反馈类型" });
+    catField.createEl("label", {
+      text: "反馈类型",
+      attr: { for: "pf-feedback-category" },
+    });
     const catSelect = catField.createEl("select", {
-      attr: { "data-pf-testid": "feedback-category-select" },
+      cls: "pf-input-compact",
+      attr: {
+        id: "pf-feedback-category",
+        "data-pf-testid": "feedback-category-select",
+      },
     }) as HTMLSelectElement;
     for (const [val, label] of Object.entries(CATEGORY_LABELS) as Array<
       [FeedbackCategory, string]
@@ -319,11 +387,17 @@ export class FeedbackModal extends PaperForgeModal {
 
     // Title
     const titleField = contentEl.createDiv({ cls: "pf-feedback-field" });
-    titleField.createEl("label", { text: "简短标题" });
+    titleField.createEl("label", {
+      text: "简短标题",
+      attr: { for: "pf-feedback-title" },
+    });
     const titleInput = titleField.createEl("input", {
       type: "text",
       placeholder: "例如：PaddleOCR 报错 / 某校 WebVPN 无法通过网关检查",
-      attr: { "data-pf-testid": "feedback-title-input" },
+      attr: {
+        id: "pf-feedback-title",
+        "data-pf-testid": "feedback-title-input",
+      },
     }) as HTMLInputElement;
     titleInput.value = this.titleValue;
     titleInput.addEventListener("input", () => {
@@ -333,12 +407,16 @@ export class FeedbackModal extends PaperForgeModal {
 
     // Description (supports screenshot paste!)
     const descField = contentEl.createDiv({ cls: "pf-feedback-field" });
-    descField.createEl("label", { text: "问题描述（可直接 Ctrl+V 粘贴截图）" });
+    descField.createEl("label", {
+      text: "问题描述（可直接 Ctrl+V 粘贴截图）",
+      attr: { for: "pf-feedback-desc" },
+    });
     const descArea = descField.createEl("textarea", {
       cls: "pf-feedback-textarea",
       placeholder: "请描述你做了什么、预期结果和实际报错…",
       attr: {
-        rows: "4",
+        id: "pf-feedback-desc",
+        rows: "3",
         "data-pf-testid": "feedback-desc-textarea",
       },
     }) as HTMLTextAreaElement;
@@ -426,10 +504,14 @@ export class FeedbackModal extends PaperForgeModal {
       this.refreshPreview();
     });
 
-    // Live redacted preview
-    this.previewEl = contentEl.createEl("pre", {
-      cls: "pf-feedback-preview",
-      attr: { "data-pf-testid": "feedback-preview" },
+    // Live redacted metadata preview
+    this.previewEl = contentEl.createDiv({
+      cls: "pf-kv-grid",
+      attr: {
+        role: "region",
+        "aria-label": "将生成的脱敏诊断包内容预览",
+        "data-pf-testid": "feedback-preview",
+      },
     });
     this.refreshPreview();
 
@@ -443,28 +525,40 @@ export class FeedbackModal extends PaperForgeModal {
       },
     });
 
-    // Actions
+    const hasRelay = Boolean(String(this.opts.relayUrl ?? "").trim());
+
+    // Actions (sticky footer — offline helper sits inside so it is never clipped)
     const actions = contentEl.createDiv({ cls: "pf-feedback-actions" });
 
-    const downloadBtn = actions.createEl("button", {
-      cls: "pf-set-btn is-ghost",
-      text: "下载脱敏诊断包 (.zip)",
-      attr: { type: "button", "data-pf-testid": "feedback-download-zip" },
-    }) as HTMLButtonElement;
+    if (!hasRelay) {
+      actions.createDiv({
+        cls: "pf-feedback-status",
+        text: "当前为离线模式：点击生成压缩包后，可发给开发者或提交到 GitHub Issues",
+        attr: { "data-pf-testid": "feedback-offline-hint" },
+      });
+    }
+
+    const downloadBtn = hasRelay
+      ? (actions.createEl("button", {
+          cls: "pf-set-btn is-ghost",
+          text: "下载脱敏诊断包 (.zip)",
+          attr: { type: "button", "data-pf-testid": "feedback-download-zip" },
+        }) as HTMLButtonElement)
+      : null;
 
     const submitBtn = actions.createEl("button", {
       cls: "pf-set-btn mod-cta",
-      text: "发送反馈",
+      text: hasRelay ? "发送反馈" : "保存诊断包 (.zip)",
       attr: { type: "button", "data-pf-testid": "feedback-submit-btn" },
     }) as HTMLButtonElement;
 
     const setBusy = (busy: boolean) => {
       this._busy = busy;
-      downloadBtn.disabled = busy;
+      if (downloadBtn) downloadBtn.disabled = busy;
       submitBtn.disabled = busy;
     };
 
-    downloadBtn.addEventListener("click", () => {
+    downloadBtn?.addEventListener("click", () => {
       if (this._busy) return;
       setBusy(true);
       this.setStatus("正在生成脱敏诊断包…", "idle");
@@ -479,11 +573,11 @@ export class FeedbackModal extends PaperForgeModal {
         })
         .then(({ bundle, savedPath }) => {
           if (savedPath) {
-            const msg = `已导出脱敏诊断包：${savedPath}`;
+            const msg = `已保存脱敏诊断包：${savedPath}（${formatHumanBytes(bundle.totalBytes)}）`;
             this.setStatus(msg, "ok");
             pfNotify(this.opts.notifyHost ?? this.app, msg, 5000);
           } else {
-            const msg = `已生成脱敏诊断包（${bundle.filename} · ${bundle.totalBytes} bytes）。`;
+            const msg = `已生成脱敏诊断包：${bundle.filename}（${formatHumanBytes(bundle.totalBytes)}）`;
             this.setStatus(msg, "warn");
             pfNotify(this.opts.notifyHost ?? this.app, msg, 5000);
           }
@@ -512,9 +606,9 @@ export class FeedbackModal extends PaperForgeModal {
         if (!relayUrl) {
           const savedPath = await this.exportOfflineZip(bundle);
           const msg = savedPath
-            ? `尚未配置在线反馈中继，已自动转为离线导出：${savedPath}`
-            : `尚未配置在线反馈中继，已生成离线诊断包：${bundle.filename}`;
-          this.setStatus(msg, "warn");
+            ? `已保存脱敏诊断包：${savedPath}（${formatHumanBytes(bundle.totalBytes)}）`
+            : `已生成离线诊断包：${bundle.filename}（${formatHumanBytes(bundle.totalBytes)}）`;
+          this.setStatus(msg, "ok");
           pfNotify(this.opts.notifyHost ?? this.app, msg, 6000);
           this.opts.onSubmitted?.({
             ok: true,

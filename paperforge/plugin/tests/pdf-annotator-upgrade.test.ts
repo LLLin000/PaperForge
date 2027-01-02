@@ -792,8 +792,8 @@ describe("PaperForgePdfView upgrade: Option B selection, CRUD closed-loop, and p
           bubbles: true,
         })
       );
-      expect(view._pagesStageEl.style.transform).not.toBe("");
-      // Stale-scale in-flight render is cancelled immediately on burst start so wheel ticks stay smooth on the GPU compositor
+      expect(view._pagesStageEl.style.transform).toBe("");
+      // Stale-scale in-flight render is cancelled immediately on burst start, and page boxes resize synchronously (PDF.js-style anchoring)
       expect(cancelSpy).toHaveBeenCalled();
       expect(
         parseInt(
@@ -804,7 +804,7 @@ describe("PaperForgePdfView upgrade: Option B selection, CRUD closed-loop, and p
           ).style.width,
           10
         )
-      ).toBe(page1BeforeW);
+      ).toBeGreaterThan(page1BeforeW);
 
       // After 240ms debounce, crisp re-render commits, clears transform, and resizes layout
       await vi.advanceTimersByTimeAsync(260);
@@ -1405,5 +1405,448 @@ describe("PaperForgePdfView upgrade: Option B selection, CRUD closed-loop, and p
       dom.window.requestAnimationFrame = origRaf;
       dom.window.cancelAnimationFrame = origCancel;
     }
+  });
+});
+
+describe("PDF Reader UX polish regressions", () => {
+  beforeEach(() => {
+    notices.length = 0;
+    mockLoadPdfJs.mockReset();
+    mockLoadPdfJs.mockResolvedValue({
+      getDocument: () => ({
+        promise: Promise.resolve({
+          numPages: 8,
+          getPage: async () => ({
+            getViewport: ({ scale }: { scale: number }) => ({
+              width: 600 * scale,
+              height: 800 * scale,
+              transform: [scale, 0, 0, scale, 0, 0],
+            }),
+            render: () => ({ promise: Promise.resolve() }),
+            getTextContent: async () => ({ items: [] }),
+          }),
+        }),
+      }),
+    });
+  });
+
+  function makeView(opts?: { companionLeaves?: any[] }) {
+    const listeners = new Map<string, Array<(payload?: any) => void>>();
+    const client: any = {
+      getPdfContext: vi.fn().mockResolvedValue(makeBaseContext([], 8)),
+      listAnnotations: vi.fn().mockResolvedValue([]),
+      reconstructStatus: vi.fn().mockResolvedValue({ available: false }),
+      nativeTransPaperStatus: vi.fn().mockResolvedValue(null),
+    };
+    const view = new PaperForgePdfView({} as any, {
+      getClient: () => client,
+    }) as any;
+    view.app = {
+      vault: { adapter: { getResourcePath: (p: string) => p } },
+      workspace: {
+        on: vi.fn((ev: string, cb: (payload?: any) => void) => {
+          const arr = listeners.get(ev) ?? [];
+          arr.push(cb);
+          listeners.set(ev, arr);
+          return { ev, cb };
+        }),
+        offref: vi.fn(),
+        trigger: vi.fn((ev: string, payload?: any) => {
+          for (const cb of listeners.get(ev) ?? []) cb(payload);
+        }),
+        getLeavesOfType: vi.fn((t: string) =>
+          t === "paperforge-status" ? (opts?.companionLeaves ?? []) : []
+        ),
+      },
+    };
+    return { view, listeners };
+  }
+
+  it("anchors highlight dropdown relative to .pf-pdf-view containing block and closes on mode switch", async () => {
+    const { view } = makeView();
+    const origInnerW = dom.window.innerWidth;
+    const origInnerH = dom.window.innerHeight;
+    Object.defineProperty(dom.window, "innerWidth", {
+      value: 1060,
+      configurable: true,
+    });
+    Object.defineProperty(dom.window, "innerHeight", {
+      value: 720,
+      configurable: true,
+    });
+    try {
+      await view.setState({ paperKey: "P_UPG", page: 1 }, { history: false });
+      // Simulate Right Companion Sidebar (260px wide) shrinking .pf-pdf-view right edge to 800px
+      view.contentEl.getBoundingClientRect = () => ({
+        left: 40,
+        top: 40,
+        right: 800,
+        bottom: 640,
+        width: 760,
+        height: 600,
+        x: 40,
+        y: 40,
+        toJSON: () => ({}),
+      });
+      const splitWrap = view.contentEl.querySelector(
+        ".pf-pdf-split-highlight"
+      ) as HTMLElement;
+      expect(splitWrap).not.toBeNull();
+      splitWrap.getBoundingClientRect = () => ({
+        left: 690,
+        top: 48,
+        right: 740,
+        bottom: 72,
+        width: 50,
+        height: 24,
+        x: 690,
+        y: 48,
+        toJSON: () => ({}),
+      });
+
+      const caret = view.contentEl.querySelector(
+        '[data-pf-testid="pdf-highlight-menu-btn"]'
+      ) as HTMLButtonElement;
+      caret.click();
+      const menu = view.contentEl.querySelector(
+        '[data-pf-testid="pdf-highlight-dropdown"]'
+      ) as HTMLElement;
+      expect(menu).not.toBeNull();
+      // Right edge aligns with rootRight (800) - anchorRight (740) = 60px, NOT window innerWidth (1060) - 740 = 320px
+      expect(menu.style.right).toBe("60px");
+      expect(menu.style.top).toBe("38px");
+
+      // Re-open with measured offsetWidth to verify left-positioned clamping
+      view._closeHighlightDropdown(false);
+      view._toggleHighlightDropdown(splitWrap);
+      const menu2 = view.contentEl.querySelector(
+        '[data-pf-testid="pdf-highlight-dropdown"]'
+      ) as HTMLElement;
+      Object.defineProperty(menu2, "offsetWidth", {
+        value: 190,
+        configurable: true,
+      });
+      view._positionFixedMenuInRoot(menu2, splitWrap);
+      expect(menu2.style.left).toBe("510px");
+      expect(menu2.style.right).toBe("");
+
+      // Simulate real Obsidian containing block (.workspace-leaf) starting at top=40
+      // while .view-content (.pf-pdf-view) starts at top=78 and button ends at bottom=123.
+      view.contentEl.getBoundingClientRect = () => ({
+        left: 260,
+        top: 78,
+        right: 1000,
+        bottom: 700,
+        width: 740,
+        height: 622,
+        x: 260,
+        y: 78,
+        toJSON: () => ({}),
+      });
+      splitWrap.getBoundingClientRect = () => ({
+        left: 820,
+        top: 97,
+        right: 870,
+        bottom: 123,
+        width: 50,
+        height: 26,
+        x: 820,
+        y: 97,
+        toJSON: () => ({}),
+      });
+      menu2.getBoundingClientRect = () => ({
+        left: 260,
+        top: 40,
+        right: 450,
+        bottom: 200,
+        width: 190,
+        height: 160,
+        x: 260,
+        y: 40,
+        toJSON: () => ({}),
+      });
+      view._positionFixedMenuInRoot(menu2, splitWrap);
+      // Viewport top = 123 + 6 = 129; relative to containing-block origin (40) => 89px
+      expect(menu2.style.top).toBe("89px");
+      // Viewport left = 870 - 190 = 680; relative to containing-block origin (260) => 420px
+      expect(menu2.style.left).toBe("420px");
+      expect(menu2.style.right).toBe("");
+
+      // Switching live translation or surface mode must dismiss transient popups
+      await view.setLiveTransMode("translated");
+      expect(
+        view.contentEl.querySelector(
+          '[data-pf-testid="pdf-highlight-dropdown"]'
+        )
+      ).toBeNull();
+
+      caret.click();
+      expect(
+        view.contentEl.querySelector(
+          '[data-pf-testid="pdf-highlight-dropdown"]'
+        )
+      ).not.toBeNull();
+      await view.setSurfaceMode("reconstruct");
+      expect(
+        view.contentEl.querySelector(
+          '[data-pf-testid="pdf-highlight-dropdown"]'
+        )
+      ).toBeNull();
+
+      await view.onClose();
+    } finally {
+      Object.defineProperty(dom.window, "innerWidth", {
+        value: origInnerW,
+        configurable: true,
+      });
+      Object.defineProperty(dom.window, "innerHeight", {
+        value: origInnerH,
+        configurable: true,
+      });
+    }
+  });
+
+  it("keeps toolbar page-number input synced on load, blur, scroll, and jump", async () => {
+    const { view } = makeView();
+    await view.setState({ paperKey: "P_UPG", page: 1 }, { history: false });
+    const pageInput = view.contentEl.querySelector(
+      ".pf-pdf-page-input"
+    ) as HTMLInputElement;
+    expect(pageInput).not.toBeNull();
+    expect(pageInput.value).toBe("1");
+    expect(pageInput.getAttribute("value")).toBe("1");
+
+    // Simulate blanked input + scroll sync
+    pageInput.value = "";
+    view._syncScrolledPageNumber(1);
+    expect(pageInput.value).toBe("1");
+
+    // Jump to page 4
+    view.scrollToPage(4);
+    expect(pageInput.value).toBe("4");
+    expect(pageInput.getAttribute("value")).toBe("4");
+
+    // Blanked input restored on blur & mode chrome sync
+    pageInput.value = "";
+    pageInput.dispatchEvent(new dom.window.Event("blur"));
+    expect(pageInput.value).toBe("4");
+
+    pageInput.value = "";
+    view._syncChromeState();
+    expect(pageInput.value).toBe("4");
+
+    await view.onClose();
+  });
+
+  it("mounts translation status pill inside .pf-pdf-body with step progress and hides after load", async () => {
+    const { view } = makeView();
+    await view.setState({ paperKey: "P_UPG", page: 1 }, { history: false });
+    const body = view.contentEl.querySelector(".pf-pdf-body") as HTMLElement;
+    expect(body).not.toBeNull();
+
+    let resolveDoc!: (val: any) => void;
+    const deferredLoader = () =>
+      new Promise<any>((res) => {
+        resolveDoc = res;
+      });
+    view._liveTrans.setMode("translated");
+    const promise = view._liveTrans.ensureLoadedAndRender(
+      deferredLoader,
+      [1],
+      1.25
+    );
+    const pill = view.contentEl.querySelector(
+      '[data-pf-testid="pdf-trans-status-pill"]'
+    ) as HTMLElement;
+    expect(pill).not.toBeNull();
+    expect(pill.parentElement).toBe(body);
+    expect(pill.classList.contains("pf-is-hidden")).toBe(false);
+    expect(pill.textContent).toContain("1/2");
+
+    resolveDoc(null);
+    await promise;
+    await view.onClose();
+  });
+
+  it("defaults left PDF sidebar tab to thumbs when Companion Sidebar is visible, preserving manual switching", async () => {
+    const visibleCompanionEl = dom.window.document.createElement("div");
+    const { view, listeners } = makeView({
+      companionLeaves: [{ view: { containerEl: visibleCompanionEl } }],
+    });
+    await view.setState({ paperKey: "P_UPG", page: 1 }, { history: false });
+
+    const thumbsTab = view.contentEl.querySelector(
+      '[data-pf-testid="pdf-tab-thumbs"]'
+    ) as HTMLButtonElement;
+    const annTab = view.contentEl.querySelector(
+      '[data-pf-testid="pdf-tab-annotations"]'
+    ) as HTMLButtonElement;
+    expect(thumbsTab.classList.contains("is-active")).toBe(true);
+    expect(annTab.classList.contains("is-active")).toBe(false);
+
+    // User manually chooses Annotations -> must persist even if companion-opened fires again
+    annTab.click();
+    expect(annTab.classList.contains("is-active")).toBe(true);
+    for (const cb of listeners.get("paperforge:companion-opened") ?? []) {
+      cb();
+    }
+    expect(annTab.classList.contains("is-active")).toBe(true);
+    await view.onClose();
+
+    // Without Companion open, default remains Annotations
+    const standalone = makeView({ companionLeaves: [] });
+    await standalone.view.setState(
+      { paperKey: "P_UPG", page: 1 },
+      { history: false }
+    );
+    const standaloneAnnTab = standalone.view.contentEl.querySelector(
+      '[data-pf-testid="pdf-tab-annotations"]'
+    ) as HTMLButtonElement;
+    expect(standaloneAnnTab.classList.contains("is-active")).toBe(true);
+    await standalone.view.onClose();
+  });
+
+  it("destroys superseded PDFDocumentLoadingTask and clears all canvas backing stores on teardown", async () => {
+    const firstDestroy = vi.fn();
+    const firstTaskDestroy = vi.fn();
+    const secondDestroy = vi.fn();
+    let resolveFirst!: (doc: any) => void;
+    let markFirstStarted!: () => void;
+    const firstStarted = new Promise<void>((res) => {
+      markFirstStarted = res;
+    });
+    let callIdx = 0;
+
+    mockLoadPdfJs.mockResolvedValue({
+      getDocument: () => {
+        callIdx += 1;
+        if (callIdx === 1) {
+          markFirstStarted();
+          return {
+            destroy: firstTaskDestroy,
+            promise: new Promise((res) => {
+              resolveFirst = res;
+            }),
+          };
+        }
+        return {
+          destroy: vi.fn(),
+          promise: Promise.resolve({
+            numPages: 2,
+            destroy: secondDestroy,
+            getPage: async () => ({
+              getViewport: ({ scale }: { scale: number }) => ({
+                width: 600 * scale,
+                height: 800 * scale,
+                transform: [scale, 0, 0, scale, 0, 0],
+              }),
+              render: () => ({ promise: Promise.resolve() }),
+              getTextContent: async () => ({ items: [] }),
+            }),
+          }),
+        };
+      },
+    });
+
+    const { view } = makeView();
+    const firstLoad = view.setState(
+      { paperKey: "P_ONE", page: 1 },
+      { history: false }
+    );
+    await firstStarted;
+    // Switch rapidly before first loading task settles
+    await view.setState({ paperKey: "P_TWO", page: 1 }, { history: false });
+    expect(firstTaskDestroy).toHaveBeenCalledTimes(1);
+
+    // Late resolution of superseded doc must destroy immediately (no worker leak)
+    resolveFirst({ numPages: 1, destroy: firstDestroy });
+    await firstLoad;
+    await Promise.resolve();
+    expect(firstDestroy).toHaveBeenCalledTimes(1);
+
+    // Inject extra non-primary canvas (e.g. translated overlay) to verify full cleanup
+    const page1 = view.contentEl.querySelector(".pf-pdf-page") as HTMLElement;
+    const extraCanvas = dom.window.document.createElement("canvas");
+    extraCanvas.className = "pf-trans-pdf-canvas";
+    extraCanvas.width = 400;
+    extraCanvas.height = 600;
+    page1.appendChild(extraCanvas);
+
+    await view.onClose();
+    expect(extraCanvas.width).toBe(0);
+    expect(extraCanvas.height).toBe(0);
+    expect(secondDestroy).toHaveBeenCalledTimes(1);
+  });
+
+  it("renders accessible .pf-split-divider in side_by_side mode, >=32px hit targets with aria-label, and <kbd class='pf-kbd'> hints", async () => {
+    const { view } = makeView();
+    await view.setState({ paperKey: "P_UPG", page: 1 }, { history: false });
+
+    const divider = view.contentEl.querySelector(
+      '[data-pf-testid="pdf-sbs-split-divider"]'
+    ) as HTMLElement;
+    expect(divider).not.toBeNull();
+    expect(divider.classList.contains("pf-split-divider")).toBe(true);
+    expect(divider.classList.contains("pf-is-hidden")).toBe(true);
+    expect(divider.getAttribute("role")).toBe("separator");
+    expect(divider.getAttribute("aria-orientation")).toBe("vertical");
+
+    // Show in side_by_side mode and verify keyboard resize clamping & dblclick reset
+    view._liveTrans.setMode("side_by_side");
+    expect(divider.classList.contains("pf-is-hidden")).toBe(false);
+    divider.dispatchEvent(
+      new dom.window.KeyboardEvent("keydown", { key: "ArrowLeft" })
+    );
+    expect(divider.getAttribute("aria-valuenow")).toBe("47");
+    for (let i = 0; i < 12; i++) {
+      divider.dispatchEvent(
+        new dom.window.KeyboardEvent("keydown", { key: "ArrowLeft" })
+      );
+    }
+    expect(divider.getAttribute("aria-valuenow")).toBe("30");
+    divider.dispatchEvent(new dom.window.MouseEvent("dblclick"));
+    expect(divider.getAttribute("aria-valuenow")).toBe("50");
+
+    view._liveTrans.setMode("original");
+    expect(divider.classList.contains("pf-is-hidden")).toBe(true);
+
+    // Every PDF top toolbar icon button must carry aria-label and pf-pdf-hit-target
+    const toolbarIconBtns = Array.from(
+      view.contentEl.querySelectorAll<HTMLButtonElement>(
+        ".pf-pdf-toolbar button.pf-pdf-icon-btn, .pf-pdf-toolbar button.pf-pdf-theme-toggle-btn, .pf-pdf-toolbar button.pf-pdf-split-main, .pf-pdf-toolbar button.pf-pdf-split-caret"
+      )
+    );
+    expect(toolbarIconBtns.length).toBeGreaterThan(8);
+    for (const btn of toolbarIconBtns) {
+      expect(btn.classList.contains("pf-pdf-hit-target")).toBe(true);
+      expect(
+        (btn.getAttribute("aria-label") || "").trim().length
+      ).toBeGreaterThan(0);
+    }
+
+    // Overflow menu & note popover render real <kbd class="pf-kbd"> keycaps
+    const moreBtn = view.contentEl.querySelector(
+      '[data-pf-testid="pdf-toolbar-more-btn"]'
+    ) as HTMLButtonElement;
+    moreBtn.click();
+    expect(
+      view.contentEl.querySelectorAll(
+        '[data-pf-testid="pdf-overflow-menu"] kbd.pf-kbd'
+      ).length
+    ).toBeGreaterThan(0);
+
+    const page1 = view.contentEl.querySelector(".pf-pdf-page") as HTMLElement;
+    view._openCreatePopover({
+      anchorEl: page1,
+      page: 1,
+      rects: [[0.1, 0.2, 0.4, 0.25]],
+      kind: "note",
+      exactText: "sample",
+    });
+    expect(
+      view.contentEl.querySelectorAll(".pf-pdf-popover-hint kbd.pf-kbd").length
+    ).toBeGreaterThanOrEqual(2);
+
+    await view.onClose();
   });
 });

@@ -1,5 +1,5 @@
 import * as obsidian from "obsidian";
-import { VIEW_TYPE_PF_BASE_TABLE } from "../constants";
+import { VIEW_TYPE_PF_BASE_TABLE, isPaperMissingPdf } from "../constants";
 import { getActiveLang, t } from "../i18n";
 import type { ActionScope } from "../client/action-contract";
 import type {
@@ -163,6 +163,44 @@ export interface PaperForgeBasesHost {
       key?: string;
     } | null
   ) => void;
+  beginFetchBatch?: (
+    items: Array<{
+      id: string;
+      query: string;
+      title: string;
+      doi?: string;
+      targetZoteroKey?: string;
+    }>,
+    opts?: { openDetails?: boolean; label?: string }
+  ) => void;
+  updateFetchBatchItem?: (
+    id: string,
+    patch: {
+      stage?:
+        | "searching"
+        | "downloading"
+        | "unlocking"
+        | "done"
+        | "needs_login"
+        | "failed";
+      source?: string;
+      statusText?: string;
+      stepLabel?: string;
+      nextActionHint?: string;
+      error?: string;
+      manualUrl?: string;
+      localPdfPath?: string;
+      resolvedKey?: string;
+    }
+  ) => void;
+  finishFetchBatch?: (summary: {
+    total: number;
+    ok: number;
+    needsLogin: number;
+    failed: number;
+    onUnlockChrome?: () => void;
+    onRetryFailed?: () => void;
+  }) => void;
   _ocrProgress?: { current: number; total: number; key: string };
 }
 
@@ -919,7 +957,7 @@ function computeTableMinWidthPx(
   for (const col of columns) {
     const savedW = savedSizes[String(col.id)] ?? savedSizes[col.key];
     if (savedW && Number.isFinite(savedW) && savedW >= 40) {
-      totalPx += Math.round(savedW);
+      totalPx += Math.max(Math.round(savedW), MIN_COL_WIDTHS[col.key] ?? 40);
       continue;
     }
     const fixedStr = FIXED_COL_WIDTHS[col.key];
@@ -1007,6 +1045,13 @@ export class PaperForgeBasesView extends RuntimeBasesView {
   private _rowIdxByKey = new Map<string, number>();
   private _renderedSelectedKeys = new Set<string>();
   private _lastFocusedRenderedKey: string | null = null;
+  private _virtualRowPool: HTMLTableRowElement[] = [];
+  private _virtualRowMeta = new WeakMap<
+    HTMLTableRowElement,
+    { flatIndex: number; row: BasePaperRowDto; cb: HTMLInputElement | null }
+  >();
+  private _virtualPoolColSig = "";
+  private _virtualLastIsScrolled: boolean | null = null;
   private _searchTextByRow = new WeakMap<BasePaperRowDto, string>();
   private _rawSearchTexts: string[] = [];
   private _lastHeaderSig = "";
@@ -1722,11 +1767,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
   }
 
   private _isRowMissingPdf(row: BasePaperRowDto): boolean {
-    const fileMissing =
-      (row as { pdf_file_missing?: boolean }).pdf_file_missing === true;
-    return (
-      row.has_pdf === false || fileMissing || row.index_status === "no_pdf"
-    );
+    return isPaperMissingPdf(row);
   }
 
   private _matchesFilters(
@@ -2000,6 +2041,13 @@ export class PaperForgeBasesView extends RuntimeBasesView {
             this._missingPdfHintDismissed = false;
             this._updateFilters({
               smartView: "missing_pdf",
+              orgFolderId: "",
+              collection: "",
+            });
+          } else if (p.filter === "needs_repair") {
+            this._updateFilters({
+              smartView: "all",
+              status: "needs_repair",
               orgFolderId: "",
               collection: "",
             });
@@ -4254,7 +4302,10 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       });
   }
 
-  private _bindPaperDragSource(el: HTMLElement, row: BasePaperRowDto): void {
+  private _bindPaperDragSource(
+    el: HTMLElement,
+    rowOrGetter: BasePaperRowDto | (() => BasePaperRowDto)
+  ): void {
     const mime = "application/x-paperforge-papers";
     el.addEventListener("dragstart", (ev: DragEvent) => {
       const target = ev.target as HTMLElement | null;
@@ -4262,10 +4313,13 @@ export class PaperForgeBasesView extends RuntimeBasesView {
         ev.preventDefault();
         return;
       }
+      const row =
+        typeof rowOrGetter === "function" ? rowOrGetter() : rowOrGetter;
+      const curKey = row.zotero_key;
       const keys =
-        this._selectedKeys.has(row.zotero_key) && this._selectedKeys.size > 1
+        this._selectedKeys.has(curKey) && this._selectedKeys.size > 1
           ? Array.from(this._selectedKeys)
-          : [row.zotero_key];
+          : [curKey];
       this._dragPaperKeys = keys;
       this._dragDropped = false;
       this._dragAutoExpandedSidebar = false;
@@ -4746,10 +4800,12 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       });
       setPfIcon(ico, iconName, 13);
       mkEl(btn, "span", { cls: "pf-org-tree-label", text: label });
-      mkEl(btn, "span", {
-        cls: `pf-org-tree-count pf-tnum${amber ? " is-amber" : ""}`,
-        text: String(count),
-      });
+      if (count > 0) {
+        mkEl(btn, "span", {
+          cls: `pf-org-tree-count pf-tnum${amber ? " is-amber" : ""}`,
+          text: String(count),
+        });
+      }
       btn.addEventListener("click", () => {
         if (active) return;
         this._updateFilters({
@@ -5055,10 +5111,12 @@ export class PaperForgeBasesView extends RuntimeBasesView {
             text: f.name,
             attr: { title: f.path || f.name },
           });
-          mkEl(rowEl, "span", {
-            cls: "pf-org-tree-count pf-tnum",
-            text: String(cnt),
-          });
+          if (cnt > 0) {
+            mkEl(rowEl, "span", {
+              cls: "pf-org-tree-count pf-tnum",
+              text: String(cnt),
+            });
+          }
 
           const moreBtn = createPfIconBtn(rowEl, {
             icon: "more-horizontal",
@@ -5425,10 +5483,12 @@ export class PaperForgeBasesView extends RuntimeBasesView {
               text: name,
               attr: { title: fullPath },
             });
-            mkEl(rowEl, "span", {
-              cls: "pf-org-tree-count pf-tnum",
-              text: String(cnt),
-            });
+            if (cnt > 0) {
+              mkEl(rowEl, "span", {
+                cls: "pf-org-tree-count pf-tnum",
+                text: String(cnt),
+              });
+            }
             const selectCollection = (preserveFocus: boolean) => {
               this._focusedTreeItem = { tree: "zotero", id: fullPath };
               if (preserveFocus) this._pendingTreeFocusRestore = true;
@@ -5888,10 +5948,30 @@ export class PaperForgeBasesView extends RuntimeBasesView {
         (row.title || "").trim()
       );
     };
+    const batchItemId = (row: BasePaperRowDto, idx: number) =>
+      `refill:${row.zotero_key || idx}`;
+    this.plugin.beginFetchBatch?.(
+      targets.map((row, idx) => ({
+        id: batchItemId(row, idx),
+        query: buildQueryForRow(row) || row.zotero_key,
+        title: row.title || row.doi || row.zotero_key,
+        doi: row.doi || undefined,
+        targetZoteroKey: row.zotero_key,
+      })),
+      { openDetails: true }
+    );
     try {
       for (let i = 0; i < targets.length; i += 1) {
-        if (this._fillPdfCancelled) break;
+        if (this._fillPdfCancelled) {
+          this.plugin.updateFetchBatchItem?.(batchItemId(targets[i], i), {
+            stage: "failed",
+            stepLabel: isZh ? "已取消" : "Cancelled",
+            statusText: isZh ? "批次已停止" : "Batch stopped",
+          });
+          continue;
+        }
         const row = targets[i];
+        const bId = batchItemId(row, i);
         const step = i + 1;
         const shortTitle = (row.title || row.doi || row.zotero_key || "").slice(
           0,
@@ -5918,14 +5998,27 @@ export class PaperForgeBasesView extends RuntimeBasesView {
         if (!query) {
           emptyQueryCount += 1;
           failedRows.push(row);
-          failedReasons.set(
-            row.zotero_key,
-            isZh
-              ? "缺少 DOI、PMID 和标题，无法自动检索"
-              : "Missing DOI, PMID, and title"
-          );
+          const msg = isZh
+            ? "缺少 DOI、PMID 和标题，无法自动定位"
+            : "Missing DOI, PMID, and title";
+          failedReasons.set(row.zotero_key, msg);
+          this.plugin.updateFetchBatchItem?.(bId, {
+            stage: "failed",
+            stepLabel: isZh ? "无法定位" : "No metadata",
+            statusText: msg,
+            nextActionHint: isZh
+              ? "请补充文献元数据，或直接将 PDF 拖入文献库。"
+              : "Add DOI/PMID metadata or drag the PDF into the library.",
+          });
           continue;
         }
+        this.plugin.updateFetchBatchItem?.(bId, {
+          stage: "downloading",
+          stepLabel: isZh ? "2/3 下载中" : "2/3 Downloading",
+          statusText: isZh
+            ? "已定位检索词，正在尝试开放获取与校园网通道…"
+            : "Attempting open-access and campus channels…",
+        });
         attemptedKeys.push(row.zotero_key);
         try {
           const res = await client.nativeFetchRun(query, {
@@ -5934,32 +6027,98 @@ export class PaperForgeBasesView extends RuntimeBasesView {
           });
           if (!res) {
             failedRows.push(row);
+            this.plugin.updateFetchBatchItem?.(bId, {
+              stage: "failed",
+              stepLabel: isZh ? "抓取失败" : "Failed",
+              statusText: isZh ? "未收到抓取引擎返回" : "Empty response",
+              nextActionHint: isZh
+                ? "可重试或手动下载 PDF 后拖入。"
+                : "Retry or drag the PDF manually.",
+            });
             continue;
           }
           const fetchObj = (res.fetch || {}) as Record<string, unknown>;
+          const srcLabel = String(fetchObj.source || fetchObj.provider || "");
+          const candidateUrl = String(
+            fetchObj.manual_url || fetchObj.url || ""
+          ).trim();
+          const isOfflineStaged =
+            res.zotero_offline === true ||
+            String(fetchObj.zotero_status || "").toLowerCase() ===
+              "staged_locally";
           if (checkCanonicalFetchSuccess(res)) {
             okCount += 1;
+            if (isOfflineStaged) localFallbackCount += 1;
+            this.plugin.updateFetchBatchItem?.(bId, {
+              stage: "done",
+              source: srcLabel || undefined,
+              stepLabel: isZh ? "已完成" : "Done",
+              statusText: isOfflineStaged
+                ? isZh
+                  ? "已下载并暂存本地（Zotero 启动后自动写回）"
+                  : "Saved locally (will sync when Zotero starts)"
+                : isZh
+                  ? "已下载 PDF 并写回 Zotero"
+                  : "Downloaded and saved to Zotero",
+              resolvedKey: row.zotero_key,
+              localPdfPath:
+                typeof fetchObj.pdf_path === "string"
+                  ? fetchObj.pdf_path
+                  : undefined,
+            });
           } else {
             failedRows.push(row);
             if (checkCanonicalFetchLoginWall(res)) {
               loginWallRows.push(row);
-              if (!firstLoginWallUrl) {
-                const candidateUrl = String(
-                  fetchObj.manual_url || fetchObj.url || ""
-                ).trim();
-                if (candidateUrl) firstLoginWallUrl = candidateUrl;
+              if (!firstLoginWallUrl && candidateUrl) {
+                firstLoginWallUrl = candidateUrl;
               }
+              this.plugin.updateFetchBatchItem?.(bId, {
+                stage: "needs_login",
+                source: srcLabel || undefined,
+                manualUrl: candidateUrl || undefined,
+                stepLabel: isZh ? "需登录/验证" : "Needs login",
+                statusText: isZh
+                  ? "命中网站验证或需要学校 WebVPN 登录"
+                  : "Hit anti-bot check or requires WebVPN login",
+                nextActionHint: isZh
+                  ? "请点「在 Chrome 打开」完成登录或验证后自动重试。"
+                  : "Click 'Open in Chrome' to sign in, then retry.",
+              });
+            } else {
+              const rawErr = String(
+                fetchObj.error ||
+                  fetchObj.message ||
+                  (res as { error?: unknown }).error ||
+                  ""
+              ).trim();
+              const plainErr = rawErr
+                ? formatHumanError(rawErr)
+                : isZh
+                  ? "未找到可下载的免费全文"
+                  : "No downloadable PDF found";
+              this.plugin.updateFetchBatchItem?.(bId, {
+                stage: "failed",
+                source: srcLabel || undefined,
+                manualUrl: candidateUrl || undefined,
+                stepLabel: isZh ? "未能获取" : "Not found",
+                statusText: plainErr,
+                nextActionHint: isZh
+                  ? "如校内有权限，请先登录 WebVPN 或手动下载后拖入。"
+                  : "Try signing into WebVPN or drag the PDF manually.",
+              });
             }
           }
-          if (
-            res.zotero_offline === true ||
-            String(fetchObj.zotero_status || "").toLowerCase() ===
-              "staged_locally"
-          ) {
-            localFallbackCount += 1;
-          }
-        } catch {
+        } catch (err) {
           failedRows.push(row);
+          this.plugin.updateFetchBatchItem?.(bId, {
+            stage: "failed",
+            stepLabel: isZh ? "异常" : "Error",
+            statusText: formatHumanError(err),
+            nextActionHint: isZh
+              ? "可点击重试，或检查网络 / 代理设置。"
+              : "Retry or check network/proxy settings.",
+          });
         }
       }
       if (okCount > 0 && typeof client.sync === "function") {
@@ -6101,6 +6260,21 @@ export class PaperForgeBasesView extends RuntimeBasesView {
         );
       }
       void failedReasons;
+      this.plugin.finishFetchBatch?.({
+        total: targets.length,
+        ok: okCount,
+        needsLogin: loginWallRows.length,
+        failed: Math.max(0, failedRows.length - loginWallRows.length),
+        onUnlockChrome:
+          loginWallRows.length > 0 ? triggerLoginWallUnlock : undefined,
+        onRetryFailed:
+          failedRows.length > 0
+            ? () => {
+                const retryList = [...failedRows];
+                void this._fillMissingPdfs(retryList);
+              }
+            : undefined,
+      });
       summaryShown = true;
       if (attemptedKeys.length > 0) {
         try {
@@ -6199,6 +6373,8 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     this._dockSelectedItems = selectedItems;
 
     if (selectedKeys.length === 0) {
+      this._tableWrapEl?.classList.remove("has-bulk-dock");
+      this._cardsWrapEl?.classList.remove("has-bulk-dock");
       if (this._openDockPopover) {
         const prev = this._openDockPopover;
         this._openDockPopover = null;
@@ -6219,6 +6395,8 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       this._dockPopoverEl = null;
       return;
     }
+    this._tableWrapEl?.classList.add("has-bulk-dock");
+    this._cardsWrapEl?.classList.add("has-bulk-dock");
 
     const isZh = getActiveLang(this.app ?? this.plugin.app) === "zh";
     const selectedRows = selectedItems.map((it) => it.row);
@@ -7009,6 +7187,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     const td = mkEl(tr, "td", {
       cls: [
         `pf-base-cell-${col.key.replace(/[^a-z0-9_-]/gi, "-")}`,
+        col.key === "title" || col.key === "file.name" ? "pf-col-sticky" : "",
         col.numeric ? "pf-tnum is-num" : "",
       ]
         .filter(Boolean)
@@ -7217,9 +7396,6 @@ export class PaperForgeBasesView extends RuntimeBasesView {
           const wrap = mkEl(td, "span", {
             cls: `pf-base-if-cell pf-if-pill${parsedPart.isTop ? " is-top" : ""}`,
           });
-          if (parsedPart.isTop) {
-            mkEl(wrap, "span", { cls: "pf-if-dot" });
-          }
           if (val) {
             const numSpan = mkEl(wrap, "span", {
               cls: "pf-base-if-num pf-tnum",
@@ -7319,8 +7495,6 @@ export class PaperForgeBasesView extends RuntimeBasesView {
             cls: "pf-base-domain-chip",
             attr: { title: row.domain },
           });
-          const dot = mkEl(domWrap, "span", { cls: "pf-base-dot" });
-          dot.style.background = categoricalColor(row.domain);
           mkEl(domWrap, "span", {
             cls: "pf-base-domain-label",
             text: row.domain,
@@ -7576,7 +7750,9 @@ export class PaperForgeBasesView extends RuntimeBasesView {
 
     let rowCbRef: HTMLInputElement | null = null;
     if (showCheckboxes) {
-      const checkTd = mkEl(tr, "td", { cls: "pf-base-cell-check" });
+      const checkTd = mkEl(tr, "td", {
+        cls: "pf-base-cell-check pf-col-sticky",
+      });
       const rowCb = mkEl(checkTd, "input", {
         attr: {
           type: "checkbox",
@@ -7632,6 +7808,134 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     }
   }
 
+  private _reuseOrCreateRow(
+    frag: DocumentFragment,
+    item: RenderItem,
+    flatIndex: number,
+    columns: ColumnSpec[],
+    showCheckboxes: boolean,
+    slotIdx: number
+  ): void {
+    const row = item.row;
+    const isSelected = this._selectedKeys.has(row.zotero_key);
+    const isKbActive = this._focusedRowIdx === flatIndex;
+    const pooled = this._virtualRowPool.pop();
+    if (pooled) {
+      const meta = this._virtualRowMeta.get(pooled);
+      if (meta) {
+        meta.flatIndex = flatIndex;
+        meta.row = row;
+        pooled.className = `pf-base-row${isSelected ? " is-selected" : ""}${isKbActive ? " is-kb-active" : ""}`;
+        pooled.setAttribute("data-paper-key", row.zotero_key);
+        pooled.setAttribute("data-flat-idx", String(flatIndex));
+        pooled.setAttribute("data-virtual-slot", String(slotIdx));
+        if (showCheckboxes && meta.cb) {
+          meta.cb.checked = isSelected;
+          meta.cb.setAttribute("data-pf-select-key", row.zotero_key);
+          meta.cb.setAttribute("aria-label", row.title || row.zotero_key);
+        }
+        const keepChildren = showCheckboxes ? 1 : 0;
+        while (pooled.children.length > keepChildren) {
+          pooled.lastElementChild?.remove();
+        }
+        if (row.zotero_key) {
+          this._rowElByKey.set(row.zotero_key, pooled);
+          this._rowIdxByKey.set(row.zotero_key, flatIndex);
+          if (meta.cb) this._rowCbByKey.set(row.zotero_key, meta.cb);
+          if (isSelected) this._renderedSelectedKeys.add(row.zotero_key);
+          else this._renderedSelectedKeys.delete(row.zotero_key);
+          if (isKbActive) this._lastFocusedRenderedKey = row.zotero_key;
+        }
+        for (const col of columns) {
+          this._renderCell(pooled, col, item);
+        }
+        frag.appendChild(pooled);
+        return;
+      }
+    }
+
+    const tr = pooled ?? frag.ownerDocument.createElement("tr");
+    tr.className = `pf-base-row${isSelected ? " is-selected" : ""}${isKbActive ? " is-kb-active" : ""}`;
+    tr.setAttribute("data-paper-key", row.zotero_key);
+    tr.setAttribute("data-flat-idx", String(flatIndex));
+    tr.setAttribute("draggable", "true");
+    tr.setAttribute("data-virtual-slot", String(slotIdx));
+    const meta: {
+      flatIndex: number;
+      row: BasePaperRowDto;
+      cb: HTMLInputElement | null;
+    } = { flatIndex, row, cb: null };
+    this._virtualRowMeta.set(tr, meta);
+
+    tr.addEventListener("click", () => {
+      this._focusedRowIdx = meta.flatIndex;
+      this._syncFocusedRowUi(false);
+    });
+    tr.addEventListener("contextmenu", (e) =>
+      this._openRowContextMenu(e, meta.row)
+    );
+    this._bindPaperDragSource(tr, () => meta.row);
+
+    if (showCheckboxes) {
+      const checkTd = mkEl(tr, "td", {
+        cls: "pf-base-cell-check pf-col-sticky",
+      });
+      const rowCb = mkEl(checkTd, "input", {
+        attr: {
+          type: "checkbox",
+          "data-pf-select-key": row.zotero_key,
+          "aria-label": row.title || row.zotero_key,
+        },
+      }) as HTMLInputElement;
+      meta.cb = rowCb;
+      rowCb.checked = isSelected;
+      rowCb.addEventListener("click", (e) => {
+        this._pendingShiftKey = e.shiftKey;
+      });
+      rowCb.addEventListener("change", () => {
+        const curRow = meta.row;
+        const curIdx = meta.flatIndex;
+        const checked = rowCb.checked;
+        let changed: string[] | undefined;
+        if (this._pendingShiftKey && this._lastSelectedIdx !== null) {
+          const start = Math.min(this._lastSelectedIdx, curIdx);
+          const end = Math.max(this._lastSelectedIdx, curIdx);
+          changed = [];
+          for (const s of this._currentSlots) {
+            if (s.kind !== "row") continue;
+            if (s.flatIndex < start || s.flatIndex > end) continue;
+            const targetKey = s.item.row.zotero_key;
+            if (!targetKey) continue;
+            if (checked) this._selectedKeys.add(targetKey);
+            else this._selectedKeys.delete(targetKey);
+            changed.push(targetKey);
+          }
+        } else {
+          if (checked) this._selectedKeys.add(curRow.zotero_key);
+          else this._selectedKeys.delete(curRow.zotero_key);
+          changed = [curRow.zotero_key];
+        }
+        this._pendingShiftKey = false;
+        this._lastSelectedIdx = curIdx;
+        this._syncSelectionUi(changed);
+      });
+    }
+
+    if (row.zotero_key) {
+      this._rowElByKey.set(row.zotero_key, tr);
+      this._rowIdxByKey.set(row.zotero_key, flatIndex);
+      if (meta.cb) this._rowCbByKey.set(row.zotero_key, meta.cb);
+      if (isSelected) this._renderedSelectedKeys.add(row.zotero_key);
+      else this._renderedSelectedKeys.delete(row.zotero_key);
+      if (isKbActive) this._lastFocusedRenderedKey = row.zotero_key;
+    }
+
+    for (const col of columns) {
+      this._renderCell(tr, col, item);
+    }
+    frag.appendChild(tr);
+  }
+
   private _renderVirtualWindow(
     force = false,
     explicitScrollTop?: number
@@ -7648,12 +7952,14 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       return;
     }
 
-    // Batch all DOM reads before any DOM writes
-    const sampleRow = tbody.querySelector<HTMLElement>("tr.pf-base-row");
-    if (sampleRow) {
-      const measured = sampleRow.offsetHeight;
-      if (measured >= 24 && measured <= 72) {
-        this._virtualRowHeight = measured;
+    // Hoist row height measurement: only measure when forced or uncached
+    if (force || !this._virtualRowHeight) {
+      const sampleRow = tbody.querySelector<HTMLElement>("tr.pf-base-row");
+      if (sampleRow) {
+        const measured = sampleRow.offsetHeight;
+        if (measured >= 24 && measured <= 72) {
+          this._virtualRowHeight = measured;
+        }
       }
     }
     const rowH = this._virtualRowHeight || 32;
@@ -7691,8 +7997,13 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     const columns = this._currentColumns;
     const showCheckboxes = this.config?.get?.("show_checkboxes") !== false;
     const totalColSpan = columns.length + (showCheckboxes ? 1 : 0);
+    const colSig = `${showCheckboxes ? 1 : 0}:${columns.map((c) => c.key).join(",")}`;
+    if (this._virtualPoolColSig !== colSig) {
+      this._virtualRowPool.length = 0;
+      this._virtualPoolColSig = colSig;
+    }
 
-    // Collect existing rendered rows by slot index so visible rows are NEVER torn down on scroll
+    // Collect existing rendered rows by slot index; recycle exited rows into pool
     const existingBySlot = new Map<number, HTMLElement>();
     if (!force && prev.start >= 0 && prev.end > prev.start) {
       const children = Array.from(tbody.children) as HTMLElement[];
@@ -7713,6 +8024,13 @@ export class PaperForgeBasesView extends RuntimeBasesView {
                 this._lastFocusedRenderedKey = null;
               }
             }
+            if (
+              ch.tagName === "TR" &&
+              this._virtualRowMeta.has(ch as HTMLTableRowElement) &&
+              this._virtualRowPool.length < 120
+            ) {
+              this._virtualRowPool.push(ch as HTMLTableRowElement);
+            }
             ch.remove();
           }
         }
@@ -7720,6 +8038,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     } else {
       tbody.textContent = "";
       this._resetRenderedRowMaps();
+      this._virtualRowPool.length = 0;
     }
 
     const isFreshWindow = existingBySlot.size === 0;
@@ -7756,18 +8075,30 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     const botSpacer = ensureSpacer("bottom", (total - end) * rowH);
 
     if (isFreshWindow) {
-      // Full fresh window build (first render or huge jump beyond overlap)
+      // Reuse pooled <tr> elements across huge scroll jumps (avoids full DOM teardown!)
       const frag = doc.createDocumentFragment();
       if (topSpacer) frag.appendChild(topSpacer);
       for (let idx = start; idx < end; idx += 1) {
-        this._renderSlotIntoFragment(
-          frag,
-          this._currentSlots[idx],
-          columns,
-          showCheckboxes,
-          totalColSpan,
-          idx
-        );
+        const slot = this._currentSlots[idx];
+        if (slot.kind === "row") {
+          this._reuseOrCreateRow(
+            frag,
+            slot.item,
+            slot.flatIndex,
+            columns,
+            showCheckboxes,
+            idx
+          );
+        } else {
+          this._renderSlotIntoFragment(
+            frag,
+            slot,
+            columns,
+            showCheckboxes,
+            totalColSpan,
+            idx
+          );
+        }
       }
       if (botSpacer) frag.appendChild(botSpacer);
       tbody.textContent = "";
@@ -7786,14 +8117,26 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     if (start < firstSurvivingIdx) {
       const leadFrag = doc.createDocumentFragment();
       for (let idx = start; idx < firstSurvivingIdx; idx += 1) {
-        this._renderSlotIntoFragment(
-          leadFrag,
-          this._currentSlots[idx],
-          columns,
-          showCheckboxes,
-          totalColSpan,
-          idx
-        );
+        const slot = this._currentSlots[idx];
+        if (slot.kind === "row") {
+          this._reuseOrCreateRow(
+            leadFrag,
+            slot.item,
+            slot.flatIndex,
+            columns,
+            showCheckboxes,
+            idx
+          );
+        } else {
+          this._renderSlotIntoFragment(
+            leadFrag,
+            slot,
+            columns,
+            showCheckboxes,
+            totalColSpan,
+            idx
+          );
+        }
       }
       tbody.insertBefore(leadFrag, firstSurvivingEl);
     }
@@ -7803,14 +8146,26 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     if (lastSurvivingIdx + 1 < end) {
       const trailFrag = doc.createDocumentFragment();
       for (let idx = lastSurvivingIdx + 1; idx < end; idx += 1) {
-        this._renderSlotIntoFragment(
-          trailFrag,
-          this._currentSlots[idx],
-          columns,
-          showCheckboxes,
-          totalColSpan,
-          idx
-        );
+        const slot = this._currentSlots[idx];
+        if (slot.kind === "row") {
+          this._reuseOrCreateRow(
+            trailFrag,
+            slot.item,
+            slot.flatIndex,
+            columns,
+            showCheckboxes,
+            idx
+          );
+        } else {
+          this._renderSlotIntoFragment(
+            trailFrag,
+            slot,
+            columns,
+            showCheckboxes,
+            totalColSpan,
+            idx
+          );
+        }
       }
       const existingBot = tbody.querySelector<HTMLElement>(
         'tr.pf-base-virtual-spacer[data-spacer="bottom"]'
@@ -8147,7 +8502,6 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       const pill = mkEl(top, "span", {
         cls: `pf-if-pill pf-tnum${parsedPart.isTop ? " is-top" : ""}`,
       });
-      if (parsedPart.isTop) mkEl(pill, "span", { cls: "pf-if-dot" });
       if (row.impact_factor) {
         mkEl(pill, "span", { text: row.impact_factor });
       }
@@ -8318,8 +8672,13 @@ export class PaperForgeBasesView extends RuntimeBasesView {
 
     const endSlot = mkEl(footer, "div", { cls: "pf-card-end-slot" });
     const totalAnns = (row.user_ann_count || 0) + (row.agent_ann_count || 0);
-    mkEl(endSlot, "span", {
-      cls: "pf-card-end-rest pf-tnum",
+    const endRestBtn = mkEl(endSlot, "button", {
+      cls: "pf-card-end-rest pf-card-hover-cta pf-tnum is-clickable",
+      attr: {
+        type: "button",
+        "data-pf-testid": "card-quick-preview",
+        title: isZh ? "打开侧滑预览与快捷操作" : "Open preview & quick actions",
+      },
       text:
         totalAnns > 0
           ? isZh
@@ -8328,6 +8687,10 @@ export class PaperForgeBasesView extends RuntimeBasesView {
           : isZh
             ? "预览 / 操作"
             : "Quick actions",
+    });
+    endRestBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      this._toggleSidePeekForRow(row);
     });
 
     const acts = mkEl(endSlot, "div", { cls: "pf-card-hover-actions" });
@@ -9326,20 +9689,26 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     }
     this._tableScrollHandler = () => {
       if (!this._tableWrapEl) return;
-      this._tableWrapEl.classList.toggle(
-        "is-scrolled",
-        this._tableWrapEl.scrollTop > 2
-      );
-      this._scheduleSaveBaseViewState();
-      if (!this._virtualActive) return;
+      const flushScroll = () => {
+        if (!this._tableWrapEl) return;
+        const isScrolled = this._tableWrapEl.scrollTop > 2;
+        if (this._virtualLastIsScrolled !== isScrolled) {
+          this._virtualLastIsScrolled = isScrolled;
+          this._tableWrapEl.classList.toggle("is-scrolled", isScrolled);
+        }
+        this._scheduleSaveBaseViewState();
+        if (this._virtualActive) {
+          this._renderVirtualWindow();
+        }
+      };
       if (typeof requestAnimationFrame === "function") {
         if (this._virtualRafId !== null) return;
         this._virtualRafId = requestAnimationFrame(() => {
           this._virtualRafId = null;
-          this._renderVirtualWindow();
+          flushScroll();
         });
       } else {
-        this._renderVirtualWindow();
+        flushScroll();
       }
     };
     this._tableWrapEl.addEventListener("scroll", this._tableScrollHandler, {
@@ -9529,8 +9898,6 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       });
       if (row.domain) {
         const dom = mkEl(metaRow, "span", { cls: "pf-base-domain-chip" });
-        const dot = mkEl(dom, "span", { cls: "pf-base-dot" });
-        dot.style.background = categoricalColor(row.domain);
         mkEl(dom, "span", { text: row.domain });
       }
       this._renderStatusBadge(metaRow, row);
@@ -10227,6 +10594,8 @@ export class PaperForgeBasesView extends RuntimeBasesView {
         this.plugin.layerStack?.unregister(`pf-base-dock-${prev}`);
       }
       if (this._selectionSlotEl) this._selectionSlotEl.textContent = "";
+      this._tableWrapEl?.classList.remove("has-bulk-dock");
+      this._cardsWrapEl?.classList.remove("has-bulk-dock");
       this._dockBarEl = null;
       this._dockCountTextEl = null;
       this._dockMoveBtnEl = null;
@@ -10516,7 +10885,10 @@ export class PaperForgeBasesView extends RuntimeBasesView {
             cls: `pf-base-colgroup-${col.key.replace(/[^a-z0-9_-]/gi, "-")}`,
           });
           const savedW = savedSizes[String(col.id)] ?? savedSizes[col.key];
-          const wStr = savedW ? `${savedW}px` : colWidths[i];
+          const minW = MIN_COL_WIDTHS[col.key] ?? 0;
+          const clampedSavedW =
+            savedW && Number.isFinite(savedW) ? Math.max(savedW, minW) : 0;
+          const wStr = clampedSavedW > 0 ? `${clampedSavedW}px` : colWidths[i];
           colEl.style.width = wStr;
           if (wStr.endsWith("px")) {
             explicitPxSum += Math.round(parseFloat(wStr) || 0);
@@ -10556,7 +10928,9 @@ export class PaperForgeBasesView extends RuntimeBasesView {
         const headRow = mkEl(this._theadEl, "tr");
         this._selectAllCbEl = null;
         if (showCheckboxes) {
-          const checkTh = mkEl(headRow, "th", { cls: "pf-base-col-check" });
+          const checkTh = mkEl(headRow, "th", {
+            cls: "pf-base-col-check pf-col-sticky",
+          });
           allThEls.push(checkTh);
           const selectAllCb = mkEl(checkTh, "input", {
             attr: {
@@ -10590,6 +10964,9 @@ export class PaperForgeBasesView extends RuntimeBasesView {
           const th = mkEl(headRow, "th", {
             cls: [
               `pf-base-th-${col.key.replace(/[^a-z0-9_-]/gi, "-")}`,
+              col.key === "title" || col.key === "file.name"
+                ? "pf-col-sticky"
+                : "",
               col.numeric ? "is-num" : "",
               "is-sortable",
               isSorted ? "is-sorted" : "",
@@ -10811,14 +11188,24 @@ export class PaperForgeBasesView extends RuntimeBasesView {
         !this._missingPdfHintDismissed &&
         rawFlatItems.length >= 3
       ) {
-        const missingPdfRows = rawFlatItems
-          .filter((it) => this._isRowMissingPdf(it.row))
-          .map((it) => it.row);
+        // Deduplicate by zotero_key so banner count matches left sidebar & Dashboard radar 100%.
+        const seenKeys = new Set<string>();
+        const uniqueAllRows: BasePaperRowDto[] = [];
+        for (const it of rawFlatItems) {
+          const k = it.row.zotero_key || it.row.main_note_path || "";
+          if (k && seenKeys.has(k)) continue;
+          if (k) seenKeys.add(k);
+          uniqueAllRows.push(it.row);
+        }
+        const missingPdfRows = uniqueAllRows.filter((r) =>
+          this._isRowMissingPdf(r)
+        );
         const missingPdfCount = missingPdfRows.length;
+        const uniqueTotalCount = uniqueAllRows.length;
         if (
           missingPdfCount > 0 &&
           (filters.smartView === "missing_pdf" ||
-            missingPdfCount / rawFlatItems.length >= 0.5)
+            missingPdfCount / Math.max(1, uniqueTotalCount) >= 0.5)
         ) {
           const isZh = getActiveLang(this.app ?? this.plugin.app) === "zh";
           const hintBar = mkEl(this._missingPdfSlotEl, "div", {
@@ -10828,7 +11215,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
           mkEl(hintBar, "span", {
             text: t("base_missing_pdf_banner")
               .replace("{missing}", String(missingPdfCount))
-              .replace("{total}", String(rawFlatItems.length)),
+              .replace("{total}", String(uniqueTotalCount)),
           });
           const fillAllBtn = mkEl(hintBar, "button", {
             cls: "pf-btn pf-btn-sm",

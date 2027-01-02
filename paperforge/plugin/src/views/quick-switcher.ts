@@ -400,6 +400,82 @@ function resolveMarkdownViewClass():
 
 const BaseSuggestModal = resolveSuggestModalBase();
 
+interface IndexedPaperQuickEntry {
+  row: BasePaperRowDto;
+  title: string;
+  author: string;
+  year: string;
+  journal: string;
+  domain: string;
+  abstract: string;
+  key: string;
+  citekey: string;
+  sortKey: string;
+  baseYearScore: number;
+  baseBonus: number;
+}
+
+function scoreIndexedPaperQuickMatch(
+  entry: IndexedPaperQuickEntry,
+  q: string,
+  tokens: string[]
+): number {
+  if (!q) return entry.baseYearScore;
+
+  let totalScore = 0;
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    let bestTok = 0;
+    if (entry.key === tok || entry.citekey === tok || entry.year === tok) {
+      bestTok = 120;
+    } else if (entry.citekey.startsWith(tok)) {
+      bestTok = 115;
+    }
+    if (entry.title.startsWith(tok)) {
+      if (110 > bestTok) bestTok = 110;
+    } else if (entry.title.includes(tok)) {
+      if (80 > bestTok) bestTok = 80;
+    }
+    if (entry.author.startsWith(tok)) {
+      if (95 > bestTok) bestTok = 95;
+    } else if (entry.author.includes(tok)) {
+      if (70 > bestTok) bestTok = 70;
+    }
+    if (bestTok < 55 && entry.journal.includes(tok)) {
+      bestTok = 55;
+    }
+    if (bestTok < 45 && entry.domain.includes(tok)) {
+      bestTok = 45;
+    }
+    if (bestTok < 40 && entry.abstract && entry.abstract.includes(tok)) {
+      bestTok = 40;
+    }
+    if (
+      bestTok < 60 &&
+      (entry.key.includes(tok) ||
+        entry.citekey.includes(tok) ||
+        entry.year.includes(tok))
+    ) {
+      bestTok = 60;
+    }
+    if (bestTok === 0) {
+      if (
+        isFuzzySubsequenceMatch(entry.title, tok) ||
+        isFuzzySubsequenceMatch(entry.author, tok) ||
+        isFuzzySubsequenceMatch(entry.journal, tok)
+      ) {
+        bestTok = 30;
+      } else {
+        return 0;
+      }
+    }
+    totalScore += bestTok;
+  }
+
+  if (entry.title.includes(q)) totalScore += 60;
+  return totalScore + entry.baseBonus;
+}
+
 export class PaperForgeQuickSwitcherModal extends BaseSuggestModal<QuickSwitcherSuggestion> {
   plugin: PaperForgeQuickSwitcherHost;
   mode: QuickSwitcherMode;
@@ -409,6 +485,51 @@ export class PaperForgeQuickSwitcherModal extends BaseSuggestModal<QuickSwitcher
   private _closed = false;
   private _lastQuery = "";
   private _instructionsIsCmd: boolean | null = null;
+  private _cachedIndexSnap: BaseTableSnapshotDto | null = null;
+  private _cachedIndexSeq: number | undefined = undefined;
+  private _cachedIndexCount = -1;
+  private _cachedIndexEntries: IndexedPaperQuickEntry[] = [];
+
+  private _getSearchEntries(
+    snap: BaseTableSnapshotDto
+  ): IndexedPaperQuickEntry[] {
+    const rawRows = snap.rows ?? {};
+    const keys = Object.keys(rawRows);
+    if (
+      this._cachedIndexSnap === snap &&
+      this._cachedIndexSeq === snap.seq &&
+      this._cachedIndexCount === keys.length
+    ) {
+      return this._cachedIndexEntries;
+    }
+    const entries: IndexedPaperQuickEntry[] = new Array(keys.length);
+    for (let i = 0; i < keys.length; i += 1) {
+      const row = rawRows[keys[i]];
+      const yr = Number.parseInt(String(row.year || "0"), 10) || 0;
+      const sortKey = (row.title || row.zotero_key || "").toLowerCase();
+      entries[i] = {
+        row,
+        title: (row.title || "").toLowerCase(),
+        author: (row.first_author || "").toLowerCase(),
+        year: (row.year || "").toLowerCase(),
+        journal: (row.journal || "").toLowerCase(),
+        domain: (row.domain || "").toLowerCase(),
+        abstract: String(
+          (row as { abstract?: string }).abstract || ""
+        ).toLowerCase(),
+        key: (row.zotero_key || "").toLowerCase(),
+        citekey: (row.citation_key || "").toLowerCase(),
+        sortKey,
+        baseYearScore: 1000 + Math.min(3000, yr),
+        baseBonus: (row.has_pdf ? 4 : 0) + (row.main_note_path ? 4 : 0),
+      };
+    }
+    this._cachedIndexSnap = snap;
+    this._cachedIndexSeq = snap.seq;
+    this._cachedIndexCount = keys.length;
+    this._cachedIndexEntries = entries;
+    return entries;
+  }
 
   constructor(
     app: obsidian.App,
@@ -430,6 +551,24 @@ export class PaperForgeQuickSwitcherModal extends BaseSuggestModal<QuickSwitcher
     this._syncInstructionsForMode(mode === "command");
   }
 
+  private _decorateInstructionKeycaps(): void {
+    const instWrap = this.modalEl?.querySelector?.(".prompt-instructions");
+    if (!instWrap) return;
+    const cmds = instWrap.querySelectorAll<HTMLElement>(
+      ".prompt-instruction-command"
+    );
+    for (const cmd of Array.from(cmds)) {
+      if (cmd.querySelector("kbd.pf-kbd")) continue;
+      const text = (cmd.textContent || "").trim();
+      if (!text) continue;
+      cmd.textContent = "";
+      const kbd = cmd.ownerDocument.createElement("kbd");
+      kbd.className = "pf-kbd";
+      kbd.textContent = text;
+      cmd.appendChild(kbd);
+    }
+  }
+
   private _syncInstructionsForMode(isCmd: boolean): void {
     if (this._instructionsIsCmd === isCmd) return;
     this._instructionsIsCmd = isCmd;
@@ -440,6 +579,7 @@ export class PaperForgeQuickSwitcherModal extends BaseSuggestModal<QuickSwitcher
         { command: "↑↓", purpose: isZh ? "选择命令" : "Navigate" },
         { command: "Esc", purpose: isZh ? "关闭" : "Close" },
       ]);
+      this._decorateInstructionKeycaps();
       return;
     }
     this.setInstructions([
@@ -457,7 +597,9 @@ export class PaperForgeQuickSwitcherModal extends BaseSuggestModal<QuickSwitcher
         command: ">",
         purpose: t("qs_inst_commands_hint") || "Prefix > for commands",
       },
+      { command: "Esc", purpose: isZh ? "关闭" : "Close" },
     ]);
+    this._decorateInstructionKeycaps();
   }
 
   private _startSnapshotRefresh(): void {
@@ -539,15 +681,19 @@ export class PaperForgeQuickSwitcherModal extends BaseSuggestModal<QuickSwitcher
       }
       return [];
     }
-    const rows = Object.values(snap.rows ?? {});
-    if (rows.length === 0) {
+    const entries = this._getSearchEntries(snap);
+    if (entries.length === 0) {
       return [{ _pfKind: "empty", reason: "empty_vault" }];
     }
-    const scored: ScoredPaperMatch[] = [];
-    for (const row of rows) {
-      const score = scorePaperQuickMatch(row, query);
+    const q = query.trim().toLowerCase();
+    const tokens = q ? q.split(/\s+/).filter(Boolean) : [];
+    const cap = this.limit || 40;
+    const scored: Array<{ entry: IndexedPaperQuickEntry; score: number }> = [];
+    for (let i = 0; i < entries.length; i += 1) {
+      const entry = entries[i];
+      const score = scoreIndexedPaperQuickMatch(entry, q, tokens);
       if (score > 0) {
-        scored.push({ row, score });
+        scored.push({ entry, score });
       }
     }
     if (scored.length === 0) {
@@ -555,11 +701,16 @@ export class PaperForgeQuickSwitcherModal extends BaseSuggestModal<QuickSwitcher
     }
     scored.sort((a, b) => {
       if (b.score !== a.score) return b.score - a.score;
-      return (a.row.title || a.row.zotero_key).localeCompare(
-        b.row.title || b.row.zotero_key
-      );
+      const ka = a.entry.sortKey;
+      const kb = b.entry.sortKey;
+      return ka < kb ? -1 : ka > kb ? 1 : 0;
     });
-    return scored.slice(0, this.limit || 40).map((s) => s.row);
+    const outLen = Math.min(cap, scored.length);
+    const out: BasePaperRowDto[] = new Array(outLen);
+    for (let i = 0; i < outLen; i += 1) {
+      out[i] = scored[i].entry.row;
+    }
+    return out;
   }
 
   renderSuggestion(item: QuickSwitcherSuggestion, el: HTMLElement): void {
@@ -686,6 +837,7 @@ export class PaperForgeQuickSwitcherModal extends BaseSuggestModal<QuickSwitcher
     if (row.year) metaParts.push(row.year);
     if (row.journal) metaParts.push(row.journal);
     if (row.impact_factor) metaParts.push(`IF ${row.impact_factor}`);
+    if (row.domain) metaParts.push(row.domain);
 
     const metaEl = document.createElement("div");
     metaEl.className = "pf-qs-meta pf-tnum";
@@ -701,12 +853,6 @@ export class PaperForgeQuickSwitcherModal extends BaseSuggestModal<QuickSwitcher
     el.appendChild(badges);
 
     const isZh = getActiveLang(this.app) === "zh";
-    if (row.domain) {
-      const domBadge = document.createElement("span");
-      domBadge.className = "pf-qs-badge pf-qs-badge-domain";
-      domBadge.textContent = row.domain;
-      badges.appendChild(domBadge);
-    }
     const isRunning = Boolean(this.plugin.isOcrRunningForKey?.(row.zotero_key));
     const statusBadge = formatQuickSwitcherStatusBadge(row, isZh, isRunning);
     if (statusBadge) {

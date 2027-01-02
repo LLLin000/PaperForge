@@ -1659,7 +1659,7 @@ export function renderStorageMigrationMaintenanceSection(
       attr: { role: "alert", "data-pf-testid": "vault-upgrade-rollback-error" },
     });
     const rbBtn = rbRow.createEl("button", {
-      cls: "pf-action-btn",
+      cls: "pf-action-btn pf-action-btn--secondary pf-btn-warn-subtle",
       type: "button",
       text: t("upgrade_maint_rollback_btn"),
       attr: { "data-pf-testid": "vault-upgrade-rollback-btn" },
